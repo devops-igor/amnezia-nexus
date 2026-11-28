@@ -734,6 +734,13 @@ func TestRetirementQuestionKeepsThreeOutcomesApart(t *testing.T) {
 
 // TestCompleteOrderDeployStatusMirrorsReadyOnlyForALiveOrder is the mirror's own positive and
 // negative direction at its real call site.
+//
+// The in-progress value the negative direction starts from is written BEFORE the order ends,
+// which is the only moment it can be: a progress report may no longer replace a recorded
+// ending (see database.RecordGigahostDeployProgress), so arranging "the row held a step and
+// then the order ended" has to record the step first. That ordering is the state the mirror
+// actually meets in production - the deployment reports enablement, the inventory read then
+// retires the order, and the mirror is asked afterwards.
 func TestCompleteOrderDeployStatusMirrorsReadyOnlyForALiveOrder(t *testing.T) {
 	const orderID = "ord_mirror_direction"
 	const providerServerID = int64(7551)
@@ -754,15 +761,20 @@ func TestCompleteOrderDeployStatusMirrorsReadyOnlyForALiveOrder(t *testing.T) {
 		t.Errorf("live order mirror = %q, want %q", got, DeployStatusReady)
 	}
 
-	// Ended: the same call must leave the last known value alone.
-	retireOrderNow(t, env, orderID, providerServerID, ip)
+	// A second in-progress report, again while the order is still live.
 	if err := env.h.updateDeployOrderStatus(ctx, orderID, DeployStatusEnablingBackend, "enabling_backend", "",
 		providerServerID, 0, ip); err != nil {
-		t.Fatalf("restore the in-progress step: %v", err)
+		t.Fatalf("record the in-progress ledger step: %v", err)
 	}
+	// Ended: the same call must leave the last known value alone.
+	retireOrderNow(t, env, orderID, providerServerID, ip)
 	env.h.completeOrderDeployStatus(ctx, req, server)
-	if got := storedOrder(t, env.h, orderID).Status; got == DeployStatusReady {
+	ledger := storedOrder(t, env.h, orderID)
+	if ledger.Status == DeployStatusReady {
 		t.Error("the mirror reported ready for an order the panel records as ended")
+	}
+	if !ledger.Retired() {
+		t.Error("the mirror's skipped report did not leave the recorded ending in place")
 	}
 }
 

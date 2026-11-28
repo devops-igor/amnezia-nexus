@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/service/gigahostsetup"
 )
@@ -257,6 +258,13 @@ func (h *Handlers) installProtocolStep(
 	}
 	plan.setStep("installing_protocol")
 	if _, err := h.installDeployProtocol(ctx, server, req); err != nil {
+		// A refusal from the install's own admission boundary is the order's ending, not a
+		// host failure: the runner must stop where it is rather than pause on a diagnosis
+		// that describes the wrong thing. installDeployProtocol only returns ErrOrderEnded
+		// for that decision, so the distinction is exact.
+		if errors.Is(err, database.ErrOrderEnded) {
+			return err
+		}
 		return fmt.Errorf("protocol %s installation failed: %w", req.GetEffectiveProtocol(), err)
 	}
 	_, err := journal.CompletePhase(ctx, models.SetupPhaseInstalled, "protocol_installed", server.ID)

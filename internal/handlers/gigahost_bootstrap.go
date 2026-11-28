@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
@@ -198,6 +199,15 @@ func (h *Handlers) getDeployOrderByID(ctx context.Context, orderID string) (*Gig
 	return &o, nexusServerID.Int64, lastError.String, step.String, nil
 }
 
+// updateDeployOrderStatus reports one deployment's progress on the order ledger.
+//
+// The status column is shared with the reconciliation that records an order's ending, so
+// this report is committed through the store's own retirement-aware writer instead of
+// through SQL here. That commit refuses a report which would replace a recorded ending, and
+// the refusal is returned rather than swallowed: a step this call reports has to have been
+// authorized, and a caller that ignored the answer would carry on issuing effects for an
+// order the panel already records as over. See database.RecordGigahostDeployProgress for
+// the decision itself.
 func (h *Handlers) updateDeployOrderStatus(
 	ctx context.Context,
 	orderID string,
@@ -209,48 +219,15 @@ func (h *Handlers) updateDeployOrderStatus(
 		return nil
 	}
 	_ = h.ensureGigahostDeploySchema(ctx)
-	now := time.Now().UTC().Format(time.RFC3339)
-	q := `UPDATE gigahost_orders
-	      SET status = ?,
-	          step = ?,
-	          last_error = ?,
-	          server_id = CASE WHEN ? > 0 THEN ? ELSE server_id END,
-	          nexus_server_id = CASE WHEN ? > 0 THEN ? ELSE nexus_server_id END,
-	          assigned_ip = CASE WHEN ? != '' THEN ? ELSE assigned_ip END,
-	          updated_at = ?
-	      WHERE order_id = ?`
-	res, err := h.db.SQLDB().ExecContext(ctx, q,
-		status,
-		step,
-		lastErr,
-		providerServerID, providerServerID,
-		nexusServerID, nexusServerID,
-		assignedIP, assignedIP,
-		now,
-		orderID,
-	)
-	if err != nil {
-		return err
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		insertQ := `INSERT INTO gigahost_orders (
-			order_id, server_id, status, plan_id, region_id, hourly_price_nok, assigned_ip, created_at, updated_at, nexus_server_id, last_error, step
-		) VALUES (?, ?, ?, 0, 0, 0.0, ?, ?, ?, ?, ?, ?)`
-		_, err = h.db.SQLDB().ExecContext(ctx, insertQ,
-			orderID,
-			providerServerID,
-			status,
-			assignedIP,
-			now,
-			now,
-			nexusServerID,
-			lastErr,
-			step,
-		)
-		return err
-	}
-	return nil
+	return h.db.RecordGigahostDeployProgress(ctx, database.GigahostDeployProgress{
+		OrderID:          orderID,
+		Status:           status,
+		Step:             step,
+		LastError:        lastErr,
+		ProviderServerID: providerServerID,
+		NexusServerID:    nexusServerID,
+		AssignedIP:       assignedIP,
+	})
 }
 
 func isGigahostReady(status string) bool {

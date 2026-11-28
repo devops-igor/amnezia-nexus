@@ -307,8 +307,41 @@ func (d *DB) UpdateServerReachabilityExtended(ctx context.Context, id int64, sta
 
 // UpdateServerProtocols updates the protocols JSON blob for a server.
 func (d *DB) UpdateServerProtocols(ctx context.Context, id int64, protocols map[string]any) error {
+	return d.updateServerProtocols(ctx, id, protocols, "")
+}
+
+// UpdateServerProtocolsForOrder records a protocol installation for a server a deployment
+// registered, refusing when the order that deployment belongs to has ended.
+//
+// It exists because this record IS the evidence that a remote installation happened:
+// writing it after the order ended persists the outcome of an effect the panel should not
+// have issued at all. The question and the write are one critical section under the mutex
+// every retirement writer takes, so a retirement committed before this call is visible to
+// it, and a refusal leaves the row exactly as it was.
+//
+// An empty order id asks no question. That is the pre-existing behavior for the
+// administrator's own install path, where no order is involved.
+func (d *DB) UpdateServerProtocolsForOrder(
+	ctx context.Context, id int64, protocols map[string]any, orderID string,
+) error {
+	return d.updateServerProtocols(ctx, id, protocols, orderID)
+}
+
+// updateServerProtocols performs the write, asking the order's own ending first when the
+// caller named one.
+func (d *DB) updateServerProtocols(ctx context.Context, id int64, protocols map[string]any, orderID string) error {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
+
+	if strings.TrimSpace(orderID) != "" {
+		ended, err := gigahostOrderEndedFrom(ctx, d.sqlDB, orderID)
+		if err != nil {
+			return err
+		}
+		if ended {
+			return fmt.Errorf("%w: order %s", ErrOrderEnded, orderID)
+		}
+	}
 
 	cleaned := security.StripSensitiveProtocolFields(protocols)
 	if cleaned == nil {

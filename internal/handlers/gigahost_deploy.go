@@ -375,6 +375,16 @@ func (h *Handlers) installDeployProtocol(
 		return "", err
 	}
 
+	// The prerequisite above is network work: it runs commands over SSH and may bootstrap a
+	// package manager. The callers' authorization - the immediate path's ledger re-read, the
+	// saved path's fenced journal phase - was taken before that wait began, so it does not
+	// speak for the command about to be dispatched. The admission is taken here, at the
+	// effect's own boundary, against the same ledger and under the same mutex every
+	// retirement writer takes.
+	if err := h.db.GigahostOrderAdmitsEffect(ctx, req.OrderID); err != nil {
+		return "", err
+	}
+
 	protoMgr, err := h.GetProtocolManager(protocol)
 	if err != nil {
 		return "", fmt.Errorf("protocol manager not found for %s: %w", protocol, err)
@@ -420,7 +430,7 @@ func (h *Handlers) installDeployProtocol(
 		return "", err
 	}
 
-	auditPort, err := h.persistInstalledProtocol(ctx, server.ID, server, protocol, port)
+	auditPort, err := h.persistInstalledProtocol(ctx, server.ID, server, protocol, port, req.OrderID)
 	if err != nil {
 		return "", fmt.Errorf("failed to persist installed protocol: %w", err)
 	}
@@ -646,6 +656,33 @@ func (h *Handlers) reReadQualifiedTunnel(ctx context.Context, observed *models.B
 	return current, nil
 }
 
+// reportDeployProgress commits one progress report and answers the endpoint when the commit
+// was refused because the order has ended.
+//
+// The report itself is the store's decision (database.RecordGigahostDeployProgress): it is
+// written unless it would replace an ending the panel recorded, and that ending survives
+// whether or not this caller reads the answer. Escalating it here is what keeps the response
+// honest - the deployment reports the step it reached, so continuing to the next effect and
+// answering success would describe work the panel has already recorded as finished. The
+// refusal reuses failDeployStatus so the ledger's own failed report is attempted and refused
+// by the same rule, and the endpoint answers the 409/order_ended a late request gets.
+//
+// A write that failed for any other reason keeps the pre-existing treatment: progress is a
+// narration of the deployment, and the effect boundaries below ask the retirement question
+// for themselves.
+func (h *Handlers) reportDeployProgress(
+	ctx context.Context, orderID, status, step string,
+	providerServerID, nexusServerID int64, assignedIP string,
+) (*GigahostDeployStatus, error) {
+	err := h.updateDeployOrderStatus(ctx, orderID, status, step, "", providerServerID, nexusServerID, assignedIP)
+	if err == nil || !errors.Is(err, ErrOrderEnded) {
+		return nil, nil
+	}
+	return h.failDeployStatus(ctx, orderID, retiredOrderReportStep,
+		fmt.Errorf("%w: order %s", ErrOrderEnded, orderID),
+		providerServerID, nexusServerID, assignedIP, "", "")
+}
+
 // DeployGigahostOrder orchestrates the multi-step onboarding of a ready Gigahost VPS into an active VPN backend.
 func (h *Handlers) DeployGigahostOrder(ctx context.Context, req GigahostDeployRequest) (*GigahostDeployStatus, error) {
 	client, order, nexusServerID, unlock, err := h.beginGigahostDeploy(ctx, req)
@@ -660,12 +697,18 @@ func (h *Handlers) DeployGigahostOrder(ctx context.Context, req GigahostDeployRe
 		return h.failDeployStatus(ctx, req.OrderID, DeployStatusDeploying, err, providerServerID, nexusServerID, assignedIP, "", "")
 	}
 	if assignedIP == "" {
-		_ = h.updateDeployOrderStatus(ctx, req.OrderID, DeployStatusDeploying, DeployStatusDeploying, "", providerServerID, nexusServerID, "")
+		if stopped, stopErr := h.reportDeployProgress(ctx, req.OrderID, DeployStatusDeploying, DeployStatusDeploying,
+			providerServerID, nexusServerID, ""); stopped != nil {
+			return stopped, stopErr
+		}
 		return deployingStatus(req.OrderID, providerServerID, nexusServerID), nil
 	}
 
 	// 2. SSH Verification & Host Identity Check
-	_ = h.updateDeployOrderStatus(ctx, req.OrderID, DeployStatusSSHVerifying, DeployStatusSSHVerifying, "", providerServerID, nexusServerID, assignedIP)
+	if stopped, stopErr := h.reportDeployProgress(ctx, req.OrderID, DeployStatusSSHVerifying, DeployStatusSSHVerifying,
+		providerServerID, nexusServerID, assignedIP); stopped != nil {
+		return stopped, stopErr
+	}
 	req.ProviderServerID = providerServerID
 	req, err = h.applyStoredOrderCredential(ctx, req)
 	if err != nil {
@@ -677,7 +720,10 @@ func (h *Handlers) DeployGigahostOrder(ctx context.Context, req GigahostDeployRe
 	}
 
 	// 3. Server Registration & Deduplication
-	_ = h.updateDeployOrderStatus(ctx, req.OrderID, DeployStatusInstallingProtocol, "server_registration", "", providerServerID, nexusServerID, assignedIP)
+	if stopped, stopErr := h.reportDeployProgress(ctx, req.OrderID, DeployStatusInstallingProtocol, "server_registration",
+		providerServerID, nexusServerID, assignedIP); stopped != nil {
+		return stopped, stopErr
+	}
 	// SSH verification above waits on the network, and the order can end during that wait.
 	// Registration is the first persistent effect of this deployment, so the order question
 	// is asked again here, against the ledger rather than the record loaded at entry.
@@ -695,7 +741,10 @@ func (h *Handlers) DeployGigahostOrder(ctx context.Context, req GigahostDeployRe
 		return h.failDeployStatus(ctx, req.OrderID, "server_registration", err, providerServerID, nexusServerID, assignedIP, "", "")
 	}
 	nexusServerID = server.ID
-	_ = h.updateDeployOrderStatus(ctx, req.OrderID, DeployStatusInstallingProtocol, "server_registration", "", providerServerID, nexusServerID, assignedIP)
+	if stopped, stopErr := h.reportDeployProgress(ctx, req.OrderID, DeployStatusInstallingProtocol, "server_registration",
+		providerServerID, nexusServerID, assignedIP); stopped != nil {
+		return stopped, stopErr
+	}
 
 	return h.installAndEnableDeploy(ctx, req, server, providerServerID, nexusServerID, assignedIP)
 }
@@ -751,11 +800,18 @@ func (h *Handlers) installAndEnableDeploy(
 	if nexusServerID > 0 && h.vpnSvc != nil {
 		_ = h.vpnSvc.DisableBackend(ctx, nexusServerID)
 	}
-	_ = h.updateDeployOrderStatus(ctx, req.OrderID, DeployStatusInstallingProtocol, DeployStatusInstallingProtocol, "", providerServerID, nexusServerID, assignedIP)
+	if stopped, stopErr := h.reportDeployProgress(ctx, req.OrderID, DeployStatusInstallingProtocol, DeployStatusInstallingProtocol,
+		providerServerID, nexusServerID, assignedIP); stopped != nil {
+		return stopped, stopErr
+	}
 	// Registration above waited on the provider's account read, and each remaining step
 	// waits on the host. The order question is therefore asked again before every effect:
 	// installing a protocol is remote work on a deployment the panel may already record as
 	// gone, and enablement would leave a selectable backend behind it.
+	//
+	// The install itself asks once more inside installDeployProtocol, after the Docker
+	// prerequisite it has to run first: this answer is stale by the time that prerequisite
+	// returns, so it cannot authorize the command dispatched after it.
 	if stopped, stopErr := h.refuseRetiredOrderBeforeEffect(ctx, req,
 		providerServerID, nexusServerID, assignedIP, DeployStatusInstallingProtocol); stopped != nil {
 		return stopped, stopErr
@@ -763,11 +819,18 @@ func (h *Handlers) installAndEnableDeploy(
 	protocol := req.GetEffectiveProtocol()
 	port, err := h.installDeployProtocol(ctx, server, req)
 	if err != nil {
+		if errors.Is(err, ErrOrderEnded) {
+			return h.refuseRetiredOrderBeforeEffect(ctx, req,
+				providerServerID, nexusServerID, assignedIP, DeployStatusInstallingProtocol)
+		}
 		return h.failDeployStatus(ctx, req.OrderID, DeployStatusInstallingProtocol, fmt.Errorf("protocol %s installation failed: %w", protocol, err), providerServerID, nexusServerID, assignedIP, protocol, "")
 	}
 
 	// 5. Backend Enablement
-	_ = h.updateDeployOrderStatus(ctx, req.OrderID, DeployStatusEnablingBackend, DeployStatusEnablingBackend, "", providerServerID, nexusServerID, assignedIP)
+	if stopped, stopErr := h.reportDeployProgress(ctx, req.OrderID, DeployStatusEnablingBackend, DeployStatusEnablingBackend,
+		providerServerID, nexusServerID, assignedIP); stopped != nil {
+		return stopped, stopErr
+	}
 	if stopped, stopErr := h.refuseRetiredOrderBeforeEffect(ctx, req,
 		providerServerID, nexusServerID, assignedIP, DeployStatusEnablingBackend); stopped != nil {
 		return stopped, stopErr
@@ -792,7 +855,10 @@ func (h *Handlers) installAndEnableDeploy(
 		providerServerID, nexusServerID, assignedIP, DeployStatusReady); stopped != nil {
 		return stopped, stopErr
 	}
-	_ = h.updateDeployOrderStatus(ctx, req.OrderID, DeployStatusReady, DeployStatusReady, "", providerServerID, nexusServerID, assignedIP)
+	if stopped, stopErr := h.reportDeployProgress(ctx, req.OrderID, DeployStatusReady, DeployStatusReady,
+		providerServerID, nexusServerID, assignedIP); stopped != nil {
+		return stopped, stopErr
+	}
 	return &GigahostDeployStatus{
 		OrderID:          req.OrderID,
 		ProviderServerID: providerServerID,
