@@ -444,10 +444,29 @@ var (
 // A missing binary is never turned into a synthetic success: the test skips with an
 // explicit reason and the named CI step shows the skip. CI provisions the binary
 // (musl loader + pinned release asset) precisely so the skip does not appear there.
+//
+// Resolution restores NAIVE_BIN_PATH before returning, including on the paths that
+// skip. Acquisition has to point the naive package at the destination path, but that
+// write is process-wide state, and leaving it behind makes every later test that
+// enables a naive backend resolve that exact path. On a host where the downloaded
+// binary cannot execute (this one lacks the musl loader) that turns an unrelated
+// enablement into a host failure: the dialer sees an executable path, so it does not
+// take the in-process fallback prepareNaiveCandidateDevice offers under testing, and
+// calls fork/exec on a binary that cannot start. The test that skipped then poisons
+// every backend test ordered after it. Each caller re-establishes the variable for
+// its own test through t.Setenv, which restores it automatically.
 func requireNaiveConsumerBinary(t *testing.T) string {
 	t.Helper()
 
 	naiveConsumerBinaryOnce.Do(func() {
+		previous, hadPrevious := os.LookupEnv(naive.NaiveBinPathEnv)
+		defer func() {
+			if hadPrevious {
+				_ = os.Setenv(naive.NaiveBinPathEnv, previous)
+				return
+			}
+			_ = os.Unsetenv(naive.NaiveBinPathEnv)
+		}()
 		if preset := strings.TrimSpace(os.Getenv(naive.NaiveBinPathEnv)); preset != "" {
 			if path, err := runnableNaiveBinary(preset); err == nil {
 				naiveConsumerBinaryPath = path
