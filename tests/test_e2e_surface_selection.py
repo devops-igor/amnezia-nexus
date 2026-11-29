@@ -17,8 +17,10 @@ account, so the map cannot rot into a declaration nobody checks:
   nothing,
 * every surface either has coverage or records why it has none, so a page without
   a suite is a stated gap rather than a silent one,
-* the check itself is red against a selection that omits a required suite, green
-  against one that includes it, and quiet when no page is touched.
+* the check is red against a selection that leaves a touched page unrun — whether
+  the suite it omits is this job's or one that nothing runs before merge — green
+  against a selection that runs the page's coverage, and quiet when no page is
+  touched.
 
 The check is exercised against synthetic selections as well as the real workflow,
 so neither direction depends on how the workflow happens to read today.
@@ -26,6 +28,7 @@ so neither direction depends on how the workflow happens to read today.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tomllib
@@ -53,6 +56,10 @@ E2E_DIR = REPO_ROOT / "tests" / "e2e"
 # map; nothing in this list is an internal helper.
 SERVED_DIRS = ("web/templates", "web/static", "web/translations")
 
+# The VPN chart module #1008 made lazy, named directly so the incident case below
+# does not depend on a surface's declaration order.
+VPN_CHART_MODULE = "web/static/js/vpn/charts.js"
+
 
 def _map() -> dict:
     return load_surface_map()
@@ -61,6 +68,14 @@ def _map() -> dict:
 def _owners() -> dict[str, str]:
     data = tomllib.loads((E2E_DIR / "runner_map.toml").read_text(encoding="utf-8"))
     return {suite: runner["name"] for runner in data.get("runner", []) for suite in runner["paths"]}
+
+
+def _coverage() -> dict[str, dict]:
+    return gate.runner_coverage()
+
+
+def _vpn_surface() -> dict:
+    return next(s for s in _map()["surface"] if s["name"] == "vpn")
 
 
 def _served_files() -> set[str]:
@@ -160,25 +175,43 @@ def test_every_unscoped_suite_records_a_reason_and_really_runs() -> None:
 # ── The check itself, red and green ────────────────────────────────
 
 
-def _repo_with(commit_files: dict[str, str]) -> tuple[Path, str, str]:
+def _repo_with(
+    commit_files: dict[str, str], pre_base: dict[str, str] | None = None
+) -> tuple[Path, str, str]:
     """A throwaway repository: one base commit, then one commit changing files.
 
     Built outside the worktree so the check is exercised against revisions that do
     not exist here and the tests never touch this checkout. Returns the repository,
     the base commit and the head commit.
+
+    ``pre_base`` writes files into the fixture's initial state, which is how a
+    case models a repository whose runners are already arranged differently (for
+    example a lifecycle runner moved onto pull requests). Files committed by
+    ``commit_files`` are the pull request's own change.
     """
     import tempfile
 
     root = Path(tempfile.mkdtemp(prefix="surface-selection-"))
     (root / "tests" / "e2e").mkdir(parents=True)
 
-    # The two maps are copies of the real ones, so the fixture exercises the map
-    # that ships rather than a hand-built shape of it.
+    # The two maps and every workflow are copies of the real ones, so the fixture
+    # exercises the declarations that ship rather than a hand-built shape of them.
+    # The workflows matter because runner reach (pull request or after merge) is
+    # read from the runner's own trigger, not declared twice.
     for name, source in (
         ("surface_map.toml", SURFACE_MAP),
         ("runner_map.toml", E2E_DIR / "runner_map.toml"),
     ):
         (root / "tests" / "e2e" / name).write_bytes(source.read_bytes())
+    workflows = root / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        (workflows / workflow.name).write_bytes(workflow.read_bytes())
+
+    for path, content in (pre_base or {}).items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
 
     def git(*args: str) -> str:
         result = subprocess.run(
@@ -202,49 +235,135 @@ def _repo_with(commit_files: dict[str, str]) -> tuple[Path, str, str]:
     return root, base, git("rev-parse", "HEAD")
 
 
-VPN_SUITES = ("tests/e2e/test_vpn_merged_page.py",)
+def _coverage_for(root: Path) -> dict[str, dict]:
+    """Runner reach for a fixture repository, read from its own copies."""
+    return gate.runner_coverage(root / "tests" / "e2e" / "runner_map.toml", root)
 
 
-def test_a_page_change_without_its_suites_fails_and_names_them() -> None:
-    """The exact failure this issue exists for, driven from the map itself."""
-    surface = next(s for s in _map()["surface"] if s["name"] == "vpn")
+# The suite #1008's pull request needed and did not run.
+DIAGNOSTICS = "tests/e2e/test_vpn_diagnostics.py"
+
+
+def test_the_incident_change_fails_and_names_the_diagnostics_suite_and_its_runner() -> None:
+    """#1008's own omission, with #1008's own selection: it must not exit zero.
+
+    The change is the one that made the chart module lazy. The selection is the
+    one the hosted job really passes, which names the merged-page suite and not
+    the diagnostics suite. `Lifecycle E2E Verification` failed on main after that
+    merge, and every check on the pull request was green — so this case asserts
+    the gate is red, and says which suite covers the page and which runner owns
+    it, rather than reporting coverage that arrives afterwards.
+    """
+    root, base, head = _repo_with({VPN_CHART_MODULE: "// make charts lazy\n"})
+    selection = gate.selection_from_workflow()
+    assert DIAGNOSTICS not in selection, (
+        "the real selection now names the diagnostics suite, so this fixture no longer "
+        "reproduces the incident; keep the selection as it ships when it does"
+    )
+
+    result = evaluate(root, base, head, _map(), _coverage_for(root), selection=selection)
+
+    unmet = {requirement["suite"]: requirement for requirement in result["unmet"]}
+    assert DIAGNOSTICS in unmet, (
+        "a VPN page change passed although nothing on the pull request runs the suite "
+        f"that covers its chart module; unmet was {sorted(unmet)}"
+    )
+    requirement = unmet[DIAGNOSTICS]
+    assert requirement["state"] == "post_merge", (
+        "the diagnostics suite must be reported as running after merge, not as coverage "
+        f"of this pull request: {requirement['state']}"
+    )
+    assert (
+        requirement["owner"] == "dev-lifecycle"
+    ), f"the message must name the runner that owns the suite, got {requirement['owner']!r}"
+    assert requirement["label"] == _vpn_surface()["label"]
+    assert VPN_CHART_MODULE in requirement["via"]
+
+
+def test_the_incident_change_passes_once_that_coverage_runs_on_a_pull_request() -> None:
+    """The green direction, on the same change: the gate is not simply always red.
+
+    Modelling the lifecycle runner onto pull requests is the remedy the failure
+    message offers, so it is also the control that proves the verdict follows
+    coverage rather than a hardcoded answer: same change, same selection, and the
+    page is covered because its owning runner now runs before merge.
+    """
+    original = (REPO_ROOT / ".github" / "workflows" / "e2e-dev.yml").read_text(encoding="utf-8")
+    moved = original.replace("'on':\n  push:", "'on':\n  pull_request:\n  push:", 1)
+    assert moved != original, "e2e-dev.yml no longer starts its events with a push trigger"
+
+    root, base, head = _repo_with(
+        {VPN_CHART_MODULE: "// make charts lazy\n"},
+        pre_base={".github/workflows/e2e-dev.yml": moved},
+    )
+    selection = gate.selection_from_workflow()
+
+    result = evaluate(root, base, head, _map(), _coverage_for(root), selection=selection)
+
+    assert result["unmet"] == [], (
+        "with the owning runner on pull requests the page is checked before merge, so "
+        f"nothing may be reported unrun: {[r['suite'] for r in result['unmet']]}"
+    )
+    assert DIAGNOSTICS in result["elsewhere"], (
+        "the diagnostics suite should be reported as checked by that other pull-request "
+        f"runner, got {result['elsewhere']}"
+    )
+
+
+def test_a_page_change_without_its_own_suites_fails_and_names_them() -> None:
+    """A suite this job owns is named with the page it covers."""
+    surface = _vpn_surface()
     source = surface["sources"][0]
     root, base, head = _repo_with({source: "<!-- changed -->\n"})
 
-    result = evaluate(root, base, head, _map(), _owners(), selection=())
-    assert result["missing"], (
+    result = evaluate(root, base, head, _map(), _coverage_for(root), selection=())
+
+    assert result["unmet"], (
         f"a change to {source} required no suite; the vpn surface declares "
         f"{surface['suites']} and the selection was empty"
     )
-    named = {requirement["suite"] for requirement in result["missing"]}
-    expected = {s for s in surface["suites"] if _owners().get(s) == gate.DEFAULT_RUNNER}
-    assert named == expected, (
-        "the failure must name every suite of this page that the guarded runner owns; "
-        f"expected {sorted(expected)}, got {sorted(named)}"
+    named = {requirement["suite"] for requirement in result["unmet"]}
+    selectable = {s for s in surface["suites"] if _coverage()[s]["runner"] == gate.DEFAULT_RUNNER}
+    assert selectable <= named, (
+        "the failure must name every suite of this page this job owns; "
+        f"expected at least {sorted(selectable)}, got {sorted(named)}"
     )
     assert surface["label"] in {
-        requirement["label"] for requirement in result["missing"]
+        requirement["label"] for requirement in result["unmet"]
     }, "the failure must name the page that requires the suite"
 
 
-def test_the_same_change_passes_when_its_suites_are_selected() -> None:
-    """The green direction: the same change, with the required suites named."""
-    surface = next(s for s in _map()["surface"] if s["name"] == "vpn")
-    root, base, head = _repo_with({surface["sources"][0]: "<!-- changed -->\n"})
+def test_a_suite_another_pull_request_runner_owns_is_not_demanded_here() -> None:
+    """A suite that already runs on this pull request is not this job's to select.
 
-    owned = sorted(s for s in surface["suites"] if _owners().get(s) == gate.DEFAULT_RUNNER)
-    assert owned, "the vpn surface has no suite on the guarded runner; the fixture assumes one"
-    result = evaluate(root, base, head, _map(), _owners(), selection=owned)
-    assert result["missing"] == [], f"a complete selection was reported short: {result['missing']}"
+    Demanding it from a job that cannot run it is the failure mode that gets a gate
+    switched off, and it is a different fact from a suite nothing runs at all.
+    """
+    surface = _vpn_surface()
+    root, base, head = _repo_with({surface["sources"][0]: "<!-- changed -->\n"})
+    coverage = _coverage_for(root)
+    elsewhere = sorted(s for s in surface["suites"] if coverage[s]["runner"] != gate.DEFAULT_RUNNER)
+    # Pretend those suites run on this pull request, on another runner.
+    for suite in elsewhere:
+        coverage[suite] = dict(coverage[suite], pre_merge=True)
+
+    result = evaluate(root, base, head, _map(), coverage, selection=())
+
+    assert set(result["elsewhere"]) >= set(elsewhere)
+    unmet = {requirement["suite"] for requirement in result["unmet"]}
+    assert not unmet & set(elsewhere), (
+        "a suite checked elsewhere on this pull request was reported unrun: "
+        f"{sorted(unmet & set(elsewhere))}"
+    )
 
 
 def test_a_change_that_touches_no_page_requires_nothing() -> None:
     """No page, no browser work: the cost rule the issue asks to preserve."""
     root, base, head = _repo_with({"internal/handlers/pages.go": "package handlers\n"})
 
-    result = evaluate(root, base, head, _map(), _owners(), selection=())
+    result = evaluate(root, base, head, _map(), _coverage_for(root), selection=())
     assert result["requirements"] == []
-    assert result["missing"] == []
+    assert result["unmet"] == []
     assert result["reached"] == []
 
 
@@ -254,30 +373,9 @@ def test_a_shared_shell_change_requires_every_surface() -> None:
     assert shared, "the map declares no shared shell"
     root, base, head = _repo_with({shared[0]: "/* changed */\n"})
 
-    result = evaluate(root, base, head, _map(), _owners(), selection=())
+    result = evaluate(root, base, head, _map(), _coverage_for(root), selection=())
     reached = {entry["surface"]["name"] for entry in result["reached"]}
     assert reached == {surface["name"] for surface in _map()["surface"]}
-
-
-def test_a_deferred_suite_is_not_demanded_from_a_runner_that_cannot_run_it() -> None:
-    """A suite that needs a deployment is not missing from a panel-only selection.
-
-    Demanding it would fail every pull request and the gate would be switched off,
-    so the check reports where that coverage arrives instead.
-    """
-    surface = next(s for s in _map()["surface"] if s["name"] == "vpn")
-    owners = _owners()
-    deferred = sorted(s for s in surface["suites"] if owners.get(s) != gate.DEFAULT_RUNNER)
-    assert deferred, "the vpn surface has no suite on another runner; the fixture assumes one"
-
-    root, base, head = _repo_with({surface["sources"][0]: "<!-- changed -->\n"})
-    result = evaluate(root, base, head, _map(), owners, selection=())
-    demanded = {requirement["suite"] for requirement in result["missing"]}
-    assert not demanded & set(deferred), (
-        f"a suite owned by another runner was demanded from {gate.DEFAULT_RUNNER}: "
-        f"{sorted(demanded & set(deferred))}"
-    )
-    assert set(deferred) <= set(result["deferred"])
 
 
 # ── The regression is wired to the real workflow ────────────────────
@@ -310,13 +408,125 @@ def test_the_workflow_selection_is_read_from_the_real_file() -> None:
     assert not unknown, f"ci.yml selects suites runner_map.toml does not own: {unknown}"
 
 
+# ── The regression's dependency is installed before it runs ─────────
+
+
+def _job_steps(workflow: str, job_id: str) -> list[dict]:
+    """The steps of one job, in file order: ``name`` and the step's own text.
+
+    Read from the workflow text so the order under test is the order CI executes,
+    not the order a comment claims. Steps are the ``- name:`` entries at the job's
+    step indentation; anything between them belongs to the step above.
+    """
+    assert f"\n  {job_id}:\n" in workflow, f"ci.yml declares no {job_id} job"
+    block = workflow.split(f"\n  {job_id}:\n", 1)[1]
+    steps: list[dict] = []
+    for line in block.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if stripped and indent == 2 and stripped.endswith(":"):
+            break  # the next job started
+        if line.startswith("      - ") and stripped.startswith("- name:"):
+            steps.append({"name": stripped.split(":", 1)[1].strip(), "lines": []})
+        elif steps:
+            steps[-1]["lines"].append(stripped)
+    return [{"name": step["name"], "text": "\n".join(step["lines"])} for step in steps]
+
+
+def _installs_pytest(step: dict) -> bool:
+    """Whether this step's run text asks pip for pytest."""
+    return "pip install" in step["text"] and "pytest" in step["text"]
+
+
+def _runs_the_selection_regression(step: dict) -> bool:
+    """Whether this step executes this suite, as opposed to naming it."""
+    return re.search(r"pytest[^\n]*tests/test_e2e_surface_selection\.py", step["text"]) is not None
+
+
+def _pytest_precedes_the_regression(
+    workflow: str, job_id: str = "e2e-hosted"
+) -> tuple[bool, list[str]]:
+    """Whether the regression's dependency is installed before it runs.
+
+    Returns the verdict and the step names, so a failure names the order it saw
+    rather than only that something was wrong.
+    """
+    steps = _job_steps(workflow, job_id)
+    regression = [i for i, step in enumerate(steps) if _runs_the_selection_regression(step)]
+    installs = [i for i, step in enumerate(steps) if _installs_pytest(step)]
+    names = [step["name"] for step in steps]
+    if not regression:
+        return False, names
+    if not installs:
+        return False, names
+    return min(installs) < min(regression), names
+
+
+def test_the_selection_regression_step_runs_after_pytest_is_installed() -> None:
+    """The recorded F1011-02: on a clean runner the step found no pytest.
+
+    A developer machine has pytest preinstalled, so the wiring error is invisible
+    locally and only appears on a hosted runner — which is why this asserts the
+    order from the workflow file itself rather than trusting a local run.
+    """
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ordered, names = _pytest_precedes_the_regression(workflow)
+    assert ordered, (
+        "the selection regression runs before pytest is installed, so it fails on a clean "
+        f"runner for a reason unrelated to the selection; steps are {names}"
+    )
+
+
+def _swap_steps(workflow: str, job_id: str, first: int, second: int) -> str:
+    """The same workflow with two of one job's steps exchanged, for a RED control."""
+    header = f"\n  {job_id}:\n"
+    assert header in workflow
+    before, block = workflow.split(header, 1)
+    lines = block.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.startswith("      - name:")]
+    bounds = starts + [len(lines)]
+    spans = [(bounds[i], bounds[i + 1]) for i in range(len(starts))]
+    low, high = sorted(((spans[first]), (spans[second])))
+    rebuilt = (
+        lines[: low[0]]
+        + lines[high[0] : high[1]]
+        + lines[low[1] : high[0]]
+        + lines[low[0] : low[1]]
+        + lines[high[1] :]
+    )
+    return before + header + "".join(rebuilt)
+
+
+def test_the_order_check_fails_when_the_regression_moves_before_its_install() -> None:
+    """The order guard must be able to fail, or it protects nothing.
+
+    The recorded defect is reproduced by exchanging the two steps in the real
+    workflow text, then asking the same question the green test asks. A guard that
+    passes both texts would be reading a formality rather than an order.
+    """
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    steps = _job_steps(workflow, "e2e-hosted")
+    install = next(i for i, s in enumerate(steps) if _installs_pytest(s))
+    regression = next(i for i, s in enumerate(steps) if _runs_the_selection_regression(s))
+    assert install < regression, "the shipped order is already the defect; see the test above"
+
+    moved = _swap_steps(workflow, "e2e-hosted", install, regression)
+    assert moved != workflow, "the fixture did not change the workflow text"
+
+    ordered, names = _pytest_precedes_the_regression(moved)
+    assert not ordered, (
+        "the order check accepted a workflow whose regression step runs before pytest is "
+        f"installed, so it cannot catch F1011-02; steps were {names}"
+    )
+
+
 def test_the_main_entry_point_exits_one_on_a_short_selection() -> None:
     """The exit status the workflow sees, in both directions.
 
     A check that decides correctly but exits zero cannot fail a job, so this pins
     the status as well as the verdict, against a throwaway repository.
     """
-    surface = next(s for s in _map()["surface"] if s["name"] == "vpn")
+    surface = _vpn_surface()
     root, base, head = _repo_with({surface["sources"][0]: "<!-- changed -->\n"})
     owned = sorted(s for s in surface["suites"] if _owners().get(s) == gate.DEFAULT_RUNNER)
 
@@ -337,7 +547,18 @@ def test_the_main_entry_point_exits_one_on_a_short_selection() -> None:
         )
 
     assert run("tests/e2e/test_auth.py") == 1, "a selection omitting the page's suite exited zero"
-    assert run(" ".join(owned)) == 0, "a selection naming the page's suite exited non-zero"
+    # Naming this job's suites is not enough while a covering suite runs only after
+    # merge: the pull request would still have checked nothing for that page.
+    assert run(" ".join(owned)) == 1, (
+        "a selection naming only this job's suites exited zero although the page's "
+        "diagnostics coverage runs after merge"
+    )
+    # The complete selection includes every suite, and then the page is covered.
+    full = sorted({*owned, *surface["suites"]})
+    assert run(" ".join(full)) == 1, (
+        "a selection naming every suite still exited zero; a suite nothing runs before "
+        "merge cannot be satisfied by adding it to this job's list"
+    )
     assert run("") == 1, "an empty selection exited zero"
 
 
@@ -365,15 +586,16 @@ def test_changed_paths_ignores_deletions_but_keeps_renames(tmp_path: Path) -> No
 # ── What an author actually reads ───────────────────────────────────
 
 
-def test_the_failure_message_names_the_suite_the_page_and_the_file(capsys) -> None:
+def test_the_failure_message_names_the_suite_the_page_the_file_and_the_runner(capsys) -> None:
     """The actionable requirement: which suite, for which page, because of what.
 
     A failure that says only "the selection is incomplete" leaves the author to
-    work out the fix, which is how the original gap survived review.
+    work out the fix, which is how the original gap survived review. When the
+    covering suite runs only after merge the message has to say so and name the
+    runner, because "add it to E2E_PATHS" would not make it run.
     """
-    surface = next(s for s in _map()["surface"] if s["name"] == "vpn")
-    source = surface["sources"][0]
-    root, base, head = _repo_with({source: "<!-- changed -->\n"})
+    surface = _vpn_surface()
+    root, base, head = _repo_with({VPN_CHART_MODULE: "// make charts lazy\n"})
 
     code = main(
         [
@@ -392,21 +614,33 @@ def test_the_failure_message_names_the_suite_the_page_and_the_file(capsys) -> No
     printed = capsys.readouterr().out
     assert code == 1
     assert "tests/e2e/test_vpn_merged_page.py" in printed, printed
+    assert DIAGNOSTICS in printed, printed
     assert surface["label"] in printed, printed
-    assert source in printed, (
+    assert VPN_CHART_MODULE in printed, (
         "the message must name the changed file, otherwise the author cannot tell which "
         f"of their edits pulled in this page: {printed}"
     )
     assert "E2E_PATHS" in printed, "the message must say where to add the suite"
+    assert (
+        "dev-lifecycle" in printed
+    ), f"the message must name the runner that owns the post-merge suite: {printed}"
+    assert "after merge" in printed, printed
 
 
 def test_the_report_is_printed_in_every_outcome(capsys) -> None:
     """Each verdict prints what it decided, so a green run is not silent."""
-    surface = next(s for s in _map()["surface"] if s["name"] == "vpn")
+    surface = _vpn_surface()
     owned = sorted(s for s in surface["suites"] if _owners().get(s) == gate.DEFAULT_RUNNER)
 
-    # A page change with a complete selection.
-    root, base, head = _repo_with({surface["sources"][0]: "<!-- changed -->\n"})
+    # A page change whose whole coverage runs on this pull request.
+    root, base, head = _repo_with(
+        {surface["sources"][0]: "<!-- changed -->\n"},
+        pre_base={
+            ".github/workflows/e2e-dev.yml": (REPO_ROOT / ".github" / "workflows" / "e2e-dev.yml")
+            .read_text(encoding="utf-8")
+            .replace("'on':\n  push:", "'on':\n  pull_request:\n  push:", 1)
+        },
+    )
     assert (
         main(
             [
@@ -428,6 +662,7 @@ def test_the_report_is_printed_in_every_outcome(capsys) -> None:
     complete = capsys.readouterr().out
     assert "the hosted-panel selection covers every touched surface" in complete, complete
     assert "must select" in complete, complete
+    assert "also checked on this pull request by another runner" in complete, complete
 
     # A change that touches no page at all.
     root2, base2, head2 = _repo_with({"internal/handlers/pages.go": "package handlers\n"})

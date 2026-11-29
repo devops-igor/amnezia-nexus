@@ -6,11 +6,12 @@
 # WHICH runner runs a suite, and this one owns WHICH pages a suite covers.
 #
 # scripts/check_e2e_surface_selection.py reads this file and fails a pull
-# request whose browser selection omits a suite covering a page the change
-# touches. tests/test_e2e_surface_selection.py holds the two files to account:
-# every served template, script, stylesheet and locale bundle is declared here,
-# every suite named here is a real runner_map path, and every surface either
-# has coverage or records why it has none.
+# request whose browser selection leaves a page the change touches unchecked:
+# either a suite the pull-request job owns is not selected, or the page's only
+# coverage runs after merge. tests/test_e2e_surface_selection.py holds the two
+# files to account: every served template, script, stylesheet and locale bundle
+# is declared here, every suite named here is a real runner_map path, and every
+# surface either has coverage or records why it has none.
 #
 # Adding a suite: declare its pages here, once, in this file. Adding a page or
 # a web asset: add it to a surface in the same pull request, or the guard fails

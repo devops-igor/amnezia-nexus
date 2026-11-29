@@ -14,21 +14,29 @@ cover it. Given the base and head revisions, a change touching a surface's files
 requires that surface's suites to be in the selection, and the gate names the
 suite to add and the page that requires it.
 
-Scope is one runner's selection, not every suite in the repository. Both files
-are joined here: ``runner_map.toml`` still owns which runner runs a suite, and
-this gate asks only about the suites that runner owns. That matters because the
-browser job runs panel-only, so a suite that needs a deployment cannot be added
-to it — the gate would fail every pull request and be switched off. Suites a
-change's pages need that run on the post-merge lifecycle runner are reported
-under ``--explain`` as coverage that arrives after merge, and are not counted as
-missing from a selection that cannot run them.
+Scope is one runner's selection, not every suite in the repository, and coverage
+is judged before the merge rather than after it. A suite another runner owns is
+not a reason to call the selection complete: when the only suite covering a
+changed page runs after merge, nothing on the pull request checks that page, and
+that is precisely the state this gate exists to refuse. #1008 changed the lazy
+chart module and the diagnostics suite that drives it ran only on the lifecycle
+runner, so the pull request was green and ``main`` broke.
 
-Everything here is local: the inputs are git and three committed files. No
+Three files decide it, and none of them is a new declaration.
+``runner_map.toml`` owns which runner runs a suite, the runner's workflow owns
+when that runner runs, and this gate joins them: a suite owned by a runner that
+runs on pull requests is covered before merge even when a different pull-request
+runner is the one selecting it, and a suite owned by a post-merge runner is not
+covered at all. Moving a runner onto pull requests therefore stops its suites
+being reported as uncovered without editing this gate.
+
+Everything here is local: the inputs are git and four committed files. No
 network call, no runner API, no workflow API.
 
 Exit status:
-    0  the selection covers every touched surface
-    1  a changed surface has a suite this runner owns that the selection omits
+    0  every touched surface's coverage runs on this pull request
+    1  a touched surface is not covered before merge: a suite this runner owns
+       that the selection omits, or a suite no pull-request gate runs
     2  the gate could not decide (bad arguments, missing map, unreadable git)
 """
 
@@ -36,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -59,6 +68,15 @@ CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
 # The runner whose selection is decided on a pull request; the gate's subject.
 DEFAULT_RUNNER = "hosted-panel"
+
+# A workflow declaring this event gates a pull request, so a suite it selects is
+# checked before the change can merge. Any other trigger — a push to main, a
+# manual dispatch — only runs after merge, whatever it selects.
+PRE_MERGE_EVENT = "pull_request"
+
+# A top-level YAML key, quoted or not: `on:`, `'on':`, `jobs:`. Deliberately not
+# a YAML parser; the workflow text decides two things here and nothing else.
+_TOP_KEY_RE = re.compile(r"""^(?P<key>'[^']*'|"[^"]*"|[A-Za-z_][\w.-]*):(?:\s*(.*))?$""")
 
 
 class GateError(RuntimeError):
@@ -89,13 +107,87 @@ def load_surface_map(path: Path = SURFACE_MAP) -> dict:
     return data
 
 
-def suite_owners(path: Path = RUNNER_MAP) -> dict[str, str]:
-    """Map every suite the runner map declares to the runner that runs it."""
-    return {
-        suite: runner["name"]
-        for runner in _read_toml(path, "the runner map").get("runner", [])
-        for suite in runner["paths"]
-    }
+def _event_names(text: str) -> set[str]:
+    """Event names out of an ``on:`` value written inline or as a list."""
+    cleaned = text.strip().strip("[]").replace("'", "").replace('"', "")
+    return {part.strip() for part in cleaned.split(",") if part.strip()}
+
+
+def _on_block_line(line: str) -> Optional[str]:
+    """The event this line of an ``on:`` block contributes, or None for the rest.
+
+    Three shapes matter: a blank or comment line (nothing), the next top-level key
+    (``None`` after the block already ended, signalled by the caller), and an event
+    written as ``name:`` or ``- name`` two spaces in. A deeper line configures an
+    event already seen and contributes nothing new.
+    """
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    entry = stripped[2:] if stripped.startswith("- ") else stripped
+    return entry.split(":", 1)[0]
+
+
+def _declared_event_names(lines: list[str], start: int) -> Iterable[str]:
+    """Every event name in an ``on:`` block, from the line after the key.
+
+    A block ends at the next top-level key. Two spaces in is an event; deeper is
+    that event's own configuration and names nothing; a blank line or a comment
+    names nothing either.
+    """
+    for line in lines[start:]:
+        if _TOP_KEY_RE.match(line):
+            return
+        if len(line) - len(line.lstrip()) not in (0, 2):
+            continue
+        name = _on_block_line(line)
+        if name:
+            yield from _event_names(name)
+
+
+def workflow_events(path: Path) -> set[str]:
+    """The events a workflow declares, read from its top-level ``on:`` key.
+
+    Only the names are needed — whether a runner gates a pull request — so this
+    reads that one key rather than pretending to parse YAML. An unreadable or
+    absent key yields no events, which reports the runner as post-merge: the gate
+    then demands coverage instead of assuming it.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise GateError(f"cannot read the workflow at {path}: {exc}") from exc
+
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        match = _TOP_KEY_RE.match(line)
+        if not match or match.group("key").strip("'\"") != "on":
+            continue
+        events = _event_names(match.group(2) or "")
+        events.update(_declared_event_names(lines, index + 1))
+        return events
+    return set()
+
+
+def runner_coverage(runner_map: Path = RUNNER_MAP, root: Path = REPO_ROOT) -> dict[str, dict]:
+    """Map every suite the runner map declares to its runner and that runner's reach.
+
+    ``pre_merge`` is the load-bearing half: it says whether the runner that owns a
+    suite runs on a pull request or only afterwards. It is read from the runner's
+    own workflow, so moving a runner onto pull requests removes its suites from
+    the gate's shortfall without editing this script, and no second declaration of
+    "which runner runs when" is introduced here.
+    """
+    coverage: dict[str, dict] = {}
+    for runner in _read_toml(runner_map, "the runner map").get("runner", []):
+        pre_merge = PRE_MERGE_EVENT in workflow_events(root / runner["workflow"])
+        for suite in runner["paths"]:
+            coverage[suite] = {
+                "runner": runner["name"],
+                "label": runner["label"],
+                "pre_merge": pre_merge,
+            }
+    return coverage
 
 
 def declared_sources(surface_map: dict) -> list[str]:
@@ -192,25 +284,44 @@ def touched_surfaces(surface_map: dict, changed: Iterable[str]) -> list[dict]:
     return reached
 
 
-def requirements(reached: Iterable[dict], owners: dict[str, str], runner: str) -> list[dict]:
-    """Suites this runner must select, one entry per (surface, suite).
+def requirements(reached: Iterable[dict], coverage: dict[str, dict], runner: str) -> list[dict]:
+    """Suites covering the surfaces this change reaches, with where each one runs.
 
-    A surface's suites that a different runner owns are kept in ``deferred`` with
-    that runner's name, so the gate can say what covers the page without
-    demanding a suite this job cannot run.
+    Three cases, and only the first can be satisfied by adding a name to this
+    job's selection:
+
+    ``selectable``  this job owns the suite, so the pull request can run it;
+    ``elsewhere``   another runner owns it and runs on pull requests too, so the
+                    page is checked before merge by that runner's own selection;
+    ``post_merge``  nothing runs it before the merge, so the page is unchecked
+                    on this pull request however complete this job's selection is.
+
+    The last case is why the gate cannot simply skip suites it does not own. It
+    is not "coverage after merge"; on this pull request it is no coverage, which
+    is the incident this gate exists to refuse.
     """
     out: list[dict] = []
     for entry in reached:
         surface = entry["surface"]
         for suite in surface["suites"]:
-            owner = owners.get(suite, "<undeclared>")
+            owner = coverage.get(suite) or {
+                "runner": "<undeclared>",
+                "label": "<undeclared>",
+                "pre_merge": False,
+            }
+            owned = owner["runner"] == runner
             out.append(
                 {
                     "surface": surface["name"],
                     "label": surface["label"],
                     "suite": suite,
-                    "owner": owner,
-                    "deferred": owner != runner,
+                    "owner": owner["runner"],
+                    "owner_label": owner["label"],
+                    "state": (
+                        "selectable"
+                        if owned
+                        else ("elsewhere" if owner["pre_merge"] else "post_merge")
+                    ),
                     "via": (
                         entry["shared"] if entry["shared_only"] else entry["own"] + entry["shared"]
                     ),
@@ -221,25 +332,29 @@ def requirements(reached: Iterable[dict], owners: dict[str, str], runner: str) -
     return out
 
 
-def missing_suites(reqs: Iterable[dict], selection: Iterable[str]) -> list[dict]:
-    """Requirements this runner owns that the selection does not name.
+def uncovered(reqs: Iterable[dict], selection: Iterable[str]) -> list[dict]:
+    """Requirements this pull request does not run, deduplicated by surface and suite.
 
-    The harness runs exactly the files named in E2E_PATHS, so membership is the
-    whole question: a suite the selection omits does not run.
+    Membership is the whole question for a suite this job owns: the harness runs
+    exactly the files named in E2E_PATHS, so a suite it omits does not run. A
+    suite another pull-request runner owns counts as run — that runner selects it
+    on the same pull request — while a suite that only runs after merge never
+    counts, because nothing has checked the page when the merge happens.
     """
     selected = set(selection)
     seen: set[tuple[str, str]] = set()
-    missing: list[dict] = []
+    short: list[dict] = []
     for requirement in reqs:
-        if requirement["deferred"]:
-            continue
         key = (requirement["surface"], requirement["suite"])
         if key in seen:
             continue
         seen.add(key)
-        if requirement["suite"] not in selected:
-            missing.append(requirement)
-    return missing
+        if requirement["state"] == "elsewhere":
+            continue
+        if requirement["state"] == "selectable" and requirement["suite"] in selected:
+            continue
+        short.append(requirement)
+    return short
 
 
 def selection_from_workflow(path: Path = CI_WORKFLOW) -> set[str]:
@@ -251,24 +366,33 @@ def selection_from_workflow(path: Path = CI_WORKFLOW) -> set[str]:
     return harness_selections_from_text(text)
 
 
-def describe(missing: Iterable[dict], limit: int = 4) -> list[str]:
-    """Render one actionable line per missing suite.
+def describe(unmet: Iterable[dict], limit: int = 4) -> list[str]:
+    """Render one actionable line per uncovered suite.
 
-    Each line names the suite to add, the page that requires it, and the file in
-    the change that reached that page, so an author does not have to work out why
-    the gate fired.
+    Each line names the suite, the page that requires it, the file in the change
+    that reached that page, and where the suite can be routed, so an author does
+    not have to work out why the gate fired or which of two fixes applies.
     """
     lines: list[str] = []
-    for requirement in missing:
+    for requirement in unmet:
         touched = requirement["via"]
         via = ", ".join(touched[:limit]) + (
             f" and {len(touched) - limit} more" if len(touched) > limit else ""
         )
         if requirement["shared_only"]:
-            because = f"it is loaded by every layout page, and it covers {requirement['label']}"
+            because = f"{via} is loaded by every layout page, and {requirement['suite']} covers {requirement['label']}"
         else:
-            because = f"it covers {requirement['label']}, which these files render"
-        lines.append(f"  add {requirement['suite']}: this change touches {via}; {because}.")
+            because = f"{via} renders {requirement['label']}, which {requirement['suite']} covers"
+        if requirement["state"] == "selectable":
+            action = f"add {requirement['suite']} to E2E_PATHS"
+        else:
+            action = (
+                f"nothing on this pull request runs {requirement['suite']}; "
+                f"{requirement['owner_label']!r} ({requirement['owner']}) runs it only after "
+                "merge, so route this change to that runner or add a panel-only suite "
+                f"covering {requirement['label']}"
+            )
+        lines.append(f"  - {because}.\n    {action}.")
     return lines
 
 
@@ -277,7 +401,7 @@ def evaluate(
     base_ref: str,
     head_ref: str,
     surface_map: dict,
-    owners: dict[str, str],
+    coverage: dict[str, dict],
     selection: Iterable[str],
     runner: str = DEFAULT_RUNNER,
 ) -> dict:
@@ -285,7 +409,7 @@ def evaluate(
     merge_base = resolve_base(repo_root, base_ref, head_ref)
     changed = changed_paths(repo_root, merge_base, head_ref)
     reached = touched_surfaces(surface_map, changed)
-    reqs = requirements(reached, owners, runner)
+    reqs = requirements(reached, coverage, runner)
     return {
         "base_ref": base_ref,
         "head_ref": head_ref,
@@ -294,13 +418,16 @@ def evaluate(
         "changed": changed,
         "reached": reached,
         "requirements": reqs,
-        "missing": missing_suites(reqs, selection),
-        "deferred": sorted({r["suite"] for r in reqs if r["deferred"]}),
+        "unmet": uncovered(reqs, selection),
+        # Suites that do run on this pull request but are not this job's, kept
+        # for the report so the verdict says where a page is checked as well as
+        # where it is not.
+        "elsewhere": sorted({r["suite"] for r in reqs if r["state"] == "elsewhere"}),
         # Pages whose own files this change touches that no browser suite covers
         # on any runner. Reported by name: a page with no suite is a gap, not
         # coverage. A page reached only through the shared shell is not listed,
         # because the change did not touch that page's own files.
-        "uncovered": [
+        "uncovered_pages": [
             entry["surface"]["label"]
             for entry in reached
             if entry["own"] and not entry["surface"]["suites"]
@@ -367,42 +494,38 @@ def _parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
 
 def _requirement_line(requirement: dict) -> str:
     """One explain line: the suite, where it runs, and the page it covers."""
-    if requirement["deferred"]:
-        where = "after merge on " + requirement["owner"]
-    else:
-        where = "this job"
+    where = {
+        "selectable": "this job",
+        "elsewhere": "this pull request on " + requirement["owner"],
+        "post_merge": "only after merge on " + requirement["owner"],
+    }[requirement["state"]]
     return f"  {requirement['suite']} ({where}) for {requirement['label']}"
 
 
-def _report_deferred(result: dict) -> None:
-    """Coverage for these pages that only a later runner provides."""
-    deferred = [requirement for requirement in result["requirements"] if requirement["deferred"]]
-    if not deferred:
+def _report_elsewhere(result: dict) -> None:
+    """Coverage for these pages a different pull-request runner provides."""
+    if not result["elsewhere"]:
         return
-    owners = sorted({requirement["owner"] for requirement in deferred})
-    print(
-        "coverage that arrives after merge on "
-        f"{', '.join(owners)}: {', '.join(sorted(r['suite'] for r in deferred))}"
-    )
+    print("also checked on this pull request by another runner: " + ", ".join(result["elsewhere"]))
 
 
 def _report_requirements(result: dict, explain: bool) -> None:
-    """What this runner must select, and what arrives on a later runner."""
+    """What this job must select, and what runs elsewhere or not at all."""
     reqs = result["requirements"]
-    owned = {requirement["suite"] for requirement in reqs if not requirement["deferred"]}
+    owned = {requirement["suite"] for requirement in reqs if requirement["state"] == "selectable"}
     print(f"suites {result['runner']} must select: {len(owned)}")
     if explain:
         for requirement in reqs:
             print(_requirement_line(requirement))
-    _report_deferred(result)
+    _report_elsewhere(result)
 
 
 def _report_gaps(result: dict) -> None:
     """Pages this change touches that no browser suite covers at all."""
-    if result["uncovered"]:
+    if result["uncovered_pages"]:
         print(
             "no browser suite covers: "
-            + ", ".join(result["uncovered"])
+            + ", ".join(result["uncovered_pages"])
             + " (recorded in the surface map as a gap)"
         )
 
@@ -424,6 +547,19 @@ def _report(result: dict, explain: bool) -> None:
     _report_gaps(result)
 
 
+def _report_shortfall(result: dict) -> None:
+    """The actionable failure: what does not run, and where the author can route it."""
+    print("")
+    print(
+        f"::error::{len(result['unmet'])} suite(s) covering a page this change touches do not "
+        "run on this pull request. Coverage that only arrives after merge is not coverage "
+        f"of this change; add the suites to E2E_PATHS in {_relative(CI_WORKFLOW)}, or route "
+        "the change to the runner that runs them."
+    )
+    for line in describe(result["unmet"]):
+        print(line)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = _parse_args(argv)
 
@@ -438,13 +574,13 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         surface_map = load_surface_map(surface_map_path)
-        owners = suite_owners()
+        coverage = runner_coverage(repo_root / "tests" / "e2e" / "runner_map.toml", repo_root)
         if args.selection is None:
             selection: set[str] = selection_from_workflow()
         else:
             selection = set(args.selection.split())
         result = evaluate(
-            repo_root, base_ref, args.head_ref, surface_map, owners, selection, args.runner
+            repo_root, base_ref, args.head_ref, surface_map, coverage, selection, args.runner
         )
     except GateError as exc:
         print(f"::error::{exc}", file=sys.stderr)
@@ -452,20 +588,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     _report(result, args.explain)
     if not result["reached"]:
-        return 0
-    if not result["missing"]:
-        print(f"the {result['runner']} selection covers every touched surface")
-        return 0
-
-    print("")
-    print(
-        f"::error::the {result['runner']} browser selection omits {len(result['missing'])} "
-        "suite(s) covering a page this change touches. Add them to E2E_PATHS in "
-        f"{_relative(CI_WORKFLOW)}, or this pull request merges with that page unchecked."
-    )
-    for line in describe(result["missing"]):
-        print(line)
-    return 1
+        return 0  # _report already said no declared page or surface is touched
+    if result["unmet"]:
+        _report_shortfall(result)
+        return 1
+    print(f"the {result['runner']} selection covers every touched surface")
+    return 0
 
 
 if __name__ == "__main__":

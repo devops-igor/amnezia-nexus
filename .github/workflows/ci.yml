@@ -817,9 +817,12 @@ jobs:
   # the suites somebody remembered to name. So the step before it checks the list
   # against the page a change touches, using tests/e2e/surface_map.toml (which page
   # each file renders, and which suites cover that page). A change to a page whose
-  # suites are not listed here fails that step by name. When you add or change a
-  # suite, declare its pages once in surface_map.toml; CONTRIBUTING.md states the
-  # rule for contributors.
+  # suites are not listed here fails that step by name. A page whose only coverage
+  # runs on a post-merge runner fails it too, naming that runner: the pull request
+  # would otherwise merge with the page unchecked, which is what happened when the
+  # VPN chart module became lazy and only the lifecycle suite drove it. When you add
+  # or change a suite, declare its pages once in surface_map.toml; CONTRIBUTING.md
+  # states the rule for contributors.
   e2e-hosted:
     name: Hosted Browser E2E (panel-only, no DEV)
     runs-on: ubuntu-latest
@@ -839,7 +842,8 @@ jobs:
 
       # Runs before anything is installed or launched: a selection that cannot
       # cover the change is known in seconds, not after a browser download. It
-      # reads git and the two committed maps only, so it needs no network.
+      # reads git and the committed maps with the standard library only, so it
+      # installs nothing.
       - name: Check the browser selection covers every page this change touches
         if: github.event_name == 'pull_request'
         env:
@@ -847,10 +851,18 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check_e2e_surface_selection.py --head-ref "${PR_HEAD_SHA}"
 
+      # The gate above reads the map, so the map's own regression has to hold it
+      # to account in the same job. That regression is pytest, which the browser
+      # prerequisites below install together with Playwright; install just pytest
+      # here so the regression still runs before a browser download, and into the
+      # same interpreter its own step invokes.
+      - name: Install the surface map regression's dependency
+        run: python -m pip install pytest==8.3.4
+
       # The guard above is only worth its runtime if the map it reads is honest,
       # so its own regression runs in the same job and needs no browser either.
       - name: Verify the surface map and the selection cannot drift
-        run: python3 -m pytest -p no:cacheprovider tests/test_e2e_surface_selection.py
+        run: python -m pytest -p no:cacheprovider tests/test_e2e_surface_selection.py
 
       - name: Set up Go
         uses: actions/setup-go@v7
