@@ -61,11 +61,21 @@ func gigahostOrderNeedsExistenceCheck(order *GigahostOrderRecord) bool {
 // belong to, or "" when the panel holds no such association.
 //
 // The ledger column is the primary record, written by the purchase that created the
-// row. Two provider answers can also establish it, and both are answers about this
-// order: the listing that named it, and the server row it registered, whose own account
-// the registration recorded. The configured credential is deliberately not a source: an
-// association borrowed from whichever key happens to be configured would let a key
-// replacement mark another account's orders gone.
+// row. A second answer can also establish it, and only because it is an answer about
+// this order: the panel server row registered from this order's own provider server
+// id, whose account the registration recorded. The configured credential is
+// deliberately not a source: an association borrowed from whichever key happens to be
+// configured would let a key replacement mark another account's orders gone.
+//
+// The address is NOT consulted here, and this is the difference between this function
+// and gigahostServerRepresentsDeployment. A shared address is what the Servers page
+// needs to show one deployment once, and it is ordinary provider behavior for an
+// address to be reused by a later server; a presentation match is therefore not
+// evidence that a row belongs to this order. Reading it as ownership attributed a
+// legacy order to whichever account happened to reuse its address, and the omission
+// that followed retired an order nobody had established the owner of. So an order with
+// no recorded account and no provider server id it can match stays unknown here, which
+// is the answer that keeps it live and unjudged.
 func gigahostOrderObservedAccount(order *GigahostOrderRecord, panelServers []models.Server) string {
 	if order == nil {
 		return ""
@@ -73,8 +83,13 @@ func gigahostOrderObservedAccount(order *GigahostOrderRecord, panelServers []mod
 	if account := strings.TrimSpace(order.ProviderAccountID); account != "" {
 		return account
 	}
+	// No provider server id means no identity to match a registered row against.
+	// The address fallback belongs to presentation and cannot attribute an order.
+	if order.ServerID <= 0 {
+		return ""
+	}
 	for i := range panelServers {
-		if !gigahostServerRepresentsDeployment(panelServers[i], *order) {
+		if !gigahostServerMatchesProviderID(panelServers[i], *order) {
 			continue
 		}
 		if account := strings.TrimSpace(panelServers[i].ProviderAccountID); account != "" {
@@ -207,20 +222,20 @@ func (h *Handlers) gigahostReconcileOneOrder(
 // was attributed to: an entry claiming a different account than the one that
 // answered is an inconsistent answer, and no association is recorded from it.
 //
-// The observation instant is recorded in both cases, because it is what orders this
-// answer against every other one: a listing recorded here is the newest evidence the
-// ledger holds, so an omission from an older read can be refused.
+// The observation instant is recorded whether or not the ledger held an absence, because
+// it is what orders this answer against every other one: a listing recorded here is the
+// newest evidence the ledger holds, so an omission from an older read can be refused.
+//
+// The write does not branch on this row's absence state. Two refreshes overlap while
+// their provider reads wait, so the row loaded here can be older than the row the
+// store is about to write: a read that began earlier can have committed an absence in
+// between, which this response - holding a newer, affirmative listing - must clear.
+// Deciding that from the in-memory copy left the absence durable while this response
+// said present, so the store decides it against the row it reads inside its own write.
 func (h *Handlers) recordGigahostOrderPresence(
 	ctx context.Context, order *GigahostOrderRecord, entry gigahost.ServerInfo, accountID string, observedAt time.Time,
 ) {
-	var err error
-	if order.ProviderAbsent() {
-		// Clearing the absence and recording the instant are one write: a row may never
-		// carry an absence stamp belonging to an older observation than its instant.
-		err = h.db.SetGigahostOrderAbsence(ctx, order.OrderID, observedAt, "", false)
-	} else {
-		err = h.db.SetGigahostOrderPresenceObservation(ctx, order.OrderID, observedAt)
-	}
+	err := h.db.SetGigahostOrderPresenceObservation(ctx, order.OrderID, observedAt)
 	if err != nil {
 		slog.Warn("Could not record provider presence for a Gigahost order", "order_id", order.OrderID, "err", err)
 		// A newer observation already owns the row; present what is durable rather

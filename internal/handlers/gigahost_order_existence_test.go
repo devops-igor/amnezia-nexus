@@ -446,6 +446,13 @@ func TestObservedAccountResolutionIsTheRecordedOwnerOrAProviderAnswer(t *testing
 	// The same panel server, but for a different provider server id: it is not this
 	// order's deployment and must not attribute it.
 	otherProvidersServer := gigahostServer(9999, existenceOtherAccount)
+	// A registration row that shares a legacy order's address. The address is a
+	// presentation match - the provider reuses addresses - so it attributes nothing.
+	addressReusingServer := gigahostServer(9998, existenceOtherAccount)
+	addressReusingServer.Host = "198.51.100.199"
+	legacyOrderSharingTheAddress := GigahostOrderRecord{
+		OrderID: "ord_resolution_legacy", AssignedIP: addressReusingServer.Host,
+	}
 
 	cases := []struct {
 		name    string
@@ -471,6 +478,12 @@ func TestObservedAccountResolutionIsTheRecordedOwnerOrAProviderAnswer(t *testing
 			name:    "a server for a different provider id does not attribute the order",
 			order:   order("", 5003),
 			servers: []models.Server{otherProvidersServer},
+			want:    "",
+		},
+		{
+			name:    "a shared address does not attribute a legacy order",
+			order:   legacyOrderSharingTheAddress,
+			servers: []models.Server{addressReusingServer},
 			want:    "",
 		},
 		{

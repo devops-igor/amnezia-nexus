@@ -484,21 +484,39 @@ func (d *DB) SetGigahostOrderAbsence(
 }
 
 // SetGigahostOrderPresenceObservation records that a listing named this order at
-// observedAt, and nothing else.
+// observedAt, and clears any absence the ledger holds, in one write.
 //
-// It exists beside the absence writer because the two facts need different columns.
+// It exists beside the absence writer because the two facts have different columns.
 // "The provider listed this order at this instant" is recorded on every read, while
 // updated_at means "this row changed" and must not move for an answer that repeats what
-// the ledger already says. Writing only the instant keeps the two purposes apart, and it
-// is what makes a later omission from an older read refusable: the record's instant is
-// the newest listing anyone has seen, in either direction.
+// the ledger already says. Clearing the absence is part of the same statement, because
+// presence and absence cannot both be true of one instant: writing only the instant let a
+// row carry a newer observation beside an older absence, and every consumer that reads the
+// absence columns - the grid, the saved approvals, the admission fences - then reported a
+// deployment the newest listing had just confirmed as gone.
+//
+// Which columns need to move is decided from the row as it is stored, inside this write,
+// never from the caller's snapshot: two refreshes overlap while their provider reads wait,
+// and the one that began first can commit an absence after the other has already loaded
+// the live row. The caller's row therefore says nothing about the state this statement is
+// about to replace.
+//
+// updated_at moves only when the statement changed the row's existence record, which keeps
+// its meaning as "this row changed" rather than "this order was re-read".
 func (d *DB) SetGigahostOrderPresenceObservation(ctx context.Context, orderID string, observedAt time.Time) error {
 	const q = `UPDATE gigahost_orders
-	      SET provider_observed_at = ?
+	      SET provider_absent_at = '', provider_absent_account_id = '',
+	          provider_observed_at = ?,
+	          updated_at = CASE
+	                         WHEN provider_absent_at != '' OR provider_absent_account_id != ''
+	                         THEN ? ELSE updated_at
+	                       END
 	      WHERE order_id = ?`
 	return d.gigahostOrderExistenceWrite(ctx, orderID, observedAt,
 		func(orderID, observed string) error {
-			if _, err := d.sqlDB.ExecContext(ctx, q, observed, orderID); err != nil {
+			if _, err := d.sqlDB.ExecContext(ctx, q,
+				observed, time.Now().UTC().Format(time.RFC3339), orderID,
+			); err != nil {
 				return fmt.Errorf("failed to record the presence observation of order %q: %w", orderID, err)
 			}
 			return nil
