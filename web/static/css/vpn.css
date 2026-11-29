@@ -55,13 +55,13 @@
     display: none !important;
 }
 
-/* ===== Fragment landing geometry =====
-   A fragment landing scrolls its target to the top of the viewport, where the shell's
-   fixed header would cover it. The landing targets carry the shell's own chrome height
-   as a scroll margin, so the focused element is visible below the bar on a phone as
-   well as on a desktop. The merged VPN page publishes --vpn-landing-offset from its
-   measured top bar plus jump rail, so a landing there clears both; other pages keep
-   the shell height. */
+/* ---- Landing geometry ----
+   The landing targets carry the clearance published in tokens.css; the narrow override is
+   stated here, with the rule that consumes it. The rail is not part of the clearance: it
+   sits in the page and scrolls away with the content it names. */
+@media (max-width: 1023px) {
+    :root { --vpn-landing-offset: calc(var(--topbar-height) + var(--space-md)); }
+}
 .vpn-region-target,
 .vpn-diag-entry,
 .vpn-page-title,
@@ -605,10 +605,10 @@ td[data-backend-name]:focus-visible {
     border-top: 1px solid var(--border-color);
 }
 
-/* --- Responsive --- (two columns below the sidebar; the rail sticks under the top bar) */
+/* --- Responsive --- (two columns below the sidebar). The rail needs no override: it
+   sits in the page at every width. */
 @media (max-width: 1023px) {
     .vpn-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-sm); }
-    #vpnSubnav { position: sticky; top: var(--topbar-height); z-index: 5; }
 }
 
 @media (max-width: 767px) {

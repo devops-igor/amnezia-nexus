@@ -21,11 +21,13 @@
  *
  *   Landing. The jump rail, a cold fragment and a browser Back/Forward all end at
  *   the same function: mount the owning section, open only the disclosures the
- *   target needs, scroll it clear of the shell bars and the stuck rail, and put
- *   focus on the heading (or the target when it can take focus). The landing always
- *   uses the resolver's CANONICAL target, so a legacy id whose node no longer exists
- *   still lands where the id means. Polling never lands anywhere, so a tick cannot
- *   move the reader.
+ *   target needs, scroll it clear of the shell bar, and put focus on the heading
+ *   (or the target when it can take focus). The jump rail itself is in the page and
+ *   scrolls away, so it is not part of the clearance - the stylesheet publishes one
+ *   landing line and the section marker is measured against that same number. The
+ *   landing always uses the resolver's CANONICAL target, so a legacy id whose node no
+ *   longer exists still lands where the id means. Polling never lands anywhere, so a
+ *   tick cannot move the reader.
  */
 (function () {
     'use strict';
@@ -181,23 +183,17 @@
         return true;
     }
 
-    // ---- Rail geometry -------------------------------------------------------
+    // ---- Landing and tracking geometry ---------------------------------------
 
-    // vpnRailHeight is the stuck rail's own height, which changes when its labels
-    // wrap onto a second line. It is measured rather than assumed: a fixed offset
-    // breaks in exactly the case that matters, a long translation.
-    function vpnRailHeight() {
-        var rail = byId('vpnSubnav');
-        if (!rail || typeof rail.getBoundingClientRect !== 'function') return 0;
-        var box = rail.getBoundingClientRect();
-        var height = box && typeof box.height === 'number' ? Math.round(box.height) : 0;
-        return height > 0 ? height : 0;
-    }
-
-    // vpnTopChromeHeight is the shell's own sticky top bar. Below 1024 the rail
-    // sticks BENEATH it, so a landing has to clear both; from 1024 the sidebar is in
-    // flow and the rail is the whole chrome. A bar that is not displayed measures
-    // nothing, which is how the desktop case falls out of the same expression.
+    // vpnTopChromeHeight is the shell chrome a landing has to clear: the phone's
+    // sticky top bar. Below 1024 the bar is shown; from 1024 the sidebar is a column
+    // beside the content rather than a band across it, so nothing of the shell covers
+    // the top and a bar that is not displayed measures nothing.
+    //
+    // The jump rail is deliberately NOT part of this. The rail sits in the page and
+    // scrolls away with the content it names, so its rectangle at the moment of a
+    // landing describes where the reader happens to be, not what could cover the
+    // target. Deriving a clearance from it made the landing depend on that position.
     function vpnTopChromeHeight() {
         if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return 0;
         var bar = document.querySelector ? document.querySelector('.mobile-topbar') : null;
@@ -208,36 +204,40 @@
         return box && box.height > 0 ? Math.round(box.height) : 0;
     }
 
-    // vpnPublishRailHeight publishes ONE landing offset: the space the shell's
-    // chrome occupies at the landing point. The stylesheet consumes it as a scroll
-    // margin, so a jump, a cold fragment and a browser Back all land clear of the
-    // bars by construction, rather than by two fixed offsets that have to agree with
-    // each other. It re-measures whenever the rail's box changes.
-    function vpnPublishRailHeight() {
-        if (typeof document === 'undefined' || !document.documentElement) return;
-        var rail = vpnRailHeight();
-        var offset = vpnTopChromeHeight() + rail;
-        document.documentElement.style.setProperty('--vpn-rail-height', rail + 'px');
-        if (offset > 0) {
-            document.documentElement.style.setProperty('--vpn-landing-offset', offset + 'px');
+    // vpnLandingLine is the single viewport line the page uses twice: a landing places
+    // the target's top edge on it, and section tracking treats a section whose top has
+    // passed it as reached. One number, so a landing cannot put a heading somewhere the
+    // marker does not recognise, which is how "the jump reached the section but the rail
+    // still named the previous one" happened.
+    //
+    // The value is READ OFF A LANDING TARGET rather than off the custom property. The
+    // stylesheet declares that property with `calc()` below 1024, and a custom property
+    // is substituted as written: reading `--vpn-landing-offset` there yields the literal
+    // "calc(60px + 16px)", which parseFloat turns into NaN. The CSS engine resolves the
+    // value for the property that consumes it, so the resolved `scroll-margin-top` of a
+    // landing target is the number the browser will actually place a landing at - and the
+    // page title is one of those targets on every width.
+    function vpnLandingLine() {
+        if (typeof getComputedStyle === 'function' && typeof document !== 'undefined') {
+            var probe = document.querySelector ? document.querySelector('.vpn-page-title') : null;
+            if (probe) {
+                var resolved = parseFloat(getComputedStyle(probe).scrollMarginTop);
+                if (resolved > 0) return resolved;
+            }
         }
-    }
-
-    function vpnWatchRailHeight() {
-        if (typeof ResizeObserver !== 'function') return;
-        var rail = byId('vpnSubnav');
-        if (!rail) return;
-        var observer = new ResizeObserver(vpnPublishRailHeight);
-        observer.observe(rail);
+        // A document that could not resolve the margin (an odd cascade, a browser that
+        // drops the rule) falls back to the chrome a landing has to clear rather than to
+        // zero, so nothing is ever placed at the very top where the bar would cover it.
+        return vpnTopChromeHeight();
     }
 
     // vpnCurrentSection answers which section the reader is looking at.
     //
-    // The primary rule is the last section whose top edge has passed the line, where
-    // the line is the rail's OWN current bottom: reading the rect rather than a fixed
-    // number keeps it honest at both widths (the rail sits at the viewport top on a
-    // desktop and under the sticky top bar on a phone) and while the page is not
-    // scrolled, when the rail is still in flow.
+    // The primary rule is the last section whose top edge has passed the landing line,
+    // measured from the VIEWPORT rather than from the rail. The rail is in the page: on
+    // an unscrolled page its bottom edge is where the line is, and once the page
+    // scrolls it leaves with the content, so a line derived from it would drift
+    // downward off the top of the viewport and eventually name no section at all.
     //
     // That rule alone cannot mark a SHORT last section. A jump to the final section
     // scrolls to the end of the document, so a section whose body is taller than the
@@ -246,12 +246,7 @@
     // case: when the document cannot scroll any further, the last section is current.
     function vpnCurrentSection() {
         var sections = ['overview', 'backends', 'diagnostics'];
-        var rail = byId('vpnSubnav');
-        var line = 1;
-        if (rail && typeof rail.getBoundingClientRect === 'function') {
-            var box = rail.getBoundingClientRect();
-            if (box && typeof box.bottom === 'number') line = box.bottom + 1;
-        }
+        var line = vpnLandingLine() + 1;
         var atEnd = false;
         if (typeof window !== 'undefined' && typeof window.scrollY === 'number' &&
             typeof window.innerHeight === 'number' && document.documentElement) {
@@ -595,7 +590,10 @@
             if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(run);
             else window.setTimeout(run, 16);
         }, { passive: true });
-        on(window, 'resize', vpnPublishRailHeight);
+        // A resize can cross the width where the shell's top bar appears, which changes
+        // the landing line the marker compares against. Nothing else has to be
+        // re-measured: the clearance is a stylesheet value, not a rectangle.
+        on(window, 'resize', vpnMarkSection);
     }
 
     function vpnBindHashChange() {
@@ -693,8 +691,6 @@
 
     async function vpnBoot() {
         if (typeof vpnBindSharedActions === 'function') vpnBindSharedActions();
-        vpnPublishRailHeight();
-        vpnWatchRailHeight();
         vpnBindRail();
         vpnBindScrollMarker();
         vpnBindHashChange();
@@ -737,8 +733,7 @@
         window.vpnCurrentSection = vpnCurrentSection;
         window.vpnConsumeSectionMarker = vpnConsumeSectionMarker;
         window.vpnTickOnce = vpnTickOnce;
-        window.vpnPublishRailHeight = vpnPublishRailHeight;
-        window.vpnRailHeight = vpnRailHeight;
+        window.vpnLandingLine = vpnLandingLine;
         // Read by the tests and by the section controllers that need to know whether
         // this document has already mounted their peers.
         window.vpnSectionsMounted = mounted;

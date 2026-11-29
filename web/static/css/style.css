@@ -12,6 +12,14 @@
        the top of the viewport, so anything that lands under this bar would be hidden
        behind it; the landing targets use this as their scroll margin. */
     --shell-chrome-height: 88px;
+    /* The clearance a fragment landing reserves, published for the landing targets and
+       for the VPN page's section marker, which must measure against the same line. It is
+       the shell's top bar plus the landing spacing where that bar is shown, and just the
+       spacing where it is not, so each value is stated in its own media block below.
+       Values, not measurements: a plain fragment link has to land correctly with the page
+       script off. The jump rail is not part of it - the rail sits in the page and scrolls
+       away with the content. */
+    --vpn-landing-offset: var(--space-md);
     --bg-primary: #090a0f;
     --bg-surface: #0d0e15;
     --bg-secondary: #12131c;
@@ -186,6 +194,7 @@
 [data-theme="light"] .theme-toggle:hover {
     background: rgba(0, 0, 0, 0.08);
 }
+
 
 /* ===== Theme Toggle ===== */
 .theme-toggle {
@@ -2678,13 +2687,13 @@ th.sortable[aria-sort="none"] .sort-icon-desc {
     display: none !important;
 }
 
-/* ===== Fragment landing geometry =====
-   A fragment landing scrolls its target to the top of the viewport, where the shell's
-   fixed header would cover it. The landing targets carry the shell's own chrome height
-   as a scroll margin, so the focused element is visible below the bar on a phone as
-   well as on a desktop. The merged VPN page publishes --vpn-landing-offset from its
-   measured top bar plus jump rail, so a landing there clears both; other pages keep
-   the shell height. */
+/* ---- Landing geometry ----
+   The landing targets carry the clearance published in tokens.css; the narrow override is
+   stated here, with the rule that consumes it. The rail is not part of the clearance: it
+   sits in the page and scrolls away with the content it names. */
+@media (max-width: 1023px) {
+    :root { --vpn-landing-offset: calc(var(--topbar-height) + var(--space-md)); }
+}
 .vpn-region-target,
 .vpn-diag-entry,
 .vpn-page-title,
@@ -3228,10 +3237,10 @@ td[data-backend-name]:focus-visible {
     border-top: 1px solid var(--border-color);
 }
 
-/* --- Responsive --- (two columns below the sidebar; the rail sticks under the top bar) */
+/* --- Responsive --- (two columns below the sidebar). The rail needs no override: it
+   sits in the page at every width. */
 @media (max-width: 1023px) {
     .vpn-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-sm); }
-    #vpnSubnav { position: sticky; top: var(--topbar-height); z-index: 5; }
 }
 
 @media (max-width: 767px) {
@@ -4203,17 +4212,17 @@ td[data-backend-name]:focus-visible {
     }
 }
 
-/* From the width where the sidebar is in flow the nav stays at the top of the
-   viewport, so a group can be reached from anywhere on a long page. Below it the
-   shell already spends 60 px on a sticky top bar and 60 px on a bottom bar. */
+/* From the width where the sidebar is in flow the rail keeps its divider and the
+   space around it, and nothing else. It is part of the page, so it scrolls away
+   with the content it names: a transparent band cannot stay at the top of the
+   viewport over that content, because no backing keeps bare labels readable there
+   without painting the fill this row deliberately does not have. The divider is
+   what still separates the row from the page heading above it, and the bottom
+   margin from `.settings-subnav` separates it from the first group. */
 @media (min-width: 1024px) {
     .settings-subnav {
-        position: sticky;
-        top: 0;
-        z-index: 5;
         padding-block: var(--space-sm);
         border-bottom: 1px solid var(--border-color);
-        background: var(--bg-primary);
     }
 
     .settings-group {

@@ -565,17 +565,17 @@
     }
 }
 
-/* From the width where the sidebar is in flow the nav stays at the top of the
-   viewport, so a group can be reached from anywhere on a long page. Below it the
-   shell already spends 60 px on a sticky top bar and 60 px on a bottom bar. */
+/* From the width where the sidebar is in flow the rail keeps its divider and the
+   space around it, and nothing else. It is part of the page, so it scrolls away
+   with the content it names: a transparent band cannot stay at the top of the
+   viewport over that content, because no backing keeps bare labels readable there
+   without painting the fill this row deliberately does not have. The divider is
+   what still separates the row from the page heading above it, and the bottom
+   margin from `.settings-subnav` separates it from the first group. */
 @media (min-width: 1024px) {
     .settings-subnav {
-        position: sticky;
-        top: 0;
-        z-index: 5;
         padding-block: var(--space-sm);
         border-bottom: 1px solid var(--border-color);
-        background: var(--bg-primary);
     }
 
     .settings-group {

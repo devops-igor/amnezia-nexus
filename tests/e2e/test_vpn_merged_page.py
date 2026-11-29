@@ -6,8 +6,9 @@ geometry or about a real navigation:
 
 * the four signals and the health headline are above the fold at 1440x900 and at
   390x844, in both themes, with the disclosures closed;
-* the sticky jump rail still offers all three sections deep inside an expanded
-  page, at both widths, and lands on the section it names;
+* the jump rail sits in the page and scrolls away with the content it names, and
+  every one of its three links still lands on the section it names with the heading
+  clear of the shell bar - at both widths;
 * the retired child routes redirect into the matching section by request.
 
 Everything else about the page - the signals' own values, the health renderer, the
@@ -165,73 +166,113 @@ def test_vpn_fold_phone_signals_and_headline(authenticated_page: Page, base_url:
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("theme", THEMES)
-def test_vpn_jump_rail_reaches_every_section_from_deep_in_the_page(
+def test_vpn_jump_rail_scrolls_away_and_still_reaches_every_section(
     authenticated_page: Page, base_url: str, theme: str
 ) -> None:
-    """Deep inside an expanded page the rail still offers all three jumps.
+    """The rail is page content, and its three jumps still land where they say.
 
-    This is the case the split could not have: a long document whose only route
-    back is a control that has to stay stuck. The test expands the diagnostics
-    panel (the longest surface on the page), scrolls to the very bottom, and then
-    uses the rail to go back up - at both widths.
+    The rail used to stay at the top of the viewport, which meant a transparent band had
+    to be painted with the page fill to stay readable over whatever scrolled under it.
+    It is now part of the page: deep in the document it is out of view, and a reader
+    chooses a section from the top. What has to survive that is the landing itself, so
+    each of the three jumps is activated from the rail at the top of the page and the
+    heading is required to arrive clear of the shell bar.
     """
     page = authenticated_page
     for width, height in ((DESKTOP["width"], DESKTOP["height"]), (PHONE["width"], PHONE["height"])):
         _open(page, base_url, width, height, theme)
         page.locator("#vpn-advanced-entry").click()
         expect(page.locator("#vpn-diagnostics")).to_be_visible()
+        # Every band measurement below is a measurement AT THE TOP OF THE PAGE, so the
+        # scroll position is established rather than assumed: clicking the disclosure
+        # leaves the reader wherever that control was.
+        page.evaluate("window.scrollTo(0, 0)")
+        _wait_for_scroll_settled(page)
+
+        # The rail's own box and paint, before anything scrolls: transparent, in the
+        # page, and carrying only the divider at desktop width.
+        band = page.evaluate(
+            """() => {
+              const rail = document.getElementById('vpnSubnav');
+              const s = getComputedStyle(rail);
+              const de = document.documentElement;
+              const shellTopBar = document.querySelector('.mobile-topbar');
+              const barShown = shellTopBar ? getComputedStyle(shellTopBar).display !== 'none' : false;
+              return {
+                top: rail.getBoundingClientRect().top,
+                position: s.position, zIndex: s.zIndex,
+                background: s.backgroundColor, backgroundImage: s.backgroundImage,
+                boxShadow: s.boxShadow, backdropFilter: s.backdropFilter,
+                borderBottomWidth: s.borderBottomWidth,
+                clientWidth: de.clientWidth, scrollWidth: de.scrollWidth,
+                barShown: barShown,
+              };
+            }"""
+        )
+        assert band["position"] == "static", band
+        assert band["zIndex"] in ("auto", "0"), band
+        assert band["background"] in ("rgba(0, 0, 0, 0)", "transparent"), band
+        assert band["backgroundImage"] == "none", band
+        assert band["boxShadow"] == "none", band
+        assert band["backdropFilter"] in ("none", ""), band
+        # The divider is the desktop one; below 1024 the band carries nothing, exactly
+        # like the Settings rail it shares its rule with.
+        assert band["borderBottomWidth"] == ("1px" if width >= 1024 else "0px"), band
+        assert band["top"] >= 0, band
+        assert band["scrollWidth"] == band["clientWidth"], band
 
         # Jump-and-verify uses an explicit readiness predicate, never a fixed sleep:
         # the page honours reduced motion with an instant jump and animates otherwise,
         # so a duration-based wait would test the machine's speed, not the product.
+        for fragment, heading_id in (
+            ("#diagnostics", "diagnostics"),
+            ("#backends", "backends"),
+            ("#overview", "overview"),
+        ):
+            page.locator(f"#vpnSubnav a[href='{fragment}']").click()
+            _wait_for_scroll_settled(page)
+            page.wait_for_function(
+                "(id) => document.activeElement && document.activeElement.id === id",
+                arg=heading_id,
+            )
+            heading = page.locator(f"#{heading_id}").bounding_box()
+            assert heading is not None
+            # The landing is measured against the stylesheet's clearance - NOT against the
+            # rail, which is where the reader already left. The clearance is read from the
+            # landing target's RESOLVED scroll margin: below 1024 the stylesheet declares it
+            # with calc(), and a custom property is substituted as written, so reading the
+            # property itself yields the literal "calc(...)".
+            clearance = page.evaluate(
+                "() => parseFloat(getComputedStyle(document.getElementById('overview'))"
+                ".scrollMarginTop) || 0"
+            )
+            assert clearance > 0, clearance
+            assert heading["y"] >= clearance - 2, (
+                f"the jump to {fragment} landed under the shell bar: "
+                f"heading top {heading['y']:.1f}, clearance {clearance:.1f}"
+            )
+            assert heading["y"] < height / 2, (
+                f"the jump to {fragment} did not bring the heading into view: y={heading['y']:.0f}"
+            )
+            expect(page.locator(f"#vpnSubnav a[href='{fragment}']")).to_have_attribute(
+                "aria-current", "true"
+            )
+        assert page.url.endswith("/vpn#overview")
+
+        # Deep in the page the rail has left with the content instead of hovering over
+        # it. "Left" is measured against its own resting position, because the rail starts
+        # below the page heading rather than at the viewport top; a rail still pinned to the
+        # viewport would report a top near 0 here.
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         _wait_for_scroll_settled(page)
-
-        rail = page.locator("#vpnSubnav")
-        expect(rail).to_be_visible()
-        rail_box = rail.bounding_box()
-        assert rail_box is not None
-        assert rail_box["y"] >= 0, "the stuck rail is above the viewport top"
-        assert rail_box["y"] < height / 2, (
-            f"the rail is not stuck near the top at the end of the page: y={rail_box['y']:.0f}"
+        deep = page.evaluate(
+            "() => ({navTop: document.getElementById('vpnSubnav').getBoundingClientRect().top,"
+            " scrollY: window.scrollY})"
         )
-        for link in ("#vpnSubnav a[href='#overview']", "#vpnSubnav a[href='#backends']", "#vpnSubnav a[href='#diagnostics']"):
-            expect(page.locator(link)).to_be_visible()
-
-        # Jumping up: the section lands clear of the stuck rail, and the rail's
-        # marker follows without the URL being rewritten by the scroll.
-        page.locator("#vpnSubnav a[href='#overview']").click()
-        _wait_for_scroll_settled(page)
-        # The landing must be complete, not merely started: the page animates the
-        # jump unless the reader asked for reduced motion, so a predicate that only
-        # bounded the destination would pass on a mid-animation frame.
-        rail_box = page.locator("#vpnSubnav").bounding_box()
-        assert rail_box is not None
-        overview_box = page.locator("#overview").bounding_box()
-        assert overview_box is not None
-        # The section's top edge sits at the scroll margin the page reserved for it,
-        # and that margin is at least the height of the stuck rail: a landing that
-        # ignored the rail would leave the heading under it.
-        scroll_margin = page.evaluate(
-            "() => parseFloat(getComputedStyle(document.getElementById('overview')).scrollMarginTop) || 0"
+        assert deep["scrollY"] > 100, deep
+        assert deep["navTop"] <= band["top"] - deep["scrollY"] + 1, (
+            f"the rail is still over the content at the end of the page: {deep}, resting top {band['top']:.1f}"
         )
-        assert scroll_margin >= rail_box["height"] - 1, (
-            f"the landing margin {scroll_margin} does not clear the {rail_box['height']}-tall rail"
-        )
-        assert overview_box["y"] >= rail_box["height"] - 2, (
-            f"the jump landed under the stuck rail: heading top {overview_box['y']:.1f}, rail bottom {rail_box['height']:.1f}"
-        )
-        expect(page.locator("#vpnSubnav a[href='#overview']")).to_have_attribute("aria-current", "true")
-        expect(page.locator("#vpnSubnav a[href='#diagnostics']")).not_to_have_attribute("aria-current", "true")
-
-        # Back down again, then a jump to the middle section.
-        page.locator("#vpnSubnav a[href='#backends']").click()
-        _wait_for_scroll_settled(page)
-        backends_box = page.locator("#backends").bounding_box()
-        assert backends_box is not None
-        assert backends_box["y"] >= rail_box["height"] - 2, "the jump to Backends landed under the stuck rail"
-        expect(page.locator("#vpnSubnav a[href='#backends']")).to_have_attribute("aria-current", "true")
-        assert page.url.endswith("/vpn#backends")
 
 
 @pytest.mark.e2e
