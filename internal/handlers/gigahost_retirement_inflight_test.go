@@ -335,7 +335,7 @@ func TestRotationSurrenderUsesTheRevocationVocabulary(t *testing.T) {
 	completed := env.requireState(orderID, models.SetupStateReady)
 
 	// The order ends after the install completed.
-	if err := env.db.SetGigahostOrderAbsence(ctx, orderID, timeNowUTC(), existenceAccount); err != nil {
+	if err := env.db.SetGigahostOrderAbsence(ctx, orderID, timeNowUTC(), existenceAccount, true); err != nil {
 		t.Fatalf("record the absence: %v", err)
 	}
 	ended, err := env.db.SurrenderGigahostSetupForEndedOrder(ctx, orderID)

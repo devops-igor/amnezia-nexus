@@ -28,7 +28,7 @@ func seedEndedOrder(t *testing.T, db *DB, orderID string) {
 	}); err != nil {
 		t.Fatalf("seed order: %v", err)
 	}
-	if err := db.SetGigahostOrderAbsence(ctx, orderID, now, "1111"); err != nil {
+	if err := db.SetGigahostOrderAbsence(ctx, orderID, now, "1111", true); err != nil {
 		t.Fatalf("record the absence: %v", err)
 	}
 }
@@ -43,6 +43,7 @@ func seedEndedOrder(t *testing.T, db *DB, orderID string) {
 // fence that can stop it is the order's own ending.
 func TestSurrenderClosesAnInFlightAttemptAtItsOwnWriter(t *testing.T) {
 	ctx := context.Background()
+	clearedAt := time.Date(2026, 11, 28, 9, 30, 0, 0, time.UTC)
 
 	cases := []struct {
 		name   string
@@ -59,7 +60,7 @@ func TestSurrenderClosesAnInFlightAttemptAtItsOwnWriter(t *testing.T) {
 			if !tc.retire {
 				// The live control starts from the same row with the observation cleared,
 				// so the only difference between the cases is whether the order has ended.
-				if err := db.SetGigahostOrderAbsence(ctx, orderID, time.Time{}, ""); err != nil {
+				if err := db.SetGigahostOrderAbsence(ctx, orderID, clearedAt, "", false); err != nil {
 					t.Fatalf("clear the absence: %v", err)
 				}
 			}

@@ -177,14 +177,14 @@ func (h *Handlers) getDeployOrderByID(ctx context.Context, orderID string) (*Gig
 	if h.db == nil || h.db.SQLDB() == nil {
 		return nil, 0, "", "", nil
 	}
-	q := `SELECT id, order_id, server_id, status, plan_id, region_id, hourly_price_nok, assigned_ip, created_at, updated_at, nexus_server_id, last_error, step
+	q := `SELECT id, order_id, server_id, status, plan_id, region_id, hourly_price_nok, assigned_ip, created_at, updated_at, nexus_server_id, last_error, step, provider_absent_at
 	      FROM gigahost_orders WHERE order_id = ?`
 	row := h.db.SQLDB().QueryRowContext(ctx, q, orderID)
 	var o GigahostOrderRecord
 	var createdAtStr, updatedAtStr string
-	var assignedIP, lastError, step sql.NullString
+	var assignedIP, lastError, step, providerAbsentAt sql.NullString
 	var nexusServerID sql.NullInt64
-	err := row.Scan(&o.ID, &o.OrderID, &o.ServerID, &o.Status, &o.PlanID, &o.RegionID, &o.HourlyPriceNOK, &assignedIP, &createdAtStr, &updatedAtStr, &nexusServerID, &lastError, &step)
+	err := row.Scan(&o.ID, &o.OrderID, &o.ServerID, &o.Status, &o.PlanID, &o.RegionID, &o.HourlyPriceNOK, &assignedIP, &createdAtStr, &updatedAtStr, &nexusServerID, &lastError, &step, &providerAbsentAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, 0, "", "", nil
@@ -194,6 +194,11 @@ func (h *Handlers) getDeployOrderByID(ctx context.Context, orderID string) (*Gig
 	if assignedIP.Valid {
 		o.AssignedIP = assignedIP.String
 	}
+	// The order-level existence record travels with this read, because the deploy status
+	// answers the same question the order list does: whether the provider still lists the
+	// deployment. A caller that had to fetch it separately would be a second read of the
+	// same row, and the two would answer differently for as long as they differed.
+	o.ProviderAbsentAt = strings.TrimSpace(providerAbsentAt.String)
 	o.CreatedAt, _ = time.Parse(time.RFC3339, createdAtStr)
 	o.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAtStr)
 	return &o, nexusServerID.Int64, lastError.String, step.String, nil

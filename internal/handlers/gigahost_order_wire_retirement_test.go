@@ -277,7 +277,7 @@ func TestWireInventoryReadThatListsTheOrderClearsItsRecord(t *testing.T) {
 	// A recorded absence first, so clearing it is observable.
 	ctx := context.Background()
 	stamp := time.Date(2026, 11, 28, 8, 0, 0, 0, time.UTC)
-	if err := h.db.SetGigahostOrderAbsence(ctx, orderID, stamp, wireFixtureAccount); err != nil {
+	if err := h.db.SetGigahostOrderAbsence(ctx, orderID, stamp, wireFixtureAccount, true); err != nil {
 		t.Fatalf("record the prior absence: %v", err)
 	}
 

@@ -30,7 +30,7 @@ func TestPromotionRefusesAnOrderThatEndedAttributedByTheSetupJob(t *testing.T) {
 
 	// The provider inventory omits the order. Recorded through the store's own writer, which
 	// is what the list read calls, so the fence reads the same fact the panel records.
-	if err := db.SetGigahostOrderAbsence(ctx, "ord_ended_by_job", time.Now().UTC(), "1234"); err != nil {
+	if err := db.SetGigahostOrderAbsence(ctx, "ord_ended_by_job", time.Now().UTC(), "1234", true); err != nil {
 		t.Fatalf("record the absence: %v", err)
 	}
 	if retired, err := db.IsGigahostOrderRetired(ctx, "ord_ended_by_job"); err != nil || !retired {

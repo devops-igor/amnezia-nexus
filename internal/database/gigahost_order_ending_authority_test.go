@@ -71,7 +71,7 @@ func TestOrdinaryObservationCannotReplaceARecordedEnding(t *testing.T) {
 		db := openSetupIntentTestDB(t)
 		const orderID = "ord_ending_absent"
 		seedProgressOrder(t, db, orderID, statusReadyFixture)
-		if err := db.SetGigahostOrderAbsence(ctx, orderID, time.Now().UTC(), "1111"); err != nil {
+		if err := db.SetGigahostOrderAbsence(ctx, orderID, time.Now().UTC(), "1111", true); err != nil {
 			t.Fatalf("record the absence: %v", err)
 		}
 

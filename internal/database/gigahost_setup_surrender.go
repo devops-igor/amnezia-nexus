@@ -65,6 +65,12 @@ const setupEndedReason = "the order ended, so this setup job was closed without 
 // reported to the operator with the same code.
 var ErrOrderEnded = errors.New("the order has ended; its deployment no longer exists")
 
+// ErrStaleGigahostObservation means the ledger already holds a newer provider
+// inventory observation than the one a caller is trying to record. It is not a
+// failure of the read: the answer is real, it is simply superseded, and the state
+// the ledger holds is the one to present.
+var ErrStaleGigahostObservation = errors.New("a newer provider observation is already recorded")
+
 // SurrenderGigahostSetupForEndedOrder closes a saved setup job whose order the panel has
 // recorded as over, and reports whether the order has ended.
 //

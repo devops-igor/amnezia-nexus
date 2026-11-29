@@ -111,6 +111,43 @@ func isRefreshableOrderID(orderID string) bool {
 		!strings.HasPrefix(orderID, "intent_")
 }
 
+// gigahostOrderSettled reports whether this order's life is over as the panel's own
+// records tell it, which is the one question every polling and presentation decision
+// asks.
+//
+// It delegates to models.GigahostOrder.Retired - the single definition the grid, the
+// history view, the saved setup approvals, the store's overwrite guard and the admission
+// fences all consult - so the list cannot keep asking a provider about an order another
+// surface already presents as finished. A local terminal-status list is a second
+// vocabulary, and the two disagreed exactly where the model is more specific: `error`
+// with no setup journal is provider-final (finished) while the local list called it in
+// progress, and a `failed` row the panel's own onboarding journal accompanies is
+// recoverable (still live) while the local list stopped asking. Both readings were wrong
+// in the direction that matters - one polled a deployment that was never provisioned,
+// the other stopped managing one an operator could still retry.
+//
+// `error` is the provider's second spelling of `failed`, so it is normalised before the
+// model is asked: the model's spelling table is the panel's recorded vocabulary, and a
+// provider alias reaching it unnormalised would silently take the "still live" branch.
+func gigahostOrderSettled(order *GigahostOrderRecord) bool {
+	if order == nil {
+		return false
+	}
+	normalised := *order
+	normalised.Status = panelOrderStatusFromProvider(normalised.Status)
+	return normalised.Retired()
+}
+
+// gigahostOrderProviderGap reports whether this order still has a provider question
+// worth asking: it is not settled, and it is not already recorded as absent.
+//
+// A recorded absence is the panel's own existence answer, and no later read of the same
+// kind could change it - only a listing that names the order, which the reconciliation
+// already reads. Asking anyway is the polling this record exists to stop.
+func gigahostOrderProviderGap(order *GigahostOrderRecord) bool {
+	return order != nil && !gigahostOrderSettled(order) && !order.ProviderAbsent()
+}
+
 // gigahostOrderObservations performs the list's provider reads and records what each
 // one actually answered, per order. The rows are modified in place exactly as before;
 // the returned map is the only new fact.
@@ -134,11 +171,11 @@ func (h *Handlers) gigahostOrderObservations(
 	inventoryKnown := serversErr == nil
 	h.gigahostReconcileOrderExistence(ctx, client, orders, panelServers, servers, inventoryKnown, inventoryObservedAt)
 	if !inventoryKnown {
-		// An inventory that could not be read answers for nobody. Every non-terminal
-		// order it would have covered is reported unavailable, which is the one thing
-		// the failure does establish.
+		// An inventory that could not be read answers for nobody. Every order it would
+		// have covered is reported unavailable, which is the one thing the failure does
+		// establish.
 		for i := range orders {
-			if !isTerminalStatus(orders[i].Status) {
+			if gigahostOrderProviderGap(&orders[i]) {
 				observations[orders[i].OrderID] = GigahostProviderObservation{
 					Outcome: gigahostObservationUnavailable,
 					Error:   serversErr.Error(),
@@ -150,7 +187,7 @@ func (h *Handlers) gigahostOrderObservations(
 	deployQueries := 0
 	const maxDeployQueries = 10
 	for i := range orders {
-		if isTerminalStatus(orders[i].Status) {
+		if gigahostOrderSettled(&orders[i]) {
 			if observation, spoke := h.repairDeletedOrderFromInventory(ctx, servers, inventoryKnown, &orders[i], inventoryObservedAt); spoke {
 				observations[orders[i].OrderID] = observation
 			}
@@ -252,7 +289,7 @@ func (h *Handlers) gigahostListObservations(
 	client, clientErr := h.getGigahostClient(ctx, r)
 	if clientErr != nil {
 		for i := range orders {
-			if isTerminalStatus(orders[i].Status) {
+			if !gigahostOrderProviderGap(&orders[i]) {
 				continue
 			}
 			observations[orders[i].OrderID] = GigahostProviderObservation{

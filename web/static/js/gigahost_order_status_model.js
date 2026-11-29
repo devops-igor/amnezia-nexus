@@ -580,3 +580,84 @@ function gigahostOrderStatusModel(order, context) {
 }
 
 
+
+/* gigahostOrderStatusRetiredStage is the stage a card retires to, and it is the same word
+ * Recent Deployments uses (`gigahostOrderStatusPresentedStage` maps a cancellation there
+ * too). Retiring a card is therefore a change of state within one vocabulary, never a
+ * second label. */
+const gigahostOrderStatusRetiredStage = 'deleted';
+
+// gigahostOrderStatusRetiredBadgeClass is the badge class a retired card wears. It is
+// read from the same table the order-status badge uses, so the two surfaces cannot drift
+// into different colours for one state.
+const gigahostOrderStatusRetiredBadgeClasses = ['badge-danger'];
+
+/* gigahostOrderStatusCardState classifies one Servers-grid card from the row the
+ * successful orders refresh already returned.
+ *
+ * The card is server-rendered, so its state and its presence on the page are decisions
+ * the panel made at load; this answers only what has since become true. It is the same
+ * classification Recent Deployments performs - one order, one model, one stage - so the
+ * two surfaces cannot disagree about a deployment that exists on both.
+ *
+ * It returns null when this refresh establishes nothing new about the card: an order the
+ * model calls live keeps the state the page rendered, because a read that says "still
+ * running" is not a reason to rewrite the card. A retired order returns the stage, the
+ * badge class, the label key and the fact that it offers no action.
+ */
+function gigahostOrderStatusCardState(order, detail, setupIndex, observations, checkedAt) {
+    if (!order) return null;
+    const context = gigahostOrderStatusContext(order, detail, setupIndex, checkedAt, observations);
+    const model = gigahostOrderStatusModel(order, context);
+    if (model.stage !== gigahostOrderStatusRetiredStage) return null;
+    return {
+        stage: gigahostOrderStatusRetiredStage,
+        badgeClass: gigahostOrderStatusRetiredBadgeClasses[0],
+        labelKey: 'gigahost_status_stage_' + gigahostOrderStatusRetiredStage
+    };
+}
+
+/* gigahostOrderStatusApplyGridRetirement retires the Servers-grid card of every order
+ * this read presents as finished.
+ *
+ * The grid is rendered once, from the database, when the page is served; Recent
+ * Deployments is refreshed afterwards, and a successful refresh can record an absence.
+ * Without this the grid kept offering Setup for a deployment Recent Deployments already
+ * called DELETED - the server-side guard still refused the action, but the page
+ * contradicted itself, and the operator was offered a control that could not work.
+ *
+ * Only the two facts that decide the card change: the state badge (its class, its
+ * declared stage and its label) and the action block, which is emptied because every
+ * control in it ends in contact with a deployment the panel has recorded as gone. The
+ * card itself stays - it is the panel's record of the order, and the order still has an
+ * identity and an address worth reading - and no other card is touched.
+ *
+ * A card the page did not render (an order that registered a panel server, so it has no
+ * deployment card) is left alone: this function addresses only what exists.
+ */
+function gigahostOrderStatusApplyGridRetirement(merged, details, setupIndex, observations, checkedAt) {
+    if (typeof document === 'undefined' || !document.getElementById) return;
+    (merged || []).forEach((order, index) => {
+        const state = gigahostOrderStatusCardState(
+            order, (details || [])[index], setupIndex, observations, checkedAt);
+        if (!state) return;
+        const orderId = String((order && order.order_id) || '');
+        if (!orderId) return;
+        const badgeHost = document.getElementById('gigahost-card-state-' + orderId);
+        if (badgeHost) {
+            const badge = badgeHost.querySelector('.badge');
+            if (badge) {
+                badge.className = 'badge ' + state.badgeClass;
+                badge.setAttribute('data-stage', state.stage);
+                badge.textContent = _(state.labelKey);
+            }
+        }
+        const actions = document.getElementById('gigahost-card-actions-' + orderId);
+        if (actions) {
+            // Emptying the block is what removes every control at once. Per-control
+            // gating would have to be re-decided for the next control somebody adds.
+            actions.replaceChildren();
+            actions.setAttribute('data-deployment-actions', 'none');
+        }
+    });
+}

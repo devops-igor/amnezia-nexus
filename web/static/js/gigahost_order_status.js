@@ -668,6 +668,12 @@ function gigahostOrderStatusCommitRead(container, outcome) {
     const {merged, details, setupIndex, observations, checkedAt, backendIndex} = outcome;
     gigahostOrderStatusBackendIndex = backendIndex;
 
+    // The Servers grid cards are rendered from the database when the page is served, and
+    // this is the one successful provider refresh that can learn anything newer. Retire
+    // the cards this read presents as finished, so the grid and Recent Deployments
+    // describe the same deployment in the same state.
+    gigahostOrderStatusApplyGridRetirement(merged, details, setupIndex, observations, checkedAt);
+
     const freshness = gigahostOrderStatusFreshness(container, merged, observations, checkedAt);
     if (freshness.providerFailed && merged.length > 0) {
         gigahostOrderStatusProviderFailed(container, freshness.reason, freshness.failures);

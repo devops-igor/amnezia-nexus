@@ -42,7 +42,8 @@ var gigahostOrdersSchema = `CREATE TABLE IF NOT EXISTS gigahost_orders (
 	currency TEXT DEFAULT '',
 	provider_account_id TEXT NOT NULL DEFAULT '',
 	provider_absent_at TEXT NOT NULL DEFAULT '',
-	provider_absent_account_id TEXT NOT NULL DEFAULT ''
+	provider_absent_account_id TEXT NOT NULL DEFAULT '',
+	provider_observed_at TEXT NOT NULL DEFAULT ''
 )`
 
 // gigahostOrderColumns lists every optional column added after the original
@@ -75,6 +76,12 @@ var gigahostOrderColumns = []struct {
 	{"provider_account_id", `ALTER TABLE gigahost_orders ADD COLUMN provider_account_id TEXT NOT NULL DEFAULT ''`},
 	{"provider_absent_at", `ALTER TABLE gigahost_orders ADD COLUMN provider_absent_at TEXT NOT NULL DEFAULT ''`},
 	{"provider_absent_account_id", `ALTER TABLE gigahost_orders ADD COLUMN provider_absent_account_id TEXT NOT NULL DEFAULT ''`},
+	// The instant the existence record above was observed. Without it the record has
+	// no order: two inventory reads complete in whatever order the provider answers,
+	// and the last writer would win even when it describes the older instant. Every
+	// existing row starts empty, which is "no observation yet" - it predates every
+	// read rather than competing with one.
+	{"provider_observed_at", `ALTER TABLE gigahost_orders ADD COLUMN provider_observed_at TEXT NOT NULL DEFAULT ''`},
 }
 
 var gigahostOrderIndexes = []string{
@@ -168,7 +175,7 @@ func (d *DB) ListGigahostOrders(ctx context.Context) ([]models.GigahostOrder, er
 const gigahostOrderSelectColumns = `id, order_id, server_id, status, plan_id, region_id, hourly_price_nok, assigned_ip,
              created_at, updated_at, price_id, monthly_cap_nok, currency,
              purchase_origin, purchase_recorded_at, live_repaired_at, nexus_server_id,
-             provider_account_id, provider_absent_at, provider_absent_account_id, step`
+             provider_account_id, provider_absent_at, provider_absent_account_id, provider_observed_at, step`
 
 // readGigahostOrders is the shared SELECT body.
 func (d *DB) readGigahostOrders(ctx context.Context) ([]models.GigahostOrder, error) {
@@ -350,13 +357,55 @@ func gigahostWriteIsFenced(write gigahostOrderWrite) bool {
 func gigahostStatusOverwriteRefused(
 	recorded *models.GigahostOrder, incoming *models.GigahostOrder, write gigahostOrderWrite,
 ) bool {
-	if recorded == nil || incoming == nil || !recorded.Retired() {
+	if recorded == nil || incoming == nil {
+		return false
+	}
+	// Asked before the ending question, because a journal-backed failure is deliberately
+	// NOT an ending - it is live and polled - and that is exactly the row whose status a
+	// provider progress word must not replace.
+	if !gigahostRecordedFailureAdmitsStatus(recorded, incoming) {
+		return true
+	}
+	if !recorded.Retired() {
 		return false
 	}
 	if gigahostDeletionCorrectionAdmitted(recorded, incoming, write) {
 		return false
 	}
 	return !gigahostOrderStatusesEqual(recorded.Status, incoming.Status)
+}
+
+// gigahostRecordedFailureAdmitsStatus reports whether this commit may replace a recorded
+// failure the panel's own onboarding journal accompanies.
+//
+// That status is the panel's execution outcome, not a provider observation, and the two are
+// different facts about the same row. Once the polling loop consults
+// models.GigahostOrder.Retired - which is what makes such a row still live and worth asking
+// about - the provider is read again, and its answer is a *progress* word: an operator's
+// failed install on a VPS that is up is exactly `installing_protocol` recorded beside
+// `ready` at the provider. Writing that word over the failure would report the install as
+// merely not-started-yet and take away the Retry the operator needs, which is the same
+// defect the inventory writer already refuses to create (see
+// gigahostInventoryStatusRecorded: its spelling is an adjective about the server, and the
+// row's status is also read as "did this install work").
+//
+// Only the panel's own execution may supersede its own failure, and it does so through
+// RecordGigahostDeployProgress, which is the writer that supplies the journal. A provider
+// *ending* is different in kind and is still applied: the provider has said how the
+// deployment ended, which is a fact about this order rather than a progress word.
+func gigahostRecordedFailureAdmitsStatus(recorded *models.GigahostOrder, incoming *models.GigahostOrder) bool {
+	if recorded == nil || incoming == nil {
+		return true
+	}
+	if recorded.FailureIsProviderFinal() || !models.IsGigahostOrderFailedStatus(recorded.Status) {
+		return true
+	}
+	// A report that repeats the recorded failure replaces nothing, so the provenance
+	// around it may still move - that is the ordinary admission every ending row keeps.
+	if gigahostOrderStatusesEqual(recorded.Status, incoming.Status) {
+		return true
+	}
+	return models.IsGigahostOrderEndedStatus(incoming.Status)
 }
 
 // gigahostDeletionCorrectionAdmitted reports whether this commit is the one correction a
@@ -691,13 +740,13 @@ func scanGigahostOrder(row gigahostOrderRowScanner) (*models.GigahostOrder, erro
 	var purchaseOrigin, purchaseRecordedAt, liveRepairedAt sql.NullString
 	var priceID, nexusServerID sql.NullInt64
 	var monthlyCap sql.NullFloat64
-	var providerAccountID, providerAbsentAt, providerAbsentAccountID, step sql.NullString
+	var providerAccountID, providerAbsentAt, providerAbsentAccountID, providerObservedAt, step sql.NullString
 	if err := row.Scan(
 		&o.ID, &o.OrderID, &o.ServerID, &o.Status, &o.PlanID, &o.RegionID,
 		&o.HourlyPriceNOK, &assignedIP, &createdAt, &updatedAt,
 		&priceID, &monthlyCap, &currency,
 		&purchaseOrigin, &purchaseRecordedAt, &liveRepairedAt, &nexusServerID,
-		&providerAccountID, &providerAbsentAt, &providerAbsentAccountID, &step,
+		&providerAccountID, &providerAbsentAt, &providerAbsentAccountID, &providerObservedAt, &step,
 	); err != nil {
 		return nil, err
 	}
@@ -712,6 +761,7 @@ func scanGigahostOrder(row gigahostOrderRowScanner) (*models.GigahostOrder, erro
 	o.ProviderAccountID = strings.TrimSpace(providerAccountID.String)
 	o.ProviderAbsentAt = strings.TrimSpace(providerAbsentAt.String)
 	o.ProviderAbsentAccountID = strings.TrimSpace(providerAbsentAccountID.String)
+	o.ProviderObservedAt = strings.TrimSpace(providerObservedAt.String)
 	o.Step = strings.TrimSpace(step.String)
 	o.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
 	o.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)

@@ -445,45 +445,115 @@ func (d *DB) SetGigahostOrderProviderAccount(ctx context.Context, orderID, accou
 	return nil
 }
 
-// SetGigahostOrderAbsence records one order's existence observation: absentAt is
-// the instant the successful listing that omitted the order was requested, and a
-// zero time clears the observation.
+// SetGigahostOrderAbsence records one order's existence observation.
 //
-// Clearing is written together with the observation, so a row can never carry an
-// absence stamp that belongs to a different account than the one currently
-// recorded.
-func (d *DB) SetGigahostOrderAbsence(ctx context.Context, orderID string, absentAt time.Time, accountID string) error {
+// observedAt is the instant the listing that produced this answer was requested, and it
+// is the observation in both directions: absent true records that a complete, attributed
+// listing omitted the order, absent false records that one named it.
+//
+// The write is ordered by that instant. Two inventory reads complete in whatever order
+// the provider answers them, so "the last writer wins" lets a listing taken before a
+// removal return a deployment to live - and, the direction that costs money, an older
+// omission retire a deployment a newer listing had just confirmed. Retirement now closes
+// saved approvals and blocks registration, so a stale absence is not merely a wrong label.
+//
+// Clearing is written together with the observation, so a row can never carry an absence
+// stamp that belongs to a different account than the one currently recorded.
+func (d *DB) SetGigahostOrderAbsence(
+	ctx context.Context, orderID string, observedAt time.Time, accountID string, absent bool,
+) error {
+	stamp := ""
+	account := ""
+	if absent {
+		stamp = observedAt.UTC().Format(time.RFC3339)
+		account = strings.TrimSpace(accountID)
+	}
+	const q = `UPDATE gigahost_orders
+	      SET provider_absent_at = ?, provider_absent_account_id = ?,
+	          provider_observed_at = ?, updated_at = ?
+	      WHERE order_id = ?`
+	return d.gigahostOrderExistenceWrite(ctx, orderID, observedAt,
+		func(orderID, observed string) error {
+			if _, err := d.sqlDB.ExecContext(ctx, q,
+				stamp, account, observed, time.Now().UTC().Format(time.RFC3339), orderID,
+			); err != nil {
+				return fmt.Errorf("failed to record the existence state of order %q: %w", orderID, err)
+			}
+			return nil
+		})
+}
+
+// SetGigahostOrderPresenceObservation records that a listing named this order at
+// observedAt, and nothing else.
+//
+// It exists beside the absence writer because the two facts need different columns.
+// "The provider listed this order at this instant" is recorded on every read, while
+// updated_at means "this row changed" and must not move for an answer that repeats what
+// the ledger already says. Writing only the instant keeps the two purposes apart, and it
+// is what makes a later omission from an older read refusable: the record's instant is
+// the newest listing anyone has seen, in either direction.
+func (d *DB) SetGigahostOrderPresenceObservation(ctx context.Context, orderID string, observedAt time.Time) error {
+	const q = `UPDATE gigahost_orders
+	      SET provider_observed_at = ?
+	      WHERE order_id = ?`
+	return d.gigahostOrderExistenceWrite(ctx, orderID, observedAt,
+		func(orderID, observed string) error {
+			if _, err := d.sqlDB.ExecContext(ctx, q, observed, orderID); err != nil {
+				return fmt.Errorf("failed to record the presence observation of order %q: %w", orderID, err)
+			}
+			return nil
+		})
+}
+
+// gigahostOrderExistenceWrite is the one entry point both existence writers share: the
+// guard, the schema, the read that decides, and the instant the write records.
+//
+// Sharing it is what makes the two writers order their answers identically. Two copies of
+// this preamble would be two places to forget the comparison, and the failure mode of
+// forgetting it is silent - the older answer simply wins.
+//
+// write runs under the write mutex, against a row that has just been read and admitted.
+func (d *DB) gigahostOrderExistenceWrite(
+	ctx context.Context, orderID string, observedAt time.Time,
+	write func(orderID, observedAt string) error,
+) error {
 	orderID = strings.TrimSpace(orderID)
-	if d == nil || d.sqlDB == nil || orderID == "" {
+	if d == nil || d.sqlDB == nil || orderID == "" || observedAt.IsZero() {
 		return nil
 	}
 	if err := d.EnsureGigahostOrdersSchema(ctx); err != nil {
 		return err
 	}
-	stamp := ""
-	if !absentAt.IsZero() {
-		stamp = absentAt.UTC().Format(time.RFC3339)
-	}
-	if stamp == "" {
-		accountID = ""
-	}
-	q := `UPDATE gigahost_orders
-	      SET provider_absent_at = ?, provider_absent_account_id = ?, updated_at = ?
-	      WHERE order_id = ?
-	        AND (provider_absent_at != ? OR provider_absent_account_id != ?)`
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
-	res, err := d.sqlDB.ExecContext(ctx, q,
-		stamp, strings.TrimSpace(accountID), time.Now().UTC().Format(time.RFC3339),
-		orderID, stamp, strings.TrimSpace(accountID),
-	)
+	recorded, err := d.gigahostOrderForWriteLocked(ctx, &models.GigahostOrder{OrderID: orderID})
 	if err != nil {
-		return fmt.Errorf("failed to record the existence state of order %q: %w", orderID, err)
+		return err
 	}
-	if _, err := res.RowsAffected(); err != nil {
-		return fmt.Errorf("failed to confirm the existence state write for order %q: %w", orderID, err)
+	if !gigahostObservationIsNewer(recorded, observedAt) {
+		return fmt.Errorf("%w: order %s records an observation at %q",
+			ErrStaleGigahostObservation, orderID, recorded.ProviderObservedAt)
 	}
-	return nil
+	return write(orderID, observedAt.UTC().Format(time.RFC3339Nano))
+}
+
+// gigahostObservationIsNewer reports whether an inventory answer describes a later instant
+// than the existence observation the ledger already holds.
+//
+// The comparison is on the recorded instants, in Go rather than in SQL: the column is
+// RFC3339Nano text, whose fractional digits vary in width, so a lexical comparison would
+// order "12Z" after "12.5Z" and accept exactly the stale answer this exists to refuse. A
+// row with no recorded observation predates every answer, which is what lets the first
+// read after an upgrade be recorded.
+func gigahostObservationIsNewer(recorded *models.GigahostOrder, observedAt time.Time) bool {
+	if recorded == nil {
+		return true
+	}
+	previous, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(recorded.ProviderObservedAt))
+	if err != nil {
+		return true
+	}
+	return observedAt.UTC().After(previous)
 }
 
 // UpdateServerCredentials updates and encrypts SSH password and private key.

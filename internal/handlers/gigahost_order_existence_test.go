@@ -257,7 +257,7 @@ func TestAListingThatNamesTheOrderClearsItsRecord(t *testing.T) {
 	h, _, _ := setupTestHandlers(t)
 	const orderID = "ord_existence_relisted"
 	seedExistenceOrder(t, h, orderID, 7106, "")
-	if err := h.db.SetGigahostOrderAbsence(context.Background(), orderID, time.Now().UTC(), existenceAccount); err != nil {
+	if err := h.db.SetGigahostOrderAbsence(context.Background(), orderID, time.Now().UTC(), existenceAccount, true); err != nil {
 		t.Fatalf("record a prior absence: %v", err)
 	}
 
@@ -404,13 +404,13 @@ func TestOrderAbsenceObservationCarriesItsAccount(t *testing.T) {
 
 	ctx := context.Background()
 	stamp := time.Date(2026, 11, 27, 13, 0, 0, 0, time.UTC)
-	if err := h.db.SetGigahostOrderAbsence(ctx, orderID, stamp, existenceAccount); err != nil {
+	if err := h.db.SetGigahostOrderAbsence(ctx, orderID, stamp, existenceAccount, true); err != nil {
 		t.Fatalf("record absence: %v", err)
 	}
 	if stored := storedOrder(t, h, orderID); stored.ProviderAbsentAt != stamp.Format(time.RFC3339) {
 		t.Fatalf("the observation was not stored as its own instant: %q", stored.ProviderAbsentAt)
 	}
-	if err := h.db.SetGigahostOrderAbsence(ctx, orderID, time.Time{}, existenceAccount); err != nil {
+	if err := h.db.SetGigahostOrderAbsence(ctx, orderID, stamp.Add(time.Minute), existenceAccount, false); err != nil {
 		t.Fatalf("clear absence: %v", err)
 	}
 	stored := storedOrder(t, h, orderID)

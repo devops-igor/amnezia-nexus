@@ -157,7 +157,7 @@ func (h *Handlers) gigahostReconcileOneOrder(
 		return
 	}
 	if entry, listed := inventoryServerForOrder(inventory, order); listed {
-		h.recordGigahostOrderPresence(ctx, order, entry, accountID)
+		h.recordGigahostOrderPresence(ctx, order, entry, accountID, observedAt)
 		return
 	}
 	// The listing omits the order. That is absence only for the account that owns it:
@@ -179,35 +179,60 @@ func (h *Handlers) gigahostReconcileOneOrder(
 		}
 		return
 	}
-	if order.ProviderAbsent() && order.ProviderAbsentAccountID == accountID {
-		return
-	}
-	if err := h.db.SetGigahostOrderAbsence(ctx, order.OrderID, observedAt, accountID); err != nil {
+	// No early return for a row that already records this same absence: the instant is
+	// part of the record, and skipping the write would leave an older absence as the
+	// newest thing the ledger knows - so a listing taken between the two reads would be
+	// accepted as newer than this one. The store decides, against the row it holds.
+	if err := h.db.SetGigahostOrderAbsence(ctx, order.OrderID, observedAt, accountID, true); err != nil {
 		slog.Warn("Could not record provider absence for a Gigahost order", "order_id", order.OrderID, "err", err)
+		// The refusal is not a failure of this read: the ledger already holds a newer
+		// answer, and the row in memory describes an older instant. Reload it so the
+		// response presents the state that is durable rather than the one this
+		// superseded read would have written.
+		if stored, found, readErr := h.db.GetGigahostOrder(ctx, order.OrderID); readErr == nil && found {
+			*order = *stored
+		}
 		return
 	}
 	order.ProviderAbsentAt = observedAt.UTC().Format(time.RFC3339)
 	order.ProviderAbsentAccountID = accountID
+	order.ProviderObservedAt = observedAt.UTC().Format(time.RFC3339Nano)
 }
 
-// recordGigahostOrderPresence clears any absence record for an order the listing
-// names, and records the account it was named under.
+// recordGigahostOrderPresence records that the listing named this order, and the
+// account it was named under.
 //
 // Presence is positive evidence and needs no account match to clear a mark. The
 // association is written only from an answer that agrees with the account the read
 // was attributed to: an entry claiming a different account than the one that
 // answered is an inconsistent answer, and no association is recorded from it.
+//
+// The observation instant is recorded in both cases, because it is what orders this
+// answer against every other one: a listing recorded here is the newest evidence the
+// ledger holds, so an omission from an older read can be refused.
 func (h *Handlers) recordGigahostOrderPresence(
-	ctx context.Context, order *GigahostOrderRecord, entry gigahost.ServerInfo, accountID string,
+	ctx context.Context, order *GigahostOrderRecord, entry gigahost.ServerInfo, accountID string, observedAt time.Time,
 ) {
+	var err error
 	if order.ProviderAbsent() {
-		if err := h.db.SetGigahostOrderAbsence(ctx, order.OrderID, time.Time{}, ""); err != nil {
-			slog.Warn("Could not clear provider absence for a Gigahost order", "order_id", order.OrderID, "err", err)
-		} else {
-			order.ProviderAbsentAt = ""
-			order.ProviderAbsentAccountID = ""
-		}
+		// Clearing the absence and recording the instant are one write: a row may never
+		// carry an absence stamp belonging to an older observation than its instant.
+		err = h.db.SetGigahostOrderAbsence(ctx, order.OrderID, observedAt, "", false)
+	} else {
+		err = h.db.SetGigahostOrderPresenceObservation(ctx, order.OrderID, observedAt)
 	}
+	if err != nil {
+		slog.Warn("Could not record provider presence for a Gigahost order", "order_id", order.OrderID, "err", err)
+		// A newer observation already owns the row; present what is durable rather
+		// than this superseded answer.
+		if stored, found, readErr := h.db.GetGigahostOrder(ctx, order.OrderID); readErr == nil && found {
+			*order = *stored
+		}
+		return
+	}
+	order.ProviderAbsentAt = ""
+	order.ProviderAbsentAccountID = ""
+	order.ProviderObservedAt = observedAt.UTC().Format(time.RFC3339Nano)
 	association := strings.TrimSpace(entry.CustID.String())
 	if association == "" {
 		association = accountID

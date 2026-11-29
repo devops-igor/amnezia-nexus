@@ -91,6 +91,20 @@ type GigahostOrder struct {
 	// produced the absence observation answered for. It is written and cleared with
 	// the observation, so a later credential change is visible rather than silent.
 	ProviderAbsentAccountID string `json:"-"`
+
+	// ProviderObservedAt is the instant the last complete provider inventory
+	// observation about this order was requested, in either direction: a listing that
+	// named it, or one that omitted it. The record it belongs to is the existence
+	// columns above, and the instant is what orders two reads against each other.
+	//
+	// A read describes the instant it was requested, not the moment its answer was
+	// applied, and two reads can complete in either order. Without a recorded instant
+	// the last writer wins, so an older omission could retire a deployment a newer
+	// listing had just confirmed - and retirement now closes saved approvals and blocks
+	// registration, so the stale answer would be more than a presentation defect.
+	// Empty means no observation has been recorded, which predates every observation
+	// rather than equalling one.
+	ProviderObservedAt string `json:"-"`
 }
 
 // ProviderAccountKnown reports whether the row records the provider account that owns

@@ -918,7 +918,13 @@ func (h *Handlers) GetGigahostDeployStatus(ctx context.Context, orderID string) 
 		AssignedIP:       order.AssignedIP,
 		Error:            lastError,
 		UpdatedAt:        order.UpdatedAt,
-		ProviderAbsent:   h.deploymentProviderAbsent(ctx, registeredServerID),
+		// Either record is enough, and both are the panel's own durable observation: the
+		// server row an order registered, and the ledger row the order itself owns. An
+		// order that never registered a panel server has no server row to mark, so
+		// reading only that record answered "not absent" for a deployment the provider had
+		// already stopped listing - the order list would present it as DELETED while this
+		// DTO still offered the setup and retry that contact it.
+		ProviderAbsent: h.deploymentProviderAbsent(ctx, registeredServerID) || order.ProviderAbsent(),
 	}, nil
 }
 
@@ -930,6 +936,10 @@ func (h *Handlers) GetGigahostDeployStatus(ctx context.Context, orderID string) 
 // registered no panel server reports false, and so does a lookup that failed: absence is
 // a positive observation, and an unanswered read is not one. The safe direction is also
 // the ordinary one - a row that cannot be shown to be absent keeps its normal treatment.
+//
+// It deliberately answers only the server-row half. The order-level record is a separate
+// fact with its own column, and both callers that need "is any record of absence present"
+// combine the two themselves rather than hiding one behind the other.
 func (h *Handlers) deploymentProviderAbsent(ctx context.Context, nexusServerID int64) bool {
 	if nexusServerID <= 0 || h.db == nil {
 		return false

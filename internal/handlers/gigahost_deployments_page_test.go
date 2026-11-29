@@ -296,7 +296,7 @@ func TestServersPagePresentsAFinishedOrderAsDeleted(t *testing.T) {
 	})
 	// The panel's durable existence record: a successful provider listing omitted the
 	// order. It is what makes a ready row presentable as a deletion.
-	if err := db.SetGigahostOrderAbsence(ctx, "ord_1005_gone", time.Now().UTC(), "1111"); err != nil {
+	if err := db.SetGigahostOrderAbsence(ctx, "ord_1005_gone", time.Now().UTC(), "1111", true); err != nil {
 		t.Fatalf("record the absence: %v", err)
 	}
 

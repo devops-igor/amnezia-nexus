@@ -244,7 +244,7 @@ func TestOrderListPublishesTheRetirementDecisionPerOrder(t *testing.T) {
 	seedExistenceOrder(t, h, "ord_f1007_01_live", 7204, models.PurchaseOriginPanelPurchase)
 	seedExistenceOrder(t, h, "ord_f1007_01_gone", 7205, models.PurchaseOriginPanelPurchase)
 	ctx := context.Background()
-	if err := h.db.SetGigahostOrderAbsence(ctx, "ord_f1007_01_gone", time.Now().UTC(), existenceAccount); err != nil {
+	if err := h.db.SetGigahostOrderAbsence(ctx, "ord_f1007_01_gone", time.Now().UTC(), existenceAccount, true); err != nil {
 		t.Fatalf("record the absence: %v", err)
 	}
 
