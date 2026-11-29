@@ -23,6 +23,9 @@ var hostingSurfaceLocaleKeys = []string{
 	"gigahost_deployment_not_set_up_admin_handoff",
 	"gigahost_deployment_no_address",
 	"gigahost_deployment_recorded_state",
+	// The limit a deployment card states when nobody knows which account owns the
+	// order: it is still live and still managed, but no inventory read may judge it.
+	"gigahost_deployment_ownership_unknown",
 	"deploy_vps_title",
 	"deploy_vps_recent_orders",
 	"setup_intents_title",

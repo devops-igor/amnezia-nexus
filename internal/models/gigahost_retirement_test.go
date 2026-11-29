@@ -198,3 +198,39 @@ func TestGigahostOrderDeletedVocabularyIsContainedInEnded(t *testing.T) {
 		t.Error("a failure is not a claim about the deployed server")
 	}
 }
+
+// TestProviderAccountKnownIsAboutTheRecordedOwner pins the ownership predicate every
+// inventory read consults. It is deliberately distinct from ProviderAbsent and from
+// purchase provenance: an order can be one this panel bought and still have an unknown
+// owner, and that is exactly the state that must never justify a retirement.
+func TestProviderAccountKnownIsAboutTheRecordedOwner(t *testing.T) {
+	panelPurchased := PurchaseOriginPanelPurchase
+
+	cases := []struct {
+		name  string
+		order GigahostOrder
+		want  bool
+	}{
+		{"recorded owner", GigahostOrder{ProviderAccountID: "1111"}, true},
+		{"owner with surrounding space", GigahostOrder{ProviderAccountID: "  1111  "}, true},
+		{"no owner", GigahostOrder{}, false},
+		{"whitespace only", GigahostOrder{ProviderAccountID: "   "}, false},
+		{
+			name:  "a panel purchase with no owner is still unknown",
+			order: GigahostOrder{PurchaseOrigin: panelPurchased, Status: "ready"},
+			want:  false,
+		},
+		{
+			name:  "an absence record says nothing about ownership",
+			order: GigahostOrder{ProviderAbsentAt: "2026-11-29T10:00:00Z"},
+			want:  false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.order.ProviderAccountKnown(); got != tc.want {
+				t.Fatalf("ProviderAccountKnown = %v, want %v for %+v", got, tc.want, tc.order)
+			}
+		})
+	}
+}

@@ -71,6 +71,28 @@ func (h *Handlers) providerAbsentServerIDs(ctx context.Context) (map[int64]struc
 	return absent, nil
 }
 
+// gigahostOrderOwnershipMarks reports, per order id, whether the panel knows which
+// provider account owns the order.
+//
+// An unknown owner is a state the operator has to be able to see, because it has a
+// consequence: no inventory read may judge such an order, so a deployment the provider
+// genuinely deleted stays listed as live until someone states the association through
+// the one-time action. Reporting it is what keeps that limit visible instead of turning
+// it into a silent difference between two orders that look identical on screen.
+//
+// Only orders whose owner is unknown appear in the result. A missing key means the owner
+// is known, which is the ordinary case for every order this build bought.
+func gigahostOrderOwnershipMarks(orders []GigahostOrderRecord) map[string]bool {
+	unknown := make(map[string]bool, len(orders))
+	for i := range orders {
+		if strings.TrimSpace(orders[i].OrderID) == "" || orders[i].ProviderAccountKnown() {
+			continue
+		}
+		unknown[orders[i].OrderID] = true
+	}
+	return unknown
+}
+
 // gigahostOrderRegisteredAbsent reports whether the server this order registered is in
 // the recorded set. The registered server is resolved through the same helper the
 // deploy read uses, so the list and the detail cannot disagree about which row an order

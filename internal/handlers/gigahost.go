@@ -252,10 +252,15 @@ func catalogEligibility(client gigahost.Client, catalogPlans []gigahost.HourlyPl
 // same outcomes as before: a failed call is account_check_failed (fail closed,
 // no order) and a reaching call with no credit is ErrInsufficientCredit. No
 // credit guard is removed.
-func (h *Handlers) verifyAccountEligibility(ctx context.Context, client gigahost.Client) ([]gigahost.HourlyPlan, error) {
+//
+// It also reports the provider account this credential acts for, which the purchase
+// writer records as the order's owner. Unknown ownership is a fail-safe value: a
+// provider that does not name its account yields "", the row is then recorded with no
+// owner, and no later inventory read may judge it.
+func (h *Handlers) verifyAccountEligibility(ctx context.Context, client gigahost.Client) ([]gigahost.HourlyPlan, string, error) {
 	catalogPlans, _, catErr := h.loadSelectablePlans(ctx, client)
 	if catErr != nil {
-		return nil, fmt.Errorf("catalog_check_failed: %w", catErr)
+		return nil, "", fmt.Errorf("catalog_check_failed: %w", catErr)
 	}
 
 	catalog := &gigahost.Catalog{
@@ -266,17 +271,27 @@ func (h *Handlers) verifyAccountEligibility(ctx context.Context, client gigahost
 	// skip took effect. HasEligibility(account, catalog) can never be false for
 	// a qualifying catalog, so this is equivalent to consulting the account.
 	if gigahost.HasEligibility(nil, catalog) {
-		return catalogPlans, nil
+		// The eligibility answer did not need the account, but the order's owner does:
+		// it is a different question from whether the account may buy, and a purchase
+		// recorded without it could never be judged by an inventory read.
+		//
+		// The read is bounded by the caller's context and never fails the purchase.
+		// Refusing to sell a server because the provider would not restate its own
+		// identity would trade a costly read for a lost sale, so an unanswered identity
+		// is recorded as unknown ownership: the order is kept and managed, and the only
+		// thing it loses is automatic retirement, which an administrator can restore
+		// through the association action.
+		return catalogPlans, h.gigahostCredentialAccount(ctx, client), nil
 	}
 
 	account, accErr := client.GetAccount(ctx)
 	if accErr != nil {
-		return nil, fmt.Errorf("account_check_failed: %w", accErr)
+		return nil, "", fmt.Errorf("account_check_failed: %w", accErr)
 	}
 	if !gigahost.HasEligibility(account, catalog) {
-		return nil, gigahost.ErrInsufficientCredit
+		return nil, "", gigahost.ErrInsufficientCredit
 	}
-	return catalogPlans, nil
+	return catalogPlans, gigahostAccountIdentity(account), nil
 }
 
 func (h *Handlers) handleEligibilityError(w http.ResponseWriter, err error) {
@@ -417,7 +432,7 @@ func (h *Handlers) GigahostOrderHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	defer func() { releaseOnAbort(failureKind) }()
 
-	catalogPlans, handled, admissionFailure := h.orderEligibilityAdmission(r.Context(), w, client, req)
+	catalogPlans, purchaseAccount, handled, admissionFailure := h.orderEligibilityAdmission(r.Context(), w, client, req)
 	if handled {
 		releaseOnAbort(admissionFailure)
 		return
@@ -429,7 +444,7 @@ func (h *Handlers) GigahostOrderHandler(w http.ResponseWriter, r *http.Request) 
 	// request find no durable intent and purchase as well (CI run 42576536602).
 	// The lock is dropped before the provider call, so no network I/O runs under it
 	// and a genuinely different purchase is not blocked behind this one.
-	orderRecord, unlockPurchase, gated := h.beginPurchaseWithIntent(r.Context(), w, client, req, catalogPlans, releaseOnAbort)
+	orderRecord, unlockPurchase, gated := h.beginPurchaseWithIntent(r.Context(), w, client, req, catalogPlans, purchaseAccount, releaseOnAbort)
 	if !gated {
 		return
 	}
@@ -542,6 +557,7 @@ func (h *Handlers) beginPurchaseWithIntent(
 	client gigahost.Client,
 	req OrderServerPayload,
 	catalogPlans []gigahost.HourlyPlan,
+	purchaseAccount string,
 	releaseOnAbort func(string),
 ) (orderRecord *GigahostOrderRecord, unlock func(), gated bool) {
 	h.purchaseMu.Lock()
@@ -569,7 +585,7 @@ func (h *Handlers) beginPurchaseWithIntent(
 
 	// The intent is written INSIDE the lock, so the duplicate decision above becomes
 	// visible to the next attempt the moment the lock is released.
-	record, ok := h.persistOrderIntent(ctx, req, catalogPlans)
+	record, ok := h.persistOrderIntent(ctx, req, catalogPlans, purchaseAccount)
 	if !ok {
 		unlock()
 		releaseOnAbort(failureProviderError)
@@ -578,43 +594,6 @@ func (h *Handlers) beginPurchaseWithIntent(
 		return nil, nil, false
 	}
 	return record, unlock, true
-}
-
-// persistOrderIntent writes the durable pre-purchase intent row.
-//
-// It reports ok=false only when the intent could not be written, in which case no
-// purchase may be attempted. The intent is written before the provider call on
-// purpose: the provider does not return the catalog price id on any later read, so
-// an intent that lost the price identity could not be reconciled back to the
-// catalog row that was ordered.
-func (h *Handlers) persistOrderIntent(
-	ctx context.Context, req OrderServerPayload, catalogPlans []gigahost.HourlyPlan,
-) (*GigahostOrderRecord, bool) {
-	now := time.Now().UTC()
-	priceIdentity := resolveOrderPriceIdentity(catalogPlans, req)
-	record := &GigahostOrderRecord{
-		OrderID:        fmt.Sprintf("intent_%d", now.UnixNano()),
-		Status:         "pending_order",
-		PlanID:         req.PID,
-		RegionID:       req.RegionID,
-		HourlyPriceNOK: priceIdentity.hourlyNOK,
-		PriceID:        priceIdentity.priceID,
-		MonthlyCapNOK:  priceIdentity.monthlyCapNOK,
-		Currency:       priceIdentity.currency,
-		// This is the one writer that may claim the row as a panel purchase, because
-		// it is the writer that commits before the provider is asked to sell
-		// anything. Stamping it here and nowhere else is what lets the setup pipeline
-		// tell a row this panel bought from one that appeared some other way,
-		// whatever plan or credential that row happens to carry.
-		PurchaseOrigin:     models.PurchaseOriginPanelPurchase,
-		PurchaseRecordedAt: now,
-		CreatedAt:          now,
-		UpdatedAt:          now,
-	}
-	if err := h.saveGigahostOrder(ctx, record); err != nil {
-		return nil, false
-	}
-	return record, true
 }
 
 // dispatchOrderPurchase sends the one authorized hourly order and records the
@@ -972,11 +951,17 @@ func (h *Handlers) GigahostOrdersHandler(w http.ResponseWriter, r *http.Request)
 
 	observations := h.gigahostListObservations(r.Context(), r, orders, panelServers)
 	absence := h.gigahostOrderAbsenceMarks(r.Context(), orders)
+	// Which orders the panel cannot decide existence for, because nobody has stated
+	// which account owns them. Additive metadata: a consumer that ignores it sees the
+	// previous response, and a consumer that reads it can say the limit out loud
+	// instead of presenting an unjudged order as a confirmed live one.
+	ownership := gigahostOrderOwnershipMarks(orders)
 
 	h.JSONOK(w, map[string]any{
-		"orders":                 orders,
-		"count":                  len(orders),
-		"provider_observations":  observations,
-		"provider_absent_orders": absence,
+		"orders":                  orders,
+		"count":                   len(orders),
+		"provider_observations":   observations,
+		"provider_absent_orders":  absence,
+		"provider_unknown_owners": ownership,
 	})
 }

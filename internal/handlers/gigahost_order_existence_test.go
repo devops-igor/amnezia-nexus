@@ -12,7 +12,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,17 +26,23 @@ const (
 
 // seedExistenceOrder writes one ledger row in the state a deployment reaches after the
 // provider accepted it: a provider server id and a running status.
+//
+// The row records the provider account that owns it, which is what a purchase on this
+// build writes: an inventory answer may only judge an order whose owner it can compare
+// against. A fixture that leaves the owner empty is exercising the different case, where
+// the panel does not know who owns the order and therefore judges nothing.
 func seedExistenceOrder(t *testing.T, h *Handlers, orderID string, serverID int64, origin string) {
 	t.Helper()
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	if err := h.saveGigahostOrder(context.Background(), &GigahostOrderRecord{
-		OrderID:        orderID,
-		Status:         gigahost.StatusReady,
-		ServerID:       serverID,
-		AssignedIP:     "198.51.100.31",
-		PurchaseOrigin: origin,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		OrderID:           orderID,
+		Status:            gigahost.StatusReady,
+		ServerID:          serverID,
+		AssignedIP:        "198.51.100.31",
+		PurchaseOrigin:    origin,
+		ProviderAccountID: existenceAccount,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}); err != nil {
 		t.Fatalf("seed the ledger row %q: %v", orderID, err)
 	}
@@ -83,6 +88,20 @@ func absenceMark(t *testing.T, body, orderID string) bool {
 		t.Fatalf("the list response is not the documented shape: %v", err)
 	}
 	return envelope.Absent[orderID]
+}
+
+// unknownOwnerMark reads the list response's unknown-ownership marks. The panel publishes
+// this so a consumer can say the limit out loud: no inventory read may judge such an
+// order, so the row keeps being managed and a genuine deletion is not reflected.
+func unknownOwnerMark(t *testing.T, body, orderID string) bool {
+	t.Helper()
+	var envelope struct {
+		Unknown map[string]bool `json:"provider_unknown_owners"`
+	}
+	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
+		t.Fatalf("the list response is not the documented shape: %v", err)
+	}
+	return envelope.Unknown[orderID]
 }
 
 // TestOrderAbsenceIsRecordedFromASuccessfulInventoryReadThatOmitsIt is the positive case:
@@ -259,10 +278,67 @@ func TestAListingThatNamesTheOrderClearsItsRecord(t *testing.T) {
 	}
 }
 
-// TestPanelPurchaseWithoutAProviderNamedAccountIsRetired pins the case the record exists
-// for: an order this panel bought, whose deployment the provider no longer lists and
-// which never registered a panel server, so no provider answer can name its account any
-// more. The purchase is the association the panel holds, and it is recorded once.
+// TestPanelPurchaseWithAnUnknownOwnerIsKeptAndManaged is the retargeted form of the case
+// this record was originally built for.
+//
+// The population the retirement exists for is still covered: an order this panel bought,
+// whose deployment the provider no longer lists and which never registered a panel server,
+// is still judicable, because the purchase records the account it bought under (see
+// TestOrderAbsenceIsRecordedFromASuccessfulInventoryReadThatOmitsIt).
+//
+// What is NOT judged is the same row when nobody knows who owns it, which is the state a
+// record written before the purchase stamped its account is in. The previous behaviour
+// filled that gap from the answering account, and because the answer is produced by
+// whichever credential is configured, a key change made every order bought under the
+// previous account look omitted - a live, still-billed server marked deleted by an
+// answer that only ever said "this account does not list it". Omission therefore no
+// longer associates anything: the row keeps its reservation, keeps being managed, and the
+// list response says the ownership is unknown so the limit is visible.
+func TestPanelPurchaseWithAnUnknownOwnerIsKeptAndManaged(t *testing.T) {
+	h, _, _ := setupTestHandlers(t)
+	ctx := context.Background()
+	const orderID = "ord_existence_unknown_owner"
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	if err := h.saveGigahostOrder(ctx, &GigahostOrderRecord{
+		OrderID:        orderID,
+		Status:         gigahost.StatusReady,
+		ServerID:       7107,
+		AssignedIP:     "198.51.100.31",
+		PurchaseOrigin: models.PurchaseOriginPanelPurchase,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatalf("seed the ledger row: %v", err)
+	}
+
+	// A successful, complete listing of the account that answers omits the order.
+	// Attributed and complete: this is the strongest answer the provider can give, and
+	// it still says nothing about who owns the order.
+	h.SetGigahostClient(existenceProvider(t, nil, nil, nil))
+	read := gigahostOrderStatusRead(t, h, "")
+
+	stored := storedOrder(t, h, orderID)
+	if stored.ProviderAbsent() {
+		t.Fatalf("an omission retired an order whose owner is unknown: %+v", stored)
+	}
+	if stored.ProviderAccountID != "" {
+		t.Fatalf("the omission invented an ownership: %q", stored.ProviderAccountID)
+	}
+	if stored.Status != gigahost.StatusReady {
+		t.Fatalf("the omission changed the recorded status to %q", stored.Status)
+	}
+	if absenceMark(t, read.Orders, orderID) {
+		t.Fatalf("the list response marked an order nobody could attribute: %s", read.Orders)
+	}
+	// The limit is stated rather than silent.
+	if !unknownOwnerMark(t, read.Orders, orderID) {
+		t.Fatalf("the list response must say the ownership is unknown: %s", read.Orders)
+	}
+}
+
+// TestPanelPurchaseWithoutAProviderNamedAccountIsRetired is the paired control: the
+// retirement the ledger exists for still works when the panel knows the owner. Only the
+// ownership question changed, so nothing about a genuine deletion was lost.
 func TestPanelPurchaseWithoutAProviderNamedAccountIsRetired(t *testing.T) {
 	h, _, _ := setupTestHandlers(t)
 	const orderID = "ord_existence_legacy_purchase"
@@ -276,10 +352,13 @@ func TestPanelPurchaseWithoutAProviderNamedAccountIsRetired(t *testing.T) {
 		t.Fatalf("a panel purchase the provider no longer lists must be retireable: %+v", stored)
 	}
 	if stored.ProviderAccountID != existenceAccount {
-		t.Fatalf("the association must be recorded with the observation, got %q", stored.ProviderAccountID)
+		t.Fatalf("the association must be the one the purchase recorded, got %q", stored.ProviderAccountID)
 	}
 	if !absenceMark(t, read.Orders, orderID) {
 		t.Fatalf("the list response must carry the recorded absence")
+	}
+	if unknownOwnerMark(t, read.Orders, orderID) {
+		t.Fatalf("an order whose owner is recorded was reported as unknown: %s", read.Orders)
 	}
 }
 
@@ -338,7 +417,108 @@ func TestOrderAbsenceObservationCarriesItsAccount(t *testing.T) {
 	if stored.ProviderAbsent() || stored.ProviderAbsentAccountID != "" {
 		t.Fatalf("clearing must remove the stamp and its account together: %+v", stored)
 	}
-	if strings.TrimSpace(stored.ProviderAccountID) != "" {
-		t.Fatalf("clearing an observation must not invent an association: %q", stored.ProviderAccountID)
+	// The ownership the row recorded at purchase is untouched: clearing an observation
+	// is a statement about the inventory, never about who owns the order.
+	if stored.ProviderAccountID != existenceAccount {
+		t.Fatalf("clearing an observation changed the recorded owner: %q", stored.ProviderAccountID)
+	}
+}
+
+// TestObservedAccountResolutionIsTheRecordedOwnerOrAProviderAnswer pins the resolution the
+// existence decision depends on, branch by branch.
+//
+// The rule is that only an answer ABOUT THIS ORDER may attribute it: the ledger column the
+// purchase wrote, the server row this order registered, or (elsewhere) a listing that names
+// it. A neighbouring row, a row for a different provider server id and the configured
+// credential are all non-answers, and the last one is the defect: reading ownership from
+// whichever credential is configured is what retired another account's servers.
+func TestObservedAccountResolutionIsTheRecordedOwnerOrAProviderAnswer(t *testing.T) {
+	order := func(account string, serverID int64) GigahostOrderRecord {
+		return GigahostOrderRecord{OrderID: "ord_resolution", ServerID: serverID, ProviderAccountID: account}
+	}
+	gigahostServer := func(serverID int64, account string) models.Server {
+		return models.Server{
+			ID:                42,
+			Protocols:         map[string]any{"provider": "gigahost", "provider_server_id": float64(serverID)},
+			ProviderAccountID: account,
+		}
+	}
+	// The same panel server, but for a different provider server id: it is not this
+	// order's deployment and must not attribute it.
+	otherProvidersServer := gigahostServer(9999, existenceOtherAccount)
+
+	cases := []struct {
+		name    string
+		order   GigahostOrderRecord
+		servers []models.Server
+		want    string
+	}{
+		{
+			name:  "the recorded owner wins",
+			order: order(existenceAccount, 5001),
+			servers: []models.Server{
+				gigahostServer(5001, existenceOtherAccount),
+			},
+			want: existenceAccount,
+		},
+		{
+			name:    "the registered server names the owner",
+			order:   order("", 5002),
+			servers: []models.Server{gigahostServer(5002, existenceAccount)},
+			want:    existenceAccount,
+		},
+		{
+			name:    "a server for a different provider id does not attribute the order",
+			order:   order("", 5003),
+			servers: []models.Server{otherProvidersServer},
+			want:    "",
+		},
+		{
+			name:    "a registered server that names no account attributes nothing",
+			order:   order("", 5004),
+			servers: []models.Server{gigahostServer(5004, "")},
+			want:    "",
+		},
+		{
+			name:    "no row and no answer stays unknown",
+			order:   order("", 5005),
+			servers: nil,
+			want:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := gigahostOrderObservedAccount(&tc.order, tc.servers); got != tc.want {
+				t.Fatalf("observed account = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// A nil order has no association to read, which is what keeps the helper safe on a
+	// row the caller could not load.
+	if got := gigahostOrderObservedAccount(nil, []models.Server{gigahostServer(5006, existenceAccount)}); got != "" {
+		t.Fatalf("a nil order resolved to %q", got)
+	}
+}
+
+// TestOrderExistencePopulationJudgedStopsThePassOnNothingToJudge is the guard around the
+// pass: an answer with no judicable order concludes nothing, so an empty ledger or one made
+// entirely of in-flight orders issues no provider identity read and records nothing.
+func TestOrderExistencePopulationJudgedStopsThePassOnNothingToJudge(t *testing.T) {
+	if gigahostOrderExistencePopulationJudged(nil) {
+		t.Fatal("an empty ledger reported something to judge")
+	}
+	inFlight := []GigahostOrderRecord{
+		{OrderID: "intent_1700000000", Status: "pending_order"},
+		{OrderID: "ord_deploying", Status: gigahost.StatusDeploying, ServerID: 6001},
+	}
+	if gigahostOrderExistencePopulationJudged(inFlight) {
+		t.Fatal("an entirely in-flight ledger reported something to judge")
+	}
+	judicable := append(append([]GigahostOrderRecord{}, inFlight...),
+		GigahostOrderRecord{OrderID: "ord_ready", Status: gigahost.StatusReady})
+	if !gigahostOrderExistencePopulationJudged(judicable) {
+		t.Fatal("a ready order was not recognised as judicable")
 	}
 }

@@ -57,18 +57,13 @@ func gigahostOrderNeedsExistenceCheck(order *GigahostOrderRecord) bool {
 	return order.ServerID > 0 || isGigahostReady(order.Status)
 }
 
-// gigahostOrderPurchasedByPanel reports whether this panel's own purchase writer
-// created the row, which is the only provenance the panel records for an order.
-func gigahostOrderPurchasedByPanel(order *GigahostOrderRecord) bool {
-	return order != nil && strings.TrimSpace(order.PurchaseOrigin) == models.PurchaseOriginPanelPurchase
-}
-
 // gigahostOrderObservedAccount returns the provider account this order is known to
 // belong to, or "" when the panel holds no such association.
 //
-// Two provider answers can establish it, and both are answers about this order: the
-// listing that named it, and the server row it registered, whose own account the
-// registration recorded. The configured credential is deliberately not a source: an
+// The ledger column is the primary record, written by the purchase that created the
+// row. Two provider answers can also establish it, and both are answers about this
+// order: the listing that named it, and the server row it registered, whose own account
+// the registration recorded. The configured credential is deliberately not a source: an
 // association borrowed from whichever key happens to be configured would let a key
 // replacement mark another account's orders gone.
 func gigahostOrderObservedAccount(order *GigahostOrderRecord, panelServers []models.Server) string {
@@ -128,13 +123,7 @@ func (h *Handlers) gigahostReconcileOrderExistence(
 		slog.Warn("Gigahost inventory could not identify every entry; order existence unchanged", "err", err)
 		return
 	}
-	judged := false
-	for i := range orders {
-		if gigahostOrderNeedsExistenceCheck(&orders[i]) {
-			judged = true
-			break
-		}
-	}
+	judged := gigahostOrderExistencePopulationJudged(orders)
 	if !judged {
 		return
 	}
@@ -145,6 +134,18 @@ func (h *Handlers) gigahostReconcileOrderExistence(
 	for i := range orders {
 		h.gigahostReconcileOneOrder(ctx, &orders[i], panelServers, inventory, accountID, observedAt)
 	}
+}
+
+// gigahostOrderExistencePopulationJudged reports whether this answer has any order to
+// judge at all, which is what makes an empty or entirely in-flight ledger answer "nothing
+// was concluded" instead of a pass that silently did nothing.
+func gigahostOrderExistencePopulationJudged(orders []GigahostOrderRecord) bool {
+	for i := range orders {
+		if gigahostOrderNeedsExistenceCheck(&orders[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // gigahostReconcileOneOrder applies one attributed inventory answer to one order.
@@ -159,32 +160,23 @@ func (h *Handlers) gigahostReconcileOneOrder(
 		h.recordGigahostOrderPresence(ctx, order, entry, accountID)
 		return
 	}
-	// The listing omits the order. That is absence only for the account that
-	// answered: an order of another account, or one with no recorded account, is
+	// The listing omits the order. That is absence only for the account that owns it:
+	// an order of another account, or one whose owner the panel does not know, is
 	// simply outside what this answer can see.
+	//
+	// Omitting the order is NOT evidence of who owns it. The read says one thing - the
+	// account that answered does not list this order - and that sentence is equally
+	// true of an order another account bought, which is exactly what a credential
+	// change produces. Deriving the ownership from the omission therefore retired a
+	// live, still-billed server the moment the panel was pointed at a different
+	// account, so it is not done: an unknown ownership stays unknown, the reservation
+	// stands, and the order keeps being managed.
 	account := gigahostOrderObservedAccount(order, panelServers)
-	if account == "" && gigahostOrderPurchasedByPanel(order) {
-		// One case has no provider answer to learn the association from, and it is
-		// the case this record exists for: an order this panel bought, whose
-		// deployment the provider no longer lists, so neither a listing entry nor the
-		// server it registered can name its account any more. The purchase itself is
-		// the association the panel holds - the row was written by the writer that
-		// commits before the provider is asked to sell anything, and a panel holds one
-		// provider credential - so the account that answered is recorded on the row,
-		// once, and the retirement proceeds. It is logged because it is an inference
-		// about provenance rather than a provider statement, and it is durable: a
-		// later answer that names the order corrects it, and the configured key
-		// changing afterwards does not re-judge a row whose account is recorded.
-		slog.Info("Recording the provider account of a panel purchase from the inventory read that answered",
-			"order_id", order.OrderID)
-		if err := h.db.SetGigahostOrderProviderAccount(ctx, order.OrderID, accountID); err != nil {
-			slog.Warn("Could not record the provider account of a Gigahost order", "order_id", order.OrderID, "err", err)
-			return
-		}
-		order.ProviderAccountID = accountID
-		account = accountID
-	}
 	if account != accountID {
+		if account == "" {
+			slog.Info("Provider inventory omitted an order whose owning account the panel does not know; keeping it managed",
+				"order_id", order.OrderID)
+		}
 		return
 	}
 	if order.ProviderAbsent() && order.ProviderAbsentAccountID == accountID {

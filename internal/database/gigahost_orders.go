@@ -248,18 +248,25 @@ func (d *DB) InsertGigahostOrder(ctx context.Context, o *models.GigahostOrder) e
 	// attribution between an order and the backend it admitted, so the one durable fact that
 	// answers "may this backend be admitted?" cannot be asked for an immediate setup at all -
 	// only a saved job carried it, on the intent row.
+	//
+	// The provider account is written here with the row for the same reason: the purchase is
+	// the one instant at which the panel knows which account it bought from, because it is
+	// the credential it just asked to sell the server. Reading it later from whichever
+	// credential happens to be configured would make an order's ownership follow the key.
+	// o.ProviderAccountID is empty when the provider did not name its account at purchase
+	// time, which is recorded as unknown rather than guessed.
 	q := `INSERT INTO gigahost_orders
 	      (order_id, server_id, status, plan_id, region_id, hourly_price_nok, assigned_ip,
 	       created_at, updated_at, price_id, monthly_cap_nok, currency,
-	       purchase_origin, purchase_recorded_at, nexus_server_id)
-	      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	       purchase_origin, purchase_recorded_at, nexus_server_id, provider_account_id)
+	      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 	res, err := d.sqlDB.ExecContext(ctx, q,
 		o.OrderID, o.ServerID, o.Status, o.PlanID, o.RegionID, o.HourlyPriceNOK, o.AssignedIP,
 		o.CreatedAt.Format(time.RFC3339), o.UpdatedAt.Format(time.RFC3339),
 		o.PriceID, o.MonthlyCapNOK, o.Currency,
-		origin, recordedAt, o.NexusServerID,
+		origin, recordedAt, o.NexusServerID, strings.TrimSpace(o.ProviderAccountID),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to insert gigahost order: %w", err)

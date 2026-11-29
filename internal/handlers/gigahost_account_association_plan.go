@@ -63,11 +63,24 @@ func gigahostDetailOutcomeFor(server *gigahost.ServerInfo, err error) (gigahostD
 
 // gigahostAccountBinding is one row to associate, with the account to record.
 type gigahostAccountBinding struct {
-	serverID  int64
+	// serverID names a panel server row. It is zero for a binding that associates a
+	// ledger order row instead, which is the case of an order purchased before the
+	// panel recorded the account it bought under.
+	serverID int64
+	// orderID names a ledger order row, and is empty for a server-row binding. Exactly
+	// one of serverID and orderID identifies a binding.
+	orderID   string
 	accountID string
 	// unlisted marks a row the provider says it does not have, so the caller can
 	// count the rows whose association the next inventory read will mark absent.
 	unlisted bool
+}
+
+// gigahostBindingTarget names the row this binding writes, for the preview's own rows
+// and for the action's hook. Exactly one of serverID and orderID identifies a binding,
+// because the two live in different tables.
+func (b gigahostAccountBinding) isOrderRow() bool {
+	return b.serverID == 0 && b.orderID != ""
 }
 
 // gigahostAccountPlan is what one association pass decided, before anything is
@@ -82,6 +95,11 @@ type gigahostAccountPlan struct {
 	candidates int
 	// alreadyBound are the provider-provisioned rows that already record one.
 	alreadyBound int
+	// orderCandidates are the ledger order rows whose owning provider account the
+	// panel does not know. They are a separate population from the server rows above
+	// because the ledger, not the servers table, is where an order boundary lives: an
+	// order that has not registered a server yet exists only here.
+	orderCandidates int
 	// attributed are the rows the provider named an account for.
 	attributed []gigahostAccountBinding
 	// unlisted are the rows the provider says it does not have.
@@ -160,6 +178,42 @@ func gigahostAssociationCandidates(servers []models.Server) ([]providerBackedSer
 	return rows, alreadyBound
 }
 
+// gigahostOrderAssociationCandidates classifies the ledger order rows whose owning
+// provider account the panel does not know, against one inventory answer.
+//
+// The identity rule is the one the rest of the reconciliation uses
+// (inventoryServerForOrder): the listing names an order when an entry carries that
+// order's id or the provider server id reservation recorded for it. An order the
+// listing names is associated with the account that answered, because that entry is the
+// provider stating that this account holds it.
+//
+// Everything else stays unknown, and so does every order the listing does not name:
+// omission is not evidence of ownership. An order id is not a server the provider can be
+// asked about either, so "no such order" is exactly the answer another account's key
+// would give; treating it as evidence is the inference this file exists to avoid.
+func gigahostOrderAssociationCandidates(
+	orderIDs []string, answerAccount string, inventory []gigahost.ServerInfo, orders []GigahostOrderRecord,
+) []gigahostAccountBinding {
+	if answerAccount == "" {
+		return nil
+	}
+	byID := make(map[string]GigahostOrderRecord, len(orders))
+	for _, order := range orders {
+		byID[order.OrderID] = order
+	}
+	var attributed []gigahostAccountBinding
+	for _, orderID := range orderIDs {
+		order, held := byID[orderID]
+		if !held {
+			continue
+		}
+		if _, listed := inventoryServerForOrder(inventory, &order); listed {
+			attributed = append(attributed, gigahostAccountBinding{orderID: orderID, accountID: answerAccount})
+		}
+	}
+	return attributed
+}
+
 // gigahostAssociationAnswer reads the two answers the association is decided from:
 // the identity of the account that answered, and the servers that account lists.
 //
@@ -167,25 +221,25 @@ func gigahostAssociationCandidates(servers []models.Server) ([]providerBackedSer
 // proves nothing about any row, and a listing that could not be read cannot say which
 // rows the account holds, so either failure refuses the pass rather than associating
 // from a partial read.
-func gigahostAssociationAnswer(ctx context.Context, client gigahost.Client) (map[int64]struct{}, string, error) {
+func gigahostAssociationAnswer(ctx context.Context, client gigahost.Client) (map[int64]struct{}, []gigahost.ServerInfo, string, error) {
 	account, err := client.GetAccount(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("gigahost account identity unavailable; no server row changed: %w", err)
+		return nil, nil, "", fmt.Errorf("gigahost account identity unavailable; no server row changed: %w", err)
 	}
 	answerAccount := gigahostAccountIdentity(account)
 	if answerAccount == "" {
-		return nil, "", errors.New(
+		return nil, nil, "", errors.New(
 			"gigahost GET /account answered without a usable account identifier; no server row changed")
 	}
 	inventory, err := client.GetServers(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("gigahost inventory read failed; no server row changed: %w", err)
+		return nil, nil, "", fmt.Errorf("gigahost inventory read failed; no server row changed: %w", err)
 	}
 	listed, err := gigahostIdentifiedServerIDs(inventory)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	return listed, answerAccount, nil
+	return listed, inventory, answerAccount, nil
 }
 
 // gigahostAssociationBindings classifies every candidate row against one answer.
@@ -238,7 +292,18 @@ func (h *Handlers) planGigahostAccountAssociation(ctx context.Context, r *http.R
 	}
 	rows, alreadyBound := gigahostAssociationCandidates(servers)
 	plan.candidates, plan.alreadyBound = len(rows), alreadyBound
-	if len(rows) == 0 {
+
+	// The ledger's own population: orders purchased before the panel recorded the
+	// account they were bought under. They are read from the same column the
+	// existence reconciliation consults, so what the preview counts and what the
+	// action writes cannot be different sets.
+	orderIDs, err := h.db.ListGigahostOrderIDsWithoutProviderAccount(ctx)
+	if err != nil {
+		return plan, gigahostAssociationConfig{}, fmt.Errorf("failed to read orders for the provider account association: %w", err)
+	}
+	plan.orderCandidates = len(orderIDs)
+
+	if len(rows) == 0 && len(orderIDs) == 0 {
 		// Every provider-provisioned row already records its account, so there is
 		// nothing to ask the provider and nothing to associate. The configuration is
 		// still resolved, because the preview must be bound to the one in effect.
@@ -262,12 +327,28 @@ func (h *Handlers) planGigahostAccountAssociation(ctx context.Context, r *http.R
 	callCtx, cancel := context.WithTimeout(ctx, gigahostAssociationTimeout)
 	defer cancel()
 
-	listed, answerAccount, err := gigahostAssociationAnswer(callCtx, client)
+	listed, inventory, answerAccount, err := gigahostAssociationAnswer(callCtx, client)
 	if err != nil {
 		return plan, gigahostAssociationConfig{}, err
 	}
 	plan.account = answerAccount
 	plan.attributed, plan.unlisted, plan.undecided = gigahostAssociationBindings(callCtx, client, rows, listed, answerAccount)
+
+	// The order half is decided from the same answers: an order this account's listing
+	// names is associated with it, and an order it does not name stays unknown rather
+	// than being retired from its omission.
+	if len(orderIDs) > 0 {
+		orders, err := h.db.ListGigahostOrders(ctx)
+		if err != nil {
+			return plan, gigahostAssociationConfig{}, fmt.Errorf("failed to read the order ledger for the provider account association: %w", err)
+		}
+		attributedOrders := gigahostOrderAssociationCandidates(orderIDs, answerAccount, inventory, orders)
+		plan.attributed = append(plan.attributed, attributedOrders...)
+		if unknownOrders := len(orderIDs) - len(attributedOrders); unknownOrders > 0 {
+			plan.undecided[gigahostAssociationOrderUnnamed] += unknownOrders
+		}
+	}
+
 	epoch, err := h.db.GigahostConfigEpoch(ctx)
 	if err != nil {
 		return plan, gigahostAssociationConfig{}, fmt.Errorf("the provider configuration version could not be read: %w", err)

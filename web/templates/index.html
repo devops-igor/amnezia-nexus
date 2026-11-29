@@ -103,6 +103,15 @@
             </div>
 
             <p class="form-hint">{{ _ "gigahost_deployment_recorded_state" }}: {{ $deployment.Status }}</p>
+            {{/* The one thing this card cannot decide. An order whose owning provider
+                 account the panel does not know is still live and still actionable, but
+                 no inventory read may judge it, so a deletion the provider really
+                 performed will not appear here until an administrator states the
+                 association. Saying so is the honest presentation of that limit; the
+                 card is deliberately NOT shown as deleted. */}}
+            {{ if $deployment.OwnershipUnknown }}
+            <p class="form-hint">{{ _ "gigahost_deployment_ownership_unknown" }}</p>
+            {{ end }}
 
             {{/* Only what this state allows. A finished order offers nothing: every control
                  would contact a deployment the order no longer covers. A deployment with no

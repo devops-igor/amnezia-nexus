@@ -1,13 +1,20 @@
 package handlers
 
-// The one-time association of existing provider-provisioned server rows with the
+// The one-time association of existing provider-provisioned rows with the
 // account that owns them.
 //
-// A server row the panel registered before it recorded the hosting account carries
-// an empty provider_account_id. Empty means unknown, and an unknown association is
-// never treated as a match: every inventory read skips such a row (see
-// decideGigahostRow), so the provider's view of it is never recorded - including for
-// a server the provider has already deleted, which is the case the issue exists for.
+// Two populations are left out of every inventory read because the panel does not know
+// who owns them, and both are covered here for the same reason:
+//
+//   - a server row the panel registered before it recorded the hosting account, which
+//     carries an empty provider_account_id;
+//   - an order row the panel bought before it recorded the account it bought under, or
+//     whose provider account could not be identified at purchase time.
+//
+// Empty means unknown, and an unknown association is never treated as a match: every
+// inventory read skips such a row, so the provider's view of it is never recorded -
+// including for a server the provider has already deleted, which is the case the issue
+// exists for.
 //
 // This file adds one deliberate, administrator-initiated action that states that
 // association once, for exactly those rows, using the two answers the provider
@@ -22,7 +29,7 @@ package handlers
 // asked about stays unknown: nothing here guesses an account for a row the provider
 // speaks against or says nothing about.
 //
-// The one remaining case is a row the provider answers "no such server" for. The
+// The one remaining case is a SERVER row the provider answers "no such server" for. The
 // provider has no such server, so there is no account to read off it, and the panel
 // cannot tell a deleted server from one another account owns - the provider's answer
 // is identical. That row is therefore associated only when the administrator asks
@@ -31,6 +38,12 @@ package handlers
 // absent. That is the deliberate decision this action exists for, and it is the only
 // place where a row's account is stated by the administrator rather than by the
 // provider.
+//
+// An ORDER row is deliberately not offered that option. An order id is not a server the
+// provider can be asked about, so "no such order" is exactly the answer another
+// account's key would give too; treating it as evidence would invite the retirement of a
+// live deployment on the strength of a credential change. An order this account's
+// listing does not name therefore stays unknown, and keeps being managed.
 //
 // Nothing here decides existence. It writes one column, only onto a row that records
 // no account, and never a status, a health verdict, a credential or an absence
@@ -82,6 +95,10 @@ const (
 	// and the administrator did not authorize that consequence for this preview. It
 	// still records no account, so reconciliation still skips it.
 	gigahostAssociationNotConfirmed gigahostAssociationReason = "unlisted_not_confirmed"
+	// gigahostAssociationOrderUnnamed: an order whose owning account is unknown, which
+	// this account's listing does not name. It stays unknown, which is the safe state:
+	// no inventory read may judge it, so it keeps being managed.
+	gigahostAssociationOrderUnnamed gigahostAssociationReason = "order_not_listed"
 )
 
 // undecidedCount is the number of candidate rows this pass left unknown.
@@ -119,13 +136,14 @@ func reasonPayload(reasons map[gigahostAssociationReason]int) []map[string]any {
 // a different account or to a preview that never showed those rows.
 func (p gigahostAccountPlan) previewPayload(previewID string) map[string]any {
 	return map[string]any{
-		"preview_id":    previewID,
-		"candidates":    p.candidates,
-		"already_bound": p.alreadyBound,
-		"attributable":  len(p.attributed),
-		"unlisted":      len(p.unlisted),
-		"unattributed":  p.undecidedCount(),
-		"reasons":       reasonPayload(p.undecided),
+		"preview_id":       previewID,
+		"candidates":       p.candidates,
+		"already_bound":    p.alreadyBound,
+		"order_candidates": p.orderCandidates,
+		"attributable":     len(p.attributed),
+		"unlisted":         len(p.unlisted),
+		"unattributed":     p.undecidedCount(),
+		"reasons":          reasonPayload(p.undecided),
 	}
 }
 
@@ -235,10 +253,10 @@ func (h *Handlers) applyGigahostAssociation(
 		return application, gigahostAssociationCommitted
 	}
 	for index, binding := range bindings {
-		written, err := h.db.BindServerProviderAccountUnderAuthority(ctx, binding.serverID, binding.accountID, authority, h.catalogCache().currentGeneration(), time.Now())
+		written, err := h.bindGigahostAccount(ctx, binding, authority)
 		if err != nil {
-			slog.Warn("Provider account association could not record a server",
-				"server_id", binding.serverID, "error", err)
+			slog.Warn("Provider account association could not record a row",
+				"server_id", binding.serverID, "order_id", binding.orderID, "error", err)
 			application.reasons[gigahostAssociationWriteFailed]++
 			continue
 		}
@@ -273,6 +291,25 @@ func (h *Handlers) applyGigahostAssociation(
 		return application, gigahostAssociationLostAuthority
 	}
 	return application, gigahostAssociationCommitted
+}
+
+// bindGigahostAccount writes one binding to the row it names, under the authority the
+// confirmation carries.
+//
+// A binding names either a panel server row or a ledger order row, and each has its own
+// write-once, authority-fenced statement in the store. The decision is made here, once,
+// rather than at every caller, so the two populations cannot drift apart on which fence
+// they carry.
+func (h *Handlers) bindGigahostAccount(
+	ctx context.Context, binding gigahostAccountBinding, authority database.GigahostAssociationAuthority,
+) (bool, error) {
+	now := time.Now()
+	if binding.isOrderRow() {
+		return h.db.BindGigahostOrderProviderAccountUnderAuthority(
+			ctx, binding.orderID, binding.accountID, authority, h.catalogCache().currentGeneration(), now)
+	}
+	return h.db.BindServerProviderAccountUnderAuthority(
+		ctx, binding.serverID, binding.accountID, authority, h.catalogCache().currentGeneration(), now)
 }
 
 // GigahostAccountAssociationHandler applies the plan the preview showed.
@@ -320,11 +357,12 @@ func (h *Handlers) GigahostAccountAssociationHandler(w http.ResponseWriter, r *h
 		"write_failures", applied.reasons[gigahostAssociationWriteFailed])
 
 	h.JSON(w, http.StatusOK, map[string]any{
-		"associated":    applied.associated,
-		"unlisted":      applied.unlisted,
-		"already_bound": batch.alreadyBound + applied.boundElsewhere,
-		"unattributed":  unattributed,
-		"reasons":       reasonPayload(applied.reasons),
+		"associated":       applied.associated,
+		"unlisted":         applied.unlisted,
+		"already_bound":    batch.alreadyBound + applied.boundElsewhere,
+		"order_candidates": batch.orderCandidates,
+		"unattributed":     unattributed,
+		"reasons":          reasonPayload(applied.reasons),
 	})
 }
 
@@ -377,9 +415,10 @@ func (h *Handlers) authorizeGigahostAssociationConfirmation(
 // gigahostAssociationBatch is what one confirmation would write, and what it would
 // leave needing an answer.
 type gigahostAssociationBatch struct {
-	bindings     []gigahostAccountBinding
-	reasons      map[gigahostAssociationReason]int
-	alreadyBound int
+	bindings        []gigahostAccountBinding
+	reasons         map[gigahostAssociationReason]int
+	alreadyBound    int
+	orderCandidates int
 }
 
 // planGigahostAssociationBatch re-reads the provider and returns the rows this
@@ -417,8 +456,9 @@ func (h *Handlers) planGigahostAssociationBatch(
 	}
 
 	batch := gigahostAssociationBatch{
-		reasons:      make(map[gigahostAssociationReason]int, len(plan.undecided)+1),
-		alreadyBound: plan.alreadyBound,
+		reasons:         make(map[gigahostAssociationReason]int, len(plan.undecided)+1),
+		alreadyBound:    plan.alreadyBound,
+		orderCandidates: plan.orderCandidates,
 	}
 	for reason, count := range plan.undecided {
 		batch.reasons[reason] = count

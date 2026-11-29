@@ -438,3 +438,62 @@ func TestGigahostDeploymentsForServers(t *testing.T) {
 		t.Fatalf("an awaiting deployment offers setup, got %q", actions["ord_unregistered"])
 	}
 }
+
+// TestDeploymentCardReportsAnUnknownOwnerWithoutRetiringIt pins the presentation of the
+// one state this change introduces.
+//
+// An order whose owning provider account the panel does not know is NOT retired and is NOT
+// presented as deleted: it is live, it keeps the action its stage allows, and the card says
+// the ownership is unknown. Reporting it is what keeps the limit visible - no inventory read
+// may judge such an order - instead of turning it into a silent difference between two cards
+// that look identical.
+//
+// The paired row in the same run records its owner, so the flag is proven to be about the
+// ownership rather than about every deployment card.
+func TestDeploymentCardReportsAnUnknownOwnerWithoutRetiringIt(t *testing.T) {
+	servers := []models.Server{
+		{ID: 1, Name: "registered", Host: "198.51.100.1",
+			Protocols: map[string]any{"provider": "gigahost", "provider_server_id": float64(900)}},
+	}
+	orders := []models.GigahostOrder{
+		{OrderID: "ord_owner_known", Status: "deploying", ProviderAccountID: "1111"},
+		{OrderID: "ord_owner_unknown", Status: "deploying"},
+		{OrderID: "ord_owner_unknown_over", Status: "cancelled"},
+	}
+
+	rows := gigahostDeploymentsForServers(orders, servers)
+	if len(rows) != 3 {
+		t.Fatalf("expected three cards, got %d: %+v", len(rows), rows)
+	}
+	byID := make(map[string]gigahostDeploymentRow, len(rows))
+	for _, row := range rows {
+		byID[row.OrderID] = row
+	}
+
+	known := byID["ord_owner_known"]
+	if known.OwnershipUnknown {
+		t.Fatalf("a deployment whose owner is recorded reports an unknown owner: %+v", known)
+	}
+
+	unknown := byID["ord_owner_unknown"]
+	if !unknown.OwnershipUnknown {
+		t.Fatalf("a deployment with no recorded owner does not report it: %+v", unknown)
+	}
+	// Still live, still managed, still actionable.
+	if unknown.Deleted() || unknown.Stage == gigahostDeploymentStageDeleted {
+		t.Fatalf("an unattributed deployment was presented as deleted: %+v", unknown)
+	}
+	if unknown.Action != gigahostDeploymentActionSetup {
+		t.Fatalf("an unattributed deployment lost its action: %+v", unknown)
+	}
+
+	// An ending outranks the ownership question: a cancelled order is deleted whatever the
+	// panel knows about its owner, and it offers nothing.
+	ended := byID["ord_owner_unknown_over"]
+	if !ended.OwnershipUnknown {
+		t.Fatalf("the ownership fact was dropped for an ended deployment: %+v", ended)
+	}
+	if ended.Stage != gigahostDeploymentStageDeleted || ended.Action != "" {
+		t.Fatalf("an ended deployment must stay the deletion it is: %+v", ended)
+	}
+}

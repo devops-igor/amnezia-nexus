@@ -123,13 +123,14 @@ func TestAReadyOrFailedDeploymentIsRetiredByACompleteOmission(t *testing.T) {
 	}
 	for _, r := range rows {
 		if err := h.saveGigahostOrder(ctx, &GigahostOrderRecord{
-			OrderID:        r.orderID,
-			Status:         r.status,
-			ServerID:       r.serverID,
-			AssignedIP:     "198.51.100.80",
-			PurchaseOrigin: models.PurchaseOriginPanelPurchase,
-			CreatedAt:      now,
-			UpdatedAt:      now,
+			OrderID:           r.orderID,
+			Status:            r.status,
+			ServerID:          r.serverID,
+			AssignedIP:        "198.51.100.80",
+			PurchaseOrigin:    models.PurchaseOriginPanelPurchase,
+			ProviderAccountID: wireFixtureAccount,
+			CreatedAt:         now,
+			UpdatedAt:         now,
 		}); err != nil {
 			t.Fatalf("seed %q: %v", r.orderID, err)
 		}

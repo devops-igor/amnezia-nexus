@@ -163,17 +163,23 @@ func wireClient(t *testing.T, p *wireProvider) gigahost.Client {
 
 // seedWireOrder writes one ledger row in the state a deployment reaches after the
 // provider accepted it: a provider server id and a running status.
+//
+// The row records the account that owns it, because that is what a purchase on this
+// build writes and because an inventory answer may only judge an order whose owner it can
+// compare against: the provider's own answer about who owns a server says nothing about
+// that.
 func seedWireOrder(t *testing.T, h *Handlers, orderID string, serverID int64) {
 	t.Helper()
 	now := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
 	if err := h.saveGigahostOrder(context.Background(), &GigahostOrderRecord{
-		OrderID:        orderID,
-		Status:         gigahost.StatusReady,
-		ServerID:       serverID,
-		AssignedIP:     "198.51.100.90",
-		PurchaseOrigin: models.PurchaseOriginPanelPurchase,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		OrderID:           orderID,
+		Status:            gigahost.StatusReady,
+		ServerID:          serverID,
+		AssignedIP:        "198.51.100.90",
+		PurchaseOrigin:    models.PurchaseOriginPanelPurchase,
+		ProviderAccountID: wireFixtureAccount,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}); err != nil {
 		t.Fatalf("seed the ledger row %q: %v", orderID, err)
 	}

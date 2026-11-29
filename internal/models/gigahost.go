@@ -67,10 +67,16 @@ type GigahostOrder struct {
 	// with the stamp in the same INSERT so the two cannot disagree.
 	PurchaseRecordedAt time.Time `json:"purchase_recorded_at,omitempty"`
 
-	// ProviderAccountID is the provider account the order was observed under: the
-	// account whose own answer named this order or the server it registered. Empty
-	// means unknown, and an unknown association may never justify a durable absence,
-	// because one account's listing says nothing about another account's orders.
+	// ProviderAccountID is the provider account that owns the order. The purchase
+	// writer records it when the order is placed, so it is a fact about this order
+	// rather than something re-derived from whichever credential is configured now.
+	//
+	// A record created before this column existed, and one whose provider account the
+	// panel could not identify at purchase time, carry the empty value. Empty means
+	// unknown, and an unknown association may never justify a durable absence,
+	// because one account's listing says nothing about another account's orders. A
+	// provider answer that names this order, the server it registered, or an
+	// administrator's one-time association may still supply it.
 	ProviderAccountID string `json:"-"`
 
 	// ProviderAbsentAt records when a successful, complete provider inventory read
@@ -85,6 +91,14 @@ type GigahostOrder struct {
 	// produced the absence observation answered for. It is written and cleared with
 	// the observation, so a later credential change is visible rather than silent.
 	ProviderAbsentAccountID string `json:"-"`
+}
+
+// ProviderAccountKnown reports whether the row records the provider account that owns
+// it. Empty means unknown, which is a different state from "belongs to the configured
+// account": an unknown ownership may never justify a durable absence, because one
+// account's listing says nothing about another account's orders.
+func (o GigahostOrder) ProviderAccountKnown() bool {
+	return strings.TrimSpace(o.ProviderAccountID) != ""
 }
 
 // ProviderAbsent reports whether a successful provider inventory read has

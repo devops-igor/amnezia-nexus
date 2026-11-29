@@ -69,6 +69,13 @@ type gigahostDeploymentRow struct {
 	// StageKey is the translated label for that state. It is the same stage vocabulary
 	// the deployment list uses, so one word change reaches every surface.
 	StageKey string
+	// OwnershipUnknown marks an order whose owning provider account the panel does not
+	// know. It is deliberately a separate field from Stage: the deployment is not
+	// retired, and presenting it as anything other than live would be the wrong
+	// direction of failure. What the reader has to be told is the limit - no inventory
+	// read may judge this order, so a deletion the provider really performed will not
+	// be reflected until someone states the association.
+	OwnershipUnknown bool
 	// Action names the one control this state allows, empty when it allows none.
 	Action string
 }
@@ -186,7 +193,11 @@ func gigahostDeploymentsForServers(orders []models.GigahostOrder, servers []mode
 			Address:  strings.TrimSpace(order.AssignedIP),
 			Stage:    stage,
 			StageKey: "gigahost_status_stage_" + stage,
-			Action:   gigahostDeploymentAction(stage),
+			// An unknown owner is reported, not acted on: the deployment is still
+			// live and still offers the action its stage allows. The panel simply
+			// cannot decide its existence from any inventory read.
+			OwnershipUnknown: !order.ProviderAccountKnown(),
+			Action:           gigahostDeploymentAction(stage),
 		})
 	}
 	return rows
