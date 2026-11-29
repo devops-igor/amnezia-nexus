@@ -21,6 +21,40 @@ make build        # builds bin/panel
 container, scan and end-to-end work. Browser suites have their own
 prerequisites: [tests/e2e/README.md](tests/e2e/README.md).
 
+## Browser suites: a page change runs its page's suites
+
+A pull request runs an explicit list of browser suites, not the whole directory,
+so that an interface change costs minutes instead of the full run. An explicit
+list can only run what someone remembered to name, so the list is checked against
+the page the change touches:
+
+- [`tests/e2e/surface_map.toml`](tests/e2e/surface_map.toml) says, for each page or
+  operator-facing surface, which templates, scripts, stylesheets and locale bundles
+  render it, and which browser suites cover it.
+- `scripts/check_e2e_surface_selection.py` runs in the `e2e-hosted` job before
+  anything is installed. A change that touches a page whose suites are missing
+  from `E2E_PATHS` fails, naming the suite to add and the page that requires it.
+- [`tests/test_e2e_surface_selection.py`](tests/test_e2e_surface_selection.py)
+  fails if the map and the selection drift apart: a served file nobody placed, a
+  suite name that no runner owns, a page with no suite and no recorded reason.
+
+What this means when you change the frontend:
+
+- **Adding or moving a suite:** declare its pages once, in `surface_map.toml`. Do
+  not add a second list of pages anywhere.
+- **Adding a page or a `web/` asset:** add it to a surface in the same pull
+  request. The guard names any served file it cannot place.
+- **A page with no browser suite yet:** record it with a `reason` in the map. A
+  stated gap is checkable; an implied one is not.
+- **Shared files** (`base.html`, the shared stylesheets, the shared scripts, the
+  locale bundles) are declared under `[shared]`, and a change to one requires every
+  surface's suites. Touch them deliberately.
+
+Suites that need a deployment stay on the post-merge lifecycle runner and are not
+demanded from a pull request's panel-only job; the check reports that coverage
+arrives after merge instead of pretending a job that cannot run it has.
+
+
 ## Development workflow
 
 1. **Open or pick an issue.** Describe the problem and the expected behavior

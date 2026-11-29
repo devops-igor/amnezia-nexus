@@ -812,24 +812,51 @@ jobs:
   # occupy the single self-hosted DEV runner. The live lifecycle suites stay in
   # e2e-dev.yml; tests/e2e/runner_map.toml records which runner owns which file,
   # and tests/test_e2e_runner_map.py fails if the two ever disagree.
+  #
+  # The selection below is explicit, and an explicit list fails open: it runs only
+  # the suites somebody remembered to name. So the step before it checks the list
+  # against the page a change touches, using tests/e2e/surface_map.toml (which page
+  # each file renders, and which suites cover that page). A change to a page whose
+  # suites are not listed here fails that step by name. When you add or change a
+  # suite, declare its pages once in surface_map.toml; CONTRIBUTING.md states the
+  # rule for contributors.
   e2e-hosted:
     name: Hosted Browser E2E (panel-only, no DEV)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # The completeness check compares against the merge base, so it needs the
+      # history a shallow checkout does not have.
       - name: Checkout Code
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      # Runs before anything is installed or launched: a selection that cannot
+      # cover the change is known in seconds, not after a browser download. It
+      # reads git and the two committed maps only, so it needs no network.
+      - name: Check the browser selection covers every page this change touches
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check_e2e_surface_selection.py --head-ref "${PR_HEAD_SHA}"
+
+      # The guard above is only worth its runtime if the map it reads is honest,
+      # so its own regression runs in the same job and needs no browser either.
+      - name: Verify the surface map and the selection cannot drift
+        run: python3 -m pytest -p no:cacheprovider tests/test_e2e_surface_selection.py
 
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: true
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
 
       # No Playwright on the jobs that only need Python or Go: the browser and
       # its system libraries are installed here and nowhere else.
