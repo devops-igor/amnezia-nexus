@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"testing"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -202,7 +203,40 @@ func LooksLikeFernetToken(value string) bool {
 	return fernetRe.MatchString(value)
 }
 
-// HashPassword hashes a plaintext password using bcrypt with cost 12.
+// ProductionBcryptCost is the bcrypt work factor every real deployment uses.
+// It is a compile-time constant on purpose: the factor decides the strength of
+// every stored credential, so it is never read from configuration, an
+// environment variable or a request.
+const ProductionBcryptCost = 12
+
+// hashBcryptCost returns the work factor HashPassword applies in this binary.
+func hashBcryptCost() int {
+	return bcryptCostFor(testing.Testing())
+}
+
+// bcryptCostFor selects the work factor for a binary that is (or is not) the
+// test binary.
+//
+// In a binary linked by `go test` it returns bcrypt.MinCost, so a suite that
+// exercises the create/reset/setup paths pays sub-millisecond hashes instead of
+// the ~2s each cost-12 hash costs under the race detector. That cumulative cost
+// - not a logic error - is what pushed the handlers package past its
+// per-package timeout. Every other binary returns ProductionBcryptCost.
+//
+// The gate is testing.Testing(), which reports whether this binary was linked
+// by `go test`: cmd/link sets it, and a production binary has no flag,
+// environment variable, configuration key or request field that can arrange it.
+// CheckPasswordHash verifies a hash at whatever cost it carries, so hashes
+// written by any earlier factor stay verifiable.
+func bcryptCostFor(inTestBinary bool) int {
+	if inTestBinary {
+		return bcrypt.MinCost
+	}
+	return ProductionBcryptCost
+}
+
+// HashPassword hashes a plaintext password using bcrypt at this binary's work
+// factor (ProductionBcryptCost outside test binaries).
 // Implements SHA-256 pre-hash safeguard for passwords > 72 bytes to avoid truncation.
 func HashPassword(password string) (string, error) {
 	bytes := []byte(password)
@@ -211,7 +245,7 @@ func HashPassword(password string) (string, error) {
 		bytes = hash[:]
 	}
 
-	hashed, err := bcrypt.GenerateFromPassword(bytes, 12)
+	hashed, err := bcrypt.GenerateFromPassword(bytes, hashBcryptCost())
 	if err != nil {
 		return "", fmt.Errorf("failed to hash password: %w", err)
 	}

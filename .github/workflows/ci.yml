@@ -61,7 +61,13 @@ jobs:
   test:
     name: Go Race Shard ${{ matrix.shard }}/3
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Raised with the per-package timeout (15m -> 20m in the shard step below).
+    # Worst case is 20m of race tests + ~0.5m compile + the always-run shard-3
+    # steps measured at 5-6m (Caddy integration 6s, vision 18s, AWG admission
+    # 31s, Naive admission 8s) + ~2m setup/upload. 35m bounds that with margin;
+    # 25m would cut a shard off just as its package-level timeout fires, which
+    # reports the job timeout instead of the package that actually stalled.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -254,7 +260,16 @@ jobs:
         run: |
           packages="$(python3 scripts/ci_go_shards.py --shard ${{ matrix.shard }} --shards 3)"
           echo "shard ${{ matrix.shard }} package count: $(echo "$packages" | wc -w)"
-          go test -race -cover -count=1 -timeout=15m \
+          # The per-package timeout is sized from the slowest shard, not the
+          # average. internal/handlers carries the JSDOM page harnesses and runs
+          # its ~960 tests serially, so it dominates shard 2: on a hosted runner
+          # the shard step reached 998s and hit a 15m per-package limit. The
+          # hashing path no longer burns cost-12 bcrypt in test binaries, but
+          # that was only ~14% of the package's time and the timeout must not sit
+          # on the measurement. 20m leaves ~5m of headroom over the observed
+          # worst case; the job-level timeout-minutes below is what bounds the
+          # whole shard.
+          go test -race -cover -count=1 -timeout=20m \
             -coverprofile="coverage-shard-${{ matrix.shard }}.out" \
             -skip '^(TestS4ProductionContainerHostWANQualification|TestProductionWANDevice_PermissionsAndLifecycle|TestWANCaptureProductionPath|TestLinuxE2E_DirectEgress|TestLinuxE2E_PolicyEnablement|TestLinuxE2E_HTTP2OnlyEgress|TestWANReturnSegmentationDeliversOversizedRepliesInMTUPieces|TestIPTablesChild_NonRootConsumerGetsNetAdminOnly)$' \
             $packages

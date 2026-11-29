@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestDeriveFernetKeys(t *testing.T) {
@@ -123,6 +125,52 @@ func TestFernetEmptyAndInvalidInputs(t *testing.T) {
 
 	if LooksLikeFernetToken("") {
 		t.Errorf("empty token should not match Fernet pattern")
+	}
+}
+
+// TestBcryptProductionCostIsUnchanged pins the production work factor. The test
+// binary hashes at bcrypt.MinCost so handler suites stop paying ~2s per hash
+// under -race, and this test is what keeps that from becoming a silent
+// weakening of stored credentials: the constant below is read by the production
+// branch of bcryptCostFor, and the assertion proves the branch that a non-test
+// binary takes still yields cost 12.
+func TestBcryptProductionCostIsUnchanged(t *testing.T) {
+	if ProductionBcryptCost != 12 {
+		t.Fatalf("ProductionBcryptCost = %d, want 12", ProductionBcryptCost)
+	}
+	if got := bcryptCostFor(false); got != 12 {
+		t.Fatalf("bcryptCostFor(false) = %d, want 12 (the factor a non-test binary applies)", got)
+	}
+	if got := bcryptCostFor(true); got != bcrypt.MinCost {
+		t.Fatalf("bcryptCostFor(true) = %d, want bcrypt.MinCost (%d)", got, bcrypt.MinCost)
+	}
+
+	// The production factor must produce a hash the cost parser reads back as
+	// 12. Hash at that explicit factor rather than through HashPassword, which
+	// in this binary uses the test factor.
+	productionHash, err := bcrypt.GenerateFromPassword([]byte("CorrectHorseBatteryStaple123!"), bcryptCostFor(false))
+	if err != nil {
+		t.Fatalf("hashing at the production factor failed: %v", err)
+	}
+	cost, err := bcrypt.Cost(productionHash)
+	if err != nil {
+		t.Fatalf("bcrypt.Cost failed on a production-factor hash: %v", err)
+	}
+	if cost != 12 {
+		t.Fatalf("hash written at the production factor reports cost %d, want 12", cost)
+	}
+	// And cost-12 verification is independent of the writer's factor, so a hash
+	// this binary would now write at MinCost must still be verifiable and a
+	// production hash written by an earlier release must still verify too.
+	if !CheckPasswordHash("CorrectHorseBatteryStaple123!", string(productionHash)) {
+		t.Fatalf("CheckPasswordHash rejected a cost-12 hash (legacy stored credentials would break)")
+	}
+	testHash, err := HashPassword("CorrectHorseBatteryStaple123!")
+	if err != nil {
+		t.Fatalf("HashPassword failed: %v", err)
+	}
+	if !CheckPasswordHash("CorrectHorseBatteryStaple123!", testHash) {
+		t.Fatalf("CheckPasswordHash rejected a hash written by this binary")
 	}
 }
 
