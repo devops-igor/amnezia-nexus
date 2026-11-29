@@ -162,3 +162,39 @@ func TestGigahostOrderProviderAbsenceRequiresATimestamp(t *testing.T) {
 		}
 	}
 }
+
+// TestGigahostOrderDeletedVocabularyIsContainedInEnded pins the relationship two different
+// decisions depend on.
+//
+// The provider-observation path repairs a recorded deletion from an affirmative inventory
+// listing, and the store refuses every other replacement of a recorded ending. If a spelling
+// existed in the deletion list but not in the ending list, that repair would become the one
+// route through which a live answer could reach a row the panel considers finished. The two
+// lists therefore have to nest, and this test says so rather than leaving it to a reader.
+func TestGigahostOrderDeletedVocabularyIsContainedInEnded(t *testing.T) {
+	if len(gigahostOrderDeletedSpellings) == 0 {
+		t.Fatal("the deletion vocabulary is empty, so nothing distinguishes a server claim")
+	}
+	for _, spelling := range gigahostOrderDeletedSpellings {
+		if !IsGigahostOrderEndedStatus(spelling) {
+			t.Errorf("%q claims the deployed server is gone but is not a recorded ending", spelling)
+		}
+		if !IsGigahostOrderDeletedStatus(spelling) {
+			t.Errorf("%q is listed as a deletion spelling but the predicate denies it", spelling)
+		}
+	}
+	// The cancellation spellings are endings but never deletions: the provider spelling both
+	// ways in different fields, and neither says the server is gone.
+	for _, spelling := range []string{"cancelled", "canceled"} {
+		if !IsGigahostOrderEndedStatus(spelling) {
+			t.Errorf("%q must remain a recorded ending", spelling)
+		}
+		if IsGigahostOrderDeletedStatus(spelling) {
+			t.Errorf("%q must not be correctable by an inventory listing", spelling)
+		}
+	}
+	// A failure is neither: it is an execution outcome whose finality depends on the journal.
+	if IsGigahostOrderDeletedStatus("failed") {
+		t.Error("a failure is not a claim about the deployed server")
+	}
+}

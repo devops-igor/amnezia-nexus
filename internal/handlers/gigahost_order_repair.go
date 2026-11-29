@@ -84,15 +84,37 @@ func rememberContradictedDetail(order *GigahostOrderRecord, detail *gigahost.Dep
 // persistOrderObservation refuses an old reader at the write boundary. A failed
 // commit must not present its speculative state as durable; reload, never retry
 // an observation against a replacement repair fact.
-func (h *Handlers) persistOrderObservation(ctx context.Context, order *GigahostOrderRecord, observedRepair *time.Time) error {
+//
+// correctedDeletion says this answer came from an affirmative inventory listing that named
+// the order's own server live, which is the one observation a recorded deletion admits as a
+// correction of itself. Everything else is an ordinary observation, and the store refuses it
+// when the ledger records an ending it would replace - the decision is the store's, made
+// against the row it holds at commit time; this argument only says which observation was
+// made, and the store still refuses a cancellation or a terminal failure being replaced by
+// it.
+func (h *Handlers) persistOrderObservation(
+	ctx context.Context, order *GigahostOrderRecord, observedRepair *time.Time, correctedDeletion bool,
+) error {
 	if h.db == nil {
 		return nil
 	}
-	if err := h.db.UpdateGigahostOrderObservation(ctx, order, observedRepair); err != nil {
+	if err := h.writeOrderObservation(ctx, order, observedRepair, correctedDeletion); err != nil {
 		if stored, found, readErr := h.db.GetGigahostOrder(ctx, order.OrderID); readErr == nil && found {
 			*order = *stored
 		}
 		return err
 	}
 	return nil
+}
+
+// writeOrderObservation commits one refresh answer through the writer entitled to record it:
+// the deletion-correction writer when this answer corrects a recorded deletion, and the
+// ordinary observation writer otherwise.
+func (h *Handlers) writeOrderObservation(
+	ctx context.Context, order *GigahostOrderRecord, observedRepair *time.Time, correctedDeletion bool,
+) error {
+	if correctedDeletion {
+		return h.db.CorrectGigahostOrderDeletion(ctx, order, observedRepair)
+	}
+	return h.db.UpdateGigahostOrderObservation(ctx, order, observedRepair)
 }

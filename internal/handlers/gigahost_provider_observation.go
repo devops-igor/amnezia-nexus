@@ -166,8 +166,12 @@ func (h *Handlers) gigahostOrderObservations(
 		}
 		observedRepair := orders[i].LiveRepairedAt
 		updated := false
-		if inventoryKnown && h.refreshOrderFromServers(servers, &orders[i], inventoryObservedAt) {
-			updated = true
+		correctedDeletion := false
+		if inventoryKnown {
+			var repaired bool
+			if updated, repaired = h.refreshOrderFromServers(servers, &orders[i], inventoryObservedAt); repaired {
+				correctedDeletion = true
+			}
 		}
 		// An inventory entry naming this order with a status is a provider answer,
 		// whether or not it changed the row.
@@ -191,7 +195,7 @@ func (h *Handlers) gigahostOrderObservations(
 			}
 		}
 		if updated {
-			if err := h.persistOrderObservation(ctx, &orders[i], observedRepair); err != nil {
+			if err := h.persistOrderObservation(ctx, &orders[i], observedRepair, correctedDeletion); err != nil {
 				observations[orders[i].OrderID] = GigahostProviderObservation{Outcome: gigahostObservationUnavailable, Error: "provider observation could not be committed"}
 			}
 		}
@@ -272,9 +276,12 @@ func (h *Handlers) gigahostListObservations(
 // observation about the server, and a server the provider now lists is a correction of
 // that observation. A cancellation or a failure is the order's outcome, which an
 // inventory read cannot decide and must not overwrite.
+//
+// The vocabulary itself is declared in the model, because the store's own overwrite
+// decision admits exactly this one correction and must not hold a second copy of which
+// endings it applies to.
 func isDeletedStatus(status string) bool {
-	s := strings.ToLower(strings.TrimSpace(status))
-	return s == "deleted" || s == "terminated"
+	return models.IsGigahostOrderDeletedStatus(status)
 }
 
 // gigahostDetailDeletionDeferral reports the observation to answer with when a provider
@@ -406,11 +413,11 @@ func (h *Handlers) repairDeletedOrderFromInventory(
 		return GigahostProviderObservation{}, false
 	}
 	observedRepair := order.LiveRepairedAt
-	updated := h.refreshOrderFromServers(servers, order, inventoryObservedAt)
+	updated, repaired := h.refreshOrderFromServers(servers, order, inventoryObservedAt)
 	server, _ := inventoryServerForOrder(servers, order)
 	observation := GigahostProviderObservation{Outcome: gigahostObservationConfirmed, Status: server.Status}
 	if updated {
-		if err := h.persistOrderObservation(ctx, order, observedRepair); err != nil {
+		if err := h.persistOrderObservation(ctx, order, observedRepair, repaired); err != nil {
 			return GigahostProviderObservation{Outcome: gigahostObservationUnavailable, Error: "live repair could not be committed"}, true
 		}
 	}
@@ -442,20 +449,21 @@ func gigahostInventoryStatusRecorded(inventoryStatus, recordedStatus string) boo
 
 // refreshOrderFromServers applies this response's inventory to one order's ledger row:
 // the provider's status for the order's server, and the server identity and address the
-// inventory names. It reports whether the row changed.
+// inventory names. It reports whether the row changed, and separately whether that change
+// corrected a recorded deletion - the one status a recorded ending admits being replaced by.
 //
 // Which inventory statuses may be recorded is decided in one place
 // (gigahostInventoryStatusRecorded), and the value written is the panel's own word for it
 // (panelOrderStatusFromProvider), so an inventory read cannot put a provider spelling into
 // the shared column. The server identity and the address are always applied, because they
 // are facts about the deployment rather than a verdict on it.
-func (h *Handlers) refreshOrderFromServers(servers []gigahost.ServerInfo, order *GigahostOrderRecord, inventoryObservedAt time.Time) bool {
+func (h *Handlers) refreshOrderFromServers(servers []gigahost.ServerInfo, order *GigahostOrderRecord, inventoryObservedAt time.Time) (updated, repaired bool) {
 	s, found := inventoryServerForOrder(servers, order)
 	if !found {
-		return false
+		return false, false
 	}
 	wasDeleted := isDeletedStatus(order.Status)
-	updated := applyInventoryStatus(order, s.Status)
+	updated = applyInventoryStatus(order, s.Status)
 	if wasDeleted && isGigahostReady(s.Status) {
 		// The repair is this listing, so it is stamped with the instant the listing was
 		// requested. Stamping the moment it was applied would put the evidence after any
@@ -463,11 +471,12 @@ func (h *Handlers) refreshOrderFromServers(servers []gigahost.ServerInfo, order 
 		// genuinely newer deletion would then be retired as older than its own repair.
 		repair := inventoryObservedAt.UTC()
 		order.LiveRepairedAt = &repair
+		repaired = true
 	}
 	if applyInventoryIdentity(order, s) {
 		updated = true
 	}
-	return updated
+	return updated, repaired
 }
 
 // applyInventoryStatus records the panel's word for one inventory status, when the inventory

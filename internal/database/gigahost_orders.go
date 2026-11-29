@@ -276,14 +276,130 @@ func (d *DB) InsertGigahostOrder(ctx context.Context, o *models.GigahostOrder) e
 // is purchase provenance: this is not the purchase writer, so a row that reached the
 // ledger some other way must not be able to acquire the stamp by being updated. The
 // columns are simply absent from the SET list, which is the enforcement.
+//
+// It is an ordinary provider-observation commit, so an ending the ledger already records
+// for this order outranks the status it carries - see gigahostStatusOverwriteRefused.
 func (d *DB) UpdateGigahostOrder(ctx context.Context, o *models.GigahostOrder) error {
 	if d == nil || d.sqlDB == nil {
 		return nil
 	}
-	return d.updateGigahostOrder(ctx, o, o.LiveRepairedAt, false)
+	return d.updateGigahostOrder(ctx, o, o.LiveRepairedAt, gigahostWriteObservation)
 }
 
-func (d *DB) updateGigahostOrder(ctx context.Context, o *models.GigahostOrder, observedRepair *time.Time, fenced bool) error {
+// gigahostOrderWrite names what one ledger commit is allowed to replace.
+//
+// It is the entry point's identity, not a permission: the decision is still made here, at
+// the commit, against the row the ledger actually holds at that instant. Naming the three
+// operations keeps the repair consistency check the observation entry has always carried
+// separate from the one correction a recorded deletion admits, so neither can weaken the
+// other.
+type gigahostOrderWrite int
+
+const (
+	// gigahostWriteObservation records a provider answer about an order - the outcome of an
+	// orders refresh, of the purchase call, or of a reconciliation pass. A recorded ending
+	// outranks it: the read that produced the answer began before that ending was committed,
+	// so the status it carries describes an order whose life had not yet been decided, and
+	// writing it would replace the fact every later fence consults.
+	gigahostWriteObservation gigahostOrderWrite = iota
+	// gigahostWriteObservationFenced is the same answer committed together with the repair
+	// evidence it was read with: it may only land if no other reader recorded a repair since
+	// this observation began, and it writes the repair stamp. It is guarded against a
+	// recorded ending exactly as the ordinary writer is.
+	gigahostWriteObservationFenced
+	// gigahostWriteDeletionRepair records the single correction an ending admits: an
+	// affirmative provider inventory listing that names this order as live. It corrects a
+	// recorded deletion only. A deletion is the panel's copy of an observation about the
+	// server, so a listing that names that server again is the newer observation of the same
+	// thing. A cancellation or a terminal failure is the order's own outcome, which no
+	// inventory read can decide, so neither is corrected here.
+	gigahostWriteDeletionRepair
+)
+
+// gigahostWriteIsFenced reports whether this commit carries the repair consistency check and
+// writes the repair stamp. Only the ordinary observation leaves the stamp alone.
+func gigahostWriteIsFenced(write gigahostOrderWrite) bool {
+	return write != gigahostWriteObservation
+}
+
+// gigahostStatusOverwriteRefused decides whether this commit may replace the status the
+// ledger holds right now.
+//
+// The authority is models.GigahostOrder.Retired - the one predicate the grid, the history
+// view, the setup approvals and every admission fence read - so no surface can disagree with
+// this writer about which rows are protected. A recorded ending is what all of them consult,
+// so an observation may not replace it with anything but itself: repeating the recorded
+// ending replaces nothing, and the provenance around it may still move.
+//
+// It is deliberately a wider predicate than gigahostOrderEndingRecorded, which the progress
+// writer uses. That writer is what supplies the onboarding journal, so refusing on the derived
+// provider-final reading would make every honest install failure unwritable. This writer
+// writes no journal column at all - its statement cannot clear the step or the registration -
+// so the derived reading is not circular here, and a journal-free `failed` row is a hard stop
+// this commit must respect like any other.
+//
+// A row the ledger does not hold is not an observation about an order, and a row that holds
+// no ending has nothing to protect.
+func gigahostStatusOverwriteRefused(
+	recorded *models.GigahostOrder, incoming *models.GigahostOrder, write gigahostOrderWrite,
+) bool {
+	if recorded == nil || incoming == nil || !recorded.Retired() {
+		return false
+	}
+	if gigahostDeletionCorrectionAdmitted(recorded, incoming, write) {
+		return false
+	}
+	return !gigahostOrderStatusesEqual(recorded.Status, incoming.Status)
+}
+
+// gigahostDeletionCorrectionAdmitted reports whether this commit is the one correction a
+// recorded ending admits: an affirmative provider inventory listing that names this order's
+// server live, replacing a recorded deletion.
+//
+// A deletion claims the deployed server is gone, so a listing that names that server again is
+// the newer observation of the same fact. The exception is keyed on both halves deliberately.
+// A cancellation says nothing about the server, so an inventory read cannot decide it and must
+// not correct it. And the incoming status must be live: admitting one ending in place of
+// another would turn this into a general license to swap endings.
+func gigahostDeletionCorrectionAdmitted(
+	recorded *models.GigahostOrder, incoming *models.GigahostOrder, write gigahostOrderWrite,
+) bool {
+	return write == gigahostWriteDeletionRepair &&
+		models.IsGigahostOrderDeletedStatus(recorded.Status) &&
+		!models.IsGigahostOrderEndedStatus(incoming.Status)
+}
+
+// gigahostOrderStatusesEqual compares two recorded statuses the way the ledger stores
+// them: case and surrounding whitespace are not part of the value.
+func gigahostOrderStatusesEqual(a, b string) bool {
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+// gigahostOrderForWriteLocked reads the row this commit addresses, inside the write mutex,
+// so the decision above and the write it guards are one critical section.
+//
+// It addresses the row exactly as the UPDATE does - by row id, or by a non-empty order id -
+// so the row that is judged is the row that is written. A missing row answers nil, which is
+// the pre-existing behavior for a deployment the ledger does not hold: no record is not an
+// observation, and a first-time write may legitimately have none. It deliberately performs
+// no schema work, because it runs while the write mutex is held.
+func (d *DB) gigahostOrderForWriteLocked(ctx context.Context, o *models.GigahostOrder) (*models.GigahostOrder, error) {
+	row := d.sqlDB.QueryRowContext(ctx,
+		`SELECT `+gigahostOrderSelectColumns+`
+		   FROM gigahost_orders
+		  WHERE (id = ? OR (order_id = ? AND order_id != ''))
+		  ORDER BY id DESC LIMIT 1`, o.ID, o.OrderID)
+	recorded, err := scanGigahostOrder(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || containsFold(err.Error(), "no such table") {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to read the order %q this write addresses: %w", o.OrderID, err)
+	}
+	return recorded, nil
+}
+
+func (d *DB) updateGigahostOrder(ctx context.Context, o *models.GigahostOrder, observedRepair *time.Time, write gigahostOrderWrite) error {
 	o.UpdatedAt = time.Now().UTC()
 	q := `UPDATE gigahost_orders
 	      SET order_id = ?, server_id = ?, status = ?, assigned_ip = ?, updated_at = ?,
@@ -296,6 +412,18 @@ func (d *DB) updateGigahostOrder(ctx context.Context, o *models.GigahostOrder, o
 	        AND (? = 0 OR live_repaired_at IS ?)`
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
+	// The row is read under this mutex, immediately before the statement that writes it, so
+	// the ending this commit must respect is the ending that is durable at this instant -
+	// not the state the caller loaded before it waited on the provider.
+	recorded, err := d.gigahostOrderForWriteLocked(ctx, o)
+	if err != nil {
+		return err
+	}
+	if gigahostStatusOverwriteRefused(recorded, o, write) {
+		return fmt.Errorf("%w: order %s records %q, so this observation's %q may not replace it",
+			ErrOrderEnded, o.OrderID, recorded.Status, o.Status)
+	}
+	fenced := gigahostWriteIsFenced(write)
 	result, err := d.sqlDB.ExecContext(ctx, q,
 		o.OrderID, o.ServerID, o.Status, o.AssignedIP, o.UpdatedAt.Format(time.RFC3339),
 		o.PriceID, o.PriceID,

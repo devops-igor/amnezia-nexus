@@ -108,9 +108,38 @@ var gigahostOrderEndedSpellings = []string{"cancelled", "canceled", "deleted", "
 // make a recoverable setup-journal failure indistinguishable from an order the
 // provider ended.
 func IsGigahostOrderEndedStatus(status string) bool {
+	return matchesGigahostOrderSpelling(gigahostOrderEndedSpellings, status)
+}
+
+// gigahostOrderDeletedSpellings are the recorded endings that claim the *server* is
+// gone, as opposed to an order that ended while its VPS could still be running.
+//
+// The distinction decides whether a later affirmative inventory listing may correct
+// the record: a deletion is the panel's copy of an observation about the server, so a
+// listing that names that server again contradicts it, while a cancellation is the
+// order's own outcome, which no inventory read can decide and must not overwrite.
+//
+// The two spellings are declared once here and every consumer derives from them - the
+// provider-observation repair path in the handlers and the store's own overwrite
+// decision - because a second copy of this vocabulary is how the reader that repairs a
+// deletion and the writer that guards one come to disagree.
+var gigahostOrderDeletedSpellings = []string{"deleted", "terminated"}
+
+// IsGigahostOrderDeletedStatus reports a recorded ending that claims the deployed server
+// is gone. It is always a subset of IsGigahostOrderEndedStatus - see the test that pins
+// that - so a spelling added to one list without the other cannot make an inventory read
+// the authority over an order the provider ended by cancellation.
+func IsGigahostOrderDeletedStatus(status string) bool {
+	return matchesGigahostOrderSpelling(gigahostOrderDeletedSpellings, status)
+}
+
+// matchesGigahostOrderSpelling reports whether status is one of these recorded spellings.
+// Case and surrounding whitespace come from the ledger rather than from a claim, so both
+// are normalised before the comparison.
+func matchesGigahostOrderSpelling(spellings []string, status string) bool {
 	s := strings.ToLower(strings.TrimSpace(status))
-	for _, ended := range gigahostOrderEndedSpellings {
-		if s == ended {
+	for _, spelling := range spellings {
+		if s == spelling {
 			return true
 		}
 	}
