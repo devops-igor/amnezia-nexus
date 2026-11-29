@@ -812,24 +812,57 @@ jobs:
   # occupy the single self-hosted DEV runner. The live lifecycle suites stay in
   # e2e-dev.yml; tests/e2e/runner_map.toml records which runner owns which file,
   # and tests/test_e2e_runner_map.py fails if the two ever disagree.
+  #
+  # Check the explicit selection against tests/e2e/surface_map.toml. Missing
+  # pre-merge suites block; post-merge lifecycle suites are reported only.
+  # The hosted charts suite exercises the VPN diagnostics module without DEV.
+  # See CONTRIBUTING.md for how to update the map.
   e2e-hosted:
     name: Hosted Browser E2E (panel-only, no DEV)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # The completeness check compares against the merge base, so it needs the
+      # history a shallow checkout does not have.
       - name: Checkout Code
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      # Runs before anything is installed or launched: a selection that cannot
+      # cover the change is known in seconds, not after a browser download. It
+      # reads git and the committed maps with the standard library only, so it
+      # installs nothing.
+      - name: Check the browser selection covers every page this change touches
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check_e2e_surface_selection.py --head-ref "${PR_HEAD_SHA}"
+
+      # The gate above reads the map, so the map's own regression has to hold it
+      # to account in the same job. That regression is pytest, which the browser
+      # prerequisites below install together with Playwright; install just pytest
+      # here so the regression still runs before a browser download, and into the
+      # same interpreter its own step invokes.
+      - name: Install the surface map regression's dependency
+        run: python -m pip install pytest==8.3.4
+
+      # The guard above is only worth its runtime if the map it reads is honest,
+      # so its own regression runs in the same job and needs no browser either.
+      - name: Verify the surface map and the selection cannot drift
+        run: python -m pytest -p no:cacheprovider tests/test_e2e_surface_selection.py
 
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
           cache: true
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
 
       # No Playwright on the jobs that only need Python or Go: the browser and
       # its system libraries are installed here and nowhere else.
@@ -841,7 +874,7 @@ jobs:
 
       - name: Run panel-only browser contracts
         env:
-          E2E_PATHS: tests/e2e/test_auth.py tests/e2e/test_hint_contrast.py tests/e2e/test_server_page_width.py tests/e2e/test_settings.py tests/e2e/test_settings_gigahost_contrast.py tests/e2e/test_gigahost_deleted_deployment.py tests/e2e/test_settings_confirmations.py tests/e2e/test_settings_navigation.py tests/e2e/test_notifications.py tests/e2e/test_policy_routing_ui.py tests/e2e/test_routing_page.py tests/e2e/test_vpn_merged_page.py
+          E2E_PATHS: tests/e2e/test_auth.py tests/e2e/test_hint_contrast.py tests/e2e/test_server_page_width.py tests/e2e/test_settings.py tests/e2e/test_settings_gigahost_contrast.py tests/e2e/test_gigahost_deleted_deployment.py tests/e2e/test_settings_confirmations.py tests/e2e/test_settings_navigation.py tests/e2e/test_notifications.py tests/e2e/test_policy_routing_ui.py tests/e2e/test_routing_page.py tests/e2e/test_vpn_merged_page.py tests/e2e/test_vpn_panel_charts.py
           # The one expected skip, named by identity rather than counted: the
           # rate-limit case is skipped while E2E_TESTING is on, and run_e2e.sh
           # then reruns it against a server started without the flag and requires
