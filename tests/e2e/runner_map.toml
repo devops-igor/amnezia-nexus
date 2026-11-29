@@ -27,6 +27,7 @@ paths = [
   "tests/e2e/test_policy_routing_ui.py",
   "tests/e2e/test_routing_page.py",
   "tests/e2e/test_vpn_merged_page.py",
+  "tests/e2e/test_vpn_panel_charts.py",
 ]
 rationale = """
 Login, session, CSRF, captcha, settings, backup and the admin policy routing
@@ -62,6 +63,10 @@ and both retired-route redirects are served by the panel binary itself. Its fold
 and landing measurements run against the panel-only deployment, which is exactly
 the configuration where the dataplane is absent - so the not-measured states it
 asserts are real server answers rather than simulated ones.
+
+The VPN chart suite opens the real diagnostics disclosure and exercises the
+lazy chart module and its time-range control. It supplies measured history at
+the status API boundary, so it can run before merge without a live dataplane.
 """
 
 [[runner]]

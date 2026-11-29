@@ -813,16 +813,10 @@ jobs:
   # e2e-dev.yml; tests/e2e/runner_map.toml records which runner owns which file,
   # and tests/test_e2e_runner_map.py fails if the two ever disagree.
   #
-  # The selection below is explicit, and an explicit list fails open: it runs only
-  # the suites somebody remembered to name. So the step before it checks the list
-  # against the page a change touches, using tests/e2e/surface_map.toml (which page
-  # each file renders, and which suites cover that page). A change to a page whose
-  # suites are not listed here fails that step by name. A page whose only coverage
-  # runs on a post-merge runner fails it too, naming that runner: the pull request
-  # would otherwise merge with the page unchecked, which is what happened when the
-  # VPN chart module became lazy and only the lifecycle suite drove it. When you add
-  # or change a suite, declare its pages once in surface_map.toml; CONTRIBUTING.md
-  # states the rule for contributors.
+  # Check the explicit selection against tests/e2e/surface_map.toml. Missing
+  # pre-merge suites block; post-merge lifecycle suites are reported only.
+  # The hosted charts suite exercises the VPN diagnostics module without DEV.
+  # See CONTRIBUTING.md for how to update the map.
   e2e-hosted:
     name: Hosted Browser E2E (panel-only, no DEV)
     runs-on: ubuntu-latest
@@ -880,7 +874,7 @@ jobs:
 
       - name: Run panel-only browser contracts
         env:
-          E2E_PATHS: tests/e2e/test_auth.py tests/e2e/test_hint_contrast.py tests/e2e/test_server_page_width.py tests/e2e/test_settings.py tests/e2e/test_settings_gigahost_contrast.py tests/e2e/test_gigahost_deleted_deployment.py tests/e2e/test_settings_confirmations.py tests/e2e/test_settings_navigation.py tests/e2e/test_notifications.py tests/e2e/test_policy_routing_ui.py tests/e2e/test_routing_page.py tests/e2e/test_vpn_merged_page.py
+          E2E_PATHS: tests/e2e/test_auth.py tests/e2e/test_hint_contrast.py tests/e2e/test_server_page_width.py tests/e2e/test_settings.py tests/e2e/test_settings_gigahost_contrast.py tests/e2e/test_gigahost_deleted_deployment.py tests/e2e/test_settings_confirmations.py tests/e2e/test_settings_navigation.py tests/e2e/test_notifications.py tests/e2e/test_policy_routing_ui.py tests/e2e/test_routing_page.py tests/e2e/test_vpn_merged_page.py tests/e2e/test_vpn_panel_charts.py
           # The one expected skip, named by identity rather than counted: the
           # rate-limit case is skipped while E2E_TESTING is on, and run_e2e.sh
           # then reruns it against a server started without the flag and requires

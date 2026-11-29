@@ -32,12 +32,14 @@ the page the change touches:
   operator-facing surface, which templates, scripts, stylesheets and locale bundles
   render it, and which browser suites cover it.
 - `scripts/check_e2e_surface_selection.py` runs in the `e2e-hosted` job before
-  anything is installed. It fails when a page the change touches is not checked by
-  this pull request: a suite this job owns that `E2E_PATHS` omits, or a covering
-  suite that only runs after merge. It names the suite, the page and the runner.
+  anything is installed. It separates the two classes of browser coverage: a suite
+  that runs on a pull request must be in the selection for a page the change
+  touches, and a suite that only runs after merge is reported by name but does not
+  block. It names the suite, the page and the runner.
 - [`tests/test_e2e_surface_selection.py`](tests/test_e2e_surface_selection.py)
   fails if the map and the selection drift apart: a served file nobody placed, a
-  suite name that no runner owns, a page with no suite and no recorded reason.
+  file a surface loads but does not declare, a suite name that no runner owns, a
+  page with no suite and no recorded reason.
 
 What this means when you change the frontend:
 
@@ -47,15 +49,25 @@ What this means when you change the frontend:
   request. The guard names any served file it cannot place.
 - **A page with no browser suite yet:** record it with a `reason` in the map. A
   stated gap is checkable; an implied one is not.
-- **Shared files** (`base.html`, the shared stylesheets, the shared scripts, the
-  locale bundles) are declared under `[shared]`, and a change to one requires every
-  surface's suites. Touch them deliberately.
+- **Shared files** such as `base.html` and locale bundles are declared under
+  `[shared]`. A change to one checks the pre-merge selection for every surface.
+- **A module used by multiple pages:** declare it under each consuming surface.
+  The map guard checks literal asset references and template includes.
+- **Deleting a page or a module:** the merge-base map supplies its previous
+  surface association, even when the same change removes the map entry.
 
-Suites that need a deployment stay on the post-merge lifecycle runner, and that is
-exactly why a pull request that can only be covered there is not called complete:
-the check names the suite and the runner that owns it, and you either route the
-change through that runner or add a panel-only suite for the page. Adding the
-suite to `E2E_PATHS` does not launder a suite that cannot run in that job.
+Deployment-dependent suites stay on the post-merge lifecycle runner. They do not
+block the selection gate, even if they are the only mapped coverage. To check a
+behavior before merge, add a panel-only test, as `test_vpn_panel_charts.py` does
+for the VPN diagnostics charts.
+
+**A backend-only change still runs the hosted browser suite.** The gate above only
+decides which browser suites are *required* for the pages a change touches; it does
+not skip the `e2e-hosted` job. Every pull request runs that job's `E2E_PATHS`
+selection, so a change under `internal/` or `cmd/` is exercised against the real
+panel in a browser even though the gate demands nothing of it. Treat a green
+`e2e-hosted` job as evidence about the panel's behaviour, not as a check that was
+skipped because the diff contained no frontend files.
 
 
 ## Development workflow
