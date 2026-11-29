@@ -182,16 +182,12 @@ func TestProviderFinalFailureIsEndedOnEverySurface(t *testing.T) {
 		},
 	})
 
-	// Surface 1: the Servers grid card.
-	card := deploymentCard(t, renderServersPage(t, h), orderID)
-	if !badgeWithState(card, "badge-danger", "deleted", "Deleted") {
-		t.Fatalf("a provider-final failure must be presented as the ending it is, got card: %s", card)
-	}
-	if strings.Contains(card, "triggerGigahostSetup") || strings.Contains(card, "server-actions") {
-		t.Fatalf("a provider-final failure must offer no control, got card: %s", card)
-	}
-	if strings.Contains(card, "Not usable yet") {
-		t.Fatalf("an ended order must not read as one waiting for setup: %s", card)
+	// Surface 1: the Servers section. An order that ended at the provider has no panel
+	// server and nothing to act on, so it is not a card in the section that manages usable
+	// servers at all - a card here was the reported defect, even one painted DELETED with no
+	// control, because an administrator had no way to remove it.
+	if body := renderServersPage(t, h); strings.Contains(body, `id="deployment-`+orderID+`"`) {
+		t.Fatalf("a provider-final failure must not appear in the Servers section")
 	}
 
 	// Surfaces 2-4: the shipped history view - stage, actions, and the requests it issued.

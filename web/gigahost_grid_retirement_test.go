@@ -81,6 +81,10 @@ func gigahostGridCardTemplate(t *testing.T) string {
 // It mirrors gigahostDeploymentsForServers for a single order, which lives in the
 // handlers package. The fields are the ones the template reads; a template that starts
 // reading another field fails to render here rather than silently skipping the guard.
+//
+// There is no `Deleted` field because a listed card is never a finished order: the
+// section does not render one. What the refresh does with an order that has ended SINCE
+// the page was served is remove its card, which is what the scenarios below assert.
 type gigahostGridCardRow struct {
 	OrderID          string
 	Name             string
@@ -92,16 +96,13 @@ type gigahostGridCardRow struct {
 	Action           string
 }
 
-func (r gigahostGridCardRow) Deleted() bool     { return r.Stage == "deleted" }
 func (r gigahostGridCardRow) IsFailed() bool    { return r.Stage == "failed" }
 func (r gigahostGridCardRow) IsDeploying() bool { return r.Stage == "deploying" }
 
-// gigahostGridCardStage is the presentation rule the page applies: a retired order is
-// the deletion it is, and anything else is the state its recorded status names.
+// gigahostGridCardStage is the presentation rule the page applies: a live order is the
+// state its recorded status names. An order whose life has ended is not listed at all, so
+// there is no terminal stage for this surface to render.
 func gigahostGridCardStage(order models.GigahostOrder) string {
-	if order.Retired() {
-		return "deleted"
-	}
 	if status := strings.ToLower(strings.TrimSpace(order.Status)); status == "ready" || status == "active" {
 		return "ready"
 	}
@@ -109,16 +110,20 @@ func gigahostGridCardStage(order models.GigahostOrder) string {
 }
 
 // gigahostGridCardMarkup renders one deployment card exactly as the Servers page emits it.
+// Only a live order is rendered: that is the population the section lists.
 func gigahostGridCardMarkup(t *testing.T, order models.GigahostOrder) string {
 	t.Helper()
+	if order.Retired() {
+		t.Fatalf("%q has ended, so the Servers section renders no card for it", order.OrderID)
+	}
 	stage := gigahostGridCardStage(order)
 	status := strings.TrimSpace(order.Status)
 	if status == "" {
 		status = "unknown"
 	}
 	action := "setup"
-	if stage == "deleted" {
-		action = ""
+	if stage == "failed" {
+		action = "retry"
 	}
 	rows := []gigahostGridCardRow{{
 		OrderID:  order.OrderID,
@@ -146,8 +151,8 @@ func gigahostGridCardMarkup(t *testing.T, order models.GigahostOrder) string {
 	return out.String()
 }
 
-// TestGridCardRetiresWhenTheOrdersRefreshRecordsAbsence is the reported defect.
-func TestGridCardRetiresWhenTheOrdersRefreshRecordsAbsence(t *testing.T) {
+// TestGridCardLeavesTheSectionWhenTheOrdersRefreshRecordsAbsence is the reported defect.
+func TestGridCardLeavesTheSectionWhenTheOrdersRefreshRecordsAbsence(t *testing.T) {
 	card := gigahostGridCardMarkup(t, models.GigahostOrder{
 		OrderID:    "ord_grid_gone",
 		Status:     "ready",
@@ -157,8 +162,8 @@ func TestGridCardRetiresWhenTheOrdersRefreshRecordsAbsence(t *testing.T) {
 	})
 
 	// The page as served: a live deployment with no recorded absence, offering Setup. If
-	// this precondition did not hold, the assertion below would prove nothing - a card
-	// that already offered no action cannot have one removed.
+	// this precondition did not hold, the assertion below would prove nothing - a card that
+	// was never there cannot have been removed.
 	if !strings.Contains(card, `data-stage="ready"`) {
 		t.Fatalf("the fixture card must be rendered live, got:\n%s", card)
 	}
@@ -177,29 +182,30 @@ func TestGridCardRetiresWhenTheOrdersRefreshRecordsAbsence(t *testing.T) {
 
  await w.loadRecentOrders();
 
- const badge = document.querySelector('#gigahost-card-state-ord_grid_gone .badge');
- assert.ok(badge, 'the card state badge must still be addressable after the refresh');
- assert.equal(badge.getAttribute('data-stage'), 'deleted',
-   'the grid card must state the deletion the refresh recorded, got ' + badge.getAttribute('data-stage'));
- assert.equal(badge.className, 'badge badge-danger',
-   'the retired card must wear the danger class the state table gives it, got ' + badge.className);
- assert.equal(badge.textContent, 'gigahost_status_stage_deleted',
-   'the retired card must carry the deleted label, got ' + badge.textContent);
- const actions = document.querySelector('#gigahost-card-actions-ord_grid_gone');
- assert.ok(actions, 'the action block must still be addressable');
- assert.equal(actions.children.length, 0,
-   'a retired card must offer no control, got ' + actions.innerHTML);
- assert.equal(actions.getAttribute('data-deployment-actions'), 'none',
-   'the action block must declare that it offers nothing');
- // The card itself stays: it is the panel's record of the order.
- assert.ok(document.querySelector('#deployment-ord_grid_gone'),
-   'the card must remain on the page as the record of the order');
+ // The card is GONE from the section: a finished deployment is not a server this panel
+ // can work with, and leaving it - even repainted as DELETED with no control - left the
+ // administrator a row they could not remove.
+ assert.equal(document.querySelector('#deployment-ord_grid_gone'), null,
+   'the ended deployment must leave the Servers section entirely');
+ assert.equal(document.querySelector('#gigahost-card-state-ord_grid_gone'), null,
+   'no part of the removed card may remain addressable');
+ assert.equal(document.querySelector('#gigahost-card-actions-ord_grid_gone'), null,
+   'the action block must leave with the card');
+ // And its record is not lost: the neighbouring history list renders it as DELETED. That
+ // is the surface that keeps the order, and it is asserted here so "removed from the grid"
+ // cannot be confused with "removed from the page".
+ const history = document.querySelector('#recentOrdersContainer .gigahost-order-status');
+ assert.ok(history, 'the history must still name the order the grid no longer lists');
+ assert.equal(history.getAttribute('data-stage'), 'deleted',
+   'the history must present the ended order as the deletion it is, got ' +
+   history.getAttribute('data-stage'));
+ assert.equal(history.getAttribute('data-order-id'), 'ord_grid_gone');
 `)
 }
 
 // TestGridCardKeepsItsActionWhenTheRefreshConfirmsTheDeployment is the control: the same
 // card, the same refresh, no recorded absence. Nothing about it may change, or the
-// assertion above would be about a script that retires every card it sees.
+// assertion above would be about a script that removes every card it sees.
 func TestGridCardKeepsItsActionWhenTheRefreshConfirmsTheDeployment(t *testing.T) {
 	card := gigahostGridCardMarkup(t, models.GigahostOrder{
 		OrderID:    "ord_grid_live",
@@ -219,6 +225,8 @@ func TestGridCardKeepsItsActionWhenTheRefreshConfirmsTheDeployment(t *testing.T)
 
  await w.loadRecentOrders();
 
+ assert.ok(document.querySelector('#deployment-ord_grid_live'),
+   'a live deployment must stay in the Servers section');
  const badge = document.querySelector('#gigahost-card-state-ord_grid_live .badge');
  assert.equal(badge.getAttribute('data-stage'), 'ready',
    'a live deployment must keep the state the page rendered, got ' + badge.getAttribute('data-stage'));
@@ -257,9 +265,8 @@ func TestGridCardRetirementOnlyTouchesTheRetiredCard(t *testing.T) {
 
  await w.loadRecentOrders();
 
- assert.equal(
-   document.querySelector('#gigahost-card-state-ord_grid_gone .badge').getAttribute('data-stage'),
-   'deleted', 'the recorded deletion must retire its own card');
+ assert.equal(document.querySelector('#deployment-ord_grid_gone'), null,
+   'the recorded deletion must remove its own card');
  assert.equal(
    document.querySelector('#gigahost-card-state-ord_grid_other .badge').getAttribute('data-stage'),
    'deploying', 'an unrelated card must not be touched');
