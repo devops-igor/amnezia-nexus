@@ -314,9 +314,10 @@
     overflow-wrap: anywhere;
 }
 
-.vpn-health-summary:focus, .vpn-region-target:focus {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
+/* A landing destination takes focus for assistive technology and must paint NO ring: the
+   reader asked to move, not to select a control. Ordinary Tab focus keeps base.css's ring. */
+#overview:focus, #backends:focus, #diagnostics:focus, .vpn-health-summary:focus {
+    outline: none;
 }
 
 /* The live region wraps the headline, the folded counts and the hidden problem
