@@ -28,6 +28,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
 // BindGigahostOrderProviderAccount records which provider account owns an order, and
@@ -40,6 +42,10 @@ import (
 //
 // It is the unconditional form, for a call whose authority has already been established
 // from live state. The association action uses the fenced form below instead.
+//
+// The owner it writes is one nobody stated, so the attribution's lifecycle is reset: a
+// fresh association replaces a withdrawn statement rather than leaving a row whose owner
+// and whose lifecycle disagree.
 func (d *DB) BindGigahostOrderProviderAccount(ctx context.Context, orderID, accountID string) (bool, error) {
 	orderID = strings.TrimSpace(orderID)
 	accountID = strings.TrimSpace(accountID)
@@ -56,20 +62,21 @@ func (d *DB) BindGigahostOrderProviderAccount(ctx context.Context, orderID, acco
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 
-	res, err := d.sqlDB.ExecContext(ctx, `
+	written, err := d.recordGigahostAccountDecisionWrite(ctx, `
 		UPDATE gigahost_orders
-		   SET provider_account_id = ?, updated_at = ?
+		   SET provider_account_id = ?, updated_at = ?,
+		       provider_account_statement = ?
 		 WHERE order_id = ?
 		   AND (provider_account_id IS NULL OR TRIM(provider_account_id) = '')`,
-		accountID, time.Now().UTC().Format(time.RFC3339), orderID)
+		[]any{
+			accountID, time.Now().UTC().Format(time.RFC3339),
+			models.GigahostAccountStatementNone, orderID,
+		},
+		orderID, GigahostAccountDecisionObserved, accountID, "", time.Now())
 	if err != nil {
 		return false, fmt.Errorf("failed to associate order %q with a provider account: %w", orderID, err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("failed to read the association result for order %q: %w", orderID, err)
-	}
-	return affected > 0, nil
+	return written, nil
 }
 
 // BindGigahostOrderProviderAccountUnderAuthority is the form the association action
@@ -112,11 +119,11 @@ func (d *DB) BindGigahostOrderProviderAccountUnderAuthority(
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 
-	res, err := d.sqlDB.ExecContext(ctx, `
+	written, err := d.recordGigahostAccountDecisionWrite(ctx, `
 		UPDATE gigahost_orders
 		   SET provider_account_id = ?, updated_at = ?,
 		       provider_account_stated_by = ?, provider_account_stated_at = ?,
-		       provider_account_withdrawn_at = ''
+		       provider_account_statement = ?
 		WHERE order_id = ?
 		  AND (provider_account_id IS NULL OR TRIM(provider_account_id) = '')
 		  AND EXISTS (
@@ -127,30 +134,52 @@ func (d *DB) BindGigahostOrderProviderAccountUnderAuthority(
 			  AND a.config_generation = ?
 			  AND a.expires_at > ?
 		  )`,
-		account, now.UTC().Format(time.RFC3339),
-		strings.TrimSpace(statedBy), statementInstant(strings.TrimSpace(statedBy), now),
-		orderID,
-		authority.Admin, authority.Token, authority.Version,
-		live, now.Unix())
+		[]any{
+			account, now.UTC().Format(time.RFC3339),
+			strings.TrimSpace(statedBy), statementInstant(strings.TrimSpace(statedBy), now),
+			statementLifecycle(strings.TrimSpace(statedBy)),
+			orderID,
+			authority.Admin, authority.Token, authority.Version,
+			live, now.Unix(),
+		},
+		orderID, gigahostAccountDecisionAction(strings.TrimSpace(statedBy)), account,
+		strings.TrimSpace(statedBy), now)
 	if err != nil {
 		return false, fmt.Errorf("failed to associate order %q with a provider account: %w", orderID, err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("failed to read the association result for order %q: %w", orderID, err)
+	return written, nil
+}
+
+// gigahostAccountDecisionAction names the journal entry for a write that recorded an owner,
+// from whether a person stated it or a provider answer named it.
+func gigahostAccountDecisionAction(statedBy string) string {
+	if statedBy == "" {
+		return GigahostAccountDecisionObserved
 	}
-	return affected > 0, nil
+	return GigahostAccountDecisionStated
 }
 
 // statementInstant is the instant recorded with a statement, or empty when the write is not
-// a statement. Keeping the two columns empty together is what lets one predicate
-// (models.GigahostOrder.ProviderAccountStated) answer "may this owner be withdrawn?" from
-// the row alone.
+// a statement. It travels with the actor as history: the lifecycle column says whether the
+// current owner may be withdrawn, and this says when the person who decided it did so.
 func statementInstant(statedBy string, now time.Time) string {
 	if statedBy == "" {
 		return ""
 	}
 	return now.UTC().Format(time.RFC3339)
+}
+
+// statementLifecycle is the lifecycle the current attribution starts with: an
+// administrator's statement is withdrawable, and an account the purchase wrote or a
+// provider answer named is not.
+//
+// It is the value the omission decision reads, so a row that records an owner somebody
+// stated can never be mistaken for one the panel observed.
+func statementLifecycle(statedBy string) string {
+	if statedBy == "" {
+		return models.GigahostAccountStatementNone
+	}
+	return models.GigahostAccountStatementStated
 }
 
 // WithdrawGigahostOrderProviderAccount reverses one administrator's statement, and only
@@ -162,10 +191,14 @@ func statementInstant(statedBy string, now time.Time) string {
 // predicate is on the account's identity rather than on its presence, so a statement made
 // after this one - naming a different account - is never withdrawn by a stale request.
 //
-// The statement's own columns are kept and the withdrawal is recorded beside them, so the
-// row still says that an owner was stated and corrected rather than never known. The
-// account stays in the caller's hands to audit: it is returned to the caller through the
-// row it already read, and the audit event names it.
+// Three things are written and several are deliberately kept. The current owner is cleared
+// and the attribution's lifecycle becomes "withdrawn", which is the state the omission
+// decision reads: a withdrawn statement stops a fallback from the order's own server row
+// re-attributing it. The account being taken back is recorded in its own column, because
+// clearing the owner is exactly what would otherwise destroy the only copy of it, and the
+// statement's actor and instant are kept untouched because they are history. The
+// predicate reads the lifecycle, not the actor, so a statement whose authority a provider
+// answer superseded is not withdrawable even though its actor is still on the row.
 //
 // It writes no existence record. An order already retired by a recorded provider absence
 // stays retired: what the withdrawal stops is the next omission counting, not a deletion
@@ -185,24 +218,26 @@ func (d *DB) WithdrawGigahostOrderProviderAccount(
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 
-	res, err := d.sqlDB.ExecContext(ctx, `
+	written, err := d.recordGigahostAccountDecisionWrite(ctx, `
 		UPDATE gigahost_orders
 		   SET provider_account_id = '', updated_at = ?,
-		       provider_account_withdrawn_by = ?, provider_account_withdrawn_at = ?
+		       provider_account_withdrawn_by = ?, provider_account_withdrawn_at = ?,
+		       provider_account_statement = ?
 		WHERE order_id = ?
 		  AND provider_account_id = ?
-		  AND TRIM(provider_account_stated_by) != ''`,
-		now.UTC().Format(time.RFC3339),
-		strings.TrimSpace(withdrawnBy), now.UTC().Format(time.RFC3339),
-		orderID, account)
+		  AND provider_account_statement = ?`,
+		[]any{
+			now.UTC().Format(time.RFC3339),
+			strings.TrimSpace(withdrawnBy), now.UTC().Format(time.RFC3339),
+			models.GigahostAccountStatementWithdrawn,
+			orderID, account,
+			models.GigahostAccountStatementStated,
+		},
+		orderID, GigahostAccountDecisionWithdrawn, account, strings.TrimSpace(withdrawnBy), now)
 	if err != nil {
 		return false, fmt.Errorf("failed to withdraw the stated provider account of order %q: %w", orderID, err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("failed to read the withdrawal result for order %q: %w", orderID, err)
-	}
-	return affected > 0, nil
+	return written, nil
 }
 
 // GigahostOrdersWithoutProviderAccount counts the ledger rows whose owning provider

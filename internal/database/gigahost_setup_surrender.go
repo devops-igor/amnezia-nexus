@@ -71,6 +71,14 @@ var ErrOrderEnded = errors.New("the order has ended; its deployment no longer ex
 // the ledger holds is the one to present.
 var ErrStaleGigahostObservation = errors.New("a newer provider observation is already recorded")
 
+// ErrGigahostAbsenceAuthorityChanged means the association an omission was decided from is
+// no longer the one the row records. The read that produced the answer began before a
+// withdrawal or a replacement, so the answer is real but describes a different owner:
+// committing it would retire an order the operator has since corrected.
+//
+// It is a refusal, not a failure. The reconciliation presents the row as it stands.
+var ErrGigahostAbsenceAuthorityChanged = errors.New("the order's recorded account no longer authorizes this omission")
+
 // SurrenderGigahostSetupForEndedOrder closes a saved setup job whose order the panel has
 // recorded as over, and reports whether the order has ended.
 //

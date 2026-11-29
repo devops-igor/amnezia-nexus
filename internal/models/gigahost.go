@@ -88,24 +88,30 @@ type GigahostOrder struct {
 	ProviderAbsentAt string `json:"-"`
 
 	// ProviderAccountStatedBy records the administrator who stated, by hand, which
-	// provider account owns this order. Empty means the recorded owner did not come
-	// from an administrator's statement - it was written by the purchase or read from
-	// a provider answer that named the order - and it is what makes the statement
-	// reversible: only a value somebody stated may be withdrawn.
+	// provider account owns this order, and ProviderAccountStatedAt when, RFC3339 UTC.
+	//
+	// These two are HISTORY, not current attribution. They are written once, with the
+	// statement that recorded the account, and no later write clears them: a provider
+	// answer that names the order outranks the statement - see ProviderAccountStatement -
+	// but it does not erase who made the decision or when, because that decision is what
+	// a later reader audits.
 	ProviderAccountStatedBy string `json:"-"`
-	// ProviderAccountStatedAt is when that statement was recorded, RFC3339 UTC. It
-	// travels with the actor for the same reason: the decision has to be readable
-	// after it is applied, and "who and when" is the whole record of it.
 	ProviderAccountStatedAt string `json:"-"`
 	// ProviderAccountWithdrawnBy records the administrator who reversed a statement, and
-	// ProviderAccountWithdrawnAt when. They are kept after the reversal rather than
-	// cleared with it: the row then says that an owner was once stated and withdrawn,
-	// which is the difference between "nobody ever stated one" and "somebody corrected
-	// themselves", and the account the withdrawal removed is in the audit event beside
-	// it. A withdrawal writes no existence record, so a retirement an omission already
-	// performed under the statement remains.
+	// ProviderAccountWithdrawnAt when. Like the statement above, these are history: they
+	// survive the reversal and a later statement, so the row says an owner was once stated
+	// and withdrawn rather than that nobody ever stated one. The account the reversal took
+	// back is in the decision record beside it, which is why the row does not need to keep a
+	// second copy here. A withdrawal writes no existence record, so a retirement an omission
+	// already performed under the statement remains.
 	ProviderAccountWithdrawnBy string `json:"-"`
 	ProviderAccountWithdrawnAt string `json:"-"`
+	// ProviderAccountStatement is the lifecycle of the CURRENT attribution, and the one
+	// value that answers both "may this owner be withdrawn?" and "was a statement withdrawn
+	// and not since replaced?". It is one of the GigahostAccountStatement* constants below.
+	// The history columns above are separate, so this value changing never destroys the
+	// decision it describes.
+	ProviderAccountStatement string `json:"-"`
 
 	// ProviderAbsentAccountID records which provider account the listing that
 	// produced the absence observation answered for. It is written and cleared with
@@ -135,6 +141,25 @@ func (o GigahostOrder) ProviderAccountKnown() bool {
 	return strings.TrimSpace(o.ProviderAccountID) != ""
 }
 
+// The lifecycle of an order's CURRENT attribution. It is declared as data because two
+// decisions read it - "may this owner be withdrawn?" and "was a statement withdrawn and
+// not since replaced?" - and a second spelling of either answer is how the writer that
+// records a withdrawal and the reader that honors it come to disagree.
+const (
+	// GigahostAccountStatementNone is a current owner nobody stated: the purchase wrote
+	// it, a provider answer named it, or the owner is unknown. It is the zero value, so
+	// every row that predates this column reads as it should.
+	GigahostAccountStatementNone = ""
+	// GigahostAccountStatementStated is a current owner an administrator stated, and the
+	// only value that may be withdrawn.
+	GigahostAccountStatementStated = "stated"
+	// GigahostAccountStatementWithdrawn is a statement an administrator took back, with
+	// nothing since replacing it. It is what keeps a withdrawn decision from being
+	// re-derived from a neighboring row: the operator said the attribution they gave was
+	// wrong, and an inference must not reinstate it.
+	GigahostAccountStatementWithdrawn = "withdrawn"
+)
+
 // ProviderAccountStated reports whether the recorded owner is an administrator's own
 // statement rather than a fact the panel observed.
 //
@@ -143,8 +168,24 @@ func (o GigahostOrder) ProviderAccountKnown() bool {
 // the provider's statement about a deployment that existed, and withdrawing it would
 // return a row to unknown after the panel had established the fact. Only a value some
 // person stated may be un-stated.
+// It is read from the statement column rather than from the actor, because the actor is
+// history: a provider answer supersedes the statement's authority without erasing who
+// made it, and an actor that outlived its authority would offer a withdrawal the endpoint
+// must refuse.
 func (o GigahostOrder) ProviderAccountStated() bool {
-	return strings.TrimSpace(o.ProviderAccountStatedBy) != "" && o.ProviderAccountKnown()
+	return strings.TrimSpace(o.ProviderAccountStatement) == GigahostAccountStatementStated && o.ProviderAccountKnown()
+}
+
+// ProviderAccountWithdrawn reports whether an administrator withdrew a statement about
+// this order and nothing has replaced it.
+//
+// It is the state a reader of the attribution consults. A withdrawn statement says the
+// operator disowned the account they named, so no neighboring row - in particular the
+// panel server this order registered - may attribute the order again. Resolving the owner
+// from that server row after a withdrawal would honor the correction where it is written
+// and ignore it where the omission is decided, which is the same defect twice.
+func (o GigahostOrder) ProviderAccountWithdrawn() bool {
+	return strings.TrimSpace(o.ProviderAccountStatement) == GigahostAccountStatementWithdrawn
 }
 
 // ProviderAbsent reports whether a successful provider inventory read has
@@ -256,6 +297,27 @@ func (o GigahostOrder) FailureIsProviderFinal() bool {
 // read as finished on one surface and as actionable on another.
 func (o GigahostOrder) Retired() bool {
 	return o.ProviderAbsent() || IsGigahostOrderEndedStatus(o.Status) || o.FailureIsProviderFinal()
+}
+
+// GigahostOrderAccountDecision is one account decision taken about an order, as the panel
+// recorded it at the moment it was made.
+//
+// It is history rather than current attribution: the ledger row says who owns the order
+// now, and this says who decided that and when. Nothing updates a decision - a correction
+// appends another one - so a series of rows is the whole audit trail of an association,
+// including the decisions later writes replaced.
+type GigahostOrderAccountDecision struct {
+	ID      int64  `json:"id"`
+	OrderID string `json:"order_id"`
+	// Action is one of the GigahostAccountDecision* values: stated, withdrawn, observed.
+	Action string `json:"action"`
+	// AccountID is the account the decision named. On a withdrawal it is the account the
+	// reversal took back, which is why it stays readable after the current owner is gone.
+	AccountID string `json:"account_id"`
+	// Actor is the administrator who made the decision, empty for a provider answer.
+	Actor string `json:"actor"`
+	// RecordedAt is the instant the decision was made, as its caller supplied it.
+	RecordedAt time.Time `json:"recorded_at"`
 }
 
 // GigahostOrderCredential is the managed SSH credential attached to one order

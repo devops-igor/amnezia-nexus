@@ -91,6 +91,14 @@ func (h *Handlers) gigahostOrderForWithdrawal(w http.ResponseWriter, r *http.Req
 		h.JSONError(w, http.StatusBadRequest, "invalid_order_id", "the request names no order")
 		return nil, false
 	}
+	return h.gigahostOrderByIDForStatement(w, r, orderID)
+}
+
+// gigahostOrderByIDForStatement answers the read the two statement routes share: the order with
+// this id, or the refusal that names why nothing was changed.
+func (h *Handlers) gigahostOrderByIDForStatement(
+	w http.ResponseWriter, r *http.Request, orderID string,
+) (*models.GigahostOrder, bool) {
 	if h.db == nil {
 		h.JSONError(w, http.StatusServiceUnavailable, "gigahost_order_unavailable", "database not available")
 		return nil, false
@@ -134,17 +142,7 @@ func (h *Handlers) GigahostOrderAccountWithdrawalHandler(w http.ResponseWriter, 
 	ctx := r.Context()
 	admin := h.gigahostAssociationAdminID(r)
 
-	if !order.ProviderAccountStated() {
-		// Nothing an administrator decided is here to take back. An unknown owner has
-		// nothing to withdraw, and an owner the provider named is a fact rather than a
-		// decision.
-		h.JSONError(w, http.StatusConflict, "gigahost_order_statement_absent",
-			"this order records no administrator statement about its owning account, so there is nothing to withdraw and nothing was changed")
-		return
-	}
-	if order.ProviderAccountID != request.AccountID {
-		h.JSONError(w, http.StatusConflict, "gigahost_order_statement_account_changed",
-			"this order records a different owning account than the one named, so nothing was changed")
+	if !h.withdrawalIsAboutTheRecordedStatement(w, order, request.AccountID) {
 		return
 	}
 
@@ -165,12 +163,47 @@ func (h *Handlers) GigahostOrderAccountWithdrawalHandler(w http.ResponseWriter, 
 		"account":      request.AccountID,
 		"withdrawn_by": admin,
 	})
-	updated, found, reloadErr := h.db.GetGigahostOrder(ctx, order.OrderID)
-	if reloadErr != nil || !found {
-		updated = order
-		updated.ProviderAccountID = ""
+	h.JSON(w, http.StatusOK, gigahostOrderWithdrawalPayload(h.withdrawalResult(ctx, order)))
+}
+
+// withdrawalResult is the row as the withdrawal left it. It reloads rather than patching the copy
+// this request loaded, so the caller presents the state the store recorded - including the
+// lifecycle, the actor and the decision history - instead of the one that was read before the
+// write. A reload that fails is answered from the loaded row with the owner cleared, which is
+// still what the accepted withdrawal did.
+func (h *Handlers) withdrawalResult(
+	ctx context.Context, order *models.GigahostOrder,
+) *models.GigahostOrder {
+	updated, found, err := h.db.GetGigahostOrder(ctx, order.OrderID)
+	if err == nil && found {
+		return updated
 	}
-	h.JSON(w, http.StatusOK, gigahostOrderWithdrawalPayload(updated))
+	stale := *order
+	stale.ProviderAccountID = ""
+	return &stale
+}
+
+// withdrawalIsAboutTheRecordedStatement answers the request when the row holds nothing that may
+// be taken back, and reports whether the withdrawal may proceed.
+//
+// Two refusals live here because they are the same question: is the value this request names a
+// decision of this row? An unknown owner has nothing to withdraw, an owner the provider named is
+// a fact rather than a decision, and an account that is not the recorded one is a statement made
+// after the screen this request came from.
+func (h *Handlers) withdrawalIsAboutTheRecordedStatement(
+	w http.ResponseWriter, order *models.GigahostOrder, accountID string,
+) bool {
+	if !order.ProviderAccountStated() {
+		h.JSONError(w, http.StatusConflict, "gigahost_order_statement_absent",
+			"this order records no administrator statement about its owning account, so there is nothing to withdraw and nothing was changed")
+		return false
+	}
+	if order.ProviderAccountID != accountID {
+		h.JSONError(w, http.StatusConflict, "gigahost_order_statement_account_changed",
+			"this order records a different owning account than the one named, so nothing was changed")
+		return false
+	}
+	return true
 }
 
 // gigahostOrderWithdrawalPayload reports the row as the withdrawal left it, so the caller
@@ -216,24 +249,93 @@ func (h *Handlers) GigahostStatedOrderAccountsHandler(w http.ResponseWriter, r *
 			"the ledger could not be read")
 		return
 	}
-	rows := make([]map[string]any, 0, len(orders))
+	rows, historyRows, err := h.statementReadRows(r.Context(), orders)
+	if err != nil {
+		h.JSONError(w, http.StatusServiceUnavailable, "gigahost_order_unavailable",
+			"the account decision record could not be read")
+		return
+	}
+	h.JSONOK(w, map[string]any{
+		"stated_orders":     rows,
+		"count":             len(rows),
+		"historical_orders": historyRows,
+		"history_count":     len(historyRows),
+	})
+}
+
+// statementReadRows splits the ledger into the two populations this read serves: the statements
+// still withdrawable, and the orders whose decisions are history because nothing current can be
+// withdrawn any more.
+//
+// The second population is what the active list used to hide - a statement a provider answer
+// superseded, or one withdrawn and not replaced - and hiding it made the panel unable to say
+// afterwards that an association was ever made. An order with no decisions at all is in
+// neither: nothing was ever stated about it.
+func (h *Handlers) statementReadRows(
+	ctx context.Context, orders []models.GigahostOrder,
+) (active []map[string]any, historical []map[string]any, err error) {
+	active = make([]map[string]any, 0, len(orders))
+	historical = make([]map[string]any, 0)
 	for i := range orders {
-		order := orders[i]
-		if !order.ProviderAccountStated() {
-			// Only a value an administrator stated is withdrawable, so only those rows are
-			// offered. Listing every owned order would offer a control the endpoint refuses.
-			continue
+		order := &orders[i]
+		decisions, readErr := h.db.ListGigahostOrderAccountDecisions(ctx, order.OrderID)
+		if readErr != nil {
+			return nil, nil, readErr
 		}
+		history := accountDecisionPayload(decisions)
+		switch {
+		case order.ProviderAccountStated():
+			active = append(active, statedOrderRowPayload(order, history))
+		case len(history) > 0:
+			historical = append(historical, withdrawnOrderRowPayload(order, history))
+		}
+	}
+	return active, historical, nil
+}
+
+// statedOrderRowPayload is one row the reversal control can be offered for: the statement that
+// is current, with the history behind it.
+func statedOrderRowPayload(order *models.GigahostOrder, history []map[string]any) map[string]any {
+	return map[string]any{
+		"order_id":         order.OrderID,
+		"provider_account": order.ProviderAccountID,
+		"stated_by":        order.ProviderAccountStatedBy,
+		"stated_at":        order.ProviderAccountStatedAt,
+		"provider_absent":  order.ProviderAbsent(),
+		"retired":          order.Retired(),
+		"history":          history,
+	}
+}
+
+// withdrawnOrderRowPayload is one row whose decisions are history rather than a control: the
+// current attribution is no longer withdrawable, and what the reader needs is that a decision
+// was taken, by whom, and what it named.
+func withdrawnOrderRowPayload(order *models.GigahostOrder, history []map[string]any) map[string]any {
+	return map[string]any{
+		"order_id":         order.OrderID,
+		"provider_account": order.ProviderAccountID,
+		"withdrawn_by":     order.ProviderAccountWithdrawnBy,
+		"withdrawn_at":     order.ProviderAccountWithdrawnAt,
+		"provider_absent":  order.ProviderAbsent(),
+		"retired":          order.Retired(),
+		"history":          history,
+	}
+}
+
+// accountDecisionPayload renders one order's decision record for the interface. The account,
+// the actor and the instant are carried as recorded, so a reader can attribute every decision
+// even after later writes replaced the ownership it named.
+func accountDecisionPayload(decisions []models.GigahostOrderAccountDecision) []map[string]any {
+	rows := make([]map[string]any, 0, len(decisions))
+	for _, decision := range decisions {
 		rows = append(rows, map[string]any{
-			"order_id":         order.OrderID,
-			"provider_account": order.ProviderAccountID,
-			"stated_by":        order.ProviderAccountStatedBy,
-			"stated_at":        order.ProviderAccountStatedAt,
-			"provider_absent":  order.ProviderAbsent(),
-			"retired":          order.Retired(),
+			"action":      decision.Action,
+			"account":     decision.AccountID,
+			"actor":       decision.Actor,
+			"recorded_at": decision.RecordedAt.UTC().Format(time.RFC3339),
 		})
 	}
-	h.JSONOK(w, map[string]any{"stated_orders": rows, "count": len(rows)})
+	return rows
 }
 
 // gigahostOrderStatementCandidates returns the ledger rows one preview offers to settle by

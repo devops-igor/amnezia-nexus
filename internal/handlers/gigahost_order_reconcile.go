@@ -31,10 +31,12 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/provider/gigahost"
 )
@@ -67,6 +69,15 @@ func gigahostOrderNeedsExistenceCheck(order *GigahostOrderRecord) bool {
 // deliberately not a source: an association borrowed from whichever key happens to be
 // configured would let a key replacement mark another account's orders gone.
 //
+// A withdrawn statement closes that second path for the order it was withdrawn from.
+// The administrator said the account they named was wrong, and the withdrawal clears the
+// order's column; reading the owner back from the identity-linked server row would honor
+// the correction where it is written and ignore it where the omission is actually decided,
+// which is a second route to the same decision left open. The row still records the server
+// and its account - identity and history are not the panel's to erase - it simply no
+// longer attributes THIS order, until an affirmative answer about the order replaces the
+// withdrawal.
+//
 // The address is NOT consulted here, and this is the difference between this function
 // and gigahostServerRepresentsDeployment. A shared address is what the Servers page
 // needs to show one deployment once, and it is ordinary provider behavior for an
@@ -82,6 +93,9 @@ func gigahostOrderObservedAccount(order *GigahostOrderRecord, panelServers []mod
 	}
 	if account := strings.TrimSpace(order.ProviderAccountID); account != "" {
 		return account
+	}
+	if order.ProviderAccountWithdrawn() {
+		return ""
 	}
 	// No provider server id means no identity to match a registered row against.
 	// The address fallback belongs to presentation and cannot attribute an order.
@@ -197,13 +211,21 @@ func (h *Handlers) gigahostReconcileOneOrder(
 	// No early return for a row that already records this same absence: the instant is
 	// part of the record, and skipping the write would leave an older absence as the
 	// newest thing the ledger knows - so a listing taken between the two reads would be
-	// accepted as newer than this one. The store decides, against the row it holds.
+	// accepted as newer than this one. The store decides, against the row it holds, and it
+	// re-checks the association this answer was attributed under in that same critical
+	// section: the withdrawal or replacement can land while this read waits on the
+	// provider, and the answer must not outlive it.
 	if err := h.db.SetGigahostOrderAbsence(ctx, order.OrderID, observedAt, accountID, true); err != nil {
-		slog.Warn("Could not record provider absence for a Gigahost order", "order_id", order.OrderID, "err", err)
+		if errors.Is(err, database.ErrGigahostAbsenceAuthorityChanged) {
+			slog.Info("Provider inventory omitted an order whose recorded account no longer authorizes this answer; keeping it managed",
+				"order_id", order.OrderID, "observed_account", accountID)
+		} else {
+			slog.Warn("Could not record provider absence for a Gigahost order", "order_id", order.OrderID, "err", err)
+		}
 		// The refusal is not a failure of this read: the ledger already holds a newer
-		// answer, and the row in memory describes an older instant. Reload it so the
-		// response presents the state that is durable rather than the one this
-		// superseded read would have written.
+		// answer, or an association that is no longer the one this answer was read under.
+		// Reload it either way so the response presents the state that is durable rather
+		// than the one this superseded read would have written.
 		if stored, found, readErr := h.db.GetGigahostOrder(ctx, order.OrderID); readErr == nil && found {
 			*order = *stored
 		}
