@@ -1,6 +1,7 @@
 package web
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -594,5 +595,125 @@ assert(!transferredEve.innerHTML.includes('text-danger'), 'Russian: no danger st
 	ruScript := vpnConnectionTroubleshootingScriptLocale(t, fixture.TemplateHTML, fixture.CompanionScripts(), "ru", ruAssertions)
 	if out, err := execNodeScript(node, ruScript); err != nil {
 		t.Fatalf("drop-counter-free session row test (ru) failed: %v\n%s", err, out)
+	}
+}
+
+// TestVPNSessionCountBadgeNamesItsSubject is the regression for issue #1016.
+//
+// The owner's screenshot showed the Active problems card saying "No active
+// problems." with a Connection Diagnostics badge reading 22 directly beneath it.
+// The two numbers were both correct — 22 connected sessions, zero problems — but
+// the badge was a bare numeral under a problems heading, so it read as the
+// problem count and contradicted the panel above it.
+//
+// The case drives BOTH surfaces from one payload through their real renderers, so
+// it asserts the agreement rather than the two numbers in isolation:
+//
+//   - problems present must not say none (the empty line is hidden, rows render);
+//   - problems absent must say none AND must not show a problem count;
+//   - the session badge reports the true session count, labelled with its subject,
+//     so "labelled" cannot be achieved by hiding the value.
+func TestVPNSessionCountBadgeNamesItsSubject(t *testing.T) {
+	fixture := NewVPNTestFixtureForPage(t, "vpn_diagnostics")
+	fixture.RequireJSDOM()
+
+	testScript := fixture.BuildJSDOMHarness(JSDOMHarnessOptions{
+		ExtraJS: `
+(async () => {
+    const assert = require('assert');
+
+    const el = id => w.document.getElementById(id);
+    const emptyLine = el('vpn-fwd-problems-empty');
+    const problemList = el('vpn-fwd-problem-list');
+    const countBadge = el('vpn-sessions-count-badge');
+    const isVisible = node => !!node && !node.hidden && w.getComputedStyle(node).display !== 'none';
+
+    const sessions = [];
+    for (let i = 0; i < 22; i++) {
+        sessions.push({
+            id: i + 1,
+            session_id: 'sess-' + (i + 1),
+            username: 'user' + (i + 1),
+            connection_name: 'device-' + (i + 1),
+            assigned_ip: '10.8.0.' + ((i % 250) + 2),
+            status: 'connected'
+        });
+    }
+    w.vpnLastSessions = { sessions: sessions };
+    w.renderSessions(sessions);
+
+    // ---- The screenshot's state: 22 sessions, no problems at all. ----
+    w.vpnRenderForwarderHealth({
+        forwarder_available: true,
+        health_assessment: {
+            status: 'HEALTHY',
+            summary_key: 'vpn_diag_summary_healthy',
+            actionable_problems: [],
+            conditions: []
+        }
+    });
+
+    // (1) No problems: the panel says so, and shows no problem count.
+    assert.strictEqual(problemList.children.length, 0, 'no problem rows are rendered for a clean forwarder');
+    assert.strictEqual(problemList.hidden, true, 'the problem list is hidden when there is nothing to list');
+    assert.ok(isVisible(emptyLine), 'the empty line is the visible statement of "no problems"');
+    assert.strictEqual(emptyLine.textContent, w._('vpn_no_active_problems'),
+        'the panel says there are no active problems, and that is the truth here');
+    const countsLine = el('vpn-fwd-problem-counts');
+    assert.ok(!countsLine || countsLine.hidden, 'no problem count is displayed when there are no problems');
+
+    // (2) The 22 is still shown — it is a real measurement — but it is NAMED.
+    assert.strictEqual(countBadge.textContent, (w._('vpn_sessions_count') || 'Sessions: %d').replace('%d', '22'),
+        'the badge reports 22 connected sessions, labelled with its subject');
+    assert.strictEqual(countBadge.getAttribute('data-count-kind'), 'sessions',
+        'the badge declares which kind of count it is');
+    const sessionNoun = w._('vpn_sessions_count').replace('%d', '').trim();
+    assert.ok(sessionNoun.length > 0, 'the session label is a real translated string');
+    assert.ok(countBadge.textContent.includes(sessionNoun),
+        'the visible numeral names its subject, so it cannot read as a problem count: ' + countBadge.textContent);
+
+    // ---- Problems present: the panel must not say none. ----
+    w.vpnRenderForwarderHealth({
+        forwarder_available: true,
+        health_assessment: {
+            status: 'DEGRADED',
+            summary: 'Packet loss on an active route',
+            actionable_problems: [
+                {
+                    severity: 'DEGRADED',
+                    message: 'Buffer pressure on forwarder route',
+                    category: 'routing',
+                    connection_id: 'conn-1',
+                    connection_name: 'alice-phone',
+                    assigned_ip: '10.8.0.2'
+                }
+            ],
+            conditions: []
+        }
+    });
+
+    // (3) Problems present: rows render and the "none" line is GONE.
+    assert.strictEqual(problemList.children.length, 1, 'the problem row is rendered');
+    assert.strictEqual(problemList.hidden, false, 'the problem list is visible');
+    assert.strictEqual(emptyLine.hidden, true,
+        'a panel with problems must not also claim there are none');
+    assert.ok(!isVisible(emptyLine), 'the "no active problems" line is not on screen');
+    assert.ok(countsLine && !countsLine.hidden, 'the problem count is displayed when problems exist');
+    assert.ok(countsLine.textContent.includes(w._('vpn_fwd_active_problems_count').replace('%d', '1')),
+        'the problem count is the problem count: ' + countsLine.textContent);
+
+    // (4) Control: the session badge keeps reporting the session count, and it is
+    // a different subject from the problem count above it.
+    assert.strictEqual(countBadge.textContent, (w._('vpn_sessions_count') || 'Sessions: %d').replace('%d', '22'),
+        'the session count is unaffected by the problem set');
+
+    console.log('PASS_SESSION_COUNT_IS_LABELLED');
+})().catch(e => { console.error(e); process.exit(1); });
+`,
+	})
+
+	out := fixture.RunJSDOM(testScript)
+	if !strings.Contains(out, "PASS_SESSION_COUNT_IS_LABELLED") {
+		t.Fatalf("expected PASS_SESSION_COUNT_IS_LABELLED, got:\n%s", out)
 	}
 }

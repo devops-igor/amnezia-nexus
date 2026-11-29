@@ -189,7 +189,13 @@
             <div class="flex items-center gap-sm">
                 <svg class="icon text-muted" aria-hidden="true"><use href="#icon-users"></use></svg>
                 <h3 class="card-title" id="vpn-troubleshooting-title" tabindex="-1">{{ _ "vpn_troubleshooting_title" }}</h3>
-                <span id="vpn-sessions-count-badge" class="badge badge-secondary">0</span>
+                {{/* The numeral counts CONNECTED SESSIONS, not problems. It sits directly
+                     under the Active problems card, so a bare number here is read as the
+                     problem count and contradicts "No active problems". The label names
+                     the subject; the count itself is written by renderSessions in
+                     sessions.js, which is the one place that knows how many rows it
+                     rendered. */}}
+                <span id="vpn-sessions-count-badge" class="badge badge-secondary" data-count-kind="sessions"></span>
             </div>
             <button type="button" class="btn btn-sm btn-ghost" id="vpn-sessions-toggle-problems-btn" data-action="vpn-toggle-problems-filter">
                 <svg class="icon" aria-hidden="true"><use href="#icon-alert-triangle"></use></svg>

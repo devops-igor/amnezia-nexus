@@ -200,7 +200,12 @@ vpnLastSessions = { sessions: sessions };
 renderSessions(sessions);
 
 // Assertion 1: Count badge, row count, and thead 5-column contract
-assert.strictEqual(countBadge.textContent, '4', 'badge count must match session count');
+// The numeral is LABELLED as a session count (issue #1016): it sits under the
+// Active problems card, and a bare number there read as the problem count.
+assert.strictEqual(countBadge.textContent, (_('vpn_sessions_count') || 'Sessions: %d').replace('%d', '4'),
+    'badge must report the session count, labelled with its subject');
+assert(countBadge.textContent.includes(_('vpn_sessions_count').replace('%d', '').trim()),
+    'the badge names what it counts, so it cannot be read as a problem count');
 assert.strictEqual(tbody.children.length, 4, 'table must render 4 session rows');
 
 // Row 0 (alice - nominal correlated route):
