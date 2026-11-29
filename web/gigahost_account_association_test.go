@@ -157,33 +157,60 @@ const translations = {
   gigahost_association_reason_provider_unanswered: 'did-not-answer',
   gigahost_association_reason_provider_unnamed: 'unnamed',
   gigahost_association_reason_write_failed: 'not-recorded',
-  gigahost_association_reason_unlisted_not_confirmed: 'deletion-not-confirmed'
+  gigahost_association_reason_unlisted_not_confirmed: 'deletion-not-confirmed',
+  gigahost_association_reason_order_not_listed: 'orders-not-listed',
+  gigahost_association_preview_unstated: '%%d legacy orders need their account named',
+  gigahost_association_done_stated: '%%d legacy orders recorded',
+  gigahost_association_stated_title: 'statements-on-file',
+  gigahost_association_stated_none: 'no-statements',
+  gigahost_association_stated_row: '%%s belongs to %%s, stated by %%s on %%s',
+  gigahost_association_stated_retired: 'already-deleted',
+  gigahost_association_stated_live: 'still-live',
+  gigahost_association_withdraw: 'withdraw',
+  gigahost_association_withdrawn: '%%s withdrawn: %%s'
 };
 w._ = key => translations[key] || key;
 
 const calls = [];
 let failNext = null;
 let holdNext = null;
+let statedOrders = {stated_orders: [
+  {order_id: 'ord-stated', provider_account: 'acct-north', stated_by: 'admin', stated_at: '2026-11-29T10:00:00Z',
+   provider_absent: true, retired: true}
+]};
 w.API = {
   get: async url => {
     calls.push({method:'GET', url});
     if (holdNext) { const release = holdNext; holdNext = null; await release; }
     if (failNext) { const e = new Error(failNext); failNext = null; throw e; }
+    // The reversal list is the panel's own record, not a provider read: answering it
+    // here is what lets the harness tell the two apart.
+    if (url === '/api/admin/hosting/gigahost/stated-orders') return statedOrders;
     return {preview_id: 'preview-1', candidates: 3, attributable: 1, unlisted: 1, unattributed: 1,
-            already_bound: 4, reasons: [{reason:'provider_refused', count:1}]};
+            already_bound: 4, unstated_orders: ['ord-legacy'], reasons: [{reason:'provider_refused', count:1}]};
   },
   post: async (url, body) => {
     calls.push({method:'POST', url, body});
     if (holdNext) { const release = holdNext; holdNext = null; await release; }
     if (failNext) { const e = new Error(failNext); failNext = null; throw e; }
-    return {associated: 2, unlisted: 1, already_bound: 4, unattributed: 1,
+    return {associated: 2, unlisted: 1, order_statements: 1, already_bound: 4, unattributed: 1,
             reasons: [{reason:'provider_unnamed', count:1}]};
+  },
+  delete: async (url, body) => {
+    calls.push({method:'DELETE', url, body});
+    if (failNext) { const e = new Error(failNext); failNext = null; throw e; }
+    return {order_id: 'ord-stated', provider_account: '', retired: true, withdrawn_by: 'admin'};
   }
 };
 
 w.eval(%s);
 
 const byMethod = m => calls.filter(c => c.method === m);
+// A provider read is a call to the association endpoint. The reversal list is a read of the
+// panel's own records, so the rule "nothing is read before a check" is asserted on the
+// provider read, which is the one that could cost a provider call.
+const providerReads = () => byMethod('GET').filter(c => c.url === '/api/admin/hosting/gigahost/account-association');
+const statedReads = () => byMethod('GET').filter(c => c.url === '/api/admin/hosting/gigahost/stated-orders');
 const text = id => w.document.getElementById(id).textContent;
 const hidden = id => w.document.getElementById(id).classList.contains('hidden');
 const flush = () => new Promise(res => setTimeout(res, 0));
@@ -196,10 +223,24 @@ const click = id => w.document.getElementById(id).click();
   assert.equal(w.gigahostAssociationWanted({attributable: 2, unlisted: 1}, false), 2);
   assert.equal(w.gigahostAssociationWanted({attributable: 2, unlisted: 1}, true), 3);
   assert.equal(w.gigahostAssociationWanted(null, true), 0);
-  assert.deepEqual(w.gigahostAssociationRequest('preview-1', true), {preview_id:'preview-1', include_unlisted: true});
-  assert.deepEqual(w.gigahostAssociationRequest('preview-1', false), {preview_id:'preview-1', include_unlisted: false});
-  assert.deepEqual(w.gigahostAssociationRequest('preview-1', 'yes'), {preview_id:'preview-1', include_unlisted: false});
-  assert.deepEqual(w.gigahostAssociationRequest(), {preview_id:'', include_unlisted: false});
+  assert.deepEqual(w.gigahostAssociationRequest('preview-1', true),
+    {preview_id:'preview-1', include_unlisted: true, include_unstated_orders: false});
+  assert.deepEqual(w.gigahostAssociationRequest('preview-1', false, true),
+    {preview_id:'preview-1', include_unlisted: false, include_unstated_orders: true});
+  assert.deepEqual(w.gigahostAssociationRequest('preview-1', 'yes', 'yes'),
+    {preview_id:'preview-1', include_unlisted: false, include_unstated_orders: false});
+  assert.deepEqual(w.gigahostAssociationRequest(), {preview_id:'', include_unlisted: false, include_unstated_orders: false});
+  // The two consents are independent: one being true must not imply the other, because a
+  // wire contract that merged them would let either decision authorise both writes.
+  assert.equal(w.gigahostAssociationRequest('p', true, false).include_unstated_orders, false);
+  assert.equal(w.gigahostAssociationRequest('p', false, true).include_unlisted, false);
+  // The ledger half's count comes from the list the panel sent, never from a number this
+  // script computed.
+  assert.equal(w.gigahostAssociationUnstated({unstated_orders:['a','b']}), 2);
+  assert.equal(w.gigahostAssociationUnstated({unstated_orders:[]}), 0);
+  assert.equal(w.gigahostAssociationUnstated({}), 0);
+  assert.equal(w.gigahostAssociationUnstated(null), 0);
+  assert.equal(w.gigahostAssociationWanted({attributable:1, unlisted:1, unstated_orders:['a']}, false, true), 2);
   assert.equal(
     w.gigahostAssociationPreviewText({candidates:0, attributable:0, unlisted:0, unattributed:0}, false),
     'nothing-to-associate');
@@ -244,31 +285,49 @@ const click = id => w.document.getElementById(id).click();
   assert.ok(state, 'the controller returned no state for the shipped markup');
   assert.ok(hidden('btnGigahostAssociationConfirm'), 'the confirmation is offered before any check');
   assert.ok(hidden('gigahostAssociationUnlistedChoice'), 'the unlisted choice is offered before any check');
-  assert.equal(byMethod('GET').length, 0);
+  assert.ok(hidden('gigahostAssociationUnstatedChoice'), 'the ledger consent is offered before any check');
+  assert.equal(providerReads().length, 0, 'the section read the provider before any check');
 
-  // 3. The check renders the panel's own counts and offers both controls.
+  // 3. The check renders the panel's own counts and offers the controls it can act on.
   click('btnGigahostAssociationPreview');
   await flush();
-  assert.equal(byMethod('GET').length, 1);
-  assert.equal(byMethod('GET')[0].url, '/api/admin/hosting/gigahost/account-association');
-  assert.equal(text('gigahostAssociationOutcome'), '1 of 3 can be associated 1 are no longer listed 1 unattributed: refused');
+  assert.equal(providerReads().length, 1);
+  assert.equal(providerReads()[0].url, '/api/admin/hosting/gigahost/account-association');
+  assert.equal(text('gigahostAssociationOutcome'),
+    '1 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
   assert.ok(!hidden('btnGigahostAssociationConfirm'), 'the confirmation stayed hidden with rows to associate');
   assert.ok(!hidden('gigahostAssociationUnlistedChoice'), 'the unlisted choice stayed hidden with an unlisted row');
+  // The ledger consent appears only when the check offered an order to settle, and it is
+  // its own control: an administrator who settles servers must not silently settle orders.
+  assert.ok(!hidden('gigahostAssociationUnstatedChoice'), 'the ledger consent stayed hidden with a legacy order offered');
 
   // 4. Choosing the unlisted rows re-renders the same preview, with no second read.
   const checkbox = w.document.getElementById('gigahostAssociationIncludeUnlisted');
   checkbox.checked = true;
   checkbox.dispatchEvent(new w.Event('change'));
-  assert.equal(byMethod('GET').length, 1, 'changing the choice re-read the provider');
-  assert.equal(text('gigahostAssociationOutcome'), '2 of 3 can be associated 1 are no longer listed 1 unattributed: refused');
+  assert.equal(providerReads().length, 1, 'changing the choice re-read the provider');
+  // The same rule for the ledger consent: its count comes from the preview on screen, so
+  // toggling it never issues a second provider read either.
+  const unstatedBox = w.document.getElementById('gigahostAssociationIncludeUnstated');
+  unstatedBox.checked = true;
+  unstatedBox.dispatchEvent(new w.Event('change'));
+  assert.equal(providerReads().length, 1, 'changing the ledger consent re-read the provider');
+  assert.equal(text('gigahostAssociationOutcome'),
+    '3 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
+  unstatedBox.checked = false;
+  unstatedBox.dispatchEvent(new w.Event('change'));
+  assert.equal(text('gigahostAssociationOutcome'),
+    '2 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
 
   // 5. The confirmation posts exactly the choice the administrator made.
   click('btnGigahostAssociationConfirm');
   await flush();
   assert.equal(byMethod('POST').length, 1);
   assert.equal(byMethod('POST')[0].url, '/api/admin/hosting/gigahost/account-association');
-  assert.deepEqual(byMethod('POST')[0].body, {preview_id: 'preview-1', include_unlisted: true});
-  assert.equal(text('gigahostAssociationOutcome'), '2 associated 1 will be marked deleted next 1 unattributed: unnamed');
+  assert.deepEqual(byMethod('POST')[0].body,
+    {preview_id: 'preview-1', include_unlisted: true, include_unstated_orders: false});
+  assert.equal(text('gigahostAssociationOutcome'),
+    '2 associated 1 will be marked deleted next 1 legacy orders recorded 1 unattributed: unnamed');
   assert.ok(hidden('btnGigahostAssociationConfirm'), 'the confirmation is still offered after the action ran');
   assert.ok(hidden('gigahostAssociationUnlistedChoice'), 'the choice is still offered after the action ran');
   assert.strictEqual(checkbox.checked, false, 'the spent unlisted consent is left checked');
@@ -290,8 +349,39 @@ const click = id => w.document.getElementById(id).click();
   await flush();
   assert.equal(byMethod('POST').length, postsBeforeSecondConfirm + 1, 'the fresh preview offered no confirmation');
   assert.deepEqual(byMethod('POST').slice(-1)[0].body,
-    {preview_id: 'preview-1', include_unlisted: false},
+    {preview_id: 'preview-1', include_unlisted: false, include_unstated_orders: false},
     'a fresh preview posted the previous opt-in');
+
+  // 5c. The statements already on file are rendered from the panel's own read, with the
+  //     consequence withdrawing them would and would not have stated on the row. The list
+  //     is loaded by the controller itself, so the assertion that it holds the row comes
+  //     from a render and not from a fixture this test populated.
+  await flush();
+  const statedRows = w.document.querySelectorAll('#gigahostStatedOrders [data-stated-order]');
+  assert.equal(statedRows.length, 1, 'the reversal list did not render the statement on file');
+  assert.equal(statedRows[0].getAttribute('data-stated-order'), 'ord-stated');
+  assert.ok(statedRows[0].textContent.includes('already-deleted'),
+    'a statement over a retired order does not say the reversal will not bring it back: ' + statedRows[0].textContent);
+  const withdrawBtn = [...statedRows[0].querySelectorAll('button')]
+    .find(b => b.textContent === 'withdraw');
+  assert.ok(withdrawBtn, 'no control withdraws the statement');
+  assert.strictEqual(statedRows.length, statedReads().length > 0 ? 1 : 0,
+    'the list rendered without the panel read that supplies it');
+
+  // 5d. Withdrawing posts the account it takes back, which is what stops a stale screen
+  //     from withdrawing a later decision, and the list is re-read afterwards so the row it
+  //     just changed is not left described as it was.
+  const readsBeforeWithdrawal = statedReads().length;
+  withdrawBtn.click();
+  await flush();
+  const deletes = byMethod('DELETE');
+  assert.equal(deletes.length, 1, 'the withdrawal issued no request');
+  assert.equal(deletes[0].url, '/api/admin/hosting/gigahost/orders/ord-stated/account-statement');
+  assert.deepEqual(deletes[0].body, {account_id: 'acct-north'},
+    'the withdrawal did not name the account it takes back');
+  assert.ok(statedReads().length > readsBeforeWithdrawal, 'the list was not re-read after the withdrawal');
+  assert.ok(text('gigahostAssociationOutcome').includes('ord-stated'),
+    'the withdrawal outcome does not name the order: ' + text('gigahostAssociationOutcome'));
 
   // 6. Two requests must not overlap. The guard is asserted through the controller
   //    entry point itself, because the button also carries a disabled state that
@@ -334,7 +424,8 @@ const click = id => w.document.getElementById(id).click();
   click('btnGigahostAssociationConfirm');
   await flush();
   assert.equal(text('gigahostAssociationOutcome'), 'failed: write refused');
-  assert.deepEqual(byMethod('POST').slice(-1)[0].body, {preview_id: 'preview-1', include_unlisted: false});
+  assert.deepEqual(byMethod('POST').slice(-1)[0].body,
+    {preview_id: 'preview-1', include_unlisted: false, include_unstated_orders: false});
 
   // 9. An empty plan offers nothing to confirm and says so.
   w.API.get = async url => {

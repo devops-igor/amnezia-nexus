@@ -30,20 +30,27 @@ type associationPreview struct {
 	// OrderCandidates is the ledger population: orders whose owning provider account
 	// the panel does not know. They are counted separately from the server rows because
 	// an order that never registered a server exists only on the ledger.
-	OrderCandidates int                      `json:"order_candidates"`
-	Attributable    int                      `json:"attributable"`
-	Unlisted        int                      `json:"unlisted"`
-	Unattributed    int                      `json:"unattributed"`
-	Reasons         []associationReasonCount `json:"reasons"`
+	OrderCandidates int `json:"order_candidates"`
+	// UnstatedOrders are the candidate orders this account's listing does not name, which
+	// is the population a legacy order is in. Each is listed so the administrator approves
+	// rows rather than a count.
+	UnstatedOrders []string                 `json:"unstated_orders"`
+	Attributable   int                      `json:"attributable"`
+	Unlisted       int                      `json:"unlisted"`
+	Unattributed   int                      `json:"unattributed"`
+	Reasons        []associationReasonCount `json:"reasons"`
 }
 
 // associationResult mirrors the action response.
 type associationResult struct {
-	Associated   int                      `json:"associated"`
-	Unlisted     int                      `json:"unlisted"`
-	AlreadyBound int                      `json:"already_bound"`
-	Unattributed int                      `json:"unattributed"`
-	Reasons      []associationReasonCount `json:"reasons"`
+	Associated int `json:"associated"`
+	Unlisted   int `json:"unlisted"`
+	// OrderStatements is the number of ledger rows this run recorded an administrator's
+	// statement for.
+	OrderStatements int                      `json:"order_statements"`
+	AlreadyBound    int                      `json:"already_bound"`
+	Unattributed    int                      `json:"unattributed"`
+	Reasons         []associationReasonCount `json:"reasons"`
 }
 
 // seedLegacyServer registers a provider-provisioned row the way a deployment that
@@ -129,7 +136,18 @@ func (f *inventoryFixture) associationActionCall(includeUnlisted bool) associati
 
 // associationActionCallWithPreview confirms one named preview and decodes the outcome.
 func (f *inventoryFixture) associationActionCallWithPreview(previewID string, includeUnlisted bool) associationResult {
-	body := fmt.Sprintf(`{"preview_id":%q,"include_unlisted":%t}`, previewID, includeUnlisted)
+	return f.associationActionCallWithConfirmation(previewID, includeUnlisted, false)
+}
+
+// associationActionCallWithConfirmation confirms one named preview with both consents
+// spelled out, which is what the shipped controller posts: the server rows the account no
+// longer lists, and the ledger orders it does not name. Keeping them separate fields here is
+// the same contract the handlers read, so a case can authorise one half and not the other.
+func (f *inventoryFixture) associationActionCallWithConfirmation(
+	previewID string, includeUnlisted, includeUnstatedOrders bool,
+) associationResult {
+	body := fmt.Sprintf(`{"preview_id":%q,"include_unlisted":%t,"include_unstated_orders":%t}`,
+		previewID, includeUnlisted, includeUnstatedOrders)
 	rec := f.associationActionRaw(body)
 	if rec.Code != http.StatusOK {
 		f.t.Fatalf("association action returned %d: %s", rec.Code, rec.Body.String())

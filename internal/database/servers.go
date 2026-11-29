@@ -431,7 +431,8 @@ func (d *DB) SetGigahostOrderProviderAccount(ctx context.Context, orderID, accou
 		return err
 	}
 	q := `UPDATE gigahost_orders
-	      SET provider_account_id = ?, updated_at = ?
+	      SET provider_account_id = ?, updated_at = ?,
+	          provider_account_stated_by = '', provider_account_stated_at = ''
 	      WHERE order_id = ? AND provider_account_id != ?`
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
@@ -510,7 +511,14 @@ func (d *DB) SetGigahostOrderPresenceObservation(ctx context.Context, orderID st
 	          updated_at = CASE
 	                         WHEN provider_absent_at != '' OR provider_absent_account_id != ''
 	                         THEN ? ELSE updated_at
-	                       END
+	                       END,
+	          -- A listing that names this order is the provider stating who owns it, which
+	          -- outranks a person's statement about it. The statement's provenance is
+	          -- therefore cleared here: the row must not keep claiming a value was decided
+	          -- when it was observed, or the withdrawal route would offer to take back a
+	          -- fact and return a confirmed owner to "unknown".
+	          provider_account_stated_by = '',
+	          provider_account_stated_at = ''
 	      WHERE order_id = ?`
 	return d.gigahostOrderExistenceWrite(ctx, orderID, observedAt,
 		func(orderID, observed string) error {

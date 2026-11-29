@@ -87,6 +87,26 @@ type GigahostOrder struct {
 	// server be retired rather than polled forever.
 	ProviderAbsentAt string `json:"-"`
 
+	// ProviderAccountStatedBy records the administrator who stated, by hand, which
+	// provider account owns this order. Empty means the recorded owner did not come
+	// from an administrator's statement - it was written by the purchase or read from
+	// a provider answer that named the order - and it is what makes the statement
+	// reversible: only a value somebody stated may be withdrawn.
+	ProviderAccountStatedBy string `json:"-"`
+	// ProviderAccountStatedAt is when that statement was recorded, RFC3339 UTC. It
+	// travels with the actor for the same reason: the decision has to be readable
+	// after it is applied, and "who and when" is the whole record of it.
+	ProviderAccountStatedAt string `json:"-"`
+	// ProviderAccountWithdrawnBy records the administrator who reversed a statement, and
+	// ProviderAccountWithdrawnAt when. They are kept after the reversal rather than
+	// cleared with it: the row then says that an owner was once stated and withdrawn,
+	// which is the difference between "nobody ever stated one" and "somebody corrected
+	// themselves", and the account the withdrawal removed is in the audit event beside
+	// it. A withdrawal writes no existence record, so a retirement an omission already
+	// performed under the statement remains.
+	ProviderAccountWithdrawnBy string `json:"-"`
+	ProviderAccountWithdrawnAt string `json:"-"`
+
 	// ProviderAbsentAccountID records which provider account the listing that
 	// produced the absence observation answered for. It is written and cleared with
 	// the observation, so a later credential change is visible rather than silent.
@@ -113,6 +133,18 @@ type GigahostOrder struct {
 // account's listing says nothing about another account's orders.
 func (o GigahostOrder) ProviderAccountKnown() bool {
 	return strings.TrimSpace(o.ProviderAccountID) != ""
+}
+
+// ProviderAccountStated reports whether the recorded owner is an administrator's own
+// statement rather than a fact the panel observed.
+//
+// It is the precondition for reversal, and it is the reason reversal cannot be a general
+// way to clear an owner: an account read from a provider answer that named this order is
+// the provider's statement about a deployment that existed, and withdrawing it would
+// return a row to unknown after the panel had established the fact. Only a value some
+// person stated may be un-stated.
+func (o GigahostOrder) ProviderAccountStated() bool {
+	return strings.TrimSpace(o.ProviderAccountStatedBy) != "" && o.ProviderAccountKnown()
 }
 
 // ProviderAbsent reports whether a successful provider inventory read has

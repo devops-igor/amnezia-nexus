@@ -81,13 +81,17 @@ func TestAssociationRecordsTheOwnerOfAnOrderTheListingNames(t *testing.T) {
 
 // TestAssociationLeavesAnOrderTheListingOmitsUnknown is the safe direction for orders, and
 // it is the case the review is about: the listing does not name the order, so the panel
-// learns nothing about who owns it. Nothing is associated, nothing is retired, and the row
-// keeps being managed.
+// learns nothing about who owns it. Nothing is retired by the omission, and the row keeps
+// being managed.
 //
-// The server-row action offers an explicit opt-in for a row the provider says it does not
-// have. That option is deliberately not offered for orders: an order id is not a server the
-// provider can be asked about, so "not listed" is the same answer another account's key
-// would give, and acting on it would invite exactly the retirement this change prevents.
+// This case pinned a stronger rule before this round: that such an order could not be
+// associated at all, because an order id is not a server the provider can be asked about and
+// "not listed" is the same answer another account's key would give. That part is
+// deliberately retargeted. Refusing the inference is what the rule is for, and it still
+// holds - nothing here derives an owner from the omission - but it left a legacy order
+// permanently unjudicable, which is the state issue #1015 exists to end. The association is
+// now offered by hand instead, as its own explicit consent, and this case still asserts what
+// it was written to protect: an omission associates and retires nothing on its own.
 func TestAssociationLeavesAnOrderTheListingOmitsUnknown(t *testing.T) {
 	f := newInventoryFixture(t)
 	const orderID = "ord_assoc_omitted"
@@ -101,21 +105,42 @@ func TestAssociationLeavesAnOrderTheListingOmitsUnknown(t *testing.T) {
 	if preview.OrderCandidates != 1 {
 		t.Fatalf("the preview counted %d order candidates, want 1: %+v", preview.OrderCandidates, preview)
 	}
+	// The order is offered for an explicit statement, and only there: it is named in the
+	// preview's own list so the administrator approves a row, not a count, and it is not
+	// counted as attributable because the provider named no account for it.
+	if len(preview.UnstatedOrders) != 1 || preview.UnstatedOrders[0] != orderID {
+		t.Fatalf("the preview did not offer the omitted order by hand: %+v", preview)
+	}
 	if preview.Attributable != 0 {
-		t.Fatalf("the preview offered to associate an order the listing does not name: %+v", preview)
+		t.Fatalf("the preview derived an association from an omission: %+v", preview)
 	}
-	if !hasReason(preview.Reasons, string(gigahostAssociationOrderUnnamed)) {
-		t.Fatalf("the omitted order is not reported with its reason: %+v", preview.Reasons)
+	// The offered order is reported as the row the administrator may settle, and NOT also
+	// as an unattributed row: one order counted twice would tell the operator there are two
+	// problems where there is one decision to make.
+	if preview.Unattributed != 0 {
+		t.Fatalf("the offered order is also counted as unattributed: %+v", preview)
 	}
-	// With nothing writable the preview issues no consent at all: there is no
-	// confirmation for an act that would write nothing, which is what keeps the
-	// unlisted-rows option from being smuggled in through an empty batch.
-	if preview.PreviewID != "" {
-		t.Fatalf("the preview issued a consent for an all-unknown plan: %+v", preview)
+	if hasReason(preview.Reasons, string(gigahostAssociationOrderUnnamed)) {
+		t.Fatalf("the offered order is reported as unattributable as well as offered: %+v", preview.Reasons)
 	}
-	rec := f.associationActionRaw(`{"preview_id":"","include_unlisted":true}`)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("the action without a consent answered %d, want 409: %s", rec.Code, rec.Body.String())
+	// A confirmation that does not authorise the order half writes nothing for it. The
+	// field is its own consent for the same reason the unlisted one is: stating an owner
+	// for a row nobody was shown must never be a default.
+	if preview.PreviewID == "" {
+		t.Fatalf("the preview issued no consent for the row it offered: %+v", preview)
+	}
+	result := f.associationActionCallWithConfirmation(preview.PreviewID, false, false)
+	if result.OrderStatements != 0 {
+		t.Fatalf("a confirmation that authorised no order statement wrote %d: %+v", result.OrderStatements, result)
+	}
+	// The row is still counted as needing an answer - it keeps being managed and no
+	// inventory read may judge it - and it is named with its own reason rather than as a
+	// deletion that was not confirmed, because nothing was offered for deletion.
+	if result.Unattributed == 0 {
+		t.Fatalf("an unauthorised order statement reported an all-clear: %+v", result)
+	}
+	if !hasReason(result.Reasons, string(gigahostAssociationNotConfirmed)) {
+		t.Fatalf("the left-alone order is not reported with its reason: %+v", result.Reasons)
 	}
 
 	stored := storedOrder(t, f.h, orderID)

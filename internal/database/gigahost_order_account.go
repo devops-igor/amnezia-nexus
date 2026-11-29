@@ -80,11 +80,17 @@ func (d *DB) BindGigahostOrderProviderAccount(ctx context.Context, orderID, acco
 // authority's currency are one statement, so a newer preview, a provider-key save or a
 // row another writer bound first cannot leave a stale authority authorizing a write.
 //
+// statedBy is the administrator whose statement this is, or empty when the account came
+// from a provider answer that named the order. A statement records who made it and when,
+// in the same statement that records the account: the decision has to be readable after
+// it is applied, and it is what makes the value withdrawable at all - an account the
+// provider named is a fact about a deployment, not a decision somebody can retract.
+//
 // liveGeneration is the provider client generation in force at this call, read from the
 // process that owns the client. Comparing it to the generation the preview recorded is
 // what turns "the client was replaced" into a refused write.
 func (d *DB) BindGigahostOrderProviderAccountUnderAuthority(
-	ctx context.Context, orderID, accountID string, authority GigahostAssociationAuthority,
+	ctx context.Context, orderID, accountID, statedBy string, authority GigahostAssociationAuthority,
 	liveGeneration uint64, now time.Time,
 ) (bool, error) {
 	orderID = strings.TrimSpace(orderID)
@@ -107,7 +113,10 @@ func (d *DB) BindGigahostOrderProviderAccountUnderAuthority(
 	defer d.writeMu.Unlock()
 
 	res, err := d.sqlDB.ExecContext(ctx, `
-		UPDATE gigahost_orders SET provider_account_id = ?, updated_at = ?
+		UPDATE gigahost_orders
+		   SET provider_account_id = ?, updated_at = ?,
+		       provider_account_stated_by = ?, provider_account_stated_at = ?,
+		       provider_account_withdrawn_at = ''
 		WHERE order_id = ?
 		  AND (provider_account_id IS NULL OR TRIM(provider_account_id) = '')
 		  AND EXISTS (
@@ -118,7 +127,9 @@ func (d *DB) BindGigahostOrderProviderAccountUnderAuthority(
 			  AND a.config_generation = ?
 			  AND a.expires_at > ?
 		  )`,
-		account, now.UTC().Format(time.RFC3339), orderID,
+		account, now.UTC().Format(time.RFC3339),
+		strings.TrimSpace(statedBy), statementInstant(strings.TrimSpace(statedBy), now),
+		orderID,
 		authority.Admin, authority.Token, authority.Version,
 		live, now.Unix())
 	if err != nil {
@@ -127,6 +138,69 @@ func (d *DB) BindGigahostOrderProviderAccountUnderAuthority(
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("failed to read the association result for order %q: %w", orderID, err)
+	}
+	return affected > 0, nil
+}
+
+// statementInstant is the instant recorded with a statement, or empty when the write is not
+// a statement. Keeping the two columns empty together is what lets one predicate
+// (models.GigahostOrder.ProviderAccountStated) answer "may this owner be withdrawn?" from
+// the row alone.
+func statementInstant(statedBy string, now time.Time) string {
+	if statedBy == "" {
+		return ""
+	}
+	return now.UTC().Format(time.RFC3339)
+}
+
+// WithdrawGigahostOrderProviderAccount reverses one administrator's statement, and only
+// that.
+//
+// The order has to record the account the caller names, and it has to be a value somebody
+// stated: a row whose owner the provider named is a fact about a deployment, and
+// withdrawing it would return the panel to not knowing something it had established. The
+// predicate is on the account's identity rather than on its presence, so a statement made
+// after this one - naming a different account - is never withdrawn by a stale request.
+//
+// The statement's own columns are kept and the withdrawal is recorded beside them, so the
+// row still says that an owner was stated and corrected rather than never known. The
+// account stays in the caller's hands to audit: it is returned to the caller through the
+// row it already read, and the audit event names it.
+//
+// It writes no existence record. An order already retired by a recorded provider absence
+// stays retired: what the withdrawal stops is the next omission counting, not a deletion
+// that was observed while the statement was in force.
+func (d *DB) WithdrawGigahostOrderProviderAccount(
+	ctx context.Context, orderID, accountID, withdrawnBy string, now time.Time,
+) (bool, error) {
+	orderID = strings.TrimSpace(orderID)
+	account := strings.TrimSpace(accountID)
+	if orderID == "" || account == "" {
+		return false, nil
+	}
+	if err := d.EnsureGigahostOrdersSchema(ctx); err != nil {
+		return false, err
+	}
+
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
+	res, err := d.sqlDB.ExecContext(ctx, `
+		UPDATE gigahost_orders
+		   SET provider_account_id = '', updated_at = ?,
+		       provider_account_withdrawn_by = ?, provider_account_withdrawn_at = ?
+		WHERE order_id = ?
+		  AND provider_account_id = ?
+		  AND TRIM(provider_account_stated_by) != ''`,
+		now.UTC().Format(time.RFC3339),
+		strings.TrimSpace(withdrawnBy), now.UTC().Format(time.RFC3339),
+		orderID, account)
+	if err != nil {
+		return false, fmt.Errorf("failed to withdraw the stated provider account of order %q: %w", orderID, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read the withdrawal result for order %q: %w", orderID, err)
 	}
 	return affected > 0, nil
 }

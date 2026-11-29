@@ -1164,5 +1164,15 @@
   "vpn_active_problems": "Active problems",
   "vpn_no_active_problems": "No active problems.",
   "vpn_problems_unavailable": "Active problems could not be read.",
-  "vpn_view_active_problems": "View active problems"
+  "vpn_view_active_problems": "View active problems",
+  "gigahost_association_include_unstated": "Also state that this account owns the legacy orders this account does not list. The next existence check marks them deleted if the account is the right one.",
+  "gigahost_association_preview_unstated": "%d legacy orders can be settled only by naming their account.",
+  "gigahost_association_done_stated": "%d legacy orders were recorded as belonging to this account.",
+  "gigahost_association_stated_title": "Account statements on file",
+  "gigahost_association_stated_none": "No legacy order has been settled by naming its account.",
+  "gigahost_association_stated_row": "%s belongs to account %s, stated by %s on %s.",
+  "gigahost_association_stated_retired": "Already recorded as deleted. Withdrawing the statement does not bring it back.",
+  "gigahost_association_stated_live": "Still live. Withdrawing the statement stops a future omission counting.",
+  "gigahost_association_withdraw": "Withdraw statement",
+  "gigahost_association_withdrawn": "%s: the statement was withdrawn. %s"
 }

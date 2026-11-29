@@ -61,29 +61,42 @@ function gigahostAssociationReasonText(reasons) {
 /* gigahostAssociationWanted is how many rows the confirmation would associate. The
  * rows the account no longer lists count only when the administrator asked for
  * them, which is what makes the preview and the request agree. */
-function gigahostAssociationWanted(preview, includeUnlisted) {
+function gigahostAssociationWanted(preview, includeUnlisted, includeUnstated) {
     if (!preview) return 0;
     const attributable = Number(preview.attributable) || 0;
     const unlisted = Number(preview.unlisted) || 0;
-    return attributable + (includeUnlisted ? unlisted : 0);
+    const unstated = Array.isArray(preview.unstated_orders) ? preview.unstated_orders.length : 0;
+    return attributable + (includeUnlisted ? unlisted : 0) + (includeUnstated ? unstated : 0);
+}
+
+/* gigahostAssociationUnstated is how many ledger orders the check offered to settle by
+ * naming the account. They are the legacy orders this account's listing does not name, and
+ * each one was listed by the panel: the count comes from that list, never from a subtraction
+ * of the server counts, which would count rows nobody was shown. */
+function gigahostAssociationUnstated(preview) {
+    return preview && Array.isArray(preview.unstated_orders) ? preview.unstated_orders.length : 0;
 }
 
 /* gigahostAssociationPreviewText states what the confirmation would do, and what it
  * would cost: the rows this account no longer lists are the ones the next existence
  * check marks absent. */
-function gigahostAssociationPreviewText(preview, includeUnlisted) {
-    if (!preview || (Number(preview.candidates) || 0) === 0) {
+function gigahostAssociationPreviewText(preview, includeUnlisted, includeUnstated) {
+    if (!preview || ((Number(preview.candidates) || 0) === 0 && gigahostAssociationUnstated(preview) === 0)) {
         return _('gigahost_association_nothing');
     }
     const parts = [
         gigahostAssociationFormat(_('gigahost_association_preview'), [
-            gigahostAssociationWanted(preview, includeUnlisted),
+            gigahostAssociationWanted(preview, includeUnlisted, includeUnstated),
             Number(preview.candidates) || 0
         ])
     ];
     const unlisted = Number(preview.unlisted) || 0;
     if (unlisted > 0) {
         parts.push(gigahostAssociationFormat(_('gigahost_association_preview_unlisted'), [unlisted]));
+    }
+    const unstated = gigahostAssociationUnstated(preview);
+    if (unstated > 0) {
+        parts.push(gigahostAssociationFormat(_('gigahost_association_preview_unstated'), [unstated]));
     }
     const unattributed = Number(preview.unattributed) || 0;
     if (unattributed > 0) {
@@ -125,6 +138,13 @@ function gigahostAssociationOutcomeText(result) {
     if (unlisted > 0) {
         parts.push(gigahostAssociationFormat(_('gigahost_association_done_unlisted'), [unlisted]));
     }
+    // The ledger rows are reported apart from the server rows: an operator who settled
+    // three legacy orders has to be able to see three, and a total that mixed them with the
+    // servers beside them would say neither.
+    const stated = Number(result.order_statements) || 0;
+    if (stated > 0) {
+        parts.push(gigahostAssociationFormat(_('gigahost_association_done_stated'), [stated]));
+    }
     if (unattributed > 0) {
         parts.push(gigahostAssociationFormat(_('gigahost_association_preview_unattributed'), [
             unattributed,
@@ -141,10 +161,11 @@ function gigahostAssociationOutcomeText(result) {
  * The unlisted field is derived from the administrator's own choice, never from a
  * default: an absent field and false mean the same thing to the panel, and false is
  * what an untouched control says. */
-function gigahostAssociationRequest(previewID, includeUnlisted) {
+function gigahostAssociationRequest(previewID, includeUnlisted, includeUnstated) {
     return {
         preview_id: previewID === undefined || previewID === null ? '' : String(previewID),
-        include_unlisted: includeUnlisted === true
+        include_unlisted: includeUnlisted === true,
+        include_unstated_orders: includeUnstated === true
     };
 }
 
@@ -183,6 +204,8 @@ function renderGigahostAssociationPreview(state, preview, fresh) {
     state.preview = preview || null;
     const choice = document.getElementById('gigahostAssociationUnlistedChoice');
     const checkbox = document.getElementById('gigahostAssociationIncludeUnlisted');
+    const unstatedChoice = document.getElementById('gigahostAssociationUnstatedChoice');
+    const unstatedBox = document.getElementById('gigahostAssociationIncludeUnstated');
     const outcome = document.getElementById('gigahostAssociationOutcome');
     const confirm = document.getElementById('btnGigahostAssociationConfirm');
 
@@ -193,14 +216,23 @@ function renderGigahostAssociationPreview(state, preview, fresh) {
     // cannot make meaningfully.
     gigahostAssociationShow(choice, unlisted > 0);
 
+    // The ledger half is its own consent for the same reason: a legacy order is one the
+    // listing cannot name, and stating its owner is a decision, not a side effect of the
+    // server rows beside it.
+    const unstated = preview ? gigahostAssociationUnstated(preview) : 0;
+    if (unstatedBox && (fresh || unstated === 0)) unstatedBox.checked = false;
+    gigahostAssociationShow(unstatedChoice, unstated > 0);
+
     const previewID = preview && preview.preview_id ? String(preview.preview_id) : '';
     if (outcome) {
-        outcome.textContent = gigahostAssociationPreviewText(preview, checkbox && checkbox.checked);
+        outcome.textContent = gigahostAssociationPreviewText(
+            preview, checkbox && checkbox.checked, unstatedBox && unstatedBox.checked);
         gigahostAssociationShow(outcome, true);
     }
     // A confirmation without the preview it answers has nothing to bind: the panel
     // would have to apply it to whichever account answers next.
-    gigahostAssociationShow(confirm, previewID !== '' && gigahostAssociationWanted(preview, checkbox && checkbox.checked) > 0);
+    gigahostAssociationShow(confirm, previewID !== '' &&
+        gigahostAssociationWanted(preview, checkbox && checkbox.checked, unstatedBox && unstatedBox.checked) > 0);
 }
 
 function renderGigahostAssociationOutcome(result) {
@@ -247,6 +279,7 @@ async function runGigahostAssociationPreview(state) {
 async function runGigahostAssociation(state) {
     if (state.inFlight) return;
     const checkbox = document.getElementById('gigahostAssociationIncludeUnlisted');
+    const unstatedBox = document.getElementById('gigahostAssociationIncludeUnstated');
     // Without a preview there is no account and no unlisted scope to bind the
     // confirmation to, so there is nothing this action could legitimately do.
     const previewID = state.preview && state.preview.preview_id ? String(state.preview.preview_id) : '';
@@ -256,16 +289,22 @@ async function runGigahostAssociation(state) {
     try {
         const result = await API.post(
             '/api/admin/hosting/gigahost/account-association',
-            gigahostAssociationRequest(previewID, checkbox && checkbox.checked),
+            gigahostAssociationRequest(previewID, checkbox && checkbox.checked,
+                unstatedBox && unstatedBox.checked),
             {silent: true}
         );
         renderGigahostAssociationOutcome(result);
-        // The one-time action has run: the choice it covered is spent, so the switch
-        // is hidden AND cleared. Leaving it checked would carry that consent into a
+        // The one-time action has run: the choices it covered are spent, so the switches
+        // are hidden AND cleared. Leaving them checked would carry that consent into a
         // later preview for a different set of rows.
         if (checkbox) checkbox.checked = false;
+        if (unstatedBox) unstatedBox.checked = false;
         gigahostAssociationShow(document.getElementById('gigahostAssociationUnlistedChoice'), false);
+        gigahostAssociationShow(document.getElementById('gigahostAssociationUnstatedChoice'), false);
         state.preview = null;
+        // Statements just recorded are now reversible, so the list that offers the
+        // reversal is re-read rather than left describing the state before this run.
+        await loadGigahostStatedOrders();
     } catch (err) {
         const outcome = document.getElementById('gigahostAssociationOutcome');
         if (outcome) {
@@ -277,6 +316,117 @@ async function runGigahostAssociation(state) {
     } finally {
         state.inFlight = false;
         gigahostAssociationBusy(state);
+    }
+}
+
+/* renderGigahostStatedOrders shows the statements already recorded, each with the one
+ * control that takes it back.
+ *
+ * A statement is a decision, and a decision an operator cannot see afterwards is one they
+ * cannot correct. Each row therefore carries the account, who stated it and when, and what
+ * withdrawing it would and would not do: an order the panel already recorded as gone stays
+ * gone, so the row says so rather than offering a reversal that looks like it restores a
+ * deployment. */
+function renderGigahostStatedOrders(payload) {
+    const container = document.getElementById('gigahostStatedOrders');
+    if (!container) return;
+    container.textContent = '';
+    const rows = payload && Array.isArray(payload.stated_orders) ? payload.stated_orders : [];
+    if (rows.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'text-muted';
+        empty.textContent = _('gigahost_association_stated_none');
+        container.appendChild(empty);
+        return;
+    }
+    rows.forEach(row => {
+        const line = document.createElement('div');
+        line.className = 'settings-row';
+        line.setAttribute('data-stated-order', row.order_id);
+
+        const body = document.createElement('div');
+        body.className = 'settings-stack-sm';
+
+        const label = document.createElement('span');
+        label.textContent = gigahostAssociationFormat(
+            _('gigahost_association_stated_row'),
+            ['Gigahost-' + row.order_id, row.provider_account, row.stated_by || '', row.stated_at || '']);
+        body.appendChild(label);
+
+        // The consequence is stated on the row, not in a tooltip: withdrawing stops the
+        // next omission from counting and does not bring back a deployment already
+        // recorded as gone.
+        const note = document.createElement('p');
+        note.className = 'form-hint';
+        note.textContent = _(row.retired
+            ? 'gigahost_association_stated_retired'
+            : 'gigahost_association_stated_live');
+        body.appendChild(note);
+        line.appendChild(body);
+
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-secondary btn-sm';
+        button.textContent = _('gigahost_association_withdraw');
+        button.addEventListener('click', () => runGigahostOrderWithdrawal(row.order_id, row.provider_account));
+        line.appendChild(button);
+
+        container.appendChild(line);
+    });
+}
+
+/* runGigahostOrderWithdrawal takes back one statement.
+ *
+ * It names the account being withdrawn, which is the panel's own guard against a stale
+ * screen: a statement recorded after this row was read names a different account (or the
+ * same one on a newer row), and the endpoint refuses rather than withdrawing a decision
+ * nobody asked about. */
+async function runGigahostOrderWithdrawal(orderID, accountID) {
+    if (!orderID || !accountID) return;
+    const outcome = document.getElementById('gigahostAssociationOutcome');
+    try {
+        const result = await API.delete(
+            '/api/admin/hosting/gigahost/orders/' + encodeURIComponent(orderID) + '/account-statement',
+            {account_id: String(accountID)},
+            {silent: true}
+        );
+        if (outcome) {
+            outcome.textContent = gigahostAssociationFormat(_('gigahost_association_withdrawn'), [
+                'Gigahost-' + orderID,
+                result && result.retired ? _('gigahost_association_stated_retired') : _('gigahost_association_stated_live')
+            ]);
+            gigahostAssociationShow(outcome, true);
+        }
+        await loadGigahostStatedOrders();
+    } catch (err) {
+        if (outcome) {
+            outcome.textContent = gigahostAssociationFormat(_('gigahost_association_failed'), [
+                err && err.message ? err.message : ''
+            ]);
+            gigahostAssociationShow(outcome, true);
+        }
+    }
+}
+
+/* loadGigahostStatedOrders reads the statements this panel holds. It is a read of the
+ * panel's own records and performs no provider call, so an unreachable provider does not
+ * hide the reversals an administrator may need. */
+async function loadGigahostStatedOrders() {
+    const container = document.getElementById('gigahostStatedOrders');
+    if (!container) return null;
+    try {
+        const payload = await API.get('/api/admin/hosting/gigahost/stated-orders', {silent: true});
+        renderGigahostStatedOrders(payload);
+        return payload;
+    } catch (err) {
+        container.textContent = '';
+        const failed = document.createElement('span');
+        failed.className = 'text-muted';
+        failed.textContent = gigahostAssociationFormat(_('gigahost_association_failed'), [
+            err && err.message ? err.message : ''
+        ]);
+        container.appendChild(failed);
+        return null;
     }
 }
 
@@ -312,6 +462,15 @@ function initGigahostAssociation() {
             renderGigahostAssociationPreview(state, state.preview, false);
         });
     }
+    const unstatedBox = document.getElementById('gigahostAssociationIncludeUnstated');
+    if (unstatedBox) {
+        unstatedBox.addEventListener('change', () => {
+            renderGigahostAssociationPreview(state, state.preview, false);
+        });
+    }
+    // The reversals are read once on load: they are the panel's own records, so there is
+    // nothing to preview and no provider read to wait for.
+    loadGigahostStatedOrders();
     return state;
 }
 

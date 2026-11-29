@@ -1164,5 +1164,15 @@
   "vpn_active_problems": "مشکلات فعال",
   "vpn_no_active_problems": "هیچ مشکل فعالی وجود ندارد.",
   "vpn_problems_unavailable": "خواندن مشکلات فعال ممکن نشد.",
-  "vpn_view_active_problems": "مشاهده مشکلات فعال"
+  "vpn_view_active_problems": "مشاهده مشکلات فعال",
+  "gigahost_association_include_unstated": "همچنین اعلام کنید که این حساب مالک سفارش‌های قدیمی است که در فهرست آن نیستند. اگر حساب درست باشد، بررسی وجود بعدی آن‌ها را حذف‌شده ثبت می‌کند.",
+  "gigahost_association_preview_unstated": "%d سفارش قدیمی فقط با نام بردن حساب آن‌ها قابل تعیین است.",
+  "gigahost_association_done_stated": "%d سفارش قدیمی به‌عنوان متعلق به این حساب ثبت شد.",
+  "gigahost_association_stated_title": "اظهارنامه‌های حساب ثبت‌شده",
+  "gigahost_association_stated_none": "هیچ سفارش قدیمی با نام بردن حساب آن تعیین نشده است.",
+  "gigahost_association_stated_row": "%s متعلق به حساب %s است، اظهارشده توسط %s در %s.",
+  "gigahost_association_stated_retired": "قبلاً حذف‌شده ثبت شده است. پس گرفتن اظهارنامه آن را بازنمی‌گرداند.",
+  "gigahost_association_stated_live": "هنوز فعال است. پس گرفتن اظهارنامه شمارش غیبت‌های بعدی را متوقف می‌کند.",
+  "gigahost_association_withdraw": "پس گرفتن اظهارنامه",
+  "gigahost_association_withdrawn": "%s: اظهارنامه پس گرفته شد. %s"
 }
