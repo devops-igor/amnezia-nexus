@@ -484,6 +484,8 @@
   "vpn_fwd_kpi_throughput": "吞吐量",
   "vpn_fwd_show_all": "显示所有路由",
   "vpn_fwd_show_problems": "仅显示问题路由",
+  "vpn_fwd_routes_problem_count": "问题路由：%d",
+  "vpn_fwd_routes_all_count": "全部路由：%d",
   "vpn_fwd_consistent": "一致",
   "vpn_fwd_inconsistent": "检测到不一致",
   "vpn_fwd_healthy": "正常",

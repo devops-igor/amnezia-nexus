@@ -484,6 +484,8 @@
   "vpn_fwd_kpi_throughput": "توان عملیاتی",
   "vpn_fwd_show_all": "نمایش همه مسیرها",
   "vpn_fwd_show_problems": "فقط مسیرهای مشکل‌دار",
+  "vpn_fwd_routes_problem_count": "مسیرهای مشکل‌دار: %d",
+  "vpn_fwd_routes_all_count": "همه مسیرها: %d",
   "vpn_fwd_consistent": "سازگار",
   "vpn_fwd_inconsistent": "عدم تطابق شناسایی شد",
   "vpn_fwd_healthy": "سالم",

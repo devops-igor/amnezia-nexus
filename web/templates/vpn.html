@@ -340,7 +340,14 @@
                         <span class="vpn-fold-label">
                             <svg class="icon text-muted" aria-hidden="true"><use href="#icon-network"></use></svg>
                             <span>{{ _ "vpn_fwd_panel_problems" }}</span>
-                            <span id="vpn-fwd-routes-badge" class="badge badge-secondary">0</span>
+                            {{/* The numeral counts a DIFFERENT population in each toggle state:
+                                 problem routes by default, every route once "Show All Routes"
+                                 is on. Rendered bare it read as the problem count beside this
+                                 heading, so a healthy fleet displayed a naked 22 over an empty
+                                 problem list (issue #1016). The label names the population and
+                                 is written by vpnRenderRoutesCountBadge in health_summary.js,
+                                 the one place that knows which list it drew. */}}
+                            <span id="vpn-fwd-routes-badge" class="badge badge-secondary" data-count-kind="routes"></span>
                         </span>
                         <span class="vpn-fold-actions">
                             <button type="button" class="btn btn-sm btn-ghost" id="vpn-routes-toggle-all-btn" data-action="vpn-toggle-show-all-routes">{{ _ "vpn_fwd_show_all" }}</button>

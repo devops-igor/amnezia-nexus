@@ -211,16 +211,53 @@ function vpnCloseDiagnostics() {
     vpnSetDiagnosticsOpen(false, 'entry');
 }
 
+// vpnShowAllRoutesSelected reads the disclosure's own toggle state. It is the one
+// place the route table's population is decided, so the badge's label and the rows
+// beneath it cannot disagree about which list is on screen.
+function vpnShowAllRoutesSelected() {
+    if (typeof window !== 'undefined' && typeof window.vpnShowAllRoutes !== 'undefined') {
+        return !!window.vpnShowAllRoutes;
+    }
+    return typeof vpnShowAllRoutes !== 'undefined' && !!vpnShowAllRoutes;
+}
+
+// vpnRenderRoutesCountBadge is the ONLY writer of #vpn-fwd-routes-badge.
+//
+// The disclosure lists problem routes by default and every route once "Show All
+// Routes" is on, so the same numeral counts a different population in each state.
+// Rendered bare it read as the problem count: beside the "Problem-First Routes"
+// heading, a healthy fleet with no problem rows displayed a naked 22 (issue #1016).
+// The label therefore travels WITH the count, and each state names the population it
+// counted, so the heading and the number cannot be read as contradicting each other.
+//
+// An unavailable forwarder is not a count of zero. The badge states that nothing was
+// measured rather than inventing a numeral nobody read.
+function vpnRenderRoutesCountBadge(showAll, count) {
+    const badgeElem = document.getElementById('vpn-fwd-routes-badge');
+    if (!badgeElem) return;
+    if (count === null || typeof count === 'undefined') {
+        badgeElem.textContent = _('vpn_diag_not_measured');
+        badgeElem.setAttribute('data-count-state', 'unmeasured');
+        return;
+    }
+    // Two keys, not one vague word: the count means something different in each
+    // state, so the label has to change with it.
+    const label = showAll ? _('vpn_fwd_routes_all_count') : _('vpn_fwd_routes_problem_count');
+    badgeElem.textContent = label.replace('%d', String(count));
+    badgeElem.setAttribute('data-count-state', 'measured');
+    badgeElem.setAttribute('data-count-population', showAll ? 'all' : 'problem');
+}
+
 function vpnRenderRoutePressure(status, allRouteList) {
     const isAvailable = !!status && status.forwarder_available === true;
-    const badgeElem = document.getElementById('vpn-fwd-routes-badge');
+    const showAll = vpnShowAllRoutesSelected();
     const summaryStatus = document.getElementById('vpn-fwd-routes-summary-status');
     const tbody = document.getElementById('vpn-fwd-routes-tbody');
     const table = document.getElementById('vpn-fwd-routes-table');
     const emptyDiv = document.getElementById('vpn-fwd-routes-empty');
 
     if (!isAvailable) {
-        if (badgeElem) badgeElem.textContent = '0';
+        vpnRenderRoutesCountBadge(showAll, null);
         if (summaryStatus) {
             summaryStatus.textContent = _('vpn_forwarder_unavailable') || 'Not reported';
             summaryStatus.style.color = 'var(--text-muted)';
@@ -231,8 +268,6 @@ function vpnRenderRoutePressure(status, allRouteList) {
         return { routeHasPressure: false };
     }
 
-    const showAll = (typeof window !== 'undefined' && typeof window.vpnShowAllRoutes !== 'undefined') ?
-        window.vpnShowAllRoutes : (typeof vpnShowAllRoutes !== 'undefined' && vpnShowAllRoutes);
     const routeItems = showAll ? allRouteList : (status.problem_routes || []);
 
     let routeHasPressure = false;
@@ -252,9 +287,7 @@ function vpnRenderRoutePressure(status, allRouteList) {
         routeHasPressure = true;
     }
 
-    if (badgeElem) {
-        badgeElem.textContent = String(routeItems.length);
-    }
+    vpnRenderRoutesCountBadge(showAll, routeItems.length);
 
     if (tbody) {
         tbody.textContent = '';
