@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.1.0] - Vega - 2026-11-29
+
+A release that puts the VPN subject back on one page, brings every server and deployment into one Servers section, and makes the retirement of a finished hosting order a decision the whole panel obeys.
+
+### Added
+- One Servers section: registered servers, deployments awaiting setup, terminal deployments and the hosting controls share a single grid, and the Settings hosting card is gone with its copy removed from all five locales (#1005).
+- Orders the provider no longer lists stop being polled and stop offering setup, recorded only from a successful inventory read attributed to the account that bought them.
+- A cancelled order, or any order that ended without a panel server, shows as DELETED with no action, is excluded from awaiting-setup counts and is never polled.
+- The VPN page is one page again: four signals and the health headline above the fold, Backends below, Diagnostics behind a disclosure, and the retired routes redirect into it (#1006).
+- A browser coverage gate: a pull request that changes a page must run a suite covering that page, with shared modules mapped to every surface that consumes them (#1010).
+
+### Changed
+- Retirement now stops setup work wherever it can still commit, and one predicate is shared by the polling loop, the status readout and the store, so no later observation can overwrite a recorded ending.
+- The race shard has its own budget, and the production password hash factor is pinned by a test rather than left implicit.
+
+### Fixed
+- The diagnostics browser test drives the lazy chart module after opening its section, so the lifecycle job stops failing on a page the test never opened (#1009).
+
+### Removed
+- The Settings > Gigahost Cloud Hosting card, with its controls moved into the Servers section.
+- The separate VPN Overview, Backends and Diagnostics pages, replaced by the single VPN page.
+
 ## [4.0.0] - Sirius - 2026-11-27
 
 A release that gives routing and VPN health their own pages, stops the panel offering a server the provider no longer lists, and retires the last legacy API routes.
