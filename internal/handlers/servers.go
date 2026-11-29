@@ -660,7 +660,7 @@ func (h *Handlers) persistInstalledProtocol(
 	ctx context.Context,
 	serverID int64,
 	server *models.Server,
-	protocol, reqPort string,
+	protocol, reqPort, orderID string,
 ) (string, error) {
 	if server.Protocols == nil {
 		server.Protocols = make(map[string]any)
@@ -672,7 +672,10 @@ func (h *Handlers) persistInstalledProtocol(
 	protoMeta["installed"] = true
 	setProtocolPortFallback(protoMeta, reqPort)
 	server.Protocols[protocol] = protoMeta
-	if err := h.db.UpdateServerProtocols(ctx, serverID, server.Protocols); err != nil {
+	// orderID names the deployment this installation belongs to, and the write asks that
+	// order's own ending inside the store's critical section. An empty id is the
+	// administrator's own install, where no order is involved.
+	if err := h.db.UpdateServerProtocolsForOrder(ctx, serverID, server.Protocols, orderID); err != nil {
 		return "", err
 	}
 	auditPort := reqPort
@@ -760,7 +763,7 @@ func (h *Handlers) InstallProtocolHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	auditPort, err := h.persistInstalledProtocol(ctx, serverID, server, req.Protocol, req.Port)
+	auditPort, err := h.persistInstalledProtocol(ctx, serverID, server, req.Protocol, req.Port, "")
 	if err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to update server protocols")
 		return

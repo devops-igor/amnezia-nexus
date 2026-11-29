@@ -262,8 +262,24 @@ func TestObserverProvisioningTransitions(t *testing.T) {
 		t.Fatalf("order failure severity = %q", failed.Event.Severity)
 	}
 
-	order.Status = "unknown"
-	if err := db.UpdateGigahostOrder(ctx, order); err != nil {
+	// The ambiguous-outcome transition is staged on its own order rather than by overwriting
+	// the failure above. A journal-free `failed` row is a recorded ending - the provider
+	// ended provisioning before any panel work existed - and the ledger writer refuses to
+	// replace an ending with a different status, because that is what would make a finished
+	// order look actionable again. The production sequence for this event is a purchase whose
+	// outcome could not be confirmed, so the row starts pending and is observed as unknown.
+	ambiguous := &models.GigahostOrder{
+		OrderID: "order-101", Status: "pending",
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	if err := db.InsertGigahostOrder(ctx, ambiguous); err != nil {
+		t.Fatalf("insert ambiguous order: %v", err)
+	}
+	if err := observer.ObserveOnce(ctx); err != nil {
+		t.Fatalf("ambiguous baseline: %v", err)
+	}
+	ambiguous.Status = "unknown"
+	if err := db.UpdateGigahostOrder(ctx, ambiguous); err != nil {
 		t.Fatalf("unknown order: %v", err)
 	}
 	if err := observer.ObserveOnce(ctx); err != nil {
@@ -271,6 +287,10 @@ func TestObserverProvisioningTransitions(t *testing.T) {
 	}
 	if observerTestEvent(t, notifier, "order.outcome_unknown").Event.Severity != models.NotificationSeverityCritical {
 		t.Fatal("ambiguous order outcome must be critical")
+	}
+	// The failure above is untouched by that transition: the ending survives.
+	if stored, found, err := db.GetGigahostOrder(ctx, order.OrderID); err != nil || !found || stored.Status != "failed" {
+		t.Fatalf("the recorded failure was replaced: %+v found=%v err=%v", stored, found, err)
 	}
 
 	intent := &models.GigahostSetupIntent{

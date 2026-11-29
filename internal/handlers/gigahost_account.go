@@ -9,6 +9,7 @@ package handlers
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 
 	"github.com/devops-igor/amnezia-nexus/internal/provider/gigahost"
@@ -31,6 +32,27 @@ func gigahostAccountIdentity(account *gigahost.AccountInfo) string {
 		return custID
 	}
 	return strings.TrimSpace(account.ID)
+}
+
+// gigahostCredentialAccount resolves the provider account a client acts for, for the
+// purpose of recording it on a purchase the eligibility gate did not need to read.
+//
+// It is best effort by design and never fails the purchase. This is an attribution step:
+// a provider that cannot answer its own identity leaves the order recorded with an unknown
+// owner, which keeps the order managed and out of every existence decision. The purchase is
+// never blocked by it, and the failure is not silent - the row carries the empty owner the
+// association action and the deployment card both key on.
+func (h *Handlers) gigahostCredentialAccount(ctx context.Context, client gigahost.Client) string {
+	if client == nil {
+		return ""
+	}
+	account, err := client.GetAccount(ctx)
+	if err != nil {
+		slog.Info("Provider account identity unavailable at purchase; the order will record an unknown owner",
+			"provider", gigahostInventoryProvider)
+		return ""
+	}
+	return gigahostAccountIdentity(account)
 }
 
 // gigahostServerAccount returns the account the provider says owns one of its

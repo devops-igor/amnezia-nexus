@@ -24,13 +24,17 @@ type associationReasonCount struct {
 
 // associationPreview mirrors the preview response.
 type associationPreview struct {
-	PreviewID    string                   `json:"preview_id"`
-	Candidates   int                      `json:"candidates"`
-	AlreadyBound int                      `json:"already_bound"`
-	Attributable int                      `json:"attributable"`
-	Unlisted     int                      `json:"unlisted"`
-	Unattributed int                      `json:"unattributed"`
-	Reasons      []associationReasonCount `json:"reasons"`
+	PreviewID    string `json:"preview_id"`
+	Candidates   int    `json:"candidates"`
+	AlreadyBound int    `json:"already_bound"`
+	// OrderCandidates is the ledger population: orders whose owning provider account
+	// the panel does not know. They are counted separately from the server rows because
+	// an order that never registered a server exists only on the ledger.
+	OrderCandidates int                      `json:"order_candidates"`
+	Attributable    int                      `json:"attributable"`
+	Unlisted        int                      `json:"unlisted"`
+	Unattributed    int                      `json:"unattributed"`
+	Reasons         []associationReasonCount `json:"reasons"`
 }
 
 // associationResult mirrors the action response.

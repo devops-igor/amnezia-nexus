@@ -188,8 +188,7 @@ func startNaiveConsumerSite(t *testing.T, answerPayload bool) *naiveConsumerSite
 	// The listener has no host matcher, so the CONNECT target (the hairpin back to
 	// this same listener) is accepted the way production's hostless listener
 	// accepts arbitrary destinations.
-	proxyPort := freeNaiveConsumerPort(t)
-	httpPort := freeNaiveConsumerPort(t)
+	proxyPort, httpPort := naiveConsumerDistinctPorts(t, originPort)
 	caddyfile := fmt.Sprintf(`{
     admin off
     auto_https disable_redirects
@@ -225,6 +224,13 @@ https://127.0.0.1:%d {
 	// #nosec G204 -- the binary is resolved from PATH/GOPATH and the config from
 	// t.TempDir(); no test-controlled string reaches the shell.
 	caddyCmd := exec.CommandContext(caddyCtx, caddyBin, "run", "--config", caddyfilePath, "--adapter", "caddyfile")
+	// Caddy explains every startup refusal on its own output - which port collided,
+	// which directive it rejected. Discarding it leaves the readiness wait reporting a
+	// bare "exit status 1", so a real failure and a fixture mistake look identical and
+	// neither can be diagnosed from the log.
+	var caddyOutput strings.Builder
+	caddyCmd.Stdout = &caddyOutput
+	caddyCmd.Stderr = &caddyOutput
 	caddy, err := startReaped(caddyCmd)
 	if err != nil {
 		caddyCancel()
@@ -239,7 +245,8 @@ https://127.0.0.1:%d {
 	endpoint := net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))
 	if err := waitForReady(endpoint, caddy, 30*time.Second); err != nil {
 		caddyCancel()
-		t.Fatalf("caddy never became ready on %s: %v", endpoint, err)
+		_ = caddy.wait()
+		t.Fatalf("caddy never became ready on %s: %v%s", endpoint, err, naiveConsumerCaddyDiagnosis(caddyOutput.String()))
 	}
 
 	site := &naiveConsumerSite{
@@ -333,20 +340,6 @@ func resolveNaiveConsumerCaddy() string {
 		}
 	}
 	return ""
-}
-
-// freeNaiveConsumerPort reserves and releases a loopback port.
-func freeNaiveConsumerPort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve loopback port: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release loopback port: %v", err)
-	}
-	return port
 }
 
 // writeNaiveConsumerCerts mints a fixture CA plus a leaf for 127.0.0.1 and returns
@@ -444,6 +437,22 @@ var (
 // A missing binary is never turned into a synthetic success: the test skips with an
 // explicit reason and the named CI step shows the skip. CI provisions the binary
 // (musl loader + pinned release asset) precisely so the skip does not appear there.
+//
+// ACQUISITION WRITES NO PROCESS-WIDE STATE. It downloads straight to an explicit
+// destination path with the exported downloader and records the resolved path in this
+// package's own variable, so nothing here depends on NAIVE_BIN_PATH being set while the
+// download runs and nothing is left behind when it finishes. An earlier version pointed
+// the variable at the destination, downloaded, and restored the previous value - which
+// made the variable correct only INSIDE the sync.Once. Anything the helper returned to
+// was then free of it, and the subtle cases were the ones where the value had to outlive
+// the helper: a test that resolves the binary here and starts a proxy several frames
+// later reads the variable after the restore, not during it.
+//
+// The one write left is the caller-scoped t.Setenv below, which is deliberately the last
+// thing this function does and lasts exactly as long as the calling test: it points the
+// package (probe daemon and enablement dialer alike) at the resolved binary, and Go
+// restores the previous value when that test ends. So the value is visible for the whole
+// lifetime of the test that needs it, and no test can leak it past its own end.
 func requireNaiveConsumerBinary(t *testing.T) string {
 	t.Helper()
 
@@ -459,16 +468,15 @@ func requireNaiveConsumerBinary(t *testing.T) string {
 			naiveConsumerBinaryErr = fmt.Errorf("create binary directory: %w", err)
 			return
 		}
-		if err := os.Setenv(naive.NaiveBinPathEnv, filepath.Join(scratch, "naive")); err != nil {
-			naiveConsumerBinaryErr = fmt.Errorf("set %s: %w", naive.NaiveBinPathEnv, err)
-			return
-		}
-		path, err := naive.EnsureNaiveBinary(context.Background())
-		if err != nil {
+		// Download to an explicit path. This is the same pinned asset, checksum and
+		// extraction EnsureNaiveBinary performs; it just does not read the destination
+		// from the environment, so acquisition needs no process-wide write at all.
+		dest := filepath.Join(scratch, "naive")
+		if err := naive.DownloadNaiveBinary(context.Background(), dest, "", ""); err != nil {
 			naiveConsumerBinaryErr = err
 			return
 		}
-		verified, err := runnableNaiveBinary(path)
+		verified, err := runnableNaiveBinary(dest)
 		if err != nil {
 			naiveConsumerBinaryErr = err
 			return
@@ -480,10 +488,27 @@ func requireNaiveConsumerBinary(t *testing.T) string {
 		t.Skipf("native naive binary unavailable, so the automatic admission chain cannot be "+
 			"exercised truthfully: %v", naiveConsumerBinaryErr)
 	}
-	// t.Setenv points the package (probe daemon and enablement dialer alike) at the
-	// resolved binary for this test only, and records the restore automatically.
-	t.Setenv(naive.NaiveBinPathEnv, naiveConsumerBinaryPath)
+	naiveConsumerPointPackageAt(t, naiveConsumerBinaryPath)
 	return naiveConsumerBinaryPath
+}
+
+// naiveConsumerPointPackageAt makes the resolved binary visible to the code this test
+// drives, for exactly the life of the test.
+//
+// This is the ONLY writer of NAIVE_BIN_PATH in this fixture, and it is a separate
+// function so the ownership rule can be asserted on its own rather than only through a
+// test that needs a real download: see TestNaiveConsumerBinaryIsScopedToItsTest.
+//
+// t.Setenv is what makes both required properties true at once. It applies to the
+// calling test, so every step of that test - the probe daemon, the enablement dialer, a
+// proxy started several frames later - sees the resolved path; and Go restores the
+// previous value when the test ends, so nothing escapes into the next test. An earlier
+// version instead set the variable by hand around the download and restored it before
+// returning, which made the value correct only INSIDE the sync.Once and left callers
+// reading the pre-resolve value afterwards.
+func naiveConsumerPointPackageAt(t *testing.T, path string) {
+	t.Helper()
+	t.Setenv(naive.NaiveBinPathEnv, path)
 }
 
 // runnableNaiveBinary confirms path executes and reports itself as naive.
@@ -794,6 +819,25 @@ func waitForReady(endpoint string, p *reapedProcess, timeout time.Duration) erro
 		time.Sleep(50 * time.Millisecond)
 	}
 	return fmt.Errorf("process did not become ready on %s within %s", endpoint, timeout)
+}
+
+// naiveConsumerCaddyDiagnosis renders the last thing Caddy said, for the failure
+// message of a startup that never became ready.
+//
+// Only the tail is kept: Caddy's startup log is ~15 lines of informational output
+// before the line that matters, and a test log is not the place to paste all of it.
+// The empty string means Caddy said nothing at all, which is itself the finding - a
+// process that dies silently is not the same failure as one that explains itself.
+func naiveConsumerCaddyDiagnosis(output string) string {
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" {
+		return " (caddy produced no output)"
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) > 4 {
+		lines = lines[len(lines)-4:]
+	}
+	return ": caddy said: " + strings.Join(lines, " | ")
 }
 
 // TestNaiveConsumerReadyDetectsImmediateExit is the regression test for the

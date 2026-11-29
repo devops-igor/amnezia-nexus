@@ -100,9 +100,17 @@ func runEligibilityOrder(
 var accountStalled = errors.New("Client.Timeout exceeded while awaiting headers")
 
 // TestGigahostOrderHandler_EligibilityCatalogFirst covers the evaluation-order
-// change: a qualifying catalog means the account call cannot change the
-// decision, so it is skipped; every non-qualifying path keeps the existing
-// account fallback and its exact denial/error semantics.
+// change: a qualifying catalog means the eligibility DECISION never consults the
+// account, so an account answer cannot deny or fail a purchase the catalog allows; every
+// non-qualifying path keeps the existing account fallback and its exact denial/error
+// semantics.
+//
+// The account IS read once on the qualifying path, and that read is a different question
+// with a different contract: it exists only to record which account the order was bought
+// under, so the order's owner is durable and a later inventory read may judge it. It never
+// changes the decision - the case where it stalls still proceeds - which is what the
+// wantPosts/wantCode assertions pin. Unknown ownership is then the recorded state, and the
+// order is kept and managed rather than retired.
 func TestGigahostOrderHandler_EligibilityCatalogFirst(t *testing.T) {
 	positive := &gigahost.AccountInfo{Balance: 500, Currency: "NOK"}
 	zero := &gigahost.AccountInfo{}
@@ -120,21 +128,21 @@ func TestGigahostOrderHandler_EligibilityCatalogFirst(t *testing.T) {
 		wantBody         string
 	}{
 		{
-			name:             "catalog qualifies (arrears) and account stalls: proceeds, account not called",
+			name:             "catalog qualifies (arrears) and account stalls: proceeds, eligibility does not need the account",
 			catalog:          []gigahost.HourlyPlan{eligibilityPlan(101, 555, true, 0)},
 			accountErr:       accountStalled,
 			wantCode:         http.StatusOK,
 			wantPosts:        1,
-			wantAccountCalls: 0,
+			wantAccountCalls: 1, // attribution only; the failed answer is not fatal
 			wantCatalogCalls: 1,
 		},
 		{
-			name:             "catalog qualifies (credit) and account would deny: proceeds, account not called",
+			name:             "catalog qualifies (credit) and account would deny: proceeds, eligibility does not need the account",
 			catalog:          []gigahost.HourlyPlan{eligibilityPlan(101, 555, false, 120)},
 			account:          zero,
 			wantCode:         http.StatusOK,
 			wantPosts:        1,
-			wantAccountCalls: 0,
+			wantAccountCalls: 1,
 			wantCatalogCalls: 1,
 		},
 		{
@@ -231,6 +239,60 @@ func TestHasEligibility_AccountNeverReducesCatalogEligibility(t *testing.T) {
 	}
 }
 
+// TestGigahostPurchaseRecordsUnknownOwnershipWhenTheIdentityReadFails is the trade-off's
+// own control, and it is the direction this change must fail in.
+//
+// A qualifying catalog means the purchase does not depend on GET /account. Recording the
+// order's owner does, so the read is made once - but an unanswered identity must never cost
+// the operator the sale. The order is placed, and the only thing it lacks is an automatic
+// retirement: it is kept and managed, and an administrator can state the owner through the
+// existing association action.
+func TestGigahostPurchaseRecordsUnknownOwnershipWhenTheIdentityReadFails(t *testing.T) {
+	h, _, _ := setupTestHandlers(t)
+	var posts int32
+	h.SetGigahostClient(&mockGigahostClient{
+		getAccountFn: func(context.Context) (*gigahost.AccountInfo, error) {
+			return nil, accountStalled
+		},
+		getCatalogFn: func(context.Context) ([]gigahost.HourlyPlan, error) {
+			return []gigahost.HourlyPlan{eligibilityPlan(101, 555, true, 0)}, nil
+		},
+		getServersFn: func(context.Context) ([]gigahost.ServerInfo, error) {
+			return []gigahost.ServerInfo{}, nil
+		},
+		getDeployStatusFn: func(_ context.Context, orderID string) (*gigahost.DeployStatusResponse, error) {
+			return &gigahost.DeployStatusResponse{OrderID: orderID, Status: gigahost.StatusPending}, nil
+		},
+		orderServerSafeFn: func(context.Context, gigahost.OrderRequest) (*gigahost.OrderResponse, error) {
+			atomic.AddInt32(&posts, 1)
+			return &gigahost.OrderResponse{OrderID: "ord_unknown_owner", Status: gigahost.StatusPending}, nil
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/hosting/gigahost/order",
+		strings.NewReader(`{"pid":101,"price_id":555,"region_id":1,"os_id":12}`))
+	req = req.WithContext(middleware.WithSession(req.Context(), &models.SessionData{Role: models.RoleAdmin}))
+	w := httptest.NewRecorder()
+	h.GigahostOrderHandler(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("a failed identity read cost the purchase: status %d (body: %s)", w.Code, w.Body.String())
+	}
+	if atomic.LoadInt32(&posts) != 1 {
+		t.Fatalf("provider orders dispatched = %d, want 1", posts)
+	}
+	orders, err := h.getGigahostOrders(context.Background())
+	if err != nil || len(orders) != 1 {
+		t.Fatalf("read the ledger: n=%d err=%v", len(orders), err)
+	}
+	if orders[0].ProviderAccountID != "" {
+		t.Fatalf("an unanswered identity invented an owner: %q", orders[0].ProviderAccountID)
+	}
+	if orders[0].ProviderAccountKnown() {
+		t.Fatal("an order bought without an identity reports a known owner")
+	}
+}
+
 // TestGigahostOrderHandler_SkippedAccountKeepsEveryGuard is the control that the
 // evaluation-order change did not become a purchase bypass: with a qualifying
 // catalog, the unknown-purchase block and the matchable-plan requirement must
@@ -278,10 +340,11 @@ func TestGigahostOrderHandler_SkippedAccountKeepsEveryGuard(t *testing.T) {
 		if posts != 0 {
 			t.Errorf("provider orders dispatched = %d, want 0", posts)
 		}
-		// The catalog already qualifies, so the eligibility path must not have
-		// needed GET /account at all.
-		if accountCalls != 0 {
-			t.Errorf("GET /account calls = %d, want 0", accountCalls)
+		// The catalog already qualifies, so the eligibility DECISION must not have needed
+		// GET /account: exactly one call is made, and only to attribute the order to the
+		// account it is bought under.
+		if accountCalls != 1 {
+			t.Errorf("GET /account calls = %d, want exactly the one attribution read", accountCalls)
 		}
 	})
 }

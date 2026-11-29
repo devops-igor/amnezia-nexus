@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/service/gigahostsetup"
 )
@@ -192,6 +193,11 @@ func (h *Handlers) registerServerForInstall(
 	if client, clientErr := h.getGigahostClient(ctx, nil); clientErr == nil {
 		accountID = h.gigahostServerAccount(ctx, client, req.ProviderServerID)
 	}
+	// The shared registration writer asks the order's ending inside the insert's own
+	// transaction. The account read above is network work, and the journal write that
+	// opened this phase does not speak for what the ledger holds now: a complete
+	// inventory omission committed during that read retires the order, and no row may
+	// be created for a deployment the panel already records as gone.
 	server, err := h.registerDeployServer(ctx, req, order, 0, req.ProviderServerID, req.AssignedIP, fingerprint, accountID)
 	if err != nil {
 		return nil, err
@@ -252,6 +258,13 @@ func (h *Handlers) installProtocolStep(
 	}
 	plan.setStep("installing_protocol")
 	if _, err := h.installDeployProtocol(ctx, server, req); err != nil {
+		// A refusal from the install's own admission boundary is the order's ending, not a
+		// host failure: the runner must stop where it is rather than pause on a diagnosis
+		// that describes the wrong thing. installDeployProtocol only returns ErrOrderEnded
+		// for that decision, so the distinction is exact.
+		if errors.Is(err, database.ErrOrderEnded) {
+			return err
+		}
 		return fmt.Errorf("protocol %s installation failed: %w", req.GetEffectiveProtocol(), err)
 	}
 	_, err := journal.CompletePhase(ctx, models.SetupPhaseInstalled, "protocol_installed", server.ID)

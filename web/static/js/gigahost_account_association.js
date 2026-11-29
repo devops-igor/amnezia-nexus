@@ -41,7 +41,10 @@ const gigahostAssociationReasonKeys = {
     // not authorise its deletion. It still records no account.
     unlisted_not_confirmed: 'gigahost_association_reason_unlisted_not_confirmed',
     // The authorization stopped being current before this row was written.
-    authority_changed: 'gigahost_association_reason_authority_changed'
+    authority_changed: 'gigahost_association_reason_authority_changed',
+    // An order whose owning account is unknown, which this account's listing does not
+    // name. It stays unknown: no inventory read may judge it, so it keeps being managed.
+    order_not_listed: 'gigahost_association_reason_order_not_listed'
 };
 
 function gigahostAssociationReasonText(reasons) {

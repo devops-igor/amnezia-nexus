@@ -328,17 +328,22 @@ func failureKindFor(status int, err error) string {
 // plus the closed failure label the caller must use when releasing its
 // reservation, so a provider timeout arms the cooldown instead of leaving
 // repeated stalled reads unlimited.
+//
+// It also reports the provider account the resolved credential acts for, which the
+// purchase writer stamps on the ledger row. An empty value means the provider did not
+// name its account, and the purchase is then recorded with an unknown owner rather than
+// with a guess.
 func (h *Handlers) orderEligibilityAdmission(
 	ctx context.Context, w http.ResponseWriter, client gigahost.Client, req OrderServerPayload,
-) (plans []gigahost.HourlyPlan, handled bool, failureKind string) {
-	catalogPlans, err := h.verifyAccountEligibility(ctx, client)
+) (plans []gigahost.HourlyPlan, purchaseAccount string, handled bool, failureKind string) {
+	catalogPlans, account, err := h.verifyAccountEligibility(ctx, client)
 	if err != nil {
 		h.handleEligibilityError(w, err)
-		return nil, true, failureKindFor(eligibilityErrorStatus(err), err)
+		return nil, "", true, failureKindFor(eligibilityErrorStatus(err), err)
 	}
 	if err := validateOrderAgainstCatalog(catalogPlans, req); err != nil {
 		h.handleCatalogCheckError(w, err)
-		return nil, true, failureRequest
+		return nil, "", true, failureRequest
 	}
-	return catalogPlans, false, ""
+	return catalogPlans, account, false, ""
 }
