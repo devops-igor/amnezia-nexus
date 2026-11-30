@@ -89,6 +89,12 @@ USER appuser
 # argument of `docker run` replaces CMD wholesale, which broke the image
 # capability smoke (`docker run <image> --check-wan-capabilities` resolved to
 # `exec --check-wan-capabilities` and failed with 127).
+#
+# Signal contract: the exec form also makes the panel PID 1, so Docker delivers
+# SIGTERM straight to the panel's signal.NotifyContext handler and its bounded
+# shutdown runs. Nothing here may wrap the binary in a shell, and the container's
+# stop grace (`stop_grace_period` in the Compose example) must stay longer than
+# that shutdown budget — see README "Stop grace".
 ENTRYPOINT ["/app/panel"]
 
 # Default command: launch Amnezia Web Panel (arguments after the image name are
