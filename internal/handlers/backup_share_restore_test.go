@@ -332,8 +332,17 @@ func TestRestoreProtectsAgainstLegacyTokenOnlyArchive(t *testing.T) {
 	if dormant.ShareEnabled {
 		t.Error("a share the archive reported as off must stay off")
 	}
-	if dormant.ShareToken == nil || *dormant.ShareToken != "dormant-token" {
-		t.Error("a share that was already off keeps today's behaviour, including its token")
+	if dormant.ShareToken != nil && *dormant.ShareToken != "" {
+		t.Error("a dormant legacy token must be retired: its password policy is unknown and a later enable must not revive it")
+	}
+	if !dormant.ShareProtectionPending {
+		t.Error("a dormant share whose policy is unknown must require a fresh password before it can be enabled")
+	}
+	if strings.Contains(string(body), "dormant-token") {
+		t.Error("the retired dormant token appeared in the restore result")
+	}
+	if got := restoredCounts(t, body)["shares_disabled_no_password"]; got != 1 {
+		t.Errorf("shares_disabled_no_password = %d, want 1: only the enabled link was taken away", got)
 	}
 }
 
@@ -384,31 +393,31 @@ func TestRestorePasswordlessShareStaysUsable(t *testing.T) {
 }
 
 // TestRestoreBackupShare pins the decision for each shape of share metadata an
-// archive can carry, including the fail-safe reading of a null indicator.
+// archive can carry: whether the share ends enabled, which token survives, whether
+// protection is owed, and whether the entry counts as an interrupted link.
 func TestRestoreBackupShare(t *testing.T) {
 	cases := []struct {
 		name        string
 		entry       map[string]any
 		wantEnabled bool
 		wantToken   string
+		wantPending bool
 		wantCounted bool
 	}{
 		{
-			// A protected share never returns as a token-only share.
-			name:        "protected share is written off and counted",
+			name:        "protected share is written off, owes a password and counts",
 			entry:       map[string]any{"share_enabled": true, "share_token": "t", "share_password_protected": true},
-			wantCounted: true,
+			wantPending: true, wantCounted: true,
 		},
 		{
-			name:        "protected share without a token is still written off",
+			name:        "protected share without a token is still written off and counts",
 			entry:       map[string]any{"share_enabled": true, "share_password_protected": true},
-			wantCounted: true,
+			wantPending: true, wantCounted: true,
 		},
 		{
-			// The operator still has to set a password before using it.
-			name:        "protected share the archive says was off is counted too",
+			name:        "protected share the archive says was off owes a password but is not counted",
 			entry:       map[string]any{"share_enabled": false, "share_password_protected": true},
-			wantCounted: true,
+			wantPending: true,
 		},
 		{
 			name:        "stated passwordless share keeps its link",
@@ -420,47 +429,57 @@ func TestRestoreBackupShare(t *testing.T) {
 			entry: map[string]any{"share_enabled": true, "share_password_protected": false},
 		},
 		{
-			name:        "legacy enabled token without metadata is revoked",
+			name:      "stated passwordless share that was off keeps today's behaviour",
+			entry:     map[string]any{"share_enabled": false, "share_token": "pwless-dormant", "share_password_protected": false},
+			wantToken: "pwless-dormant",
+		},
+		{
+			name:        "legacy enabled token without metadata is retired, owes a password and counts",
 			entry:       map[string]any{"share_enabled": true, "share_token": "legacy"},
-			wantCounted: true,
+			wantPending: true, wantCounted: true,
 		},
 		{
-			name:  "legacy enabled share without a token is already refused",
-			entry: map[string]any{"share_enabled": true},
+			name:        "legacy enabled share without a token owes a password and counts",
+			entry:       map[string]any{"share_enabled": true},
+			wantPending: true, wantCounted: true,
 		},
 		{
-			name:      "share the archive reports as off keeps today's behaviour",
-			entry:     map[string]any{"share_enabled": false, "share_token": "dormant"},
-			wantToken: "dormant",
+			name:        "legacy dormant token is retired and owes a password, without counting",
+			entry:       map[string]any{"share_enabled": false, "share_token": "dormant"},
+			wantPending: true,
+		},
+		{
+			name:  "legacy share with nothing to protect keeps today's behaviour",
+			entry: map[string]any{"share_enabled": false},
 		},
 		{
 			name:        "null indicator is treated as absent, not passwordless",
 			entry:       map[string]any{"share_enabled": true, "share_token": "nullmeta", "share_password_protected": nil},
-			wantCounted: true,
+			wantPending: true, wantCounted: true,
 		},
 		{
 			name:        "string indicator is not trusted as a bool",
 			entry:       map[string]any{"share_enabled": true, "share_token": "stringmeta", "share_password_protected": "true"},
-			wantCounted: true,
+			wantPending: true, wantCounted: true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			u := &models.User{ShareEnabled: boolVal(tc.entry["share_enabled"])}
-			counted := restoreBackupShare(u, tc.entry)
+			got := restoreBackupShare(u, tc.entry)
 
-			if u.ShareEnabled != tc.wantEnabled {
-				t.Errorf("ShareEnabled = %v, want %v", u.ShareEnabled, tc.wantEnabled)
+			if got.enabled != tc.wantEnabled {
+				t.Errorf("enabled = %v, want %v", got.enabled, tc.wantEnabled)
 			}
-			if got := tokenOrEmpty(u.ShareToken); got != tc.wantToken {
-				t.Errorf("ShareToken = %q, want %q", got, tc.wantToken)
+			if token := tokenOrEmpty(got.token); token != tc.wantToken {
+				t.Errorf("token = %q, want %q", token, tc.wantToken)
 			}
-			if u.SharePasswordHash != nil {
-				t.Errorf("restore assigned a password verifier from the archive: %q", *u.SharePasswordHash)
+			if got.pending != tc.wantPending {
+				t.Errorf("pending = %v, want %v", got.pending, tc.wantPending)
 			}
-			if counted != tc.wantCounted {
-				t.Errorf("counted = %v, want %v", counted, tc.wantCounted)
+			if got.counted != tc.wantCounted {
+				t.Errorf("counted = %v, want %v", got.counted, tc.wantCounted)
 			}
 		})
 	}

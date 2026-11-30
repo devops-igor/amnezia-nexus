@@ -71,7 +71,10 @@ type UserItemResponse struct {
 	ShareEnabled         bool    `json:"share_enabled"`
 	ShareToken           *string `json:"share_token,omitempty"`
 	HasSharePassword     bool    `json:"has_share_password"`
-	Source               string  `json:"source"`
+	// ShareProtectionPending tells the Share dialog that this link lost its
+	// password in a restore, so a new one is required before it can be enabled.
+	ShareProtectionPending bool   `json:"share_protection_pending"`
+	Source                 string `json:"source"`
 }
 
 // PaginatedUsersResponse represents paginated user list response.

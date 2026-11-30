@@ -482,6 +482,11 @@ func (h *Handlers) DownloadBackupHandler(w http.ResponseWriter, r *http.Request)
 // reusable verification material for every role that may download it. A restore
 // therefore cannot re-establish protection and disables such a share instead,
 // so the owner sets a fresh password (issue #340).
+//
+// A share whose protection is still owed after an earlier restore reports the
+// same indicator. Without that, an export taken between the restore and the
+// fresh password would claim the share was passwordless, and a second restore
+// could enable it without one.
 func backupUserMap(u models.User) map[string]any {
 	return map[string]any{
 		"id":                       u.ID,
@@ -500,7 +505,7 @@ func backupUserMap(u models.User) map[string]any {
 		"monthly_tx":               u.MonthlyTx,
 		"traffic_reset_strategy":   u.TrafficResetStrategy,
 		"share_enabled":            u.ShareEnabled,
-		"share_password_protected": u.SharePasswordHash != nil && *u.SharePasswordHash != "",
+		"share_password_protected": (u.SharePasswordHash != nil && *u.SharePasswordHash != "") || u.ShareProtectionPending,
 		"created_at":               u.CreatedAt,
 		"awg_mimicry":              u.AWGMimicry,
 	}
@@ -821,57 +826,99 @@ func (h *Handlers) userFromBackupMap(uMap map[string]any) (*models.User, bool) {
 	if desc := strVal(uMap["description"]); desc != "" {
 		u.Description = &desc
 	}
-	disabledNoPassword := restoreBackupShare(u, uMap)
+	share := restoreBackupShare(u, uMap)
+	u.ShareEnabled = share.enabled
+	u.ShareToken = share.token
+	u.ShareProtectionPending = share.pending
 	if created := strVal(uMap["created_at"]); created != "" {
 		if t, err := time.Parse(time.RFC3339, created); err == nil {
 			u.CreatedAt = t
 		}
 	}
-	return u, disabledNoPassword
+	return u, share.counted
 }
 
-// restoreBackupShare applies a backup entry's share fields to the restored
-// record and reports whether a live share link had to be written off.
+// shareArchiveProtection is what an archive states about one share's password.
+type shareArchiveProtection int
+
+const (
+	// shareProtectionUnknown is the pre-indicator shape: the archive cannot say
+	// whether the share required a password.
+	shareProtectionUnknown shareArchiveProtection = iota
+	// shareProtectionOwed means the archive states the share required a password.
+	shareProtectionOwed
+	// shareProtectionNone means the archive states the share was passwordless.
+	shareProtectionNone
+)
+
+// shareProtectionFromArchive classifies the non-secret indicator. Only a real
+// bool is trusted; anything else is the shape that cannot say.
+func shareProtectionFromArchive(uMap map[string]any) shareArchiveProtection {
+	protected, known := uMap["share_password_protected"].(bool)
+	switch {
+	case !known:
+		return shareProtectionUnknown
+	case protected:
+		return shareProtectionOwed
+	default:
+		return shareProtectionNone
+	}
+}
+
+// backupShareRestore is the restore decision for one archive entry's share.
+//
+// pending means the row must be given a fresh password before it can be enabled
+// again: the archive said the share required one, or could not say, and a
+// credential-free archive never carries the verifier (issue #340 review).
+// counted means the restore took a live share away and the operator must reissue
+// it, so it belongs in the reported total.
+type backupShareRestore struct {
+	enabled bool
+	token   *string
+	pending bool
+	counted bool
+}
+
+// restoreBackupShare decides one archive entry's share state.
 //
 // share_password_protected is the only protection metadata a credential-free
 // archive can carry, and it is non-secret. Its three shapes decide the outcome:
 //
-//   - true: the share required a password, and the archive cannot carry the
-//     verifier. Protection cannot be re-established, so the share is written
-//     disabled with its token cleared and the operator sets a fresh password.
-//   - false: the archive states the share was passwordless; today's behavior.
-//   - absent or not a bool: the archive predates the indicator and cannot say.
-//     An enabled share holding a usable token is then treated as unsafe and
-//     written off for the same reason (issue #340).
-//
-// A share the archive reports as off keeps whatever it carried, so a later
-// deliberate enable reuses the token it always would have; an enabled share with
-// no token is disabled by the half-enabled guard without being counted, because
-// no distributed link was live.
-func restoreBackupShare(u *models.User, uMap map[string]any) bool {
+//   - true: the share required a password and the archive cannot carry the
+//     verifier, so the share is disabled, its token cleared, and protection is
+//     recorded as owed. The owner must supply a fresh password before it can be
+//     enabled again.
+//   - false: the archive states the share was passwordless; today's behavior,
+//     except that an enabled share with no token is still disabled by the
+//     half-enabled guard (no link material, so nothing is counted).
+//   - absent or not a bool: the archive cannot say. A share that was enabled, or
+//     that carries any token material, is treated the same way as the protected
+//     case and its token is retired: an old bearer whose password policy is
+//     unknown must not survive the restore in a form a later enable can reuse.
+func restoreBackupShare(u *models.User, uMap map[string]any) backupShareRestore {
 	token := strVal(uMap["share_token"])
-	if token != "" {
-		u.ShareToken = &token
-	}
-	protected, protectionKnown := uMap["share_password_protected"].(bool)
-	if protectionKnown && protected {
-		u.ShareEnabled = false
-		u.ShareToken = nil
-		return true
-	}
-	if !u.ShareEnabled {
-		return false
-	}
+	wasEnabled := u.ShareEnabled
+	withToken := backupShareRestore{enabled: wasEnabled, token: &token}
 	if token == "" {
-		u.ShareEnabled = false
-		return false
+		withToken.token = nil
 	}
-	if protectionKnown {
-		return false
+
+	switch shareProtectionFromArchive(uMap) {
+	case shareProtectionNone:
+		if wasEnabled && token == "" {
+			withToken.enabled = false
+		}
+		return withToken
+	case shareProtectionOwed:
+		return backupShareRestore{pending: true, counted: wasEnabled}
+	default:
+		if !wasEnabled && token == "" {
+			return backupShareRestore{}
+		}
+		// Retire the token in every remaining shape: its password policy is
+		// unknown, so no later enable may republish the same bearer.
+		return backupShareRestore{pending: true, counted: wasEnabled}
 	}
-	u.ShareEnabled = false
-	u.ShareToken = nil
-	return true
 }
 
 // Helper functions for type-safe extraction from backup maps.

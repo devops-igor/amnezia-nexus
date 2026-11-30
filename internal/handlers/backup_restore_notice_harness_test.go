@@ -227,3 +227,44 @@ console.log('RESTORE_TOAST=' + JSON.stringify(toasts[toasts.length - 1]));
 		t.Errorf("zero-count restore notice type = %q, want success", kind)
 	}
 }
+
+// TestRestoreNoticeWarnsForPreIndicatorTokenlessArchive is the AUD-340-03
+// regression through the shipped Settings controller: an archive written before
+// the indicator existed enables a share and carries no token (the redacted v2
+// shape). The operator must still be told the link has to be reissued.
+func TestRestoreNoticeWarnsForPreIndicatorTokenlessArchive(t *testing.T) {
+	h, _, _ := setupTestHandlers(t)
+
+	archive, err := json.Marshal(models.BackupData{
+		FormatVersion: 2,
+		Users: []map[string]any{{
+			"id": "notice-v2", "username": "noticev2", "role": "user",
+			"enabled": true, "share_enabled": true,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("build archive: %v", err)
+	}
+
+	scenario := `
+const input = doc.getElementById('backupFile');
+const file = new w.File([CFG.archive], 'backup.json', {type: 'application/json'});
+Object.defineProperty(input, 'files', {value: [file], configurable: true});
+const running = w.handleRestore({target: input});
+await until(() => doc.getElementById('nexusConfirmModal').classList.contains('active'), 'restore confirm dialog');
+doc.getElementById('nexusConfirmOkBtn').click();
+await running;
+await until(() => toasts.length > 0, 'restore toast');
+console.log('RESTORE_TOAST=' + JSON.stringify(toasts[toasts.length - 1]));
+`
+	out := runRestoreScenario(t, h, archive, scenario)
+	message, kind := restoreToastFromOutput(t, out)
+
+	want := strings.ReplaceAll("Restore finished, but {count} share link(s) lost their password and were disabled. Re-enable each one with a new password. Restarting...", "{count}", "1")
+	if message != want {
+		t.Errorf("pre-indicator restore notice = %q, want %q", message, want)
+	}
+	if kind != "warning" {
+		t.Errorf("pre-indicator restore notice type = %q, want warning", kind)
+	}
+}

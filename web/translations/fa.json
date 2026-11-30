@@ -335,7 +335,7 @@
   "share_access": "اشتراک‌گذاری دسترسی",
   "share_not_found": "404 یافت نشد",
   "share_not_found_desc": "لینک اشتباه است یا دسترسی غیرفعال شده است.",
-  "share_password_hint": "در صورت تنظیم، کاربر باید آن را وارد کند", "share_remove_password": "حذف گذرواژهٔ پیوند اشتراک",
+  "share_password_hint": "در صورت تنظیم، کاربر باید آن را وارد کند", "share_remove_password": "حذف گذرواژهٔ پیوند اشتراک", "share_password_pending_hint": "این پیوند در بازیابی گذرواژهٔ خود را از دست داد. برای فعال‌سازی، گذرواژهٔ جدیدی تعیین کنید.",
   "share_password_label": "رمز عبور (اختیاری)",
   "share_protected_desc": "این دسترسی با رمز عبور محافظت شده است.",
   "share_title": "دسترسی به اتصال",

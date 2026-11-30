@@ -312,3 +312,83 @@ await until(() => !doc.getElementById('shareUserModal').classList.contains('acti
 		t.Errorf("connection list with a share session = %d, want 200 (body: %s)", w.Code, w.Body.String())
 	}
 }
+
+// TestShippedShareSerializerRefusesFirstBlankSaveAfterRestore is the AUD-340-02
+// regression at the shipped boundary: the real restore leaves a pending share, and
+// the ordinary first save through the Users dialog (enable, blank password) must
+// not publish it and must say why.
+func TestShippedShareSerializerRefusesFirstBlankSaveAfterRestore(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	ctx := context.Background()
+
+	archive, err := json.Marshal(models.BackupData{
+		FormatVersion: BackupFormatVersion,
+		Users: []map[string]any{{
+			"id": "ui-pending", "username": "uipending", "role": "user",
+			"enabled": true, "share_enabled": true, "share_password_protected": true,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("build archive: %v", err)
+	}
+	if status, body := backupRestore(t, h, archive); status != http.StatusOK {
+		t.Fatalf("restore = %d, want 200 (body: %s)", status, body)
+	}
+
+	blankSave := openShareRowScenario + `
+assert.strictEqual(dataset.pending, 'true', 'the row must report the pending protection requirement');
+assert.strictEqual(dataset.haspassword, 'false', 'a restored protected share has no verifier');
+assert.strictEqual(doc.getElementById('sharePassword').required, true, 'the dialog must require a password');
+assert.strictEqual(doc.getElementById('sharePassword').placeholder, '', 'the dialog must not invite an empty save');
+assert.strictEqual(clearRow ? clearRow.style.display : 'none', 'none', 'there is nothing to remove');
+toggle('shareEnabled', true);
+const before = toasts.length;
+await w.saveShareSetup();
+await until(() => toasts.length > before, 'the pending-password message');
+assert.strictEqual(toasts[toasts.length - 1].message, CFG.dict.share_password_pending_hint,
+  'the operator must be told a password is required');
+assert.strictEqual(doc.getElementById('shareUserModal').classList.contains('active'), true,
+  'the dialog stays open so the operator can supply the password');
+`
+	runUsersShareScenario(t, h, "uipending", blankSave)
+
+	stored, err := db.GetUser(ctx, "ui-pending")
+	if err != nil || stored == nil {
+		t.Fatalf("reload restored user: %v", err)
+	}
+	if stored.ShareEnabled {
+		t.Error("the first blank save must not enable a share whose protection is owed")
+	}
+	if stored.ShareToken != nil && *stored.ShareToken != "" {
+		t.Error("the first blank save must not issue a link")
+	}
+	if !listUserShare(t, h, "uipending").ShareProtectionPending {
+		t.Error("the requirement must survive a refused save")
+	}
+
+	// Control: the same dialog with a password publishes a protected link.
+	setPassword := openShareRowScenario + `
+toggle('shareEnabled', true);
+type('sharePassword', 'FreshPendingPass123!');
+await w.saveShareSetup();
+await until(() => !doc.getElementById('shareUserModal').classList.contains('active'), 'share modal to close');
+`
+	runUsersShareScenario(t, h, "uipending", setPassword)
+
+	stored, err = db.GetUser(ctx, "ui-pending")
+	if err != nil || stored == nil {
+		t.Fatalf("reload after protected save: %v", err)
+	}
+	if !stored.ShareEnabled || listUserShare(t, h, "uipending").ShareProtectionPending {
+		t.Error("a supplied password must enable the share and clear the requirement")
+	}
+	if !shareVerifierMatches(stored.SharePasswordHash, "FreshPendingPass123!") {
+		t.Error("the supplied password was not stored")
+	}
+	if stored.ShareToken == nil || *stored.ShareToken == "" {
+		t.Fatal("the protected save must issue a token")
+	}
+	if w := shareCall(h, http.MethodGet, "/api/share/"+*stored.ShareToken+"/connections"); w.Code != http.StatusUnauthorized {
+		t.Errorf("protected list without a share session = %d, want 401 (body: %s)", w.Code, w.Body.String())
+	}
+}

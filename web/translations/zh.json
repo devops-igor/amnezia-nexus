@@ -335,7 +335,7 @@
   "share_access": "分享访问权限",
   "share_not_found": "404 页面未找到",
   "share_not_found_desc": "链接无效或访问已被禁用。",
-  "share_password_hint": "如设置，访问者需输入密码", "share_remove_password": "移除分享密码",
+  "share_password_hint": "如设置，访问者需输入密码", "share_remove_password": "移除分享密码", "share_password_pending_hint": "此链接在恢复时丢失了密码。请设置新密码后再启用。",
   "share_password_label": "密码 (可选)",
   "share_protected_desc": "此访问受密码保护。请输入密码以继续。",
   "share_title": "访问连接",
