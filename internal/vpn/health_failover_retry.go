@@ -27,13 +27,13 @@ import (
 //
 // The registry is package-level keyed by *Service, mirroring the existing
 // canarySuccessCallbacks registry in health_canary.go. That keeps the debt map
-// out of the fenced Service struct in vpn.go, whose only participation is the
-// small lifetime flag (failoverRegistrySealed) that fences it. It cannot leak:
+// and the shutdown seal out of the Service struct. It cannot leak debts:
 // entries are only added for a live Service that received a health-disable
 // notification, the sweep clears them when the debt is settled or superseded,
 // and Service.Stop seals the instance — refusing later inserts and deleting
 // every entry in one critical section — so a stopped service never stays
 // registered even when a callback admitted before shutdown finishes afterwards.
+// The seal marker itself is removed when Start reopens the lifetime.
 
 // healthFailoverDebt is one outstanding automatic failover, keyed by the source
 // tunnel identity so a deleted-and-recreated tunnel is never mistaken for the
@@ -43,14 +43,21 @@ type healthFailoverDebt struct {
 	serverID int64
 }
 
-// healthFailoverRegistry holds per-Service outstanding debts.
+// healthFailoverRegistry holds per-Service outstanding debts and the shutdown
+// seals that close new recording for a stopped lifetime.
 type healthFailoverRegistry struct {
 	mu      sync.RWMutex
 	entries map[*Service]map[int64]healthFailoverDebt
+	// sealed holds the services whose shutdown has closed recording for the
+	// current lifetime. It is guarded by mu and changed in the same critical
+	// section as the entry deletion, which is what makes record's refusal
+	// atomic with seal. Start removes the marker for a new lifetime.
+	sealed map[*Service]struct{}
 }
 
 var pendingHealthFailovers = &healthFailoverRegistry{
 	entries: make(map[*Service]map[int64]healthFailoverDebt),
+	sealed:  make(map[*Service]struct{}),
 }
 
 func (r *healthFailoverRegistry) record(s *Service, tun *models.BackendTunnel) {
@@ -66,7 +73,7 @@ func (r *healthFailoverRegistry) record(s *Service, tun *models.BackendTunnel) {
 	// seal deleted it. It shares the lock with seal, so the two cannot
 	// interleave: an insert either happens first and seal removes it, or seal
 	// happens first and this returns.
-	if s.failoverRegistrySealed.Load() {
+	if _, sealed := r.sealed[s]; sealed {
 		return
 	}
 	perService := r.entries[s]
@@ -94,10 +101,10 @@ func (r *healthFailoverRegistry) clear(s *Service, tunnelID int64) {
 }
 
 // seal closes the service's pending-failover bookkeeping for shutdown: it
-// refuses every later record and forgets every debt currently recorded, in one
-// critical section shared with record. That combination is what makes the
-// order irrelevant — an insert either lands before this and is deleted here, or
-// it lands after and record refuses it — so no callback admitted before
+// records the seal and forgets every debt currently recorded, in one critical
+// section shared with record. That combination is what makes the order
+// irrelevant — an insert either lands before this and is deleted here, or it
+// lands after and record refuses it — so no callback admitted before
 // cancellation can leave the stopped service registered, including an
 // independent ProbeTunnel caller that no worker join covers. Idempotent.
 func (r *healthFailoverRegistry) seal(s *Service) {
@@ -106,20 +113,20 @@ func (r *healthFailoverRegistry) seal(s *Service) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s.failoverRegistrySealed.Store(true)
+	r.sealed[s] = struct{}{}
 	delete(r.entries, s)
 }
 
 // unseal reopens recording for a service that is starting a new lifetime. A
 // restarted Service must be able to record fresh debts; the previous
-// lifetime's entries were removed by seal.
+// lifetime's entries were removed by seal and its marker goes away here.
 func (r *healthFailoverRegistry) unseal(s *Service) {
 	if r == nil || s == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s.failoverRegistrySealed.Store(false)
+	delete(r.sealed, s)
 }
 
 func (r *healthFailoverRegistry) snapshot(s *Service) []healthFailoverDebt {
