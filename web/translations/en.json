@@ -275,7 +275,7 @@
   "rename_server_placeholder": "Enter new server name",
   "restore_backup": "Restore from file",
   "restore_confirm": "Are you sure? Current data will be overwritten and the application will restart.",
-  "restore_success": "Restore successful! Restarting...", "restore_shares_disabled": "Restore finished, but {count} share link(s) lost their password and were disabled. Re-enable each one with a new password. Restarting...",
+  "restore_success": "Restore successful! Restarting...", "restore_shares_disabled": "Restore finished, but {count} share link(s) were disabled because a backup cannot carry share tokens or passwords. Re-enable each one in the user's Share settings. Restarting...",
   "role_admin": "Admin",
   "role_admin_desc": "Admin — full access",
   "role_filter": "Role Filter",

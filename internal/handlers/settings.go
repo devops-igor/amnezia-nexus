@@ -888,9 +888,10 @@ type backupShareRestore struct {
 //     verifier, so the share is disabled, its token cleared, and protection is
 //     recorded as owed. The owner must supply a fresh password before it can be
 //     enabled again.
-//   - false: the archive states the share was passwordless; today's behavior,
-//     except that an enabled share with no token is still disabled by the
-//     half-enabled guard (no link material, so nothing is counted).
+//   - false: the archive states the share was passwordless. An enabled share
+//     that carries no token is still disabled (an ordinary export redacts the
+//     token), and that disablement is counted: the share was live on the panel
+//     that wrote the archive, so its distributed link dies with the restore.
 //   - absent or not a bool: the archive cannot say. A share that was enabled, or
 //     that carries any token material, is treated the same way as the protected
 //     case and its token is retired: an old bearer whose password policy is
@@ -906,7 +907,9 @@ func restoreBackupShare(u *models.User, uMap map[string]any) backupShareRestore 
 	switch shareProtectionFromArchive(uMap) {
 	case shareProtectionNone:
 		if wasEnabled && token == "" {
-			withToken.enabled = false
+			// Passwordless and tokenless: an ordinary export drops the token of a
+			// live share, so restoring it disables a link somebody already has.
+			return backupShareRestore{counted: true}
 		}
 		return withToken
 	case shareProtectionOwed:

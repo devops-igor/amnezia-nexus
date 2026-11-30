@@ -1,12 +1,14 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -110,6 +112,26 @@ w.fetch = async (u, o) => {
 };
 `
 
+// expectedRestoreWarning renders the shipped disabled-share warning for count
+// links, read from the same dictionary the page loads so the assertion cannot
+// drift from the message the operator actually sees.
+func expectedRestoreWarning(t *testing.T, count int) string {
+	t.Helper()
+	raw, err := web.TranslationsFS.ReadFile("translations/en.json")
+	if err != nil {
+		t.Fatalf("read en dictionary: %v", err)
+	}
+	var dict map[string]string
+	if err := json.Unmarshal(raw, &dict); err != nil {
+		t.Fatalf("decode en dictionary: %v", err)
+	}
+	format := dict["restore_shares_disabled"]
+	if format == "" {
+		t.Fatal("the dictionary has no restore_shares_disabled message")
+	}
+	return strings.ReplaceAll(format, "{count}", strconv.Itoa(count))
+}
+
 // restoreToastFromOutput extracts the toast the scenario printed.
 func restoreToastFromOutput(t *testing.T, out string) (message, kind string) {
 	t.Helper()
@@ -172,7 +194,7 @@ assert.strictEqual(toasts.length, 1, 'one toast for one restore');
 	out := runRestoreScenario(t, h, archive, scenario)
 	message, kind := restoreToastFromOutput(t, out)
 
-	want := strings.ReplaceAll(`Restore finished, but {count} share link(s) lost their password and were disabled. Re-enable each one with a new password. Restarting...`, "{count}", "2")
+	want := expectedRestoreWarning(t, 2)
 	if message != want {
 		t.Errorf("restore notice = %q, want %q", message, want)
 	}
@@ -260,11 +282,119 @@ console.log('RESTORE_TOAST=' + JSON.stringify(toasts[toasts.length - 1]));
 	out := runRestoreScenario(t, h, archive, scenario)
 	message, kind := restoreToastFromOutput(t, out)
 
-	want := strings.ReplaceAll("Restore finished, but {count} share link(s) lost their password and were disabled. Re-enable each one with a new password. Restarting...", "{count}", "1")
+	want := expectedRestoreWarning(t, 1)
 	if message != want {
 		t.Errorf("pre-indicator restore notice = %q, want %q", message, want)
 	}
 	if kind != "warning" {
 		t.Errorf("pre-indicator restore notice type = %q, want warning", kind)
+	}
+}
+
+// restoreScenario drives the shipped Settings restore card and prints the toast.
+const restoreScenario = `
+const input = doc.getElementById('backupFile');
+const file = new w.File([CFG.archive], 'backup.json', {type: 'application/json'});
+Object.defineProperty(input, 'files', {value: [file], configurable: true});
+const running = w.handleRestore({target: input});
+await until(() => doc.getElementById('nexusConfirmModal').classList.contains('active'), 'restore confirm dialog');
+doc.getElementById('nexusConfirmOkBtn').click();
+await running;
+await until(() => toasts.length > 0, 'restore toast');
+console.log('RESTORE_TOAST=' + JSON.stringify(toasts[toasts.length - 1]));
+`
+
+// TestOrdinaryPasswordlessExportWarnsOnRestore is the AUD-340-03 regression the
+// review asked for: a backup taken from this exporter describes an intentionally
+// passwordless enabled share as enabled and unprotected and carries no token.
+// Restoring that unmodified file into a fresh panel disables the share, so the
+// operator must be told instead of seeing plain success.
+func TestOrdinaryPasswordlessExportWarnsOnRestore(t *testing.T) {
+	src, _, _ := setupTestHandlers(t)
+	ctx := context.Background()
+
+	const distributedLink = "distributed-passwordless-link"
+	token := distributedLink
+	seedShareUser(t, src, "pwless-export", "pwlessexport", nil, &token, true)
+
+	archive := backupDownload(t, src)
+	if strings.Contains(string(archive), distributedLink) {
+		t.Fatal("the ordinary export carried the share token")
+	}
+	var exported models.BackupData
+	if err := json.Unmarshal(archive, &exported); err != nil {
+		t.Fatalf("decode export: %v", err)
+	}
+	if len(exported.Users) == 0 {
+		t.Fatal("the export carried no users")
+	}
+	entry := exported.Users[0]
+	if enabled, _ := entry["share_enabled"].(bool); !enabled {
+		t.Fatalf("the exported entry = %#v, want an enabled share", entry)
+	}
+	if protected, _ := entry["share_password_protected"].(bool); protected {
+		t.Fatalf("the exported entry = %#v, want an unprotected share", entry)
+	}
+
+	// The API half: a fresh database restores the unmodified file and counts it.
+	api, apiDB, _ := setupTestHandlers(t)
+	counts := restoreArchive(t, api, exported)
+	if got := counts["shares_disabled_no_password"]; got != 1 {
+		t.Errorf("shares_disabled_no_password = %d, want 1", got)
+	}
+	restored, err := apiDB.GetUserByUsername(ctx, "pwlessexport")
+	if err != nil || restored == nil {
+		t.Fatalf("restored user not found: %v", err)
+	}
+	if restored.ShareEnabled {
+		t.Error("the disabled share must stay disabled")
+	}
+	if restored.ShareToken != nil && *restored.ShareToken != "" {
+		t.Error("the disabled share must carry no token")
+	}
+
+	// The shipped controller half: a second fresh database, the same bytes.
+	ui, uiDB, _ := setupTestHandlers(t)
+	out := runRestoreScenario(t, ui, archive, restoreScenario)
+	message, kind := restoreToastFromOutput(t, out)
+	if want := expectedRestoreWarning(t, 1); message != want {
+		t.Errorf("restore notice = %q, want %q", message, want)
+	}
+	if kind != "warning" {
+		t.Errorf("restore notice type = %q, want warning", kind)
+	}
+	uiUser, err := uiDB.GetUserByUsername(ctx, "pwlessexport")
+	if err != nil || uiUser == nil {
+		t.Fatalf("UI-restored user not found: %v", err)
+	}
+	if uiUser.ShareEnabled {
+		t.Error("the UI restore must leave the share disabled")
+	}
+}
+
+// TestOrdinaryExportWithNothingToDisableShowsPlainSuccess is the zero-count
+// control on real export bytes: when the restore takes nothing away, the card
+// still reads as plain success.
+func TestOrdinaryExportWithNothingToDisableShowsPlainSuccess(t *testing.T) {
+	src, _, _ := setupTestHandlers(t)
+	seedShareUser(t, src, "off-share", "offshare", nil, nil, false)
+
+	archive := backupDownload(t, src)
+
+	dst, dstDB, _ := setupTestHandlers(t)
+	out := runRestoreScenario(t, dst, archive, restoreScenario)
+	message, kind := restoreToastFromOutput(t, out)
+	if message != "Restore successful! Restarting..." {
+		t.Errorf("zero-count restore notice = %q, want the plain success message", message)
+	}
+	if kind != "success" {
+		t.Errorf("zero-count restore notice type = %q, want success", kind)
+	}
+	restored, err := dstDB.GetUserByUsername(context.Background(), "offshare")
+	if err != nil || restored == nil {
+		t.Fatalf("restored user not found: %v", err)
+	}
+	if restored.ShareEnabled {
+		t.Error("a share the archive reported as off must stay off")
 	}
 }

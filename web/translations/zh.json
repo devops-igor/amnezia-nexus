@@ -275,7 +275,7 @@
   "rename_server_placeholder": "输入新的服务器名称",
   "restore_backup": "从文件恢复",
   "restore_confirm": "您确定吗？当前数据将被覆盖，应用程序将重新启动。",
-  "restore_success": "恢复成功！正在重启...", "restore_shares_disabled": "恢复已完成，但 {count} 个分享链接未能保留密码并已被停用。请为每个链接设置新密码后重新启用。正在重启...",
+  "restore_success": "恢复成功！正在重启...", "restore_shares_disabled": "恢复已完成，但 {count} 个分享链接已被停用，因为备份不包含分享令牌或密码。请在用户的分享设置中重新启用。正在重启...",
   "role_admin": "管理员",
   "role_admin_desc": "Admin — 全部权限",
   "role_filter": "角色筛选",

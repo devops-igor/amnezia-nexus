@@ -425,8 +425,11 @@ func TestRestoreBackupShare(t *testing.T) {
 			wantEnabled: true, wantToken: "pwless",
 		},
 		{
-			name:  "stated passwordless share without a token cannot stay enabled",
-			entry: map[string]any{"share_enabled": true, "share_password_protected": false},
+			// An ordinary export drops the token of a live passwordless share, so
+			// the restore disables a link someone already holds: counted.
+			name:        "stated passwordless share without a token is disabled and counted",
+			entry:       map[string]any{"share_enabled": true, "share_password_protected": false},
+			wantCounted: true,
 		},
 		{
 			name:      "stated passwordless share that was off keeps today's behaviour",

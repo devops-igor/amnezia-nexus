@@ -261,9 +261,10 @@ func TestRestoreCountsTokenlessEnabledEntry(t *testing.T) {
 				"enabled": true, "share_enabled": true,
 			},
 			{
-				// A stated passwordless share is not counted: nothing was taken away.
+				// A stated passwordless share that the archive says was off is not
+				// counted: nothing was taken away.
 				"id": "v2-passwordless", "username": "v2passwordless", "role": "user",
-				"enabled": true, "share_enabled": true, "share_password_protected": false,
+				"enabled": true, "share_enabled": false, "share_password_protected": false,
 			},
 		},
 	})
