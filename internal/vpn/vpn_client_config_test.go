@@ -174,14 +174,12 @@ func TestGenerateClientConfig_AutoDetectFallbackAndCaching(t *testing.T) {
 		t.Errorf("expected fallback endpoint 127.0.0.1:51820, got: %s", cfgStr)
 	}
 
-	// Verify the non-public result is NOT cached on svc (issue #71: only
-	// validated public IPs are cached, so the next resolve retries
-	// detection instead of pinning 172.19.0.3 for the process lifetime).
-	svc.publicIPMu.RLock()
-	cached := svc.detectedPublicIP
-	svc.publicIPMu.RUnlock()
-	if cached != "" {
-		t.Errorf("expected detectedPublicIP to remain empty for non-public detection, got: %q", cached)
+	// Verify the non-public result is NOT in the positive cache on svc (issue
+	// #71: only validated public IPs are cached, so a later resolve after the
+	// bounded negative window retries detection instead of pinning 172.19.0.3
+	// for the process lifetime; issue #354 adds that bound).
+	if cached := svc.CachedPortalHostIPForTest(); cached != "" {
+		t.Errorf("expected no positively cached portal host IP for non-public detection, got: %q", cached)
 	}
 }
 

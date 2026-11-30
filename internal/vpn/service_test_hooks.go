@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg/health"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -293,4 +294,38 @@ func (s *Service) SetPolicySyncerForTest(syncer *policy.Syncer) {
 	policyRuntimeMu.Lock()
 	defer policyRuntimeMu.Unlock()
 	policyRuntimes[s] = &policyRuntime{syncer: syncer}
+}
+
+// SetPortalHostDetectionWaitHookForTest installs a hook that runs when a caller
+// joins an in-flight portal host detection, so a test can prove concurrent
+// resolves share one detection without sleeps. It returns a function that
+// restores the previous hook. Test-only.
+func (s *Service) SetPortalHostDetectionWaitHookForTest(fn func()) func() {
+	s.publicIP.mu.Lock()
+	previous := s.publicIP.waitHookForTest
+	s.publicIP.waitHookForTest = fn
+	s.publicIP.mu.Unlock()
+	return func() {
+		s.publicIP.mu.Lock()
+		s.publicIP.waitHookForTest = previous
+		s.publicIP.mu.Unlock()
+	}
+}
+
+// CachedPortalHostIPForTest reports the validated public IP currently cached
+// for portal host detection ("" when nothing validated is cached), so a test
+// can assert that only validated addresses are cached. Test-only.
+func (s *Service) CachedPortalHostIPForTest() string {
+	s.publicIP.mu.Lock()
+	defer s.publicIP.mu.Unlock()
+	return s.publicIP.cached
+}
+
+// ExpirePortalHostIPNegativeCacheForTest ends the current negative-cache
+// window, so a test can prove the next resolve retries detection instead of
+// waiting out publicIPNegativeCacheTTL. Test-only.
+func (s *Service) ExpirePortalHostIPNegativeCacheForTest() {
+	s.publicIP.mu.Lock()
+	s.publicIP.negativeUntil = time.Time{}
+	s.publicIP.mu.Unlock()
 }
