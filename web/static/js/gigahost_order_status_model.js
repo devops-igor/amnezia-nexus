@@ -587,12 +587,7 @@ function gigahostOrderStatusModel(order, context) {
  * second label. */
 const gigahostOrderStatusRetiredStage = 'deleted';
 
-// gigahostOrderStatusRetiredBadgeClass is the badge class a retired card wears. It is
-// read from the same table the order-status badge uses, so the two surfaces cannot drift
-// into different colours for one state.
-const gigahostOrderStatusRetiredBadgeClasses = ['badge-danger'];
-
-/* gigahostOrderStatusCardState classifies one Servers-grid card from the row the
+/* gigahostOrderStatusGridCardOrderID classifies one Servers-grid card from the row the
  * successful orders refresh already returned.
  *
  * The card is server-rendered, so its state and its presence on the page are decisions
@@ -600,64 +595,52 @@ const gigahostOrderStatusRetiredBadgeClasses = ['badge-danger'];
  * classification Recent Deployments performs - one order, one model, one stage - so the
  * two surfaces cannot disagree about a deployment that exists on both.
  *
- * It returns null when this refresh establishes nothing new about the card: an order the
- * model calls live keeps the state the page rendered, because a read that says "still
- * running" is not a reason to rewrite the card. A retired order returns the stage, the
- * badge class, the label key and the fact that it offers no action.
+ * It returns the order id when this refresh presents the order as finished, and null
+ * otherwise: an order the model still calls live keeps the state the page rendered,
+ * because a read that says "still running" is not a reason to change the grid.
  */
-function gigahostOrderStatusCardState(order, detail, setupIndex, observations, checkedAt) {
+function gigahostOrderStatusGridCardOrderID(order, detail, setupIndex, observations, checkedAt) {
     if (!order) return null;
     const context = gigahostOrderStatusContext(order, detail, setupIndex, checkedAt, observations);
     const model = gigahostOrderStatusModel(order, context);
     if (model.stage !== gigahostOrderStatusRetiredStage) return null;
-    return {
-        stage: gigahostOrderStatusRetiredStage,
-        badgeClass: gigahostOrderStatusRetiredBadgeClasses[0],
-        labelKey: 'gigahost_status_stage_' + gigahostOrderStatusRetiredStage
-    };
+    return String(order.order_id || '');
 }
 
-/* gigahostOrderStatusApplyGridRetirement retires the Servers-grid card of every order
- * this read presents as finished.
+/* gigahostOrderStatusApplyGridRetirement removes the Servers-grid card of every order this
+ * read presents as finished.
  *
  * The grid is rendered once, from the database, when the page is served; Recent
- * Deployments is refreshed afterwards, and a successful refresh can record an absence.
- * Without this the grid kept offering Setup for a deployment Recent Deployments already
- * called DELETED - the server-side guard still refused the action, but the page
- * contradicted itself, and the operator was offered a control that could not work.
+ * Deployments is refreshed afterwards, and a successful refresh can record an absence or a
+ * cancellation. Without this the grid kept a card for a deployment Recent Deployments
+ * already called DELETED - a card whose every control would contact a deployment the panel
+ * has recorded as gone.
  *
- * Only the two facts that decide the card change: the state badge (its class, its
- * declared stage and its label) and the action block, which is emptied because every
- * control in it ends in contact with a deployment the panel has recorded as gone. The
- * card itself stays - it is the panel's record of the order, and the order still has an
- * identity and an address worth reading - and no other card is touched.
+ * The card is REMOVED rather than repainted, because that is what the section means: it
+ * lists the servers and deployments that can still be worked with, and an ended order is
+ * neither. Its record is not lost - Recent Deployments renders the same order, from the
+ * same model, in its DELETED state. Repainting the card here would leave the section
+ * listing a deployment the owner cannot remove, which is the defect this closes.
  *
  * A card the page did not render (an order that registered a panel server, so it has no
- * deployment card) is left alone: this function addresses only what exists.
+ * deployment card) is left alone: this function addresses only what exists, and no server
+ * row is ever touched.
  */
 function gigahostOrderStatusApplyGridRetirement(merged, details, setupIndex, observations, checkedAt) {
     if (typeof document === 'undefined' || !document.getElementById) return;
     (merged || []).forEach((order, index) => {
-        const state = gigahostOrderStatusCardState(
+        const orderId = gigahostOrderStatusGridCardOrderID(
             order, (details || [])[index], setupIndex, observations, checkedAt);
-        if (!state) return;
-        const orderId = String((order && order.order_id) || '');
         if (!orderId) return;
-        const badgeHost = document.getElementById('gigahost-card-state-' + orderId);
-        if (badgeHost) {
-            const badge = badgeHost.querySelector('.badge');
-            if (badge) {
-                badge.className = 'badge ' + state.badgeClass;
-                badge.setAttribute('data-stage', state.stage);
-                badge.textContent = _(state.labelKey);
-            }
-        }
-        const actions = document.getElementById('gigahost-card-actions-' + orderId);
-        if (actions) {
-            // Emptying the block is what removes every control at once. Per-control
-            // gating would have to be re-decided for the next control somebody adds.
-            actions.replaceChildren();
-            actions.setAttribute('data-deployment-actions', 'none');
+        const card = document.getElementById('deployment-' + orderId);
+        if (!card) return;
+        // A press can be in flight against the control this card holds. Removing the
+        // element disconnects it, and the existing replay guard checks isConnected before
+        // clicking, so nothing is dispatched into a card that is no longer on the page.
+        if (typeof card.remove === 'function') {
+            card.remove();
+        } else if (card.parentNode) {
+            card.parentNode.removeChild(card);
         }
     });
 }

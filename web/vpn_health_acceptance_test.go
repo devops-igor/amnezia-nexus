@@ -761,9 +761,14 @@ func TestVPN955Acceptance06LocalesThemesAndA11y(t *testing.T) {
 		if !strings.Contains(css, ".vpn-route-table-region") || !strings.Contains(css, "overflow: auto") {
 			t.Error("the route table must scroll inside its own region")
 		}
-		// Visible focus is declared for the region target and the summary.
-		if !strings.Contains(css, ".vpn-region-target:focus") {
-			t.Error("the diagnostics heading must show a visible focus ring")
+		// The landing headings must NOT paint a focus ring. They take focus so assistive
+		// technology follows the reader, but an outline around a section title reads as a
+		// selected control, which is the reported defect. The oracle binds the declaration to
+		// its own selector, so a rule that exists somewhere else cannot satisfy it.
+		for _, heading := range []string{"#overview:focus", "#backends:focus", "#diagnostics:focus"} {
+			if got, ok := cssDeclaration(css, heading, "outline"); !ok || strings.TrimSpace(got) != "none" {
+				t.Errorf("%s must suppress the focus ring (outline = %q, found=%t): landing is a position change, not a selection", heading, got, ok)
+			}
 		}
 	})
 

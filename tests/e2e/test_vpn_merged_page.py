@@ -408,6 +408,169 @@ def test_vpn_retired_routes_redirect_into_their_section(authenticated_page: Page
     assert page.url.endswith("#vpnSessionsTable"), f"the legacy deep link was not preserved: {page.url}"
 
 
+# The landing focus assertion a jump has to satisfy: the heading must own focus (a keyboard
+# reader has to keep their place) and must paint no visible ring. The check reads the
+# browser's resolved style rather than a class name, so removing or adding a marker class
+# cannot satisfy it while the outline is still painted.
+FOCUS_TREATMENT = """() => {
+  const el = document.activeElement;
+  if (!el || el === document.body || el === document.documentElement) return null;
+  const style = getComputedStyle(el);
+  const box = el.getBoundingClientRect();
+  return {
+    tag: el.tagName.toLowerCase(),
+    id: el.id || '',
+    outlineStyle: style.outlineStyle,
+    outlineWidth: style.outlineWidth,
+    outlineColor: style.outlineColor,
+    boxShadow: style.boxShadow,
+    focusVisible: el.matches(':focus-visible'),
+    className: typeof el.className === 'string' ? el.className : '',
+    inViewport: box.top < window.innerHeight && box.bottom > 0,
+  };
+}"""
+
+
+def _land_via_rail(page: Page, fragment: str) -> None:
+    """Activate one jump-rail destination and wait for the landing to complete."""
+    page.locator(f"#vpnSubnav a[href='{fragment}']").click()
+    _wait_for_scroll_settled(page)
+    # The landing mounts the section first, so the readiness predicate is that the heading
+    # is both focused and on screen - not a fixed delay.
+    page.wait_for_function(
+        "(id) => { const a = document.activeElement;"
+        " return !!a && a.id === id"
+        " && a.getBoundingClientRect().top < window.innerHeight; }",
+        arg=fragment.lstrip("#"),
+    )
+
+
+def _no_ring(got: dict) -> None:
+    """A landing leaves no visible focus treatment on the heading it moved focus to.
+
+    The assertion is on outline-STYLE, which is what makes a ring visible. Chromium keeps
+    resolving a width/colour for the shutter declaration, so asserting them at zero would
+    report a ring that is not painted.
+    """
+    assert got is not None, "the landing left focus on no element at all"
+    assert got["outlineStyle"] in ("none", "hidden"), got
+    assert got["boxShadow"] in ("none", ""), got
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("theme", THEMES)
+def test_vpn_jump_rail_scrolls_without_highlighting_the_heading(
+    authenticated_page: Page, base_url: str, theme: str
+) -> None:
+    """The rail scrolls and nothing else: focus moves, the heading gains no ring or highlight.
+
+    Scrolling is the whole interaction, so a heading that takes a focus ring looks like a
+    form control that got selected. Keyboard activation still has to move focus - a reader
+    who used the keyboard must not lose their place - so both facts are asserted on the same
+    activation: the heading IS document.activeElement, and it paints no visible treatment.
+
+    Both activation routes are covered, because they are different code paths and the defect
+    could survive in either: a real mouse click, and a real Enter press on the focused link.
+    """
+    page = authenticated_page
+    for width, height in ((DESKTOP["width"], DESKTOP["height"]), (PHONE["width"], PHONE["height"])):
+        _open(page, base_url, width, height, theme)
+
+        for fragment in ("#overview", "#backends", "#diagnostics"):
+            # A deep scroll first, so "the jump happened" is observable rather than trivially
+            # true because the reader was already there.
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            _wait_for_scroll_settled(page)
+
+            _land_via_rail(page, fragment)
+            heading_id = fragment.lstrip("#")
+            got = page.evaluate(FOCUS_TREATMENT)
+            # Keyboard/AT contract: focus really moved to the destination heading itself.
+            assert got is not None and got["id"] == heading_id, (fragment, got)
+            assert got["tag"] in ("h1", "h2", "h3"), (fragment, got)
+            # Visual contract: no highlight and no focus ring.
+            _no_ring(got)
+
+        # The keyboard route to the same place. The rail link takes focus first, exactly as
+        # Tab would give it, and Enter is pressed on it for real.
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        _wait_for_scroll_settled(page)
+        page.locator("#vpnSubnav a[href='#overview']").focus()
+        page.keyboard.press("Enter")
+        _wait_for_scroll_settled(page)
+        page.wait_for_function(
+            "() => document.activeElement && document.activeElement.id === 'overview'"
+        )
+        got = page.evaluate(FOCUS_TREATMENT)
+        assert got is not None and got["id"] == "overview", got
+        _no_ring(got)
+
+
+@pytest.mark.e2e
+def test_vpn_deep_link_lands_without_highlighting_the_heading(
+    authenticated_page: Page, base_url: str
+) -> None:
+    """A shared fragment lands in the same place with the same absence of highlight.
+
+    The cold arrival is a different path from a rail click - the boot waits for the first
+    tick and then resolves the fragment - so "no ring" has to hold there too, and it has to
+    hold for a section AND for a legacy id whose node is now a heading.
+    """
+    page = authenticated_page
+    for fragment in ("#overview", "#backends", "#diagnostics"):
+        page.set_viewport_size({"width": DESKTOP["width"], "height": DESKTOP["height"]})
+        page.goto(f"{base_url}/vpn{fragment}")
+        page.wait_for_load_state("networkidle")
+        heading_id = fragment.lstrip("#")
+        page.wait_for_function(
+            "(id) => document.activeElement && document.activeElement.id === id",
+            arg=heading_id,
+        )
+        got = page.evaluate(FOCUS_TREATMENT)
+        assert got is not None and got["id"] == heading_id, (fragment, got)
+        assert got["inViewport"], (fragment, got)
+        _no_ring(got)
+
+
+@pytest.mark.e2e
+def test_vpn_tab_focus_keeps_a_visible_ring_on_the_rail(
+    authenticated_page: Page, base_url: str
+) -> None:
+    """The control is unchanged where a keyboard reader needs it: the rail link keeps its ring.
+
+    This is the control for the case above. Suppressing the ring everywhere would satisfy the
+    landing assertions and break the thing a keyboard reader depends on, so the rail's own
+    focus treatment is measured here on the same page, in the same run.
+    """
+    page = authenticated_page
+    _open(page, base_url, DESKTOP["width"], DESKTOP["height"], "dark")
+    link = page.locator("#vpnSubnav a[href='#backends']")
+    link.focus()
+    # The focused element is the anchor, so read its own ring. Keyboard focus is simulated
+    # by a real Tab press into the rail, because :focus-visible is what grants the ring and
+    # it is the browser - not this test - that decides when it applies.
+    page.keyboard.press("Shift+Tab")
+    page.keyboard.press("Tab")
+    ring = page.evaluate(
+        """() => {
+          const el = document.activeElement;
+          if (!el || !el.matches('.settings-subnav-link')) return null;
+          const style = getComputedStyle(el);
+          return {
+            href: el.getAttribute('href'),
+            outlineStyle: style.outlineStyle,
+            outlineWidth: style.outlineWidth,
+            outlineColor: style.outlineColor,
+            focusVisible: el.matches(':focus-visible'),
+          };
+        }"""
+    )
+    assert ring is not None, "the rail link could not take focus"
+    assert ring["focusVisible"] is True, ring
+    assert ring["outlineStyle"] == "solid", ring
+    assert ring["outlineWidth"] not in ("0px", "0"), ring
+
+
 @pytest.mark.e2e
 def test_vpn_shell_offers_one_entry_and_no_retired_link(authenticated_page: Page, base_url: str) -> None:
     """The shell has exactly one VPN entry, and nothing links a retired route."""

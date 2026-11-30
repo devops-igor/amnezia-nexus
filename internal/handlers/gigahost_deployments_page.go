@@ -13,11 +13,14 @@ package handlers
 // existence record - never a derived guess, and never a claim that a provider was read
 // while this page was rendered (this page performs no provider call).
 //
-// An order whose life has ended is listed rather than dropped. Dropping it was why a
-// canceled order and an order the provider no longer lists looked, to an administrator,
-// like deployments still waiting for setup: they simply were not there, or they appeared
-// with the same not-set-up treatment as a live one. It is presented as the deletion it is,
-// with nothing to click.
+// An order whose life has ended is NOT listed here. The section exists to manage servers
+// that can carry traffic, and such an order has no panel server and offers no control, so
+// an administrator had a card they could not remove and nothing to act on. The record is
+// not dropped: Recent Deployments reads the same ledger through the same model and renders
+// the order in its DELETED state, which is where that history belongs. The filter lives
+// here, at the decision that owns THIS surface, and never on the shared ledger read - a
+// narrowed read would re-classify the order for the history surface rather than hide it
+// from this one.
 
 import (
 	"context"
@@ -30,6 +33,16 @@ import (
 // order-status view module uses for the same rows (gigahost_order_status_model.js maps a
 // provider spelling to a stage and presents a cancellation as a deletion), because the
 // grid and the deployment list describe one order and must not disagree about it.
+//
+// A listed card is never a finished order: gigahostDeploymentsForServers drops an order
+// whose life has ended before this decision is asked, so the section has no terminal
+// presentation to get wrong. The DELETED label the record deserves belongs to Recent
+// Deployments, which keeps every order and renders it in the shared stage vocabulary.
+//
+// gigahostDeploymentStageDeleted names that terminal word, so the association and
+// withdrawal regressions can assert that a live order is never classified as the deletion
+// it is not. It is deliberately unreachable here - the filter below removes every order it
+// could describe - and naming it is what lets those cases state the negative direction.
 const (
 	gigahostDeploymentStageDeleted = "deleted"
 	gigahostDeploymentStageReady   = "ready"
@@ -41,9 +54,9 @@ const (
 	gigahostDeploymentStageUnknown   = "unknown"
 )
 
-// The one action a deployment card can offer. An empty action is a card that offers
-// nothing, which is the correct presentation for an order whose life has ended: every
-// control would contact a deployment the order no longer covers.
+// The one action a deployment card can offer. A card with no action is not a state this
+// section renders: every listed deployment is live, so it is either waiting for setup or
+// retryable.
 const (
 	gigahostDeploymentActionSetup = "setup"
 	gigahostDeploymentActionRetry = "retry"
@@ -76,17 +89,14 @@ type gigahostDeploymentRow struct {
 	// read may judge this order, so a deletion the provider really performed will not
 	// be reflected until someone states the association.
 	OwnershipUnknown bool
-	// Action names the one control this state allows, empty when it allows none.
+	// Action names the one control this state allows. It is never empty: this section
+	// lists only live deployments, and a live one is either waiting for setup or
+	// retryable, so no listed card offers nothing.
 	Action string
 }
 
-// Deleted reports whether this card presents an order whose life has ended.
-func (r gigahostDeploymentRow) Deleted() bool {
-	return r.Stage == gigahostDeploymentStageDeleted
-}
-
 // IsFailed reports a deployment whose last recorded outcome was a failure. It keeps the
-// retry its state allows, unlike a finished order.
+// retry its state allows.
 func (r gigahostDeploymentRow) IsFailed() bool {
 	return r.Stage == gigahostDeploymentStageFailed
 }
@@ -99,19 +109,12 @@ func (r gigahostDeploymentRow) IsDeploying() bool {
 
 // gigahostDeploymentStage maps one ledger row to the state the interface presents.
 //
-// It delegates the "is this order over" question to models.GigahostOrder.Retired, which is
-// the one definition every consumer shares, and only decides the presentation word. The
-// operator's question is whether the deployment still exists, not which workflow last
-// touched the row, so a recorded absence, a cancellation and a provider-final failure all
-// present as the deletion they are: nothing about them is actionable, which is why none of
-// them may read as a deployment still waiting for setup.
-//
-// A failure the panel's own onboarding journal accompanies is deliberately NOT in that
-// class. It is execution the operator ran, so it keeps the retry its state allows.
+// An order whose life has ended never reaches here: gigahostDeploymentsForServers drops it
+// before this decision is asked, because the section that manages usable servers does not
+// list it at all. What is left is a live order, so the recorded status decides the word -
+// and a failure the panel's own onboarding journal accompanies stays its own state, because
+// it is execution the operator ran and keeps the retry its state allows.
 func gigahostDeploymentStage(order models.GigahostOrder) string {
-	if order.Retired() {
-		return gigahostDeploymentStageDeleted
-	}
 	return gigahostDeploymentStageForStatus(order.Status)
 }
 
@@ -147,33 +150,48 @@ func gigahostDeploymentStageForStatus(status string) string {
 	return gigahostDeploymentStageDeploying
 }
 
-// gigahostDeploymentAction names the one control a presented state allows: a finished
-// order offers none, a failed deployment offers the retry its state allows, and anything
-// else offers the setup that is the reason the card exists.
+// gigahostDeploymentAction names the one control a presented state allows: a failed
+// deployment offers the retry its state allows, and anything else offers the setup that is
+// the reason the card exists.
 func gigahostDeploymentAction(stage string) string {
-	switch stage {
-	case gigahostDeploymentStageDeleted:
-		return ""
-	case gigahostDeploymentStageFailed:
+	if stage == gigahostDeploymentStageFailed {
 		return gigahostDeploymentActionRetry
-	default:
-		return gigahostDeploymentActionSetup
 	}
+	return gigahostDeploymentActionSetup
 }
 
 // gigahostDeploymentsForServers returns the deployments the one Servers grid must list
 // because no panel server represents them yet.
 //
+// This function is the ONE decision about which deployment cards that section renders,
+// and it is deliberately not applied to the ledger read itself: Recent Deployments
+// consumes the same orders and keeps every one of them, so narrowing the read would
+// re-classify an order for the history surface instead of hiding it from this one.
+//
 // An order the panel purchased but the provider never acknowledged (a ledger
 // placeholder) is not a deployment and is left out: nothing exists to show. A deployment
 // that already has a server card is left out too, matched by the provider server id
 // registration stores or by the address the server was created with, so one deployment is
-// never shown twice. Everything else is listed, including the ones that have ended.
+// never shown twice. A deployment whose order has ended is left out as well: the section
+// exists to manage servers that can carry traffic, and a card with no control on it that
+// an administrator cannot remove was the reported defect. Its record is not lost, because
+// Recent Deployments still renders it as the deletion it is.
+//
+// Nothing that can carry traffic is hidden by this rule: a server row is decided by
+// serversListedOnServersPage, never here, and a deployment that registered one is already
+// out of this list by the check above.
 func gigahostDeploymentsForServers(orders []models.GigahostOrder, servers []models.Server) []gigahostDeploymentRow {
 	rows := make([]gigahostDeploymentRow, 0, len(orders))
 	for i := range orders {
 		order := orders[i]
 		if !isRefreshableOrderID(order.OrderID) {
+			continue
+		}
+		// The predicate every other consumer of an order's life consults - the history
+		// view, the saved approvals, the polling decisions and the store's overwrite
+		// guard - so an order cannot read as finished on one surface and as a live
+		// deployment on another.
+		if order.Retired() {
 			continue
 		}
 		if gigahostDeploymentHasServer(order, servers) {

@@ -282,10 +282,15 @@ func TestServersPageTellsSupportWhoFinishesSetup(t *testing.T) {
 	}
 }
 
-// TestServersPagePresentsAFinishedOrderAsDeleted is the owner's presentation rule: a
-// cancelled order and an order the provider no longer lists are DELETED, and a DELETED
-// card offers nothing at all.
-func TestServersPagePresentsAFinishedOrderAsDeleted(t *testing.T) {
+// TestServersPageListsNoCardForAFinishedOrder is the owner's corrected rule, and it
+// replaces the predecessor that pinned the opposite: a cancelled order and an order the
+// provider no longer lists are NOT cards in the Servers section at all. That earlier rule
+// ("present it as DELETED with nothing to click") was itself the defect - it left an
+// administrator a card they could not remove - so this asserts the absence directly rather
+// than a presentation the section no longer performs. The DELETED presentation lives on in
+// the deployment history; TestEndedOrdersAreAbsentFromTheServersSectionAndPresentInHistory
+// proves both halves together, including the history label.
+func TestServersPageListsNoCardForAFinishedOrder(t *testing.T) {
 	h, db, _ := setupTestHandlers(t)
 	ctx := context.Background()
 	insertServersPageOrder(t, db, models.GigahostOrder{
@@ -295,21 +300,25 @@ func TestServersPagePresentsAFinishedOrderAsDeleted(t *testing.T) {
 		OrderID: "ord_1005_gone", Status: "ready", AssignedIP: "198.51.100.73", PlanID: 1, RegionID: 1,
 	})
 	// The panel's durable existence record: a successful provider listing omitted the
-	// order. It is what makes a ready row presentable as a deletion.
+	// order.
 	if err := db.SetGigahostOrderAbsence(ctx, "ord_1005_gone", time.Now().UTC(), "1111", true); err != nil {
 		t.Fatalf("record the absence: %v", err)
 	}
+	// The control: a live order in the same ledger must still be listed, so this is not a
+	// page that renders no deployments.
+	insertServersPageOrder(t, db, models.GigahostOrder{
+		OrderID: "ord_1005_live", Status: "ready", AssignedIP: "198.51.100.74", PlanID: 1, RegionID: 1,
+	})
 
 	body := renderServersPage(t, h)
 
 	for _, orderID := range []string{"ord_1005_cancelled", "ord_1005_gone"} {
-		card := deploymentCard(t, body, orderID)
-		if !badgeWithState(card, "badge-danger", "deleted", "Deleted") {
-			t.Fatalf("%s must be presented as the deletion it is: %s", orderID, card)
+		if strings.Contains(body, `id="deployment-`+orderID+`"`) {
+			t.Fatalf("%s is finished and must not be a card in the Servers section", orderID)
 		}
-		if strings.Contains(card, "triggerGigahostSetup") || strings.Contains(card, "server-actions") {
-			t.Fatalf("%s is finished and must offer no control: %s", orderID, card)
-		}
+	}
+	if !strings.Contains(body, `id="deployment-ord_1005_live"`) {
+		t.Fatalf("the live deployment disappeared from the Servers section")
 	}
 }
 
@@ -347,7 +356,8 @@ func TestServersPageNeverPresentsAnUnsetUpDeploymentAsUsable(t *testing.T) {
 
 // TestGigahostDeploymentsForServers covers the selection and presentation rules directly,
 // including the cases a database fixture makes awkward: a purchase the provider never
-// acknowledged, a deployment that is over, and a registration recorded only by the address.
+// acknowledged, an order whose life has ended, and a registration recorded only by the
+// address.
 func TestGigahostDeploymentsForServers(t *testing.T) {
 	servers := []models.Server{
 		{ID: 1, Name: "by-provider-id", Host: "198.51.100.1",
@@ -379,28 +389,23 @@ func TestGigahostDeploymentsForServers(t *testing.T) {
 		got = append(got, row.OrderID)
 		stages[row.OrderID] = row.Stage
 	}
-	want := []string{"ord_unregistered", "ord_cancelled", "ord_failed", "ord_setup_failed", "ord_recorded_absent", "ord_blank_state"}
+	// Every ended order is absent from this section: a cancelled one, one the provider's
+	// inventory no longer lists, and one that failed before any panel setup ran. Their
+	// records live in Recent Deployments, which keeps the whole ledger.
+	want := []string{"ord_unregistered", "ord_setup_failed", "ord_blank_state"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("selection mismatch: got %v, want %v", got, want)
+	}
+	for _, ended := range []string{"ord_cancelled", "ord_recorded_absent", "ord_failed"} {
+		if _, listed := stages[ended]; listed {
+			t.Fatalf("%s has ended and must not be listed in the Servers section: %v", ended, got)
+		}
 	}
 	if rows[0].Name != "Gigahost-ord_unregistered" {
 		t.Fatalf("unexpected card name %q", rows[0].Name)
 	}
-	// A finished order is listed so it can be presented as finished, not dropped: being
-	// absent from the page is what made it invisible.
-	if stages["ord_cancelled"] != gigahostDeploymentStageDeleted {
-		t.Fatalf("a cancelled deployment must be presented as deleted, got %q", stages["ord_cancelled"])
-	}
-	if stages["ord_recorded_absent"] != gigahostDeploymentStageDeleted {
-		t.Fatalf("a recorded absence must be presented as deleted, got %q", stages["ord_recorded_absent"])
-	}
-	// A provider that ended before any install is over: nothing can be retried onto a
-	// deployment that was never provisioned, so it presents as the deletion it is.
-	if stages["ord_failed"] != gigahostDeploymentStageDeleted {
-		t.Fatalf("a provider-final failure must be presented as deleted, got %q", stages["ord_failed"])
-	}
 	// The paired case: the same status column with the panel's own install journal behind it
-	// is execution the operator ran, so it keeps its own state and its retry.
+	// is execution the operator ran, so it stays listed with its own state and its retry.
 	if stages["ord_setup_failed"] != gigahostDeploymentStageFailed {
 		t.Fatalf("a journal-backed failure keeps its own state, got %q", stages["ord_setup_failed"])
 	}
@@ -423,13 +428,11 @@ func TestGigahostDeploymentsForServers(t *testing.T) {
 			t.Fatalf("row %q has no stage label key: %q", row.OrderID, row.StageKey)
 		}
 	}
-	// The action each state allows: a finished order offers none.
+	// Every listed card offers exactly one control: this section lists only live
+	// deployments, so there is no card here that offers nothing.
 	actions := make(map[string]string, len(rows))
 	for _, row := range rows {
 		actions[row.OrderID] = row.Action
-	}
-	if actions["ord_cancelled"] != "" || actions["ord_recorded_absent"] != "" || actions["ord_failed"] != "" {
-		t.Fatalf("a finished deployment must offer no action: %v", actions)
 	}
 	if actions["ord_setup_failed"] != gigahostDeploymentActionRetry {
 		t.Fatalf("a journal-backed failure offers the retry its state allows, got %q", actions["ord_setup_failed"])
@@ -437,19 +440,27 @@ func TestGigahostDeploymentsForServers(t *testing.T) {
 	if actions["ord_unregistered"] != gigahostDeploymentActionSetup {
 		t.Fatalf("an awaiting deployment offers setup, got %q", actions["ord_unregistered"])
 	}
+	for _, row := range rows {
+		if row.Action == "" {
+			t.Fatalf("listed deployment %q offers no control, which this section no longer lists: %+v", row.OrderID, row)
+		}
+	}
 }
 
 // TestDeploymentCardReportsAnUnknownOwnerWithoutRetiringIt pins the presentation of the
-// one state this change introduces.
+// ownership limit, which is the one state a listed card can be in without the panel being
+// able to judge its existence.
 //
-// An order whose owning provider account the panel does not know is NOT retired and is NOT
-// presented as deleted: it is live, it keeps the action its stage allows, and the card says
-// the ownership is unknown. Reporting it is what keeps the limit visible - no inventory read
-// may judge such an order - instead of turning it into a silent difference between two cards
-// that look identical.
+// An order whose owning provider account the panel does not know is still live, still
+// listed, and still carries the action its stage allows; the card says the ownership is
+// unknown. Reporting it is what keeps the limit visible - no inventory read may judge such
+// an order - instead of turning it into a silent difference between two cards that look
+// identical.
 //
 // The paired row in the same run records its owner, so the flag is proven to be about the
-// ownership rather than about every deployment card.
+// ownership rather than about every deployment card. And an order that HAS ended is not
+// listed at all, whatever the panel knows about its owner: that is the rule this section
+// is built on now.
 func TestDeploymentCardReportsAnUnknownOwnerWithoutRetiringIt(t *testing.T) {
 	servers := []models.Server{
 		{ID: 1, Name: "registered", Host: "198.51.100.1",
@@ -462,8 +473,8 @@ func TestDeploymentCardReportsAnUnknownOwnerWithoutRetiringIt(t *testing.T) {
 	}
 
 	rows := gigahostDeploymentsForServers(orders, servers)
-	if len(rows) != 3 {
-		t.Fatalf("expected three cards, got %d: %+v", len(rows), rows)
+	if len(rows) != 2 {
+		t.Fatalf("expected two listed cards and the ended order left out, got %d: %+v", len(rows), rows)
 	}
 	byID := make(map[string]gigahostDeploymentRow, len(rows))
 	for _, row := range rows {
@@ -480,20 +491,16 @@ func TestDeploymentCardReportsAnUnknownOwnerWithoutRetiringIt(t *testing.T) {
 		t.Fatalf("a deployment with no recorded owner does not report it: %+v", unknown)
 	}
 	// Still live, still managed, still actionable.
-	if unknown.Deleted() || unknown.Stage == gigahostDeploymentStageDeleted {
-		t.Fatalf("an unattributed deployment was presented as deleted: %+v", unknown)
+	if unknown.Stage == gigahostDeploymentStageFailed {
+		t.Fatalf("an unattributed live deployment was presented as failed: %+v", unknown)
 	}
 	if unknown.Action != gigahostDeploymentActionSetup {
 		t.Fatalf("an unattributed deployment lost its action: %+v", unknown)
 	}
 
-	// An ending outranks the ownership question: a cancelled order is deleted whatever the
-	// panel knows about its owner, and it offers nothing.
-	ended := byID["ord_owner_unknown_over"]
-	if !ended.OwnershipUnknown {
-		t.Fatalf("the ownership fact was dropped for an ended deployment: %+v", ended)
-	}
-	if ended.Stage != gigahostDeploymentStageDeleted || ended.Action != "" {
-		t.Fatalf("an ended deployment must stay the deletion it is: %+v", ended)
+	// An ending outranks the ownership question: a cancelled order is not listed, whatever
+	// the panel knows about its owner.
+	if _, listed := byID["ord_owner_unknown_over"]; listed {
+		t.Fatalf("an ended deployment was listed in the Servers section: %+v", byID["ord_owner_unknown_over"])
 	}
 }

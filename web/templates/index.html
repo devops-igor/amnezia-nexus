@@ -97,9 +97,13 @@
             {{/* The state is carried as data as well as in the label, so the stylesheet can
                  give each state its own ink. The shared danger ink does not clear 4.5:1 on
                  this badge's own fill in the dark theme, and the label is normal text at
-                 12 px, so the state decides the colour rather than the badge class alone. */}}
+                 12 px, so the state decides the colour rather than the badge class alone.
+
+                 A tagged `deleted` state is not reachable here: an order whose life has
+                 ended is not a card in this section at all, so there is no terminal
+                 presentation on this surface. */}}
             <div class="server-protocols" id="gigahost-card-state-{{ $deployment.OrderID }}">
-                <span class="badge {{ if or $deployment.Deleted $deployment.IsFailed }}badge-danger{{ else if $deployment.IsDeploying }}badge-info{{ else }}badge-secondary{{ end }}" data-stage="{{ $deployment.Stage }}">{{ _ $deployment.StageKey }}</span>
+                <span class="badge {{ if $deployment.IsFailed }}badge-danger{{ else if $deployment.IsDeploying }}badge-info{{ else }}badge-secondary{{ end }}" data-stage="{{ $deployment.Stage }}">{{ _ $deployment.StageKey }}</span>
             </div>
 
             <p class="form-hint">{{ _ "gigahost_deployment_recorded_state" }}: {{ $deployment.Status }}</p>
@@ -113,20 +117,20 @@
             <p class="form-hint">{{ _ "gigahost_deployment_ownership_unknown" }}</p>
             {{ end }}
 
-            {{/* Only what this state allows. A finished order offers nothing: every control
-                 would contact a deployment the order no longer covers. A deployment with no
-                 panel server offers the setup that finishes it, and the handoff sentence
-                 where the reader cannot run it.
+            {{/* Only what this state allows. A deployment with no panel server offers the
+                 setup that finishes it, and the handoff sentence where the reader cannot
+                 run it. An order whose life has ended is not listed in this section at
+                 all, so this block never has to render a card that offers nothing.
 
-                 The block is addressable so a later successful orders refresh can retire the
-                 card in place. This page renders from the database at load and performs no
-                 provider read of its own, so without that the card kept offering Setup
-                 while Recent Deployments - refreshed from the same successful read -
-                 already said DELETED. The server-side guard still refuses the action; what
-                 this removes is the interface contradicting itself. */}}
-            <div id="gigahost-card-actions-{{ $deployment.OrderID }}" data-deployment-actions="{{ if $deployment.Deleted }}none{{ else }}{{ $deployment.Action }}{{ end }}">
-            {{ if $deployment.Deleted }}
-            {{ else if is_admin $.current_user }}
+                 The block is addressable so a later successful orders refresh can retire
+                 the card in place. This page renders from the database at load and
+                 performs no provider read of its own, so without that the card kept
+                 offering Setup while Recent Deployments - refreshed from the same
+                 successful read - already said DELETED. The server-side guard still
+                 refuses the action; what this removes is the interface contradicting
+                 itself. */}}
+            <div id="gigahost-card-actions-{{ $deployment.OrderID }}" data-deployment-actions="{{ $deployment.Action }}">
+            {{ if is_admin $.current_user }}
             <p class="form-hint">{{ _ "gigahost_deployment_no_panel_server" }}</p>
             <div class="server-actions">
                 <button class="btn btn-primary btn-sm" style="flex:1" onclick="triggerGigahostSetup('{{ $deployment.OrderID }}')">
