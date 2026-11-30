@@ -135,6 +135,15 @@
             </span>
             <span class="switch-label-text">{{ _ "gigahost_association_include_unstated" }}</span>
         </label>
+        <!-- The exact legacy orders this check offers, each its own decision. A bare
+             count would take consent for rows the administrator never read, and an
+             order that belongs to another account would be retired by it. The switch
+             above preselects the whole set as a convenience; every row stays its own
+             choice, so the ones that are not this account's can be left untouched. -->
+        <div id="gigahostAssociationOrdersChoice" class="settings-subsection settings-subsection-spaced mb-sm hidden">
+            <h4 class="settings-list-title">{{ _ "gigahost_association_orders_title" }}</h4>
+            <div id="gigahostAssociationOrders" class="settings-list"></div>
+        </div>
         <div id="gigahostAssociationOutcome" role="status" class="form-hint mb-sm hidden"></div>
         <button type="button" class="btn btn-primary btn-sm hidden" id="btnGigahostAssociationConfirm">
             <span>{{ _ "gigahost_association_confirm" }}</span>

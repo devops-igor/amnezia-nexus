@@ -37,6 +37,12 @@ var hostingSurfaceLocaleKeys = []string{
 	"gigahost_association_include_unstated",
 	"gigahost_association_preview_unstated",
 	"gigahost_association_done_stated",
+	// The disclosure and per-row selection: the account that answered, the heading over
+	// the offered orders, and the label each checkbox carries. A count alone let an
+	// administrator associate an order belonging to another account.
+	"gigahost_association_preview_account",
+	"gigahost_association_orders_title",
+	"gigahost_association_order_choice",
 	// The reversal surface: the statements on file, their consequence, and the control.
 	"gigahost_association_stated_title",
 	"gigahost_association_stated_none",
@@ -60,6 +66,9 @@ var hostingSurfaceLocaleKeys = []string{
 // one would render a sentence that cannot be read.
 var statementSurfaceLocaleKeys = map[string][]string{
 	"gigahost_association_include_unstated": {},
+	"gigahost_association_preview_account":  {"%s"},
+	"gigahost_association_orders_title":     {},
+	"gigahost_association_order_choice":     {"%s"},
 	"gigahost_association_preview_unstated": {"%d"},
 	"gigahost_association_done_stated":      {"%d"},
 	"gigahost_association_stated_row":       {"%s", "%s", "%s", "%s"},

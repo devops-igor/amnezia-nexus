@@ -58,15 +58,45 @@ function gigahostAssociationReasonText(reasons) {
         .join(', ');
 }
 
+/* gigahostAssociationOffered is the exact list of legacy orders the preview offered.
+ * Ids, not a count: the administrator chooses rows, and a number nobody can point at
+ * is not a choice - an order belonging to another account would be retired by it. */
+function gigahostAssociationOffered(preview) {
+    if (!preview || !Array.isArray(preview.unstated_orders)) return [];
+    return preview.unstated_orders
+        .map(id => (id === undefined || id === null ? '' : String(id).trim()))
+        .filter(id => id !== '');
+}
+
+/* gigahostAssociationSelected is the offered rows the administrator has chosen, in the
+ * preview's own order. A chosen id the preview no longer offers is dropped here rather
+ * than posted: the panel refuses an invented identifier, and sending one is the bug. */
+function gigahostAssociationSelected(preview, selection) {
+    const chosen = new Set(
+        (Array.isArray(selection) ? selection : [])
+            .map(id => (id === undefined || id === null ? '' : String(id).trim())));
+    return gigahostAssociationOffered(preview).filter(id => chosen.has(id));
+}
+
+/* gigahostAssociationAccountText names the account the preview answered as, so an
+ * administrator associating rows by hand can read which account they would be recorded
+ * under before any of them is written. */
+function gigahostAssociationAccountText(preview) {
+    const account = preview && typeof preview.account === 'string' ? preview.account.trim() : '';
+    if (account === '') return '';
+    return gigahostAssociationFormat(_('gigahost_association_preview_account'), [account]);
+}
+
 /* gigahostAssociationWanted is how many rows the confirmation would associate. The
- * rows the account no longer lists count only when the administrator asked for
- * them, which is what makes the preview and the request agree. */
-function gigahostAssociationWanted(preview, includeUnlisted, includeUnstated) {
+ * rows the account no longer lists count only when the administrator asked for them,
+ * and the legacy orders count only the ones actually selected, which is what makes the
+ * preview and the request agree. */
+function gigahostAssociationWanted(preview, includeUnlisted, selected) {
     if (!preview) return 0;
     const attributable = Number(preview.attributable) || 0;
     const unlisted = Number(preview.unlisted) || 0;
-    const unstated = Array.isArray(preview.unstated_orders) ? preview.unstated_orders.length : 0;
-    return attributable + (includeUnlisted ? unlisted : 0) + (includeUnstated ? unstated : 0);
+    const chosen = Array.isArray(selected) ? selected.length : 0;
+    return attributable + (includeUnlisted ? unlisted : 0) + chosen;
 }
 
 /* gigahostAssociationUnstated is how many ledger orders the check offered to settle by
@@ -79,17 +109,22 @@ function gigahostAssociationUnstated(preview) {
 
 /* gigahostAssociationPreviewText states what the confirmation would do, and what it
  * would cost: the rows this account no longer lists are the ones the next existence
- * check marks absent. */
-function gigahostAssociationPreviewText(preview, includeUnlisted, includeUnstated) {
+ * check marks absent. The account that answered is named first, because the rows are
+ * about to be recorded under it and an identifier is what the administrator can check
+ * against the account they meant. */
+function gigahostAssociationPreviewText(preview, includeUnlisted, selected) {
     if (!preview || ((Number(preview.candidates) || 0) === 0 && gigahostAssociationUnstated(preview) === 0)) {
         return _('gigahost_association_nothing');
     }
-    const parts = [
-        gigahostAssociationFormat(_('gigahost_association_preview'), [
-            gigahostAssociationWanted(preview, includeUnlisted, includeUnstated),
-            Number(preview.candidates) || 0
-        ])
-    ];
+    const parts = [];
+    const account = gigahostAssociationAccountText(preview);
+    if (account !== '') {
+        parts.push(account);
+    }
+    parts.push(gigahostAssociationFormat(_('gigahost_association_preview'), [
+        gigahostAssociationWanted(preview, includeUnlisted, selected),
+        Number(preview.candidates) || 0
+    ]));
     const unlisted = Number(preview.unlisted) || 0;
     if (unlisted > 0) {
         parts.push(gigahostAssociationFormat(_('gigahost_association_preview_unlisted'), [unlisted]));
@@ -160,12 +195,23 @@ function gigahostAssociationOutcomeText(result) {
  * belongs to a different account or to a screen the administrator has since left.
  * The unlisted field is derived from the administrator's own choice, never from a
  * default: an absent field and false mean the same thing to the panel, and false is
- * what an untouched control says. */
-function gigahostAssociationRequest(previewID, includeUnlisted, includeUnstated) {
+ * what an untouched control says.
+ *
+ * order_ids names exactly the legacy orders that were ticked. It is the whole point of
+ * the per-row choice: a count cannot distinguish the orders that are this account's
+ * from the ones beside them, and the panel refuses an id it did not offer. */
+function gigahostAssociationRequest(previewID, includeUnlisted, selectedOrderIDs) {
+    const selected = Array.isArray(selectedOrderIDs)
+        ? selectedOrderIDs.map(id => String(id)).filter(id => id !== '')
+        : [];
     return {
         preview_id: previewID === undefined || previewID === null ? '' : String(previewID),
         include_unlisted: includeUnlisted === true,
-        include_unstated_orders: includeUnstated === true
+        // The bulk switch is the administrator's statement that every offered order is
+        // theirs. It still travels because an empty selection is otherwise read as "no
+        // order was chosen", and those two answers are different decisions.
+        include_unstated_orders: selected.length > 0,
+        order_ids: selected
     };
 }
 
@@ -175,6 +221,10 @@ function gigahostAssociationRequest(previewID, includeUnlisted, includeUnstated)
 function gigahostAssociationState() {
     this.preview = null;
     this.inFlight = false;
+    // selected is the exact set of legacy orders the administrator ticked. It lives
+    // here rather than in the DOM so a re-render from a consent switch keeps the rows
+    // the administrator already chose.
+    this.selected = [];
 }
 
 /* gigahostAssociationShow reveals or hides one control.
@@ -190,6 +240,96 @@ function gigahostAssociationShow(element, visible) {
     if (element.classList) {
         element.classList.toggle('hidden', !visible);
     }
+}
+
+/* gigahostAssociationRefreshOffer re-renders the text and the confirmation from the
+ * current selection. Separate from the preview renderer because a per-row toggle must not
+ * rebuild the rows the administrator is clicking in: it changes one decision and the
+ * sentence that describes it. */
+function gigahostAssociationRefreshOffer(state) {
+    const preview = state.preview;
+    const checkbox = document.getElementById('gigahostAssociationIncludeUnlisted');
+    const outcome = document.getElementById('gigahostAssociationOutcome');
+    const confirm = document.getElementById('btnGigahostAssociationConfirm');
+    const includeUnlisted = Boolean(checkbox && checkbox.checked);
+    if (outcome) {
+        outcome.textContent = gigahostAssociationPreviewText(preview, includeUnlisted, state.selected);
+        gigahostAssociationShow(outcome, true);
+    }
+    const previewID = preview && preview.preview_id ? String(preview.preview_id) : '';
+    gigahostAssociationShow(confirm, previewID !== '' &&
+        gigahostAssociationWanted(preview, includeUnlisted, state.selected) > 0);
+}
+
+/* renderGigahostAssociationOrders rebuilds the per-order choice from the preview.
+ *
+ * Every offered order is its own checkbox, so an order that belongs to another account
+ * can be left untouched. The bulk switch above is a convenience that ticks or clears all
+ * of them; it is not the only path, which is what makes a wrong association avoidable -
+ * withdrawal does not reverse a retirement that already happened.
+ *
+ * Rows are rebuilt rather than patched because the offered set is the preview's: an
+ * order that stopped being offered must not keep a checkbox the administrator could
+ * still tick. The current selection is reapplied so a re-render caused by a consent
+ * switch preserves what the administrator already chose. */
+function renderGigahostAssociationOrders(state, preview) {
+    const container = document.getElementById('gigahostAssociationOrders');
+    const choice = document.getElementById('gigahostAssociationOrdersChoice');
+    if (!container) return;
+    container.textContent = '';
+    const offered = gigahostAssociationOffered(preview);
+    if (offered.length === 0) {
+        state.selected = [];
+        gigahostAssociationShow(choice, false);
+        return;
+    }
+    const chosen = new Set(gigahostAssociationSelected(preview, state.selected));
+    offered.forEach(orderID => {
+        const row = document.createElement('label');
+        row.className = 'switch-container mb-sm';
+        row.setAttribute('data-order-choice', orderID);
+
+        const control = document.createElement('span');
+        control.className = 'switch';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.className = 'gigahost-association-order';
+        box.value = orderID;
+        box.checked = chosen.has(orderID);
+        // Every row updates the selection the request is built from, so the body is
+        // exactly what is on screen rather than a set the renderer assumed. The bulk
+        // switch is kept in step with the rows: it says "all of them" only while every
+        // offered order is ticked.
+        box.addEventListener('change', () => {
+            state.selected = Array.from(
+                container.querySelectorAll('input.gigahost-association-order:checked'),
+                input => input.value);
+            const bulk = document.getElementById('gigahostAssociationIncludeUnstated');
+            if (bulk) {
+                bulk.checked = container.querySelectorAll('input.gigahost-association-order').length > 0 &&
+                    state.selected.length ===
+                    container.querySelectorAll('input.gigahost-association-order').length;
+            }
+            gigahostAssociationRefreshOffer(state);
+        });
+        control.appendChild(box);
+        const slider = document.createElement('span');
+        slider.className = 'switch-slider';
+        control.appendChild(slider);
+        row.appendChild(control);
+
+        const label = document.createElement('span');
+        label.className = 'switch-label-text';
+        // The identifier is rendered as the panel received it: an administrator
+        // comparing this screen with the provider's own listing needs the exact value.
+        label.textContent = gigahostAssociationFormat(
+            _('gigahost_association_order_choice'), [orderID]);
+        row.appendChild(label);
+
+        container.appendChild(row);
+    });
+    state.selected = gigahostAssociationSelected(preview, state.selected);
+    gigahostAssociationShow(choice, true);
 }
 
 /* renderGigahostAssociationPreview shows the panel's counts and offers the
@@ -220,19 +360,30 @@ function renderGigahostAssociationPreview(state, preview, fresh) {
     // listing cannot name, and stating its owner is a decision, not a side effect of the
     // server rows beside it.
     const unstated = preview ? gigahostAssociationUnstated(preview) : 0;
-    if (unstatedBox && (fresh || unstated === 0)) unstatedBox.checked = false;
+    if (fresh) {
+        // A fresh screen starts with nothing chosen: the previous selection was made
+        // against a set of orders this preview has replaced.
+        state.selected = [];
+        if (unstatedBox) unstatedBox.checked = false;
+    }
     gigahostAssociationShow(unstatedChoice, unstated > 0);
+    // The rows themselves are rendered after the switches, so the bulk switch and the
+    // per-row choice are the same selection. The switch ticks or clears them all.
+    renderGigahostAssociationOrders(state, preview);
+    if (unstatedBox) {
+        unstatedBox.checked = unstated > 0 && state.selected.length === unstated;
+    }
 
     const previewID = preview && preview.preview_id ? String(preview.preview_id) : '';
     if (outcome) {
         outcome.textContent = gigahostAssociationPreviewText(
-            preview, checkbox && checkbox.checked, unstatedBox && unstatedBox.checked);
+            preview, checkbox && checkbox.checked, state.selected);
         gigahostAssociationShow(outcome, true);
     }
     // A confirmation without the preview it answers has nothing to bind: the panel
     // would have to apply it to whichever account answers next.
     gigahostAssociationShow(confirm, previewID !== '' &&
-        gigahostAssociationWanted(preview, checkbox && checkbox.checked, unstatedBox && unstatedBox.checked) > 0);
+        gigahostAssociationWanted(preview, checkbox && checkbox.checked, state.selected) > 0);
 }
 
 function renderGigahostAssociationOutcome(result) {
@@ -284,13 +435,18 @@ async function runGigahostAssociation(state) {
     // confirmation to, so there is nothing this action could legitimately do.
     const previewID = state.preview && state.preview.preview_id ? String(state.preview.preview_id) : '';
     if (previewID === '') return;
+    // The selection is read from the screen the administrator is looking at, not from
+    // the last render: an order ticked after the previous render must travel, and an
+    // order unticked must not.
+    state.selected = Array.from(
+        document.querySelectorAll('#gigahostAssociationOrders input.gigahost-association-order:checked'),
+        input => input.value);
     state.inFlight = true;
     gigahostAssociationBusy(state);
     try {
         const result = await API.post(
             '/api/admin/hosting/gigahost/account-association',
-            gigahostAssociationRequest(previewID, checkbox && checkbox.checked,
-                unstatedBox && unstatedBox.checked),
+            gigahostAssociationRequest(previewID, checkbox && checkbox.checked, state.selected),
             {silent: true}
         );
         renderGigahostAssociationOutcome(result);
@@ -301,6 +457,8 @@ async function runGigahostAssociation(state) {
         if (unstatedBox) unstatedBox.checked = false;
         gigahostAssociationShow(document.getElementById('gigahostAssociationUnlistedChoice'), false);
         gigahostAssociationShow(document.getElementById('gigahostAssociationUnstatedChoice'), false);
+        gigahostAssociationShow(document.getElementById('gigahostAssociationOrdersChoice'), false);
+        state.selected = [];
         state.preview = null;
         // Statements just recorded are now reversible, so the list that offers the
         // reversal is re-read rather than left describing the state before this run.
@@ -465,6 +623,17 @@ function initGigahostAssociation() {
     const unstatedBox = document.getElementById('gigahostAssociationIncludeUnstated');
     if (unstatedBox) {
         unstatedBox.addEventListener('change', () => {
+            // The bulk switch is a convenience over the per-row choice, so it applies to
+            // the rows rather than replacing them: ticking it selects every offered
+            // order, clearing it selects none, and every row stays independently
+            // editable afterwards. Without this the switch would authorise orders the
+            // administrator never saw a checkbox for.
+            const boxes = document.querySelectorAll(
+                '#gigahostAssociationOrders input.gigahost-association-order');
+            boxes.forEach(box => { box.checked = unstatedBox.checked; });
+            state.selected = unstatedBox.checked
+                ? Array.from(boxes, box => box.value)
+                : [];
             renderGigahostAssociationPreview(state, state.preview, false);
         });
     }

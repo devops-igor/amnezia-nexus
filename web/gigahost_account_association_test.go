@@ -93,6 +93,12 @@ func TestGigahostAccountAssociationTemplateWiring(t *testing.T) {
 		`id="gigahostAssociationOutcome"`,
 		`id="gigahostAssociationIncludeUnlisted"`,
 		`id="gigahostAssociationUnlistedChoice"`,
+		`id="gigahostAssociationIncludeUnstated"`,
+		`id="gigahostAssociationUnstatedChoice"`,
+		// The per-order choice: a bare count cannot distinguish the orders that are this
+		// account's from the ones beside them.
+		`id="gigahostAssociationOrders"`,
+		`id="gigahostAssociationOrdersChoice"`,
 		`role="status"`,
 		`data-dirty-ignore`,
 	}
@@ -109,6 +115,8 @@ func TestGigahostAccountAssociationTemplateWiring(t *testing.T) {
 	// user-agent [hidden] rule loses to.
 	for _, id := range []string{
 		"gigahostAssociationUnlistedChoice",
+		"gigahostAssociationUnstatedChoice",
+		"gigahostAssociationOrdersChoice",
 		"gigahostAssociationOutcome",
 		"btnGigahostAssociationConfirm",
 	} {
@@ -160,6 +168,9 @@ const translations = {
   gigahost_association_reason_unlisted_not_confirmed: 'deletion-not-confirmed',
   gigahost_association_reason_order_not_listed: 'orders-not-listed',
   gigahost_association_preview_unstated: '%%d legacy orders need their account named',
+  gigahost_association_preview_account: 'the account that answered is %%s',
+  gigahost_association_orders_title: 'legacy orders',
+  gigahost_association_order_choice: 'order %%s',
   gigahost_association_done_stated: '%%d legacy orders recorded',
   gigahost_association_stated_title: 'statements-on-file',
   gigahost_association_stated_none: 'no-statements',
@@ -186,7 +197,7 @@ w.API = {
     // The reversal list is the panel's own record, not a provider read: answering it
     // here is what lets the harness tell the two apart.
     if (url === '/api/admin/hosting/gigahost/stated-orders') return statedOrders;
-    return {preview_id: 'preview-1', candidates: 3, attributable: 1, unlisted: 1, unattributed: 1,
+    return {preview_id: 'preview-1', account: 'acct-north', candidates: 3, attributable: 1, unlisted: 1, unattributed: 1,
             already_bound: 4, unstated_orders: ['ord-legacy'], reasons: [{reason:'provider_refused', count:1}]};
   },
   post: async (url, body) => {
@@ -223,31 +234,62 @@ const click = id => w.document.getElementById(id).click();
   assert.equal(w.gigahostAssociationWanted({attributable: 2, unlisted: 1}, false), 2);
   assert.equal(w.gigahostAssociationWanted({attributable: 2, unlisted: 1}, true), 3);
   assert.equal(w.gigahostAssociationWanted(null, true), 0);
+  // The ledger half counts the rows the administrator actually selected, not the rows
+  // the check offered: an order beside them that belongs to another account must not be
+  // counted as associated.
+  assert.equal(w.gigahostAssociationWanted({attributable: 1, unlisted: 0}, false, ['a']), 2);
+  assert.equal(w.gigahostAssociationWanted({attributable: 1, unlisted: 0}, false, []), 1);
   assert.deepEqual(w.gigahostAssociationRequest('preview-1', true),
-    {preview_id:'preview-1', include_unlisted: true, include_unstated_orders: false});
-  assert.deepEqual(w.gigahostAssociationRequest('preview-1', false, true),
-    {preview_id:'preview-1', include_unlisted: false, include_unstated_orders: true});
+    {preview_id:'preview-1', include_unlisted: true, include_unstated_orders: false, order_ids: []});
+  assert.deepEqual(w.gigahostAssociationRequest('preview-1', false, ['ord-legacy']),
+    {preview_id:'preview-1', include_unlisted: false, include_unstated_orders: true, order_ids: ['ord-legacy']});
   assert.deepEqual(w.gigahostAssociationRequest('preview-1', 'yes', 'yes'),
-    {preview_id:'preview-1', include_unlisted: false, include_unstated_orders: false});
-  assert.deepEqual(w.gigahostAssociationRequest(), {preview_id:'', include_unlisted: false, include_unstated_orders: false});
+    {preview_id:'preview-1', include_unlisted: false, include_unstated_orders: false, order_ids: []});
+  assert.deepEqual(w.gigahostAssociationRequest(), {preview_id:'', include_unlisted: false, include_unstated_orders: false, order_ids: []});
   // The two consents are independent: one being true must not imply the other, because a
   // wire contract that merged them would let either decision authorise both writes.
-  assert.equal(w.gigahostAssociationRequest('p', true, false).include_unstated_orders, false);
-  assert.equal(w.gigahostAssociationRequest('p', false, true).include_unlisted, false);
+  assert.equal(w.gigahostAssociationRequest('p', true, ['a']).include_unlisted, true);
+  assert.deepEqual(w.gigahostAssociationRequest('p', true, ['a']).order_ids, ['a']);
+  // A selection is narrowed to what the preview offered, in the preview's order, so an id
+  // carried over from another screen can never be posted.
+  assert.deepEqual(
+    w.gigahostAssociationSelected({unstated_orders:['a','b']}, ['b','invented','a']),
+    ['a','b']);
+  assert.deepEqual(w.gigahostAssociationSelected({unstated_orders:['a']}, ['invented']), []);
+  assert.deepEqual(w.gigahostAssociationSelected(null, ['a']), []);
+  assert.deepEqual(w.gigahostAssociationOffered({unstated_orders:['a',' ','b']}), ['a','b']);
+  assert.deepEqual(w.gigahostAssociationOffered({unstated_orders:[]}), []);
+  assert.deepEqual(w.gigahostAssociationOffered({}), []);
+  assert.deepEqual(w.gigahostAssociationOffered(null), []);
   // The ledger half's count comes from the list the panel sent, never from a number this
   // script computed.
   assert.equal(w.gigahostAssociationUnstated({unstated_orders:['a','b']}), 2);
   assert.equal(w.gigahostAssociationUnstated({unstated_orders:[]}), 0);
   assert.equal(w.gigahostAssociationUnstated({}), 0);
   assert.equal(w.gigahostAssociationUnstated(null), 0);
-  assert.equal(w.gigahostAssociationWanted({attributable:1, unlisted:1, unstated_orders:['a']}, false, true), 2);
+  assert.equal(w.gigahostAssociationWanted({attributable:1, unlisted:1, unstated_orders:['a']}, false, ['a']), 2);
   assert.equal(
     w.gigahostAssociationPreviewText({candidates:0, attributable:0, unlisted:0, unattributed:0}, false),
     'nothing-to-associate');
   assert.equal(
     w.gigahostAssociationPreviewText(
-      {candidates:3, attributable:2, unlisted:1, unattributed:0}, true),
-    '3 of 3 can be associated 1 are no longer listed');
+      {candidates:3, attributable:2, unlisted:1, unstated_orders:['a'], unattributed:0}, true, []),
+    '3 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named');
+  // The same screen with the offered order selected counts it: the selection, not the
+  // offered list, is what the confirmation would associate.
+  assert.equal(
+    w.gigahostAssociationPreviewText(
+      {candidates:3, attributable:2, unlisted:1, unstated_orders:['a'], unattributed:0}, true, ['a']),
+    '4 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named');
+  // The account the preview answered as is disclosed, and it is the provider's own id.
+  assert.equal(w.gigahostAssociationAccountText({account:'acct-north'}),
+    'the account that answered is acct-north');
+  assert.equal(w.gigahostAssociationAccountText({account:'  '}), '');
+  assert.equal(w.gigahostAssociationAccountText(null), '');
+  assert.equal(
+    w.gigahostAssociationPreviewText(
+      {account:'acct-north', candidates:3, attributable:2, unlisted:0, unattributed:0}, false),
+    'the account that answered is acct-north 2 of 3 can be associated');
   assert.equal(
     w.gigahostAssociationPreviewText(
       {candidates:3, attributable:2, unlisted:0, unattributed:1,
@@ -294,12 +336,26 @@ const click = id => w.document.getElementById(id).click();
   assert.equal(providerReads().length, 1);
   assert.equal(providerReads()[0].url, '/api/admin/hosting/gigahost/account-association');
   assert.equal(text('gigahostAssociationOutcome'),
-    '1 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
+    'the account that answered is acct-north 1 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
   assert.ok(!hidden('btnGigahostAssociationConfirm'), 'the confirmation stayed hidden with rows to associate');
   assert.ok(!hidden('gigahostAssociationUnlistedChoice'), 'the unlisted choice stayed hidden with an unlisted row');
   // The ledger consent appears only when the check offered an order to settle, and it is
   // its own control: an administrator who settles servers must not silently settle orders.
   assert.ok(!hidden('gigahostAssociationUnstatedChoice'), 'the ledger consent stayed hidden with a legacy order offered');
+
+  // 3b. The exact orders the check offered are rendered as rows, each its own choice,
+  //     and the account that answered is named. A bare count would take consent for rows
+  //     the administrator never read.
+  assert.ok(!hidden('gigahostAssociationOrdersChoice'), 'the per-order list stayed hidden with an order offered');
+  const orderRows = w.document.querySelectorAll('#gigahostAssociationOrders [data-order-choice]');
+  assert.equal(orderRows.length, 1, 'the per-order list did not render the offered order');
+  assert.equal(orderRows[0].getAttribute('data-order-choice'), 'ord-legacy');
+  assert.ok(orderRows[0].textContent.includes('order ord-legacy'),
+    'the offered row does not name its order id: ' + orderRows[0].textContent);
+  const orderBox = orderRows[0].querySelector('input.gigahost-association-order');
+  assert.ok(orderBox, 'the offered order has no checkbox of its own');
+  assert.strictEqual(orderBox.checked, false,
+    'a fresh check preselected the order rather than leaving the choice to the administrator');
 
   // 4. Choosing the unlisted rows re-renders the same preview, with no second read.
   const checkbox = w.document.getElementById('gigahostAssociationIncludeUnlisted');
@@ -312,12 +368,31 @@ const click = id => w.document.getElementById(id).click();
   unstatedBox.checked = true;
   unstatedBox.dispatchEvent(new w.Event('change'));
   assert.equal(providerReads().length, 1, 'changing the ledger consent re-read the provider');
+  // The bulk switch is a convenience over the rows: it ticks every offered order, so the
+  // count and the checkboxes agree.
+  assert.strictEqual(
+    w.document.querySelector('#gigahostAssociationOrders input.gigahost-association-order').checked,
+    true, 'the bulk consent did not tick the offered order');
   assert.equal(text('gigahostAssociationOutcome'),
-    '3 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
+    'the account that answered is acct-north 3 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
   unstatedBox.checked = false;
   unstatedBox.dispatchEvent(new w.Event('change'));
+  assert.strictEqual(
+    w.document.querySelector('#gigahostAssociationOrders input.gigahost-association-order').checked,
+    false, 'clearing the bulk consent left the offered order ticked');
   assert.equal(text('gigahostAssociationOutcome'),
-    '2 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
+    'the account that answered is acct-north 2 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
+
+  // 4b. Selecting one order on its own is enough to offer the confirmation: the bulk
+  //     switch is not the only path, which is what lets an order belonging to another
+  //     account be left unticked.
+  const single = w.document.querySelector('#gigahostAssociationOrders input.gigahost-association-order');
+  single.checked = true;
+  single.dispatchEvent(new w.Event('change'));
+  assert.ok(!hidden('btnGigahostAssociationConfirm'),
+    'selecting one order by hand offered no confirmation');
+  assert.equal(text('gigahostAssociationOutcome'),
+    'the account that answered is acct-north 3 of 3 can be associated 1 are no longer listed 1 legacy orders need their account named 1 unattributed: refused');
 
   // 5. The confirmation posts exactly the choice the administrator made.
   click('btnGigahostAssociationConfirm');
@@ -325,11 +400,14 @@ const click = id => w.document.getElementById(id).click();
   assert.equal(byMethod('POST').length, 1);
   assert.equal(byMethod('POST')[0].url, '/api/admin/hosting/gigahost/account-association');
   assert.deepEqual(byMethod('POST')[0].body,
-    {preview_id: 'preview-1', include_unlisted: true, include_unstated_orders: false});
+    {preview_id: 'preview-1', include_unlisted: true, include_unstated_orders: true,
+     order_ids: ['ord-legacy']});
   assert.equal(text('gigahostAssociationOutcome'),
     '2 associated 1 will be marked deleted next 1 legacy orders recorded 1 unattributed: unnamed');
   assert.ok(hidden('btnGigahostAssociationConfirm'), 'the confirmation is still offered after the action ran');
   assert.ok(hidden('gigahostAssociationUnlistedChoice'), 'the choice is still offered after the action ran');
+  assert.ok(hidden('gigahostAssociationOrdersChoice'),
+    'the per-order list is still offered after the action ran');
   assert.strictEqual(checkbox.checked, false, 'the spent unlisted consent is left checked');
 
   // 5b. A fresh preview never inherits the previous opt-in: that consent was given
@@ -343,13 +421,19 @@ const click = id => w.document.getElementById(id).click();
   click('btnGigahostAssociationPreview');
   await flush();
   assert.strictEqual(checkbox.checked, false, 'a fresh preview kept the previous opt-in');
+  assert.strictEqual(
+    w.document.querySelector('#gigahostAssociationOrders input.gigahost-association-order').checked,
+    false, 'a fresh preview kept the previous order selection');
   assert.ok(!hidden('gigahostAssociationUnlistedChoice'), 'the fresh preview hid the choice it should offer');
   const postsBeforeSecondConfirm = byMethod('POST').length;
+  // With nothing selected the confirmation is still offered - the provider-named row is
+  // something to associate on its own - and it posts an empty selection rather than the
+  // order the previous screen had ticked.
   click('btnGigahostAssociationConfirm');
   await flush();
   assert.equal(byMethod('POST').length, postsBeforeSecondConfirm + 1, 'the fresh preview offered no confirmation');
   assert.deepEqual(byMethod('POST').slice(-1)[0].body,
-    {preview_id: 'preview-1', include_unlisted: false, include_unstated_orders: false},
+    {preview_id: 'preview-1', include_unlisted: false, include_unstated_orders: false, order_ids: []},
     'a fresh preview posted the previous opt-in');
 
   // 5c. The statements already on file are rendered from the panel's own read, with the
@@ -425,7 +509,7 @@ const click = id => w.document.getElementById(id).click();
   await flush();
   assert.equal(text('gigahostAssociationOutcome'), 'failed: write refused');
   assert.deepEqual(byMethod('POST').slice(-1)[0].body,
-    {preview_id: 'preview-1', include_unlisted: false, include_unstated_orders: false});
+    {preview_id: 'preview-1', include_unlisted: false, include_unstated_orders: false, order_ids: []});
 
   // 9. An empty plan offers nothing to confirm and says so.
   w.API.get = async url => {
