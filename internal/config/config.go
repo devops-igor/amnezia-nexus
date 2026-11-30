@@ -21,10 +21,10 @@ import (
 )
 
 // AppVersion represents the current version of the web panel.
-const AppVersion = "4.1.0"
+const AppVersion = "4.2.0"
 
 // AppCodename represents the release codename of the current version.
-const AppCodename = "Vega"
+const AppCodename = "Rigel"
 
 // Paths represents the standard filesystem paths used by the application.
 type Paths struct {
