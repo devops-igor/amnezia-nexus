@@ -14,16 +14,8 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/handlers"
-	"github.com/devops-igor/amnezia-nexus/internal/manager"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/dns"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/middleware"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
-	"github.com/devops-igor/amnezia-nexus/internal/vpn"
 	"github.com/devops-igor/amnezia-nexus/web"
 )
 
@@ -41,47 +33,13 @@ type Options struct {
 	ShareAuthLimiter *middleware.RateLimiter
 }
 
-// NewRouter sets up the Chi HTTP router, standard middleware stack, and all route groups.
-// The VPN service is injected by the caller (constructed in cmd) so its
-// lifecycle is owned by the entrypoint, not silently created here.
-func NewRouter(cfg *config.Config, db *database.DB, vpnSvc *vpn.Service) *chi.Mux {
-	sshPool := ssh.NewSSHClientPool(ssh.PoolConfig{
-		IdleTimeout:     5 * time.Minute,
-		KeepAlivePeriod: 30 * time.Second,
-	}, db)
-
-	awgMgr := awg.NewAWGManager(sshPool)
-	if db != nil {
-		awgMgr.SetIPAllocator(db)
-	}
-	mtproxylMgr := mtproxyl.NewMTProxyLManager(sshPool)
-	dnsMgr := dns.NewDNSManager(sshPool)
-	xrayMgr := xray.NewXrayManager(sshPool)
-	naiveMgr := naive.NewNaiveManager(sshPool)
-
-	reg := manager.NewRegistry()
-	reg.Register(awgMgr)
-	reg.Register(mtproxylMgr)
-	reg.Register(dnsMgr)
-	reg.Register(xrayMgr)
-	reg.Register(naiveMgr)
-
-	return NewRouterWithDeps(handlers.Dependencies{
-		Config:          cfg,
-		DB:              db,
-		Registry:        reg,
-		SSHPool:         sshPool,
-		AWGManager:      awgMgr,
-		MTProxyLManager: mtproxylMgr,
-		DNSManager:      dnsMgr,
-		XrayManager:     xrayMgr,
-		NaiveManager:    naiveMgr,
-		VPNService:      vpnSvc,
-	})
-}
-
 // NewRouterWithDeps builds the router around caller-owned managers and registry, so HTTP
 // handlers and background services (orchestrator, reconciler, userops) share the same instances.
+//
+// The SSH pool is a caller-owned dependency for the same reason: it runs
+// keepalive and idle-sweep goroutines, so exactly one component owns it, closes
+// it on exit and every handler works through that instance. This package
+// therefore never constructs a pool of its own.
 func NewRouterWithDeps(deps handlers.Dependencies) *chi.Mux {
 	EnsureAWGStatusProvider(deps)
 	return NewRouterWithOptions(Options{

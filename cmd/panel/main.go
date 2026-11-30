@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -270,6 +271,16 @@ func run(ctx context.Context) error {
 		IdleTimeout:     5 * time.Minute,
 		KeepAlivePeriod: 30 * time.Second,
 	}, db)
+	// The pool's keepalive and idle-sweep loops live as long as the process, so
+	// the close is registered the moment the pool exists. An error return below
+	// this line - including one that never reaches the HTTP server - still pairs
+	// the start with the stop. The ordered teardown closes the pool as its last
+	// step as well; Close is idempotent.
+	defer func() {
+		if closeErr := sshPool.Close(); closeErr != nil {
+			slog.Warn("SSH client pool close error", "err", closeErr)
+		}
+	}()
 
 	awgMgr := awg.NewAWGManager(sshPool)
 	if db != nil {
@@ -384,11 +395,6 @@ func run(ctx context.Context) error {
 	sup.RegisterService(notifications.NewUpdateObserver(db, notificationSvc, hSet.UpstreamService(), notifications.UpdateObserverOptions{}))
 	registerGigahostSetupWorkers(sup, hSet)
 
-	supErrCh := make(chan error, 1)
-	go func() {
-		supErrCh <- sup.Start(ctx)
-	}()
-
 	// 10. Initialize HTTP Router and Server
 	r := router.NewRouterWithOptions(router.Options{
 		Config:   cfg,
@@ -397,46 +403,113 @@ func run(ctx context.Context) error {
 	})
 	srv := router.NewServer(cfg, r, db)
 
+	// 11. Serve until the context is canceled or one of the two loops fails,
+	// then run the one ordered teardown every exit path shares. The teardown
+	// never replaces the error that brought the process here.
+	slog.Info("Listening for HTTP connections", "host", cfg.Host, "port", cfg.Port)
+	return servePanel(ctx, panelRuntime{
+		server:     srv,
+		supervisor: sup,
+		vpn:        vpnSvc,
+		pool:       sshPool,
+		vpnStarted: vpnStarted,
+	})
+}
+
+// httpServer is the part of the HTTP server the exit path drives.
+type httpServer interface {
+	Start() error
+	Shutdown(context.Context) error
+}
+
+// backgroundSupervisor is the part of the supervised worker group the exit path
+// drives.
+type backgroundSupervisor interface {
+	Start(context.Context) error
+	Stop(context.Context) error
+}
+
+// vpnStopper stops the VPN data plane.
+type vpnStopper interface {
+	Stop() error
+}
+
+// panelRuntime holds the loops that keep the panel alive and the resources its
+// teardown releases.
+type panelRuntime struct {
+	server     httpServer
+	supervisor backgroundSupervisor
+	vpn        vpnStopper
+	pool       io.Closer
+	vpnStarted bool
+}
+
+// servePanel runs the HTTP server and the supervisor, blocks until the context is
+// canceled or one of them fails, and then runs the ordered teardown.
+//
+// The teardown is the same whatever brought the process here, and it never
+// replaces the reason: the termination error is returned unchanged once every
+// resource has been released.
+func servePanel(ctx context.Context, rt panelRuntime) error {
+	supErrCh := make(chan error, 1)
+	go func() {
+		supErrCh <- rt.supervisor.Start(ctx)
+	}()
+
 	serverErrCh := make(chan error, 1)
 	go func() {
-		slog.Info("Listening for HTTP connections", "host", cfg.Host, "port", cfg.Port)
-		if err := srv.Start(); err != nil {
+		if err := rt.server.Start(); err != nil {
 			serverErrCh <- err
 		}
 	}()
 
-	// 10. Block until termination signal or server error
+	runErr := waitForTermination(ctx, serverErrCh, supErrCh)
+	rt.teardown()
+	return runErr
+}
+
+// waitForTermination blocks until the panel has to stop and says why. A
+// canceled context, a supervisor that returned cleanly, and a supervisor
+// canceled by that context are all an ordinary shutdown.
+func waitForTermination(ctx context.Context, serverErrCh, supErrCh <-chan error) error {
 	select {
 	case <-ctx.Done():
 		slog.Info("Shutdown signal received, draining active connections...")
+		return nil
 	case err := <-serverErrCh:
 		return fmt.Errorf("HTTP server error: %w", err)
 	case err := <-supErrCh:
 		if err != nil && err != context.Canceled {
 			return fmt.Errorf("background supervisor error: %w", err)
 		}
+		return nil
 	}
+}
 
-	// 11. Graceful shutdown
+// teardown releases the panel's resources in the one order that keeps the
+// process safe to leave: stop accepting and draining HTTP work, stop the
+// supervised workers, stop the VPN data plane, then close the SSH pool whose
+// connections those workers were using.
+func (rt panelRuntime) teardown() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutdownCancel()
 
-	if vpnStarted {
-		if stopErr := vpnSvc.Stop(); stopErr != nil {
-			slog.Warn("VPN service stop error", "err", stopErr)
-		}
-	}
-
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	if err := rt.server.Shutdown(shutdownCtx); err != nil {
 		slog.Warn("HTTP server shutdown encountered error", "err", err)
 	}
-
-	if err := sup.Stop(shutdownCtx); err != nil {
+	if err := rt.supervisor.Stop(shutdownCtx); err != nil {
 		slog.Warn("Supervisor stop encountered error", "err", err)
+	}
+	if rt.vpnStarted {
+		if err := rt.vpn.Stop(); err != nil {
+			slog.Warn("VPN service stop error", "err", err)
+		}
+	}
+	if err := rt.pool.Close(); err != nil {
+		slog.Warn("SSH client pool close error", "err", err)
 	}
 
 	slog.Info("Amnezia Web Panel stopped cleanly")
-	return nil
 }
 
 // registerGigahostSetupWorkers registers the two workers that carry one approved
