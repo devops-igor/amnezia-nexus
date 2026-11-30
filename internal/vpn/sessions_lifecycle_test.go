@@ -545,6 +545,23 @@ func TestReleaseClient_EvictedBeforeCloseStillReleasesIPAM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IPAM Allocate failed: %v", err)
 	}
+	// Persist the address as the portal connection's durable assignment, the
+	// shape a real admitted peer has. Without it CloseSession's
+	// releaseUnpersistedLease frees the temporary lease inside the eviction
+	// hook, the final assertion is already true before ReleaseClient resumes,
+	// and the test cannot attribute the release to ReleaseClient at all.
+	conn, err := db.GetConnectionByClientID(ctx, peerKeyAlice, 0)
+	if err != nil || conn == nil {
+		t.Fatalf("GetConnectionByClientID(%s) = (%v, %v)", peerKeyAlice, conn, err)
+	}
+	params := conn.ClientParams
+	if params == nil {
+		params = map[string]any{}
+	}
+	params["assigned_ip"] = allocatedIP.String()
+	if _, err := db.UpdateConnection(ctx, conn.ID, map[string]any{"client_params": params}); err != nil {
+		t.Fatalf("persist assigned_ip on connection %s: %v", conn.ID, err)
+	}
 	subject := newTrackedSession(t, ctx, vpnSvc, uID, peerKeyAlice, allocatedIP.String(), "sess-601-release-evicted", tunID)
 	vpnSvc.stickyMgr.AssignPeerAffinity(peerKeyAlice, tunID)
 	vpnSvc.stickyMgr.AssignAffinity(uID, tunID)
@@ -559,9 +576,13 @@ func TestReleaseClient_EvictedBeforeCloseStillReleasesIPAM(t *testing.T) {
 		t.Fatalf("fixture pool count = %d, want 2", got)
 	}
 
+	var leaseHeldAfterEviction bool
 	vpnSvc.SetPreDisconnectCloseHookForTest(func(peerKey, sessionID string) {
 		if sessionID == subject.ID {
 			evictSessionAsReaper(t, ctx, vpnSvc, subject)
+			// A durable assignment must survive the idle-timeout sweep, so the
+			// address is still reserved when the racing release resumes.
+			_, leaseHeldAfterEviction = vpnSvc.ipam.GetAssignedIP(peerKeyAlice)
 		}
 	})
 	t.Cleanup(func() { vpnSvc.SetPreDisconnectCloseHookForTest(nil) })
@@ -570,6 +591,9 @@ func TestReleaseClient_EvictedBeforeCloseStillReleasesIPAM(t *testing.T) {
 		t.Fatalf("ReleaseClient of an idle-reaped session = %v, want nil", err)
 	}
 
+	if !leaseHeldAfterEviction {
+		t.Fatalf("lease for %s was already free immediately after the idle-timeout eviction: the fixture's durable assignment did not survive CloseSession, so this test cannot prove ReleaseClient released anything", peerKeyAlice)
+	}
 	if _, ok := vpnSvc.ipam.GetAssignedIP(peerKeyAlice); ok {
 		t.Errorf("IPAM allocation was not released: releasing the client must free its address even when the reaper already closed the session")
 	}
