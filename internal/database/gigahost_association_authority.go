@@ -36,7 +36,14 @@ type GigahostAssociationAuthority struct {
 	ConfigGeneration uint64
 	ConfigScope      string
 	Unlisted         []int64
-	ExpiresAt        time.Time
+	// UnstatedOrders are the ledger order ids this preview offered to settle by
+	// hand: orders whose owning account the panel does not know and which the
+	// answering account's listing does not name. They are recorded with the consent
+	// for the same reason the server ids are - what the administrator is asked to
+	// approve is one specific set of rows, and a confirmation applied to whatever is
+	// unlisted by the time it arrives would be a broader act than the one previewed.
+	UnstatedOrders []string
+	ExpiresAt      time.Time
 }
 
 // GigahostConfigEpoch reports the durable version of the effective provider
@@ -85,6 +92,10 @@ func (d *DB) StoreGigahostAssociationAuthority(ctx context.Context, authority Gi
 	if err != nil {
 		return fmt.Errorf("failed to encode the previewed unlisted rows: %w", err)
 	}
+	unstatedOrders, err := json.Marshal(authority.UnstatedOrders)
+	if err != nil {
+		return fmt.Errorf("failed to encode the previewed unstated orders: %w", err)
+	}
 	generation, err := generationToStored(authority.ConfigGeneration)
 	if err != nil {
 		return err
@@ -93,8 +104,8 @@ func (d *DB) StoreGigahostAssociationAuthority(ctx context.Context, authority Gi
 	defer d.writeMu.Unlock()
 	_, err = d.sqlDB.ExecContext(ctx, `
 		INSERT INTO gigahost_association_authority
-			(admin, token, version, account, config_epoch, config_generation, config_scope, unlisted, expires_at)
-		VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
+			(admin, token, version, account, config_epoch, config_generation, config_scope, unlisted, unstated_orders, expires_at)
+		VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(admin) DO UPDATE SET
 			token = excluded.token,
 			version = gigahost_association_authority.version + 1,
@@ -103,9 +114,10 @@ func (d *DB) StoreGigahostAssociationAuthority(ctx context.Context, authority Gi
 			config_generation = excluded.config_generation,
 			config_scope = excluded.config_scope,
 			unlisted = excluded.unlisted,
+			unstated_orders = excluded.unstated_orders,
 			expires_at = excluded.expires_at`,
 		authority.Admin, authority.Token, authority.Account, authority.ConfigEpoch,
-		generation, authority.ConfigScope, string(unlisted), authority.ExpiresAt.Unix())
+		generation, authority.ConfigScope, string(unlisted), string(unstatedOrders), authority.ExpiresAt.Unix())
 	if err != nil {
 		return fmt.Errorf("failed to store the association authority: %w", err)
 	}
@@ -156,14 +168,16 @@ func (d *DB) LoadGigahostAssociationAuthority(ctx context.Context, admin, token 
 	var (
 		authority  GigahostAssociationAuthority
 		unlisted   string
+		unstated   string
 		generation int64
 		expires    int64
 	)
 	err := d.sqlDB.QueryRowContext(ctx, `
-		SELECT admin, token, version, account, config_epoch, config_generation, config_scope, unlisted, expires_at
+		SELECT admin, token, version, account, config_epoch, config_generation, config_scope,
+		       unlisted, unstated_orders, expires_at
 		FROM gigahost_association_authority WHERE admin = ? AND token = ?`,
 		admin, token).Scan(&authority.Admin, &authority.Token, &authority.Version, &authority.Account,
-		&authority.ConfigEpoch, &generation, &authority.ConfigScope, &unlisted, &expires)
+		&authority.ConfigEpoch, &generation, &authority.ConfigScope, &unlisted, &unstated, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return GigahostAssociationAuthority{}, false, nil
 	}
@@ -176,6 +190,9 @@ func (d *DB) LoadGigahostAssociationAuthority(ctx context.Context, admin, token 
 	authority.ExpiresAt = time.Unix(expires, 0)
 	if err := json.Unmarshal([]byte(unlisted), &authority.Unlisted); err != nil {
 		return GigahostAssociationAuthority{}, false, fmt.Errorf("failed to decode the previewed unlisted rows: %w", err)
+	}
+	if err := json.Unmarshal([]byte(unstated), &authority.UnstatedOrders); err != nil {
+		return GigahostAssociationAuthority{}, false, fmt.Errorf("failed to decode the previewed unstated orders: %w", err)
 	}
 	if !now.Before(authority.ExpiresAt) {
 		_, _ = d.ClearGigahostAssociationAuthority(ctx, admin)

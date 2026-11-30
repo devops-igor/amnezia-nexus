@@ -71,6 +71,10 @@ type gigahostAccountBinding struct {
 	// one of serverID and orderID identifies a binding.
 	orderID   string
 	accountID string
+	// statedBy is the administrator whose statement this binding is, and is empty for a
+	// binding the provider's own answer named. It decides whether the value the store
+	// records is withdrawable: an observed owner is a fact, a stated one is a decision.
+	statedBy string
 	// unlisted marks a row the provider says it does not have, so the caller can
 	// count the rows whose association the next inventory read will mark absent.
 	unlisted bool
@@ -100,6 +104,12 @@ type gigahostAccountPlan struct {
 	// because the ledger, not the servers table, is where an order boundary lives: an
 	// order that has not registered a server yet exists only here.
 	orderCandidates int
+	// unstatedOrders are the candidate orders this account's listing does not name.
+	// They are the ones a repeated listing could never settle, so the administrator is
+	// offered them by hand; the consent records exactly this set, which is what keeps
+	// the confirmation from being applied to whatever is unlisted by the time it
+	// arrives.
+	unstatedOrders []string
 	// attributed are the rows the provider named an account for.
 	attributed []gigahostAccountBinding
 	// unlisted are the rows the provider says it does not have.
@@ -344,7 +354,20 @@ func (h *Handlers) planGigahostAccountAssociation(ctx context.Context, r *http.R
 		}
 		attributedOrders := gigahostOrderAssociationCandidates(orderIDs, answerAccount, inventory, orders)
 		plan.attributed = append(plan.attributed, attributedOrders...)
-		if unknownOrders := len(orderIDs) - len(attributedOrders); unknownOrders > 0 {
+		// The remaining candidates are the ones a listing cannot settle, because the
+		// deployment they named is gone. They are offered to the administrator by hand:
+		// this is the population the issue exists for, and naming the account is the only
+		// way the panel may ever judge them.
+		unowned, err := h.loadGigahostOrderStatementCandidates(ctx)
+		if err != nil {
+			return plan, gigahostAssociationConfig{}, fmt.Errorf("failed to read the order ledger for the provider account association: %w", err)
+		}
+		plan.unstatedOrders = gigahostOrderStatementCandidates(unowned, inventory)
+		// What is left unknown is what could not even be offered: a ledger placeholder the
+		// provider can never be asked about. The offered orders are not counted here -
+		// they are reported as the rows the administrator may settle, and counting them
+		// twice would report one order as two unattributed ones.
+		if unknownOrders := len(orderIDs) - len(attributedOrders) - len(plan.unstatedOrders); unknownOrders > 0 {
 			plan.undecided[gigahostAssociationOrderUnnamed] += unknownOrders
 		}
 	}

@@ -268,5 +268,6 @@ CREATE TABLE IF NOT EXISTS gigahost_association_authority (
     config_generation INTEGER NOT NULL,
     config_scope TEXT NOT NULL,
     unlisted TEXT NOT NULL DEFAULT '[]',
+    unstated_orders TEXT NOT NULL DEFAULT '[]',
     expires_at INTEGER NOT NULL
 );

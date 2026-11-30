@@ -43,7 +43,12 @@ var gigahostOrdersSchema = `CREATE TABLE IF NOT EXISTS gigahost_orders (
 	provider_account_id TEXT NOT NULL DEFAULT '',
 	provider_absent_at TEXT NOT NULL DEFAULT '',
 	provider_absent_account_id TEXT NOT NULL DEFAULT '',
-	provider_observed_at TEXT NOT NULL DEFAULT ''
+	provider_observed_at TEXT NOT NULL DEFAULT '',
+	provider_account_stated_by TEXT NOT NULL DEFAULT '',
+	provider_account_stated_at TEXT NOT NULL DEFAULT '',
+	provider_account_withdrawn_by TEXT NOT NULL DEFAULT '',
+	provider_account_withdrawn_at TEXT NOT NULL DEFAULT '',
+	provider_account_statement TEXT NOT NULL DEFAULT ''
 )`
 
 // gigahostOrderColumns lists every optional column added after the original
@@ -82,6 +87,20 @@ var gigahostOrderColumns = []struct {
 	// existing row starts empty, which is "no observation yet" - it predates every
 	// read rather than competing with one.
 	{"provider_observed_at", `ALTER TABLE gigahost_orders ADD COLUMN provider_observed_at TEXT NOT NULL DEFAULT ''`},
+	// Who stated, by hand, which provider account owns this order, and when. Both are
+	// empty for every row whose owner was written by the purchase or read from a
+	// provider answer, which is what keeps an observed owner from being mistaken for
+	// a statement somebody can withdraw.
+	{"provider_account_stated_by", `ALTER TABLE gigahost_orders ADD COLUMN provider_account_stated_by TEXT NOT NULL DEFAULT ''`},
+	{"provider_account_stated_at", `ALTER TABLE gigahost_orders ADD COLUMN provider_account_stated_at TEXT NOT NULL DEFAULT ''`},
+	{"provider_account_withdrawn_by", `ALTER TABLE gigahost_orders ADD COLUMN provider_account_withdrawn_by TEXT NOT NULL DEFAULT ''`},
+	{"provider_account_withdrawn_at", `ALTER TABLE gigahost_orders ADD COLUMN provider_account_withdrawn_at TEXT NOT NULL DEFAULT ''`},
+	// The lifecycle of the current attribution. It is what the omission decision consults,
+	// so a statement an operator withdrew cannot be reinstated from the order's own server
+	// row, and it is what makes "may this owner be withdrawn?" readable without inferring
+	// it from an actor that a provider answer may have superseded. Every existing row starts
+	// empty, which is "nobody stated an owner here".
+	{"provider_account_statement", `ALTER TABLE gigahost_orders ADD COLUMN provider_account_statement TEXT NOT NULL DEFAULT ''`},
 }
 
 var gigahostOrderIndexes = []string{
@@ -104,6 +123,9 @@ func (d *DB) ensureGigahostOrdersSchemaLocked(ctx context.Context) error {
 	if _, err := d.sqlDB.ExecContext(ctx, gigahostOrdersSchema); err != nil {
 		return fmt.Errorf("failed to init gigahost_orders schema: %w", err)
 	}
+	if _, err := d.sqlDB.ExecContext(ctx, gigahostOrderAccountDecisionsSchema); err != nil {
+		return fmt.Errorf("failed to init the order account decision journal: %w", err)
+	}
 	for _, col := range gigahostOrderColumns {
 		// A duplicate column means the upgrade already ran; any other error is
 		// a real failure and must not be swallowed silently.
@@ -114,6 +136,11 @@ func (d *DB) ensureGigahostOrdersSchemaLocked(ctx context.Context) error {
 	for _, q := range gigahostOrderIndexes {
 		if _, err := d.sqlDB.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("failed to create gigahost_orders index: %w", err)
+		}
+	}
+	for _, q := range gigahostOrderAccountDecisionIndexes {
+		if _, err := d.sqlDB.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("failed to create the order account decision index: %w", err)
 		}
 	}
 	return nil
@@ -175,7 +202,10 @@ func (d *DB) ListGigahostOrders(ctx context.Context) ([]models.GigahostOrder, er
 const gigahostOrderSelectColumns = `id, order_id, server_id, status, plan_id, region_id, hourly_price_nok, assigned_ip,
              created_at, updated_at, price_id, monthly_cap_nok, currency,
              purchase_origin, purchase_recorded_at, live_repaired_at, nexus_server_id,
-             provider_account_id, provider_absent_at, provider_absent_account_id, provider_observed_at, step`
+             provider_account_id, provider_absent_at, provider_absent_account_id, provider_observed_at, step,
+             provider_account_stated_by, provider_account_stated_at,
+             provider_account_withdrawn_by, provider_account_withdrawn_at,
+             provider_account_statement`
 
 // readGigahostOrders is the shared SELECT body.
 func (d *DB) readGigahostOrders(ctx context.Context) ([]models.GigahostOrder, error) {
@@ -741,12 +771,16 @@ func scanGigahostOrder(row gigahostOrderRowScanner) (*models.GigahostOrder, erro
 	var priceID, nexusServerID sql.NullInt64
 	var monthlyCap sql.NullFloat64
 	var providerAccountID, providerAbsentAt, providerAbsentAccountID, providerObservedAt, step sql.NullString
+	var providerAccountStatedBy, providerAccountStatedAt sql.NullString
+	var providerAccountWithdrawnBy, providerAccountWithdrawnAt, providerAccountStatement sql.NullString
 	if err := row.Scan(
 		&o.ID, &o.OrderID, &o.ServerID, &o.Status, &o.PlanID, &o.RegionID,
 		&o.HourlyPriceNOK, &assignedIP, &createdAt, &updatedAt,
 		&priceID, &monthlyCap, &currency,
 		&purchaseOrigin, &purchaseRecordedAt, &liveRepairedAt, &nexusServerID,
 		&providerAccountID, &providerAbsentAt, &providerAbsentAccountID, &providerObservedAt, &step,
+		&providerAccountStatedBy, &providerAccountStatedAt,
+		&providerAccountWithdrawnBy, &providerAccountWithdrawnAt, &providerAccountStatement,
 	); err != nil {
 		return nil, err
 	}
@@ -762,6 +796,11 @@ func scanGigahostOrder(row gigahostOrderRowScanner) (*models.GigahostOrder, erro
 	o.ProviderAbsentAt = strings.TrimSpace(providerAbsentAt.String)
 	o.ProviderAbsentAccountID = strings.TrimSpace(providerAbsentAccountID.String)
 	o.ProviderObservedAt = strings.TrimSpace(providerObservedAt.String)
+	o.ProviderAccountStatedBy = strings.TrimSpace(providerAccountStatedBy.String)
+	o.ProviderAccountStatedAt = strings.TrimSpace(providerAccountStatedAt.String)
+	o.ProviderAccountWithdrawnBy = strings.TrimSpace(providerAccountWithdrawnBy.String)
+	o.ProviderAccountWithdrawnAt = strings.TrimSpace(providerAccountWithdrawnAt.String)
+	o.ProviderAccountStatement = strings.TrimSpace(providerAccountStatement.String)
 	o.Step = strings.TrimSpace(step.String)
 	o.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
 	o.UpdatedAt, _ = time.Parse(time.RFC3339, updatedAt)

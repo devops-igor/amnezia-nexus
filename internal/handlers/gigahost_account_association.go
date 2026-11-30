@@ -136,14 +136,23 @@ func reasonPayload(reasons map[gigahostAssociationReason]int) []map[string]any {
 // a different account or to a preview that never showed those rows.
 func (p gigahostAccountPlan) previewPayload(previewID string) map[string]any {
 	return map[string]any{
-		"preview_id":       previewID,
+		"preview_id": previewID,
+		// account is the identity the provider answered as. It is disclosed so the
+		// administrator can see which account the rows would be associated with
+		// before any of them is written; a preview that named no account would let a
+		// screen for one account be confirmed against another.
+		"account":          p.account,
 		"candidates":       p.candidates,
 		"already_bound":    p.alreadyBound,
 		"order_candidates": p.orderCandidates,
-		"attributable":     len(p.attributed),
-		"unlisted":         len(p.unlisted),
-		"unattributed":     p.undecidedCount(),
-		"reasons":          reasonPayload(p.undecided),
+		// The ledger rows this check offered to settle by naming the account. They are
+		// the ones a listing cannot settle, and each one is listed so the administrator
+		// approves a set rather than a count.
+		"unstated_orders": p.unstatedOrders,
+		"attributable":    len(p.attributed),
+		"unlisted":        len(p.unlisted),
+		"unattributed":    p.undecidedCount(),
+		"reasons":         reasonPayload(p.undecided),
 	}
 }
 
@@ -171,15 +180,32 @@ func (h *Handlers) GigahostAccountAssociationPreviewHandler(w http.ResponseWrite
 }
 
 // gigahostAssociationAdminID names the administrator whose authority a preview
-// creates. One administrator holds one consent at a time, so a second tab's preview
-// retires the first tab's rather than leaving two confirmable screens alive.
+// creates, and whose statement an association records. One administrator holds one
+// consent at a time, so a second tab's preview retires the first tab's rather than
+// leaving two confirmable screens alive.
+//
+// It resolves the identity the audit log records rather than the one the consent is
+// keyed on, so "who associated this order" is a name a reader can act on. A session
+// without a username still yields an identity - the user id, or the literal fallback -
+// because a statement that records nobody is not the audit trail this action owes.
 func (h *Handlers) gigahostAssociationAdminID(r *http.Request) string {
 	sess := middleware.GetSession(r.Context())
-	if sess == nil || strings.TrimSpace(sess.UserID) == "" {
-		return "administrator"
+	if sess == nil {
+		return gigahostAssociationAnonymousActor
 	}
-	return sess.UserID
+	if actor := strings.TrimSpace(sess.Username); actor != "" {
+		return actor
+	}
+	if strings.TrimSpace(sess.UserID) != "" {
+		return sess.UserID
+	}
+	return gigahostAssociationAnonymousActor
 }
+
+// gigahostAssociationAnonymousActor is the identity recorded when the request carries a
+// session but no name at all. It mirrors the audit log's own fallback, so the row and the
+// event beside it never disagree about who acted.
+const gigahostAssociationAnonymousActor = "administrator"
 
 // gigahostAssociationConfirmation is the administrator's answer to the preview.
 //
@@ -194,12 +220,29 @@ func (h *Handlers) gigahostAssociationAdminID(r *http.Request) string {
 type gigahostAssociationConfirmation struct {
 	PreviewID       string `json:"preview_id"`
 	IncludeUnlisted bool   `json:"include_unlisted"`
+	// IncludeUnstatedOrders is the authorisation for the ledger orders this account's
+	// listing does not name. It is a named field for the same reason the unlisted one is:
+	// a client that does not send it can never state an owner for a legacy order by
+	// accident, and stating one is a decision an administrator has to make out loud.
+	IncludeUnstatedOrders bool `json:"include_unstated_orders"`
+	// OrderIDs is the administrator's explicit selection from the ledger orders the
+	// preview offered. A preview that shows a bare count takes bulk consent for rows the
+	// administrator has not read; naming the ones that are theirs is what lets an order
+	// belonging to another account be left untouched.
+	//
+	// An empty list keeps the bulk meaning of IncludeUnstatedOrders. A non-empty list is
+	// refused whole when any id is not one the preview offered, or when an offered id has
+	// stopped being a candidate, so a stale or invented identifier can never be associated.
+	OrderIDs []string `json:"order_ids"`
 }
 
 // gigahostAssociationApplication is what one application of the plan wrote.
 type gigahostAssociationApplication struct {
-	associated     int
-	unlisted       int
+	associated int
+	unlisted   int
+	// statedOrders are the ledger rows this run actually wrote, so the response and the
+	// audit event report the decision it made rather than the one it planned.
+	statedOrders   []string
 	boundElsewhere int
 	// refused counts the rows the batch did not write because the authority stopped
 	// being current. They are reported as still needing an answer.
@@ -262,6 +305,14 @@ func (h *Handlers) applyGigahostAssociation(
 		}
 		if written {
 			application.associated++
+			// Only a row whose binding carries a statement author was stated by a
+			// person. An order the provider's own listing named is associated from
+			// an observation, and reporting it as a statement would put a decision in
+			// the audit trail that no administrator made - the count and the event
+			// would both claim one.
+			if binding.isOrderRow() && binding.statedBy != "" {
+				application.statedOrders = append(application.statedOrders, binding.orderID)
+			}
 			if binding.unlisted {
 				application.unlisted++
 			}
@@ -306,7 +357,7 @@ func (h *Handlers) bindGigahostAccount(
 	now := time.Now()
 	if binding.isOrderRow() {
 		return h.db.BindGigahostOrderProviderAccountUnderAuthority(
-			ctx, binding.orderID, binding.accountID, authority, h.catalogCache().currentGeneration(), now)
+			ctx, binding.orderID, binding.accountID, binding.statedBy, authority, h.catalogCache().currentGeneration(), now)
 	}
 	return h.db.BindServerProviderAccountUnderAuthority(
 		ctx, binding.serverID, binding.accountID, authority, h.catalogCache().currentGeneration(), now)
@@ -333,10 +384,14 @@ func (h *Handlers) GigahostAccountAssociationHandler(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
-	batch, ok := h.planGigahostAssociationBatch(w, r, consent, confirmation.IncludeUnlisted)
+	batch, ok := h.planGigahostAssociationBatch(w, r, consent, confirmation)
 	if !ok {
 		return
 	}
+	// The ledger statements are applied through the same per-row, authority-fenced writes
+	// as the server rows: one binding list, one fence, one place that can drift.
+	batch.bindings = append(batch.bindings,
+		gigahostOrderStatementBindings(batch.orderStatements, consent.Account, admin)...)
 
 	applied, refusal := h.applyGigahostAssociation(ctx, consent, batch.bindings, batch.reasons)
 	if !h.reportGigahostAssociationOutcome(w, ctx, admin, refusal, applied) {
@@ -348,9 +403,14 @@ func (h *Handlers) GigahostAccountAssociationHandler(w http.ResponseWriter, r *h
 		unattributed += count
 	}
 
+	// The audit event covers the order rows this run actually wrote, so it never claims a
+	// decision the store refused.
+	stated := h.recordGigahostOrderStatements(r, applied.statedOrders, consent.Account, admin)
+
 	slog.Info("Provider account association recorded",
 		"associated", applied.associated,
 		"unlisted", applied.unlisted,
+		"order_statements", stated["count"],
 		"already_bound", batch.alreadyBound+applied.boundElsewhere,
 		"unattributed", unattributed,
 		"refused", applied.refused,
@@ -359,6 +419,7 @@ func (h *Handlers) GigahostAccountAssociationHandler(w http.ResponseWriter, r *h
 	h.JSON(w, http.StatusOK, map[string]any{
 		"associated":       applied.associated,
 		"unlisted":         applied.unlisted,
+		"order_statements": stated["count"],
 		"already_bound":    batch.alreadyBound + applied.boundElsewhere,
 		"order_candidates": batch.orderCandidates,
 		"unattributed":     unattributed,
@@ -419,6 +480,10 @@ type gigahostAssociationBatch struct {
 	reasons         map[gigahostAssociationReason]int
 	alreadyBound    int
 	orderCandidates int
+	// orderStatements are the ledger rows this confirmation states an owner for. They
+	// are kept apart from bindings only so the response and the audit event can name
+	// them: the batch applies both populations through the same per-row statements.
+	orderStatements []string
 }
 
 // planGigahostAssociationBatch re-reads the provider and returns the rows this
@@ -426,7 +491,7 @@ type gigahostAssociationBatch struct {
 // longer the one the preview was produced under.
 func (h *Handlers) planGigahostAssociationBatch(
 	w http.ResponseWriter, r *http.Request,
-	consent database.GigahostAssociationAuthority, includeUnlisted bool,
+	consent database.GigahostAssociationAuthority, confirmation gigahostAssociationConfirmation,
 ) (gigahostAssociationBatch, bool) {
 	ctx := r.Context()
 	plan, config, err := h.planGigahostAccountAssociation(ctx, r)
@@ -449,7 +514,7 @@ func (h *Handlers) planGigahostAssociationBatch(
 	for _, id := range consent.Unlisted {
 		previewed[id] = struct{}{}
 	}
-	if includeUnlisted && len(previewed) == 0 {
+	if confirmation.IncludeUnlisted && len(previewed) == 0 {
 		h.JSONError(w, http.StatusConflict, "gigahost_association_preview_stale",
 			"that check did not offer any servers the account no longer lists; check again before confirming, and nothing was changed")
 		return gigahostAssociationBatch{}, false
@@ -470,11 +535,23 @@ func (h *Handlers) planGigahostAssociationBatch(
 	excluded := 0
 	batch.bindings = append(batch.bindings, plan.attributed...)
 	for _, binding := range plan.unlisted {
-		if _, wasPreviewed := previewed[binding.serverID]; includeUnlisted && wasPreviewed {
+		if _, wasPreviewed := previewed[binding.serverID]; confirmation.IncludeUnlisted && wasPreviewed {
 			batch.bindings = append(batch.bindings, binding)
 			continue
 		}
 		excluded++
+	}
+	var selectionRefusal string
+	batch.orderStatements, excluded, selectionRefusal = gigahostOrderStatementSelection(
+		consent, plan, confirmation, excluded)
+	if selectionRefusal != "" {
+		// The selection is refused whole, before any row of it is written: one row
+		// named from another screen means the administrator is answering a set this
+		// preview never showed, and writing the rest would report a decision for it.
+		_ = h.forgetGigahostAssociationPreview(ctx, h.gigahostAssociationAdminID(r))
+		h.JSONError(w, http.StatusConflict, selectionRefusal,
+			"the selected orders are not the ones that check offered; check again and select from the fresh list, and nothing was changed")
+		return gigahostAssociationBatch{}, false
 	}
 	if excluded > 0 {
 		batch.reasons[gigahostAssociationNotConfirmed] += excluded
@@ -496,6 +573,90 @@ func (h *Handlers) planGigahostAssociationBatch(
 		return gigahostAssociationBatch{}, false
 	}
 	return batch, true
+}
+
+// gigahostOrderStatementSelection resolves the ledger half of one confirmation: which of
+// the orders the preview offered this administrator selected, and how many were left
+// needing an answer.
+//
+// It validates a selection against two sets before anything is written. Every id must be
+// one the preview itself offered, so a token cannot name a row the screen never showed;
+// and every offered id must still be a candidate, so a row that recorded an owner between
+// the preview and this answer is refused rather than reported as a statement this run did
+// not make. A selection that fails either check is refused WHOLE: writing the rest would
+// report a decision for the row that moved.
+//
+// An answer that names no ids keeps the bulk semantics the field was written for - "every
+// order this check offers" - where a row that moved is not a contradiction of the
+// administrator's statement and is simply already answered.
+func gigahostOrderStatementSelection(
+	consent database.GigahostAssociationAuthority, plan gigahostAccountPlan,
+	confirmation gigahostAssociationConfirmation, excluded int,
+) (stating []string, leftAlone int, refusal string) {
+	if len(consent.UnstatedOrders) == 0 {
+		return nil, excluded, ""
+	}
+	pending := make(map[string]struct{}, len(plan.unstatedOrders))
+	for _, id := range plan.unstatedOrders {
+		pending[id] = struct{}{}
+	}
+	if len(confirmation.OrderIDs) == 0 {
+		if !confirmation.IncludeUnstatedOrders {
+			// The count of rows the administrator excluded is part of the answer: they
+			// stay unknown, so reporting an all-clear would be false.
+			return nil, excluded + len(consent.UnstatedOrders), ""
+		}
+		// Only the rows still unowned are written. An order bound between the preview
+		// and this confirmation records an owner already, and its statement is not this
+		// run's act: it is neither written nor counted as a row left needing an answer.
+		stating = make([]string, 0, len(consent.UnstatedOrders))
+		for _, id := range consent.UnstatedOrders {
+			if _, still := pending[id]; still {
+				stating = append(stating, id)
+			}
+		}
+		return stating, excluded, ""
+	}
+
+	selected, offered := gigahostOrderSelectionOffered(consent.UnstatedOrders, confirmation.OrderIDs)
+	if !offered {
+		return nil, excluded, "gigahost_association_order_not_offered"
+	}
+	for _, id := range selected {
+		if _, still := pending[id]; !still {
+			return nil, excluded, "gigahost_association_order_changed"
+		}
+	}
+	// Every offered row the administrator did not select keeps being managed, which is
+	// the state the disclosure exists to make visible.
+	return selected, excluded + len(consent.UnstatedOrders) - len(selected), ""
+}
+
+// gigahostOrderSelectionOffered narrows a submitted selection to the orders the preview
+// itself offered, reporting false when any named id is not one of them.
+//
+// The comparison is against the preview's own record rather than against a fresh read,
+// which is what makes an invented identifier - or one carried over from a different
+// screen - a refusal instead of an association.
+func gigahostOrderSelectionOffered(offered, requested []string) ([]string, bool) {
+	names := make(map[string]struct{}, len(offered))
+	for _, id := range offered {
+		names[id] = struct{}{}
+	}
+	selected := make([]string, 0, len(requested))
+	seen := make(map[string]struct{}, len(requested))
+	for _, raw := range requested {
+		id := strings.TrimSpace(raw)
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+		if _, ok := names[id]; !ok {
+			return nil, false
+		}
+		selected = append(selected, id)
+	}
+	return selected, true
 }
 
 // reportGigahostAssociationOutcome answers the request when the batch could not be

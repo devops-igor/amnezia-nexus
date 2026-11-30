@@ -307,6 +307,14 @@ func NewRouterWithOptions(opts Options) *chi.Mux {
 			// that plan for the rows the administrator confirmed.
 			r.Get("/account-association", h.GigahostAccountAssociationPreviewHandler)
 			r.Post("/account-association", h.GigahostAccountAssociationHandler)
+			// Reversal of one administrator's statement about which account owns an
+			// order. It is addressed by order id and names the account it takes back,
+			// because withdrawing a statement is not a decision about the provider and
+			// must not be reachable as a second mode of the bulk confirmation.
+			r.Delete("/orders/{order_id}/account-statement", h.GigahostOrderAccountWithdrawalHandler)
+			// The legacy orders whose owning account an administrator stated, so the
+			// section that offers the statement can offer its reversal beside it.
+			r.Get("/stated-orders", h.GigahostStatedOrderAccountsHandler)
 			// Durable setup approval, revocation and status. These record the
 			// administrator's intent and expose the background tracker's progress;
 			// the resume and host-confirmation routes are the two actions a pause

@@ -1167,5 +1167,18 @@
   "vpn_active_problems": "Активные проблемы",
   "vpn_no_active_problems": "Активных проблем нет.",
   "vpn_problems_unavailable": "Не удалось прочитать активные проблемы.",
-  "vpn_view_active_problems": "Открыть активные проблемы"
+  "vpn_view_active_problems": "Открыть активные проблемы",
+  "gigahost_association_include_unstated": "Также указать, что этот аккаунт владеет старыми заказами, которые он не перечисляет. Следующая проверка существования пометит их удалёнными, если аккаунт указан верно.",
+  "gigahost_association_preview_account": "Ответил аккаунт %s.",
+  "gigahost_association_orders_title": "Старые заказы, которые этот аккаунт не перечисляет",
+  "gigahost_association_order_choice": "Заказ Gigahost %s",
+  "gigahost_association_preview_unstated": "%d старых заказов можно урегулировать только указанием их аккаунта.",
+  "gigahost_association_done_stated": "%d старых заказов записаны как принадлежащие этому аккаунту.",
+  "gigahost_association_stated_title": "Сохранённые указания аккаунта",
+  "gigahost_association_stated_none": "Ни один старый заказ не урегулирован указанием аккаунта.",
+  "gigahost_association_stated_row": "%s принадлежит аккаунту %s, указано %s %s.",
+  "gigahost_association_stated_retired": "Уже записано как удалённое. Отзыв указания не вернёт его.",
+  "gigahost_association_stated_live": "Ещё активно. Отзыв указания остановит учёт будущих пропусков.",
+  "gigahost_association_withdraw": "Отозвать указание",
+  "gigahost_association_withdrawn": "%s: указание отозвано. %s"
 }
