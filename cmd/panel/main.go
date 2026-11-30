@@ -623,23 +623,23 @@ func (rt panelRuntime) teardown(supDone <-chan struct{}) {
 	slog.Info("Amnezia Web Panel stopped cleanly")
 }
 
-// settleHTTP stops HTTP admission, cancels the requests that are still running and
-// counts their settlement. It reports whether every admitted handler settled.
+// settleHTTP stops HTTP admission and waits for the requests it already admitted
+// to settle. It reports whether every admitted handler finished.
+//
+// It deliberately does not cancel them. An admitted install that has already
+// verified its replacement still has to write the durable record of that result;
+// canceling the request would kill the finalization and leave the node running on
+// the new port while the panel kept the old one. Slowing the exit is the cheaper
+// failure, and when the allowance expires the caller keeps the dependencies open
+// instead of releasing them under the handler.
 //
 // net/http stops accepting connections before it starts polling, so an expired
 // allowance here means admitted work is still running, not that new work may
-// still arrive. Canceling the admitted requests is the panel's own phase: the
-// handlers unwind against a pool that is still open, and the count below is the
-// settlement, not a timer.
+// still arrive.
 func (rt panelRuntime) settleHTTP(allowances shutdownAllowances) bool {
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), allowances.HTTPDrain)
 	_ = rt.server.Shutdown(shutdownCtx)
 	cancelShutdown()
-
-	if canceled := rt.handlers.CancelAdmitted(); canceled > 0 {
-		slog.Info("Canceling admitted HTTP requests so their remote work can settle before SSH and VPN are released",
-			"requests", canceled)
-	}
 
 	settleCtx, cancelSettle := context.WithTimeout(context.Background(), allowances.HandlerSettlement)
 	defer cancelSettle()

@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
+	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/service"
 )
 
@@ -58,50 +61,11 @@ func TestHandlerTrackerWaitsForAdmittedHandlers(t *testing.T) {
 	}
 }
 
-// TestHandlerTrackerCancelsAdmittedRequests covers the panel's owned cancellation
-// phase: the admitted request runs under a context the tracker can cancel, and its
-// request values survive the wrapper.
-func TestHandlerTrackerCancelsAdmittedRequests(t *testing.T) {
-	type ctxKey string
-
-	tracker := newHandlerTracker()
-	requestCtx := make(chan context.Context, 1)
-	settled := make(chan struct{})
-	handler := tracker.Wrap(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		requestCtx <- r.Context()
-		<-r.Context().Done() // settles only when the panel cancels it
-		close(settled)
-	}))
-
-	req := httptest.NewRequest(http.MethodPost, "/api/servers/7/install", nil)
-	req = req.WithContext(context.WithValue(req.Context(), ctxKey("session"), "admin"))
-	go handler.ServeHTTP(httptest.NewRecorder(), req)
-
-	ctx := <-requestCtx
-	if got := ctx.Value(ctxKey("session")); got != "admin" {
-		t.Fatalf("the wrapped request lost its context values: %v", got)
-	}
-	if ctx.Err() != nil {
-		t.Fatal("the admitted request was canceled before the teardown asked for it")
-	}
-
-	if cancelled := tracker.CancelAdmitted(); cancelled != 1 {
-		t.Fatalf("CancelAdmitted reported %d canceled request(s), want 1", cancelled)
-	}
-	<-settled
-	if ctx.Err() == nil {
-		t.Fatal("the admitted request context was not canceled")
-	}
-	if !tracker.Wait(context.Background()) {
-		t.Fatal("the tracker never reported settlement after the canceled request returned")
-	}
-}
-
-// TestServePanelCancelsAdmittedHandlersAndWaitsForSettlement is the settled case
-// for admitted work: a handler that never finishes on its own is canceled by the
-// panel, settles against the still-open pool, and only then are the dependencies
-// released in order.
-func TestServePanelCancelsAdmittedHandlersAndWaitsForSettlement(t *testing.T) {
+// TestServePanelWaitsForAdmittedHandlerSettlement is the settled case for admitted
+// work: the panel stops admission, waits for the handler to finish on its own, and
+// only then releases the dependencies in order. The handler is never canceled,
+// because its last steps may be the durable record of a verified replacement.
+func TestServePanelWaitsForAdmittedHandlerSettlement(t *testing.T) {
 	log := &teardownLog{}
 	rt, released := newTestRuntime(log)
 	tracker := newHandlerTracker()
@@ -109,33 +73,57 @@ func TestServePanelCancelsAdmittedHandlersAndWaitsForSettlement(t *testing.T) {
 	pool := rt.pool.(*fakePool)
 
 	admitted := make(chan struct{})
+	release := make(chan struct{})
+	canceledAtExit := make(chan bool, 1)
 	handler := tracker.Wrap(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		close(admitted)
 		select {
-		case <-r.Context().Done():
-			log.record("handler-settled")
+		case <-release:
 		case <-released.ch:
 			log.record("released-under-handler")
 		}
+		canceledAtExit <- r.Context().Err() != nil
+		log.record("handler-finished")
 	}))
 	go handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/servers/7/install", nil))
 	<-admitted
 
 	startErr := errors.New("listen tcp 0.0.0.0:5000: bind: address already in use")
-	rt.server = &fakeHTTPServer{log: log, startErr: startErr}
-	// A bound only keeps a broken cancellation phase from hanging the test: with
-	// the cancellation working, the handler settles immediately.
-	rt.allowances = shutdownAllowances{HandlerSettlement: 2 * time.Second}
+	shutdownStarted := make(chan struct{})
+	rt.server = &fakeHTTPServer{
+		log:             log,
+		startErr:        startErr,
+		shutdownErr:     context.DeadlineExceeded,
+		shutdownStarted: shutdownStarted,
+	}
+	rt.allowances = shutdownAllowances{HTTPDrain: 20 * time.Millisecond, HandlerSettlement: 10 * time.Second}
 
-	err := servePanel(context.Background(), rt)
+	done := make(chan error, 1)
+	go func() { done <- servePanel(context.Background(), rt) }()
 
-	if !errors.Is(err, startErr) {
-		t.Fatalf("servePanel returned %v, want the HTTP server error %v", err, startErr)
+	<-shutdownStarted
+	if log.has("vpn") || log.has("pool") {
+		t.Fatalf("resources released while an admitted handler was still running: %q", log.order())
+	}
+
+	close(release)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, startErr) {
+			t.Fatalf("servePanel returned %v, want the HTTP server error %v", err, startErr)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("servePanel did not return after the admitted handler finished")
+	}
+
+	if wasCanceled := <-canceledAtExit; wasCanceled {
+		t.Error("the shutdown canceled the admitted handler instead of waiting for it")
 	}
 	if log.has("released-under-handler") {
-		t.Errorf("a dependency was released before the canceled handler settled: %q", log.order())
+		t.Errorf("a dependency was released before the admitted handler finished: %q", log.order())
 	}
-	if got, want := log.order(), "http,handler-settled,supervisor,vpn,pool"; got != want {
+	if got, want := log.order(), "http,handler-finished,supervisor,vpn,pool"; got != want {
 		t.Fatalf("teardown order was %q, want %q", got, want)
 	}
 	if closed, abandoned := pool.state(); !closed || abandoned {
@@ -364,6 +352,123 @@ func TestServePanelJoinsSupervisorWorkersBeforeReleasingResources(t *testing.T) 
 	}
 	if got, want := log.order(), "http,worker-settled,vpn,pool"; got != want {
 		t.Fatalf("teardown order was %q, want %q", got, want)
+	}
+}
+
+// installNode is the node an install has just replaced: its port is what the node
+// is actually running, and the durable record has to agree with it after shutdown.
+type installNode struct {
+	mu   sync.Mutex
+	port int
+}
+
+func (n *installNode) setPort(port int) {
+	n.mu.Lock()
+	n.port = port
+	n.mu.Unlock()
+}
+
+func (n *installNode) currentPort() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.port
+}
+
+// TestShutdownDoesNotCancelADurableInstallRecord is the regression for the
+// cancellation that used to run at shutdown.
+//
+// The admitted install has already replaced and verified its container, so the node
+// is running on the new port. Its last step is the slow durable write that records
+// that port for the panel. Canceling the request to shorten the exit kills exactly
+// that write: the handler returns, the shutdown looks settled and reports a clean
+// stop, and the durable record keeps the old port while the node serves the new
+// one. The teardown must wait for the write instead.
+func TestShutdownDoesNotCancelADurableInstallRecord(t *testing.T) {
+	_, dbPath, secretKey := lifecycleEnv(t)
+	db, err := database.Open(dbPath, secretKey)
+	if err != nil {
+		t.Fatalf("failed to open the test database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	const (
+		oldPort = 22
+		newPort = 2200
+	)
+	node := &installNode{port: oldPort}
+	serverID, err := db.CreateServer(context.Background(), &models.Server{
+		Name:    "verified-install",
+		Host:    "192.0.2.44",
+		SSHPort: oldPort,
+		SSHUser: "root",
+	})
+	if err != nil {
+		t.Fatalf("failed to seed the server record: %v", err)
+	}
+
+	log := &teardownLog{}
+	rt, _ := newTestRuntime(log)
+	tracker := newHandlerTracker()
+	rt.handlers = tracker
+
+	admitted := make(chan struct{})
+	gate := make(chan struct{}) // the slow final record
+	recorded := make(chan error, 1)
+	canceledAtRecord := make(chan bool, 1)
+
+	handler := tracker.Wrap(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		reqCtx := r.Context()
+		// The replacement is verified and live on the node.
+		node.setPort(newPort)
+		close(admitted)
+		select {
+		case <-gate: // the record write takes its time
+		case <-reqCtx.Done(): // a shutdown that cancels finalization
+		}
+		canceledAtRecord <- reqCtx.Err() != nil
+		recorded <- db.UpdateServer(reqCtx, serverID, map[string]any{"ssh_port": node.currentPort()})
+	}))
+	go handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/servers/7/install", nil))
+	<-admitted
+
+	startErr := errors.New("listen tcp 0.0.0.0:5000: bind: address already in use")
+	rt.server = &fakeHTTPServer{log: log, startErr: startErr, shutdownErr: context.DeadlineExceeded}
+	rt.allowances = shutdownAllowances{HTTPDrain: 20 * time.Millisecond, HandlerSettlement: 10 * time.Second}
+
+	done := make(chan error, 1)
+	go func() { done <- servePanel(context.Background(), rt) }()
+
+	var runErr error
+	select {
+	case runErr = <-done:
+		// The teardown finished while the record was still unwritten, which means it
+		// released the handler instead of waiting for it.
+	case <-time.After(settlementObservationWindow):
+		// The teardown is waiting for the admitted install: let the record be written.
+		close(gate)
+		select {
+		case runErr = <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatal("servePanel did not return after the install record was written")
+		}
+	}
+
+	if !errors.Is(runErr, startErr) {
+		t.Fatalf("servePanel returned %v, want the HTTP server error %v", runErr, startErr)
+	}
+	if wasCanceled := <-canceledAtRecord; wasCanceled {
+		t.Error("shutdown canceled the admitted install before it wrote its final record")
+	}
+	if writeErr := <-recorded; writeErr != nil {
+		t.Fatalf("the durable install record was not written: %v", writeErr)
+	}
+
+	persisted, err := db.GetServer(context.Background(), serverID)
+	if err != nil {
+		t.Fatalf("failed to read the server record back: %v", err)
+	}
+	if persisted.SSHPort != node.currentPort() {
+		t.Fatalf("durable record keeps port %d while the node runs on %d", persisted.SSHPort, node.currentPort())
 	}
 }
 
