@@ -34,14 +34,19 @@ import (
 // provider spelling to a stage and presents a cancellation as a deletion), because the
 // grid and the deployment list describe one order and must not disagree about it.
 //
-// There is deliberately no `deleted` stage here. A card exists only for a deployment that
-// has no panel server AND whose order is still live; an order whose life has ended is not
-// a deployment this section lists at all, so the section has no terminal presentation to
-// get wrong. The DELETED label the record deserves belongs to Recent Deployments, which
-// keeps every order and renders it in the shared stage vocabulary.
+// A listed card is never a finished order: gigahostDeploymentsForServers drops an order
+// whose life has ended before this decision is asked, so the section has no terminal
+// presentation to get wrong. The DELETED label the record deserves belongs to Recent
+// Deployments, which keeps every order and renders it in the shared stage vocabulary.
+//
+// gigahostDeploymentStageDeleted names that terminal word, so the association and
+// withdrawal regressions can assert that a live order is never classified as the deletion
+// it is not. It is deliberately unreachable here - the filter below removes every order it
+// could describe - and naming it is what lets those cases state the negative direction.
 const (
-	gigahostDeploymentStageReady = "ready"
-	gigahostDeploymentStageFailed = "failed"
+	gigahostDeploymentStageDeleted = "deleted"
+	gigahostDeploymentStageReady   = "ready"
+	gigahostDeploymentStageFailed  = "failed"
 	// gigahostDeploymentStageRequested is an accepted order whose deployment has not
 	// started yet.
 	gigahostDeploymentStageRequested = "requested"

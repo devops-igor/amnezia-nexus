@@ -86,6 +86,22 @@ func decodeStatementError(t *testing.T, body string) string {
 // about a field this test could have set.
 func deploymentRowForOrder(t *testing.T, f *inventoryFixture, orderID string) gigahostDeploymentRow {
 	t.Helper()
+	row, listed := deploymentRowForOrderIfListed(t, f, orderID)
+	if !listed {
+		rows, _ := f.db.ListGigahostDeployments(context.Background())
+		servers, _ := f.db.GetAllServers(context.Background())
+		t.Fatalf("the Servers page lists no card for order %q (rows: %v)", orderID,
+			gigahostDeploymentsForServers(rows, servers))
+	}
+	return row
+}
+
+// deploymentRowForOrderIfListed is deploymentRowForOrder for an order that is EXPECTED to be
+// absent from the Servers section. #1014 made "ended" mean "not a row of this section at
+// all", so a case asserting that rule needs a lookup that reports absence rather than
+// failing on it; the record itself is still proven present in the history beside it.
+func deploymentRowForOrderIfListed(t *testing.T, f *inventoryFixture, orderID string) (gigahostDeploymentRow, bool) {
+	t.Helper()
 	orders, err := f.db.ListGigahostDeployments(context.Background())
 	if err != nil {
 		t.Fatalf("read the ledger for the page: %v", err)
@@ -96,11 +112,10 @@ func deploymentRowForOrder(t *testing.T, f *inventoryFixture, orderID string) gi
 	}
 	for _, row := range gigahostDeploymentsForServers(orders, servers) {
 		if row.OrderID == orderID {
-			return row
+			return row, true
 		}
 	}
-	t.Fatalf("the Servers page lists no card for order %q (rows: %v)", orderID, gigahostDeploymentsForServers(orders, servers))
-	return gigahostDeploymentRow{}
+	return gigahostDeploymentRow{}, false
 }
 
 // stateProviderListed is the existing fixture's own listing: the account's inventory with no
@@ -203,12 +218,14 @@ func TestLegacyOrderAssociatedThenOmittedIsDeleted(t *testing.T) {
 		t.Fatalf("an associated order is still reported as unknown-owner: %s", read.Orders)
 	}
 
-	row := deploymentRowForOrder(t, f, orderID)
-	if row.Stage != gigahostDeploymentStageDeleted {
-		t.Fatalf("an associated, omitted order presents as %q, want deleted", row.Stage)
-	}
-	if row.Action != "" {
-		t.Fatalf("a deleted deployment still offers %q", row.Action)
+	// The retirement rule #1014 established: an order whose life has ended is not a card
+	// in the Servers section at all, so there is no grid presentation left to assert. What
+	// the association feature is actually about - that the provider's omission retired the
+	// order - is asserted above on durable state, and the DELETED label that record
+	// deserves is proven where it now lives, in the deployment history.
+	if _, listed := deploymentRowForOrderIfListed(t, f, orderID); listed {
+		t.Fatalf("an associated, omitted order still has a card in the Servers section: " +
+			"an ended order is not a row of that section")
 	}
 }
 
