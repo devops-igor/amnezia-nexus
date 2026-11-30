@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -274,10 +273,13 @@ func run(ctx context.Context) error {
 	// The pool's keepalive and idle-sweep loops live as long as the process, so
 	// the close is registered the moment the pool exists. An error return below
 	// this line - including one that never reaches the HTTP server - still pairs
-	// the start with the stop. The ordered teardown closes the pool as its last
-	// step as well; Close is idempotent.
+	// the start with the stop. The teardown closes the pool as its last step as
+	// well when the consumers settled; when one did not, it abandons the pool and
+	// this deferred close becomes a no-op, because closing a transport under a
+	// remote install is worse than leaking it until exit.
+	ownedPool := newOwnedDependency(sshPool)
 	defer func() {
-		if closeErr := sshPool.Close(); closeErr != nil {
+		if closeErr := ownedPool.Close(); closeErr != nil {
 			slog.Warn("SSH client pool close error", "err", closeErr)
 		}
 	}()
@@ -428,28 +430,27 @@ func run(ctx context.Context) error {
 		server:           srv,
 		supervisor:       sup,
 		vpn:              vpnSvc,
-		pool:             sshPool,
+		pool:             ownedPool,
 		handlers:         requestDrain,
 		cancelBackground: cancelBackground,
 	})
 }
 
-// Allowances for the teardown steps. Each step gets its own budget: an HTTP
-// allowance that expires while a handler is still running must not become the
-// deadline of the drain that follows it, nor of the supervisor stop that follows
-// that, because every one of those steps has work the previous one could not
-// finish. The worst case exit is the sum of all four.
+// Allowances for the teardown steps. They bound how long the panel waits for a
+// consumer to settle; they never authorize releasing a dependency that consumer
+// is still using. Release is gated on settlement instead: when a bound expires
+// the SSH pool and the VPN service stay open for process exit, which is strictly
+// cheaper than cutting a remote install in half.
 const (
-	// httpShutdownAllowance bounds net/http stopping admission and finishing the
-	// handlers it already admitted.
-	httpShutdownAllowance = 15 * time.Second
-	// handlerDrainAllowance bounds the separate wait for handlers that outlived
-	// the HTTP allowance.
-	handlerDrainAllowance = 15 * time.Second
+	// httpDrainAllowance is how long net/http gets to stop admitting and let the
+	// handlers it already admitted finish on their own.
+	httpDrainAllowance = 15 * time.Second
+	// handlerSettlementAllowance bounds the wait after the admitted requests were
+	// canceled, while their remote work unwinds against the still-open pool.
+	handlerSettlementAllowance = 15 * time.Second
 	// supervisorStopAllowance bounds the supervised workers' own stop hooks.
 	supervisorStopAllowance = 15 * time.Second
-	// supervisorJoinAllowance bounds the wait for the supervisor's worker group
-	// to finish after it was signaled.
+	// supervisorJoinAllowance bounds the wait for the worker group to finish.
 	supervisorJoinAllowance = 15 * time.Second
 )
 
@@ -457,18 +458,18 @@ const (
 // production allowances; a test shortens a step to prove its bound without
 // waiting for it.
 type shutdownAllowances struct {
-	HTTPShutdown   time.Duration
-	HandlerDrain   time.Duration
-	SupervisorStop time.Duration
-	SupervisorJoin time.Duration
+	HTTPDrain         time.Duration
+	HandlerSettlement time.Duration
+	SupervisorStop    time.Duration
+	SupervisorJoin    time.Duration
 }
 
 func (a shutdownAllowances) withDefaults() shutdownAllowances {
-	if a.HTTPShutdown <= 0 {
-		a.HTTPShutdown = httpShutdownAllowance
+	if a.HTTPDrain <= 0 {
+		a.HTTPDrain = httpDrainAllowance
 	}
-	if a.HandlerDrain <= 0 {
-		a.HandlerDrain = handlerDrainAllowance
+	if a.HandlerSettlement <= 0 {
+		a.HandlerSettlement = handlerSettlementAllowance
 	}
 	if a.SupervisorStop <= 0 {
 		a.SupervisorStop = supervisorStopAllowance
@@ -503,7 +504,9 @@ type panelRuntime struct {
 	server     httpServer
 	supervisor backgroundSupervisor
 	vpn        vpnStopper
-	pool       io.Closer
+	// pool is released only after the consumers settled; Abandon leaves it open
+	// for process exit when they did not.
+	pool dependency
 	// handlers counts the requests the HTTP server admitted, so the teardown can
 	// wait for them before releasing what they use.
 	handlers *handlerTracker
@@ -564,28 +567,51 @@ func waitForTermination(ctx context.Context, serverErrCh, supErrCh <-chan error)
 	}
 }
 
-// teardown releases the panel's resources in the order every exit path shares:
-// stop admitting and drain HTTP work, stop and join the supervised workers, stop
-// the VPN service, then close the SSH pool those consumers were using.
+// teardown stops the panel's consumers in order and releases the dependencies
+// they share only after they settled.
+//
+// Settlement means the admitted work finished, rolled back, or handed its effect
+// off durably; the supervisor's workers returned. Release is gated on that, not
+// on an allowance: when a bound expires the SSH pool and the VPN service stay
+// open, one line says what is still running and what was left open, and process
+// exit reclaims the sockets. Closing them under a live install is what the
+// allowances must never authorize, and no larger allowance would fix that.
 func (rt panelRuntime) teardown(supDone <-chan struct{}) {
 	allowances := rt.allowances.withDefaults()
 
-	rt.drainHTTP(allowances)
+	var unsettled []string
+	if !rt.settleHTTP(allowances) {
+		unsettled = append(unsettled, fmt.Sprintf("%d admitted HTTP handler(s)", rt.handlers.InFlight()))
+	}
 
 	// Cancel the parent of the background loops before signaling the
 	// supervisor. A worker that is admitted between Stop and the group's own
-	// registration still observes cancellation, so the join below can end
-	// instead of waiting for a worker nobody will ever stop.
+	// registration still observes cancellation, so the join can end.
 	if rt.cancelBackground != nil {
 		rt.cancelBackground()
 	}
 
-	rt.stopSupervisor(allowances, supDone)
+	if !rt.settleSupervisor(allowances, supDone) {
+		unsettled = append(unsettled, "supervised worker(s)")
+	}
 
-	// The VPN service is stopped unconditionally. Its policy data path and the
-	// WAN device it owns can be active even when the ingress data plane never
-	// started, and Stop releases them before its own running guard; the call is
-	// idempotent when nothing of the sort was activated.
+	if len(unsettled) > 0 {
+		// The one decision this teardown makes on expiry: keep both dependencies
+		// open and let process exit reclaim them.
+		rt.pool.Abandon()
+		slog.Error("Panel shutdown did not settle every consumer within its allowance; leaving the SSH pool and the VPN service open for process exit",
+			"unsettled", strings.Join(unsettled, ", "),
+			"http_drain_allowance", allowances.HTTPDrain,
+			"handler_settlement_allowance", allowances.HandlerSettlement,
+			"supervisor_join_allowance", allowances.SupervisorJoin,
+		)
+		return
+	}
+
+	// Everything settled: release the consumers' dependencies in the order they
+	// were used. The VPN service is stopped unconditionally, so its policy data
+	// path and the WAN device it owns are released even when the ingress data
+	// plane never started; Stop is idempotent.
 	if err := rt.vpn.Stop(); err != nil {
 		slog.Warn("VPN service stop error", "err", err)
 	}
@@ -597,39 +623,35 @@ func (rt panelRuntime) teardown(supDone <-chan struct{}) {
 	slog.Info("Amnezia Web Panel stopped cleanly")
 }
 
-// drainHTTP stops admitting new requests and waits, in two separately bounded
-// steps, for the requests already admitted.
+// settleHTTP stops HTTP admission, cancels the requests that are still running and
+// counts their settlement. It reports whether every admitted handler settled.
 //
-// net/http's Shutdown returns when its allowance expires even if a handler is
-// still running, and those handlers keep using the SSH pool and the VPN service.
-// The second step is what keeps those resources open for them: it has its own
-// allowance, because an expired HTTP allowance says nothing about whether a
-// handler finished. When the drain bound is exceeded the teardown says so before
-// releasing anything, since releasing under a live handler is the failure this
-// ordering exists to avoid.
-func (rt panelRuntime) drainHTTP(allowances shutdownAllowances) {
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), allowances.HTTPShutdown)
-	defer cancelShutdown()
-	if err := rt.server.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("HTTP server did not finish its drain within the allowance; waiting for admitted handlers separately",
-			"err", err, "allowance", allowances.HTTPShutdown)
+// net/http stops accepting connections before it starts polling, so an expired
+// allowance here means admitted work is still running, not that new work may
+// still arrive. Canceling the admitted requests is the panel's own phase: the
+// handlers unwind against a pool that is still open, and the count below is the
+// settlement, not a timer.
+func (rt panelRuntime) settleHTTP(allowances shutdownAllowances) bool {
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), allowances.HTTPDrain)
+	_ = rt.server.Shutdown(shutdownCtx)
+	cancelShutdown()
+
+	if canceled := rt.handlers.CancelAdmitted(); canceled > 0 {
+		slog.Info("Canceling admitted HTTP requests so their remote work can settle before SSH and VPN are released",
+			"requests", canceled)
 	}
 
-	if inflight := rt.handlers.InFlight(); inflight > 0 {
-		slog.Info("Waiting for admitted HTTP handlers to finish before releasing SSH and VPN",
-			"inflight", inflight, "allowance", allowances.HandlerDrain)
-	}
-	drainCtx, cancelDrain := context.WithTimeout(context.Background(), allowances.HandlerDrain)
-	defer cancelDrain()
-	if !rt.handlers.Wait(drainCtx) {
-		slog.Error("Admitted HTTP handlers outlived the drain allowance; releasing SSH pool and VPN while they may still be running",
-			"allowance", allowances.HandlerDrain, "inflight", rt.handlers.InFlight())
-	}
+	settleCtx, cancelSettle := context.WithTimeout(context.Background(), allowances.HandlerSettlement)
+	defer cancelSettle()
+	return rt.handlers.Wait(settleCtx)
 }
 
-// stopSupervisor signals the supervised workers, then joins the group before any
-// dependency they use is released.
-func (rt panelRuntime) stopSupervisor(allowances shutdownAllowances, supDone <-chan struct{}) {
+// settleSupervisor signals the supervised workers and joins the real worker
+// group. It reports whether the group finished within the allowance.
+//
+// Stop alone only cancels and fires hooks; the worker goroutines return through
+// Start, which is what supDone reports. The join is the settlement.
+func (rt panelRuntime) settleSupervisor(allowances shutdownAllowances, supDone <-chan struct{}) bool {
 	stopCtx, cancelStop := context.WithTimeout(context.Background(), allowances.SupervisorStop)
 	if err := rt.supervisor.Stop(stopCtx); err != nil {
 		slog.Warn("Supervisor stop encountered error", "err", err)
@@ -640,9 +662,9 @@ func (rt panelRuntime) stopSupervisor(allowances shutdownAllowances, supDone <-c
 	defer cancelJoin()
 	select {
 	case <-supDone:
+		return true
 	case <-joinCtx.Done():
-		slog.Error("Supervisor workers outlived the join allowance; releasing VPN and SSH while they may still be running",
-			"allowance", allowances.SupervisorJoin)
+		return false
 	}
 }
 

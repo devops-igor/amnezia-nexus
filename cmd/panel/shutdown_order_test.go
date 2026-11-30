@@ -184,12 +184,37 @@ func (v *fakeVPN) Stop() error {
 type fakePool struct {
 	log      *teardownLog
 	released *releaseSignal
+
+	mu        sync.Mutex
+	closed    bool
+	abandoned bool
 }
 
 func (p *fakePool) Close() error {
+	p.mu.Lock()
+	alreadyClosed := p.closed
+	p.closed = true
+	p.mu.Unlock()
+	if alreadyClosed {
+		return nil
+	}
 	p.log.record("pool")
 	p.released.fire()
 	return nil
+}
+
+// Abandon records that the teardown deliberately left the pool open for process
+// exit instead of releasing it under an unsettled consumer.
+func (p *fakePool) Abandon() {
+	p.mu.Lock()
+	p.abandoned = true
+	p.mu.Unlock()
+}
+
+func (p *fakePool) state() (closed, abandoned bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed, p.abandoned
 }
 
 // newTestRuntime wires the fakes around one log with every teardown step
@@ -261,7 +286,7 @@ func TestServePanelSupervisorErrorExitUsesTheSameTeardown(t *testing.T) {
 // adjacent window in the same finding: a worker admitted between Stop and the
 // worker group's own registration still has to see cancellation, otherwise the
 // join waits for work that was never told to stop. The context the supervisor is
-// started with must therefore be canceled before it is signalled.
+// started with must therefore be canceled before it is signaled.
 func TestServePanelCancelsBackgroundContextBeforeStoppingSupervisor(t *testing.T) {
 	log := &teardownLog{}
 	rt, _ := newTestRuntime(log)
@@ -289,7 +314,7 @@ func TestServePanelCancelsBackgroundContextBeforeStoppingSupervisor(t *testing.T
 	}
 
 	if !sup.backgroundCanceledAtStop() {
-		t.Fatal("the background context was not canceled before the supervisor was signalled")
+		t.Fatal("the background context was not canceled before the supervisor was signaled")
 	}
 }
 
