@@ -241,6 +241,7 @@ type Service struct {
 	preAdoptHookForTest                    func(peerKey, sessionID string)
 	preIngressRouteRegistrationHookForTest func()
 	preRevokeCloseHookForTest              func(peerKey, sessionID string)
+	preDisconnectCloseHookForTest          func(peerKey, sessionID string)
 	postCommitRevokeHookForTest            func(kind database.PeerRevokeKind, userID string, clientID string)
 	updateBackendServerHostPreLockHook     func()
 	updateBackendServerHostErr             error
