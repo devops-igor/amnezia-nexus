@@ -200,7 +200,12 @@ vpnLastSessions = { sessions: sessions };
 renderSessions(sessions);
 
 // Assertion 1: Count badge, row count, and thead 5-column contract
-assert.strictEqual(countBadge.textContent, '4', 'badge count must match session count');
+// The numeral is LABELLED as a session count (issue #1016): it sits under the
+// Active problems card, and a bare number there read as the problem count.
+assert.strictEqual(countBadge.textContent, (_('vpn_sessions_count') || 'Sessions: %d').replace('%d', '4'),
+    'badge must report the session count, labelled with its subject');
+assert(countBadge.textContent.includes(_('vpn_sessions_count').replace('%d', '').trim()),
+    'the badge names what it counts, so it cannot be read as a problem count');
 assert.strictEqual(tbody.children.length, 4, 'table must render 4 session rows');
 
 // Row 0 (alice - nominal correlated route):
@@ -758,5 +763,135 @@ w.eval(tablesCode);
 			t.Fatalf("jsdom is not available in CI environment: %s", out)
 		}
 		t.Skip("jsdom is not available in Node environment")
+	}
+}
+
+// TestVPNRoutesCountBadgeNamesItsPopulation is the regression for the SECOND half
+// of issue #1016.
+//
+// The first half labelled the sessions badge. The same defect survived one level
+// deeper in the route disclosure: its heading names problem routes, while the badge
+// beside it changed population with the toggle — problem routes by default, every
+// route once "Show All Routes" is on. On a healthy fleet with "Show All Routes"
+// selected, the heading still said "Problem-First Routes" and the badge rendered a
+// bare 22: a total route count presented as the count of a problem list that was
+// empty. Reading it as "22 problems" is the only reasonable reading, and it is false.
+//
+// The case drives the real renderer and the real toggle in both directions, from one
+// payload where the two populations differ (22 routes, 1 of them under pressure):
+//
+//   - the badge names its population in BOTH states, so it is never a bare numeral;
+//   - the two states do not read the same, because the count means different things;
+//   - the number tracks the population the label claims (1 problem route vs 22 all);
+//   - an unavailable forwarder states that nothing was measured instead of "0".
+func TestVPNRoutesCountBadgeNamesItsPopulation(t *testing.T) {
+	fixture := NewVPNTestFixtureForPage(t, "vpn_diagnostics")
+	fixture.RequireJSDOM()
+
+	testScript := fixture.BuildJSDOMHarness(JSDOMHarnessOptions{
+		ExtraJS: `
+(() => {
+    const assert = require('assert');
+
+    const badge = w.document.getElementById('vpn-fwd-routes-badge');
+    const heading = () => w.document.querySelector('#vpn-fwd-routes-details .vpn-fold-label > span:not([id])').textContent;
+    const problemRoutes = [
+        { peer_key: 'peer-under-pressure', capacity: 100, occupancy: 95, drops: 3, has_pressure: true }
+    ];
+    const allRoutes = problemRoutes.concat(
+        Array.from({ length: 21 }, (_, i) => ({
+            peer_key: 'peer-healthy-' + i, capacity: 100, occupancy: 5 + i, drops: 0, has_pressure: false
+        }))
+    );
+    const render = () => w.vpnRenderForwarderHealth({
+        forwarder_available: true,
+        forwarder_queue_capacity: 100,
+        problem_routes: problemRoutes,
+        all_routes: allRoutes,
+        health_assessment: { status: 'HEALTHY', conditions: [] }
+    });
+
+    const problemLabel = w._('vpn_fwd_routes_problem_count');
+    const allLabel = w._('vpn_fwd_routes_all_count');
+    assert.ok(problemLabel && problemLabel !== 'vpn_fwd_routes_problem_count',
+        'the problem-route count key is localized');
+    assert.ok(allLabel && allLabel !== 'vpn_fwd_routes_all_count',
+        'the all-routes count key is localized');
+    assert.notStrictEqual(problemLabel, allLabel,
+        'the two toggle states must not share one vague label: the count means different things');
+
+    // ---- State 1 (default): problem routes only, the population the heading names. ----
+    assert.strictEqual(badge.getAttribute('data-count-kind'), 'routes',
+        'the badge declares that it counts routes, not problems or sessions');
+    w.vpnShowAllRoutes = false;
+    render();
+    assert.strictEqual(badge.textContent, problemLabel.replace('%d', '1'),
+        'the default state counts problem routes and says so: ' + badge.textContent);
+    assert.strictEqual(badge.getAttribute('data-count-population'), 'problem',
+        'the badge declares which population it counted');
+
+    // ---- State 2 (the reviewer's screenshot): all routes selected, healthy fleet. ----
+    w.vpnToggleShowAllRoutes();
+    assert.strictEqual(w.vpnShowAllRoutes, true, 'the toggle selected every route');
+    assert.strictEqual(badge.textContent, allLabel.replace('%d', '22'),
+        'the all-routes state counts every route and says so: ' + badge.textContent);
+    assert.strictEqual(badge.getAttribute('data-count-population'), 'all',
+        'the badge declares the changed population');
+    assert.notStrictEqual(badge.textContent, problemLabel.replace('%d', '1'),
+        'the all-routes count must not be labelled as a problem count');
+
+    // The defect itself: a bare numeral is what was on screen, and it must not be
+    // reachable in either state. Assert the negative direction explicitly, because
+    // "contains a label" is satisfied by a string that also happens to be numeric.
+    const bareIn = (state) => {
+        const text = badge.textContent.trim();
+        assert(!/^[0-9]+$/.test(text),
+            'the route badge rendered a bare numeral in the ' + state + ' state: ' + JSON.stringify(text));
+        assert(/\d/.test(text),
+            'the labelled badge still carries its measured count in the ' + state + ' state: ' + JSON.stringify(text));
+    };
+    bareIn('all-routes');
+    w.vpnToggleShowAllRoutes();
+    assert.strictEqual(w.vpnShowAllRoutes, false, 'the toggle returned to problem routes');
+    render();
+    bareIn('problem-routes');
+    assert.strictEqual(badge.textContent, problemLabel.replace('%d', '1'),
+        'returning to the problem list labels the problem count again');
+
+    // The heading is untouched: this change names the number, it does not rename the
+    // disclosure or redesign the row.
+    assert.ok(heading().length > 0, 'the disclosure heading still names the problem-first list');
+
+    // ---- Unavailable forwarder: not measured, and never a numeral. ----
+    w.vpnRenderForwarderHealth({ forwarder_available: false });
+    assert.strictEqual(badge.textContent, w._('vpn_diag_not_measured'),
+        'an unavailable forwarder states that nothing was measured: ' + badge.textContent);
+    assert.strictEqual(badge.getAttribute('data-count-state'), 'unmeasured',
+        'the badge records that its value is not a measurement');
+
+    // Positive control: a measured zero is still a count and still labelled. Without
+    // this, the unmeasured branch above would pass for a badge that always says
+    // "not measured", including when it holds a real zero.
+    w.vpnShowAllRoutes = true;
+    w.vpnRenderForwarderHealth({
+        forwarder_available: true,
+        forwarder_queue_capacity: 100,
+        problem_routes: [],
+        all_routes: [],
+        health_assessment: { status: 'HEALTHY', conditions: [] }
+    });
+    assert.strictEqual(badge.textContent, allLabel.replace('%d', '0'),
+        'a measured zero is a count and is labelled as one: ' + badge.textContent);
+    assert.strictEqual(badge.getAttribute('data-count-state'), 'measured',
+        'a measured zero is a measurement, not an absent one');
+
+    console.log('PASS_ROUTES_COUNT_NAMES_POPULATION');
+})();
+`,
+	})
+
+	out := fixture.RunJSDOM(testScript)
+	if !strings.Contains(out, "PASS_ROUTES_COUNT_NAMES_POPULATION") {
+		t.Fatalf("expected PASS_ROUTES_COUNT_NAMES_POPULATION, got:\n%s", out)
 	}
 }

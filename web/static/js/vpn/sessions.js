@@ -578,6 +578,31 @@ function vpnWrapSessionsTableRender(tableInstance) {
     tableInstance.render = wrapped;
 }
 
+// vpnRenderSessionsCountBadge writes the session tally in the Connection
+// Diagnostics header. The numeral counts CONNECTED SESSIONS, which is a different
+// subject from the Active problems card immediately above it: a bare "22" there
+// read as the problem count and contradicted "No active problems" (issue #1016).
+// One writer for all three states, because an unmeasured read is not a count and
+// a measured zero still is.
+//
+// It assigns textContent directly rather than going through common.js's
+// vpnAssignText: this module is evaluated on its own by the sessions harnesses,
+// and the badge is not a live region, so there is nothing to suppress.
+function vpnRenderSessionsCountBadge(count) {
+    const countBadge = document.getElementById('vpn-sessions-count-badge');
+    if (!countBadge) return;
+    if (count === null || typeof count === 'undefined') {
+        // Not "0": the count was not read, so it is not a measurement.
+        countBadge.textContent = '\u2014';
+        countBadge.setAttribute('data-count-state', 'unmeasured');
+        return;
+    }
+    // printf-style key, matching the sibling vpn_fwd_active_problems_count: the
+    // label names the subject so the numeral cannot be read as a problem count.
+    countBadge.textContent = (_('vpn_sessions_count') || 'Sessions: %d').replace('%d', String(count));
+    countBadge.setAttribute('data-count-state', 'measured');
+}
+
 // vpnRenderSessionsUnavailable renders the table's refusal state.
 //
 // A refused read with no earlier snapshot has nothing to show and nothing cached, so
@@ -601,11 +626,7 @@ function vpnRenderSessionsUnavailable() {
     tr.appendChild(td);
     tbody.appendChild(tr);
 
-    const countBadge = document.getElementById('vpn-sessions-count-badge');
-    if (countBadge) {
-        // Not "0": the count was not read, so it is not a measurement.
-        countBadge.textContent = '\u2014';
-    }
+    vpnRenderSessionsCountBadge(null);
 }
 
 function renderSessions(sessions) {
@@ -617,10 +638,7 @@ function renderSessions(sessions) {
     }
     vpnRenderSessionsStaleBanner();
 
-    const countBadge = document.getElementById('vpn-sessions-count-badge');
-    if (countBadge) {
-        countBadge.textContent = String(sessions ? sessions.length : 0);
-    }
+    vpnRenderSessionsCountBadge(sessions ? sessions.length : 0);
 
     let sessionsToRender = sessions || [];
     if (vpnSessionsFilterOnlyProblems) {
@@ -719,6 +737,7 @@ if (typeof window !== 'undefined') {
     window.vpnSetSessionDrilldownOpen = vpnSetSessionDrilldownOpen;
     window.vpnToggleSessionsProblemFilter = vpnToggleSessionsProblemFilter;
     window.vpnRenderSessionsStaleBanner = vpnRenderSessionsStaleBanner;
+    window.vpnRenderSessionsCountBadge = vpnRenderSessionsCountBadge;
     window.vpnFindSessionById = vpnFindSessionById;
     window.vpnSyncExpandedDrilldowns = vpnSyncExpandedDrilldowns;
     window.vpnWrapSessionsTableRender = vpnWrapSessionsTableRender;

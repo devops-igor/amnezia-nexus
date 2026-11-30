@@ -189,7 +189,13 @@
             <div class="flex items-center gap-sm">
                 <svg class="icon text-muted" aria-hidden="true"><use href="#icon-users"></use></svg>
                 <h3 class="card-title" id="vpn-troubleshooting-title" tabindex="-1">{{ _ "vpn_troubleshooting_title" }}</h3>
-                <span id="vpn-sessions-count-badge" class="badge badge-secondary">0</span>
+                {{/* The numeral counts CONNECTED SESSIONS, not problems. It sits directly
+                     under the Active problems card, so a bare number here is read as the
+                     problem count and contradicts "No active problems". The label names
+                     the subject; the count itself is written by renderSessions in
+                     sessions.js, which is the one place that knows how many rows it
+                     rendered. */}}
+                <span id="vpn-sessions-count-badge" class="badge badge-secondary" data-count-kind="sessions"></span>
             </div>
             <button type="button" class="btn btn-sm btn-ghost" id="vpn-sessions-toggle-problems-btn" data-action="vpn-toggle-problems-filter">
                 <svg class="icon" aria-hidden="true"><use href="#icon-alert-triangle"></use></svg>
@@ -334,7 +340,14 @@
                         <span class="vpn-fold-label">
                             <svg class="icon text-muted" aria-hidden="true"><use href="#icon-network"></use></svg>
                             <span>{{ _ "vpn_fwd_panel_problems" }}</span>
-                            <span id="vpn-fwd-routes-badge" class="badge badge-secondary">0</span>
+                            {{/* The numeral counts a DIFFERENT population in each toggle state:
+                                 problem routes by default, every route once "Show All Routes"
+                                 is on. Rendered bare it read as the problem count beside this
+                                 heading, so a healthy fleet displayed a naked 22 over an empty
+                                 problem list (issue #1016). The label names the population and
+                                 is written by vpnRenderRoutesCountBadge in health_summary.js,
+                                 the one place that knows which list it drew. */}}
+                            <span id="vpn-fwd-routes-badge" class="badge badge-secondary" data-count-kind="routes"></span>
                         </span>
                         <span class="vpn-fold-actions">
                             <button type="button" class="btn btn-sm btn-ghost" id="vpn-routes-toggle-all-btn" data-action="vpn-toggle-show-all-routes">{{ _ "vpn_fwd_show_all" }}</button>
