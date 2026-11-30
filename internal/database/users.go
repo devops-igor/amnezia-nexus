@@ -26,7 +26,7 @@ func (d *DB) GetAllUsers(ctx context.Context) ([]models.User, error) {
 		traffic_limit, traffic_used, traffic_total, traffic_total_rx, traffic_total_tx,
 		monthly_rx, monthly_tx, monthly_reset_at, traffic_reset_strategy,
 		share_enabled, share_token, share_password_hash,
-		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version
+		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version, share_protection_pending
 		FROM users ORDER BY created_at DESC`
 
 	rows, err := d.sqlDB.QueryContext(ctx, query)
@@ -56,7 +56,7 @@ func (d *DB) GetUser(ctx context.Context, id string) (*models.User, error) {
 		traffic_limit, traffic_used, traffic_total, traffic_total_rx, traffic_total_tx,
 		monthly_rx, monthly_tx, monthly_reset_at, traffic_reset_strategy,
 		share_enabled, share_token, share_password_hash,
-		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version
+		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version, share_protection_pending
 		FROM users WHERE id = ?`
 
 	row := d.sqlDB.QueryRowContext(ctx, query, id)
@@ -84,7 +84,7 @@ func (d *DB) GetUserByUsername(ctx context.Context, username string) (*models.Us
 		traffic_limit, traffic_used, traffic_total, traffic_total_rx, traffic_total_tx,
 		monthly_rx, monthly_tx, monthly_reset_at, traffic_reset_strategy,
 		share_enabled, share_token, share_password_hash,
-		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version
+		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version, share_protection_pending
 		FROM users WHERE LOWER(username) = LOWER(?)`
 
 	row := d.sqlDB.QueryRowContext(ctx, query, strings.TrimSpace(username))
@@ -107,7 +107,7 @@ func (d *DB) GetUserByShareToken(ctx context.Context, token string) (*models.Use
 		traffic_limit, traffic_used, traffic_total, traffic_total_rx, traffic_total_tx,
 		monthly_rx, monthly_tx, monthly_reset_at, traffic_reset_strategy,
 		share_enabled, share_token, share_password_hash,
-		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version
+		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version, share_protection_pending
 		FROM users WHERE share_token = ?`
 
 	row := d.sqlDB.QueryRowContext(ctx, query, token)
@@ -196,13 +196,18 @@ func (d *DB) CreateUser(ctx context.Context, u *models.User) (string, error) {
 	}
 	u.SessionVersion = sessionVersion
 
+	sharePendingInt := 0
+	if u.ShareProtectionPending {
+		sharePendingInt = 1
+	}
+
 	query := `INSERT INTO users (
 		id, username, email, telegramId, description, password_hash, role, enabled,
 		traffic_limit, traffic_used, traffic_total, traffic_total_rx, traffic_total_tx,
 		monthly_rx, monthly_tx, monthly_reset_at, traffic_reset_strategy,
 		share_enabled, share_token, share_password_hash,
-		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version, share_protection_pending
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 	_, err := d.sqlDB.ExecContext(ctx, query,
 		u.ID,
@@ -233,6 +238,7 @@ func (d *DB) CreateUser(ctx context.Context, u *models.User) (string, error) {
 		pwdChangeInt,
 		limitsJSON,
 		sessionVersion,
+		sharePendingInt,
 	)
 
 	if err != nil {
@@ -280,7 +286,7 @@ func buildUserUpdateClauses(updates map[string]any, skipCols map[string]bool) ([
 				val = string(b)
 			}
 		}
-		if col == "enabled" || col == "share_enabled" || col == "password_change_required" {
+		if col == "enabled" || col == "share_enabled" || col == "password_change_required" || col == "share_protection_pending" {
 			if b, ok := val.(bool); ok {
 				if b {
 					val = 1
@@ -607,7 +613,7 @@ func (d *DB) GetUsersOverQuota(ctx context.Context) ([]models.User, error) {
 		traffic_limit, traffic_used, traffic_total, traffic_total_rx, traffic_total_tx,
 		monthly_rx, monthly_tx, monthly_reset_at, traffic_reset_strategy,
 		share_enabled, share_token, share_password_hash,
-		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version
+		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version, share_protection_pending
 		FROM users WHERE enabled = 1 AND traffic_limit > 0 AND traffic_used >= traffic_limit`
 
 	rows, err := d.sqlDB.QueryContext(ctx, query)
@@ -638,7 +644,7 @@ func (d *DB) GetExpiredUsers(ctx context.Context) ([]models.User, error) {
 		traffic_limit, traffic_used, traffic_total, traffic_total_rx, traffic_total_tx,
 		monthly_rx, monthly_tx, monthly_reset_at, traffic_reset_strategy,
 		share_enabled, share_token, share_password_hash,
-		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version
+		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version, share_protection_pending
 		FROM users WHERE enabled = 1 AND (
 			(expires_at IS NOT NULL AND expires_at != '' AND expires_at < ?) OR
 			(expiration_date IS NOT NULL AND expiration_date != '' AND expiration_date < ?)
@@ -772,7 +778,7 @@ func (d *DB) scanUser(s scannable) (models.User, error) {
 	var email, telID, desc, shareToken, sharePass sql.NullString
 	var monthlyResetAt, lastResetAt, expDate, expiresAt sql.NullString
 	var role, strategy, mimicry, limitsJSON, createdAt sql.NullString
-	var enabled, shareEnabled, pwdChange, sessionVersion int
+	var enabled, shareEnabled, pwdChange, sessionVersion, sharePending int
 
 	err := s.Scan(
 		&u.ID,
@@ -803,6 +809,7 @@ func (d *DB) scanUser(s scannable) (models.User, error) {
 		&pwdChange,
 		&limitsJSON,
 		&sessionVersion,
+		&sharePending,
 	)
 	if err != nil {
 		return u, err
@@ -839,6 +846,7 @@ func (d *DB) scanUser(s scannable) (models.User, error) {
 	u.Enabled = enabled != 0
 	u.ShareEnabled = shareEnabled != 0
 	u.PasswordChangeRequired = pwdChange != 0
+	u.ShareProtectionPending = sharePending != 0
 
 	if createdAt.Valid && createdAt.String != "" {
 		u.CreatedAt = parseTime(createdAt.String)
