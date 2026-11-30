@@ -78,7 +78,7 @@ const (
 	// may be reclaimed. Age alone is not ownership proof: every reclaim protocol
 	// re-verifies type, inode and generation after renaming the object it inspected.
 	remoteLockObjectStaleSeconds = 60
-	// remoteLockGuardSuffix names the kernel lock file that serialises acquisition and
+	// remoteLockGuardSuffix names the kernel lock file that serializes acquisition and
 	// release of the canonical lock for one resource. See remoteLockGuardPath.
 	remoteLockGuardSuffix = ".gate"
 )
@@ -274,7 +274,9 @@ func remoteLockAcquireCmd(resource any, token string) string {
 	lockDir := remoteLockPath(resource)
 	escapedToken := ssh.EscapeShellArg(token)
 	return fmt.Sprintf(
-		`flock_path=%s; gate_path=%s; timeout=%d; start=$(date +%%s); `+
+		`flock_path=%s; gate_path=%s; timeout=%d; `+
+			`command -v flock >/dev/null 2>&1 || { echo "flock is not available on this host; refusing to acquire remote lock on $flock_path" >&2; exit 1; }; `+
+			`start=$(date +%%s); `+
 			`exec 9>>"$gate_path" || { echo "cannot open remote lock guard $gate_path; refusing to acquire" >&2; exit 1; }; `+
 			`while true; do now=$(date +%%s); remaining=$((start + timeout - now)); `+
 			`if [ "$remaining" -le 0 ]; then echo "timed out waiting for remote lock on $flock_path" >&2; exit 1; fi; `+
@@ -311,6 +313,7 @@ func remoteLockReleaseCmd(resource any, token string) string {
 	escapedToken := ssh.EscapeShellArg(token)
 	return fmt.Sprintf(
 		`flock_path=%s; gate_path=%s; guard_wait=%d; `+
+			`command -v flock >/dev/null 2>&1 || { echo "flock is not available on this host; refusing to release remote lock on $flock_path" >&2; exit 1; }; `+
 			`exec 9>>"$gate_path" || { echo "cannot open remote lock guard $gate_path; refusing to release" >&2; exit 1; }; `+
 			`if ! flock -x -w "$guard_wait" 9; then echo "timed out waiting for remote lock guard $gate_path; refusing to release" >&2; exit 1; fi; `+
 			`cur_owner=$(cat "$flock_path/owner" 2>/dev/null); `+

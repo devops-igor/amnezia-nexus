@@ -85,6 +85,64 @@ func TestRemoteLock_GuardFencesVacantCanonicalLock(t *testing.T) {
 	})
 }
 
+// TestRemoteLock_GuardRequiresFlock proves acquisition refuses with a specific error when
+// the host has no flock, rather than reporting the acquisition timeout for a guard it never
+// held, and that the same command acquires when flock is present.
+func TestRemoteLock_GuardRequiresFlock(t *testing.T) {
+	res, lockPath := scratchLock(t)
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("flock not available on this environment")
+	}
+
+	// A PATH holding everything the guard needs except flock. Every external command the
+	// refusal path can reach must be present, or the test would pass for the wrong reason.
+	binDir := t.TempDir()
+	for _, name := range []string{"date", "mkdir", "stat", "cat", "mv", "rm", "sleep"} {
+		target, err := exec.LookPath(name)
+		if err != nil {
+			t.Skipf("%s is not available on this environment", name)
+		}
+		if err := os.Symlink(target, filepath.Join(binDir, name)); err != nil {
+			t.Fatalf("failed to stage %s in the restricted PATH: %v", name, err)
+		}
+	}
+
+	restricted := exec.Command("bash", "-c", bounded(remoteLockAcquireCmd(res, "no-flock-host")))
+	restricted.Env = append(os.Environ(), "PATH="+binDir)
+	out, err := restricted.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("acquisition without flock did not fail closed: err=%v out=%s", err, out)
+	}
+	if !strings.Contains(string(out), "flock is not available on this host") {
+		t.Fatalf("refusal did not name the missing flock prerequisite: out=%s", out)
+	}
+	if _, statErr := os.Lstat(lockPath); !os.IsNotExist(statErr) {
+		t.Fatal("acquisition without flock left a canonical lock behind")
+	}
+
+	// Control: the same generated command acquires when flock is on PATH.
+	if code, out := runShell(t, bounded(remoteLockAcquireCmd(res, "no-flock-host"))); code != 0 {
+		t.Fatalf("control acquisition with flock present failed: exit=%d out=%s", code, out)
+	}
+	assertLockOwnerEquals(t, lockPath, "no-flock-host", "control acquisition")
+
+	// Release refuses on the same prerequisite and leaves the lock in place.
+	restrictedRelease := exec.Command("bash", "-c", remoteLockReleaseCmd(res, "no-flock-host"))
+	restrictedRelease.Env = append(os.Environ(), "PATH="+binDir)
+	relOut, relErr := restrictedRelease.CombinedOutput()
+	var relExit *exec.ExitError
+	if !errors.As(relErr, &relExit) || relExit.ExitCode() != 1 {
+		t.Fatalf("release without flock did not fail closed: err=%v out=%s", relErr, relOut)
+	}
+	if !strings.Contains(string(relOut), "refusing to release") {
+		t.Fatalf("release refusal did not name the missing flock prerequisite: out=%s", relOut)
+	}
+	assertLockOwnerEquals(t, lockPath, "no-flock-host", "release without flock left the lock in place")
+
+	releaseLockAssertSuccess(t, t.Context(), res, "no-flock-host")
+}
+
 // lockedBuffer collects a subprocess's output while the test may read it concurrently.
 type lockedBuffer struct {
 	mu sync.Mutex
