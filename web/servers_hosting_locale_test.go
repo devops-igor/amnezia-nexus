@@ -30,6 +30,27 @@ var hostingSurfaceLocaleKeys = []string{
 	"deploy_vps_recent_orders",
 	"setup_intents_title",
 	"gigahost_association_title",
+	// The ledger half of the association: the consent that settles a legacy order, the
+	// count the preview reports, and the outcome. They are new in this round, which is
+	// exactly the case a cross-locale parity check cannot see - a key copied into every
+	// bundle with an empty value passes parity forever.
+	"gigahost_association_include_unstated",
+	"gigahost_association_preview_unstated",
+	"gigahost_association_done_stated",
+	// The disclosure and per-row selection: the account that answered, the heading over
+	// the offered orders, and the label each checkbox carries. A count alone let an
+	// administrator associate an order belonging to another account.
+	"gigahost_association_preview_account",
+	"gigahost_association_orders_title",
+	"gigahost_association_order_choice",
+	// The reversal surface: the statements on file, their consequence, and the control.
+	"gigahost_association_stated_title",
+	"gigahost_association_stated_none",
+	"gigahost_association_stated_row",
+	"gigahost_association_stated_retired",
+	"gigahost_association_stated_live",
+	"gigahost_association_withdraw",
+	"gigahost_association_withdrawn",
 	// The deployment state vocabulary the cards label their state with.
 	"gigahost_status_stage_requested",
 	"gigahost_status_stage_deploying",
@@ -37,6 +58,21 @@ var hostingSurfaceLocaleKeys = []string{
 	"gigahost_status_stage_failed",
 	"gigahost_status_stage_deleted",
 	"gigahost_status_stage_unknown",
+}
+
+// statementSurfaceLocaleKeys are the strings this round added for the association's ledger
+// half and its reversal. They are listed separately from the surface above because each one
+// carries a placeholder the panel substitutes, and a translation that dropped or reordered
+// one would render a sentence that cannot be read.
+var statementSurfaceLocaleKeys = map[string][]string{
+	"gigahost_association_include_unstated": {},
+	"gigahost_association_preview_account":  {"%s"},
+	"gigahost_association_orders_title":     {},
+	"gigahost_association_order_choice":     {"%s"},
+	"gigahost_association_preview_unstated": {"%d"},
+	"gigahost_association_done_stated":      {"%d"},
+	"gigahost_association_stated_row":       {"%s", "%s", "%s", "%s"},
+	"gigahost_association_withdrawn":        {"%s", "%s"},
 }
 
 // removedHostingBlockKeys are the strings that named the Settings hosting block. A key
@@ -100,11 +136,84 @@ func TestHostingSurfaceStringsExistInEveryLocale(t *testing.T) {
 	}
 }
 
+// TestStatementStringsCarryTheirPlaceholdersInEveryLocale asserts the substitution contract
+// of the strings this round added, in each bundle: the template is filled in order, so a
+// locale that dropped a placeholder renders a sentence with a fact missing, and one that
+// reordered them renders a sentence that is wrong rather than empty. parity cannot see either
+// - it compares the key sets to each other.
+func TestStatementStringsCarryTheirPlaceholdersInEveryLocale(t *testing.T) {
+	dictionaries := hostingLocaleDictionaries(t)
+
+	for key, placeholders := range statementSurfaceLocaleKeys {
+		for _, locale := range requiredLocales {
+			value, ok := dictionaries[locale][key]
+			if !ok {
+				t.Errorf("%s.json is missing %q", locale, key)
+				continue
+			}
+			next := 0
+			for i := 0; i < len(value); i++ {
+				if value[i] != '%' || i+1 >= len(value) {
+					continue
+				}
+				verb := string(value[i+1])
+				if verb != "d" && verb != "s" && verb != "%" {
+					continue
+				}
+				if verb == "%" {
+					i++
+					continue
+				}
+				if next >= len(placeholders) {
+					t.Errorf("%s.json %q has more placeholders than the %d the caller supplies: %q",
+						locale, key, len(placeholders), value)
+					break
+				}
+				if want := placeholders[next]; "%"+verb != want {
+					t.Errorf("%s.json %q placeholder %d is %q, want %q: %q",
+						locale, key, next+1, "%"+verb, want, value)
+				}
+				next++
+			}
+			if next != len(placeholders) {
+				t.Errorf("%s.json %q carries %d of the %d placeholders the caller supplies: %q",
+					locale, key, next, len(placeholders), value)
+			}
+		}
+	}
+}
+
+// TestWithdrawalWordingIsItsOwnDecision pins the one pair of strings a reader could see
+// merged: taking back a statement about where an order lives is not the same act as deleting
+// it, and the two must not be worded as each other in any locale. A deletion rendered with
+// the withdrawal word tells the operator the deployment is gone when it is not.
+func TestWithdrawalWordingIsItsOwnDecision(t *testing.T) {
+	dictionaries := hostingLocaleDictionaries(t)
+
+	pairs := [][2]string{
+		{"gigahost_association_withdraw", "gigahost_association_confirm"},
+		{"gigahost_association_stated_retired", "gigahost_association_stated_live"},
+	}
+	for _, pair := range pairs {
+		for _, locale := range requiredLocales {
+			left, leftOK := dictionaries[locale][pair[0]]
+			right, rightOK := dictionaries[locale][pair[1]]
+			if !leftOK || !rightOK {
+				t.Errorf("%s.json is missing %q or %q", locale, pair[0], pair[1])
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(left), strings.TrimSpace(right)) {
+				t.Errorf("%s.json words %q and %q identically (%q); they are different acts",
+					locale, pair[0], pair[1], left)
+			}
+		}
+	}
+}
+
 // TestRemovedHostingBlockStringsAreGone asserts the removal in every bundle, by key and by
 // the name the block carried.
 func TestRemovedHostingBlockStringsAreGone(t *testing.T) {
 	dictionaries := hostingLocaleDictionaries(t)
-
 	for _, locale := range requiredLocales {
 		for _, key := range removedHostingBlockKeys {
 			if value, ok := dictionaries[locale][key]; ok {

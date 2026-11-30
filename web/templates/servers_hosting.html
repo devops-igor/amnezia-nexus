@@ -125,11 +125,41 @@
             </span>
             <span class="switch-label-text">{{ _ "gigahost_association_include_unlisted" }}</span>
         </label>
+        <!-- The same consent for the ledger half: a legacy order is one this account's
+             listing cannot name, so stating its owner is a decision the administrator
+             has to make separately and see the count of. -->
+        <label class="switch-container mb-sm hidden" id="gigahostAssociationUnstatedChoice">
+            <span class="switch">
+                <input type="checkbox" id="gigahostAssociationIncludeUnstated">
+                <span class="switch-slider"></span>
+            </span>
+            <span class="switch-label-text">{{ _ "gigahost_association_include_unstated" }}</span>
+        </label>
+        <!-- The exact legacy orders this check offers, each its own decision. A bare
+             count would take consent for rows the administrator never read, and an
+             order that belongs to another account would be retired by it. The switch
+             above preselects the whole set as a convenience; every row stays its own
+             choice, so the ones that are not this account's can be left untouched. -->
+        <div id="gigahostAssociationOrdersChoice" class="settings-subsection settings-subsection-spaced mb-sm hidden">
+            <h4 class="settings-list-title">{{ _ "gigahost_association_orders_title" }}</h4>
+            <div id="gigahostAssociationOrders" class="settings-list"></div>
+        </div>
         <div id="gigahostAssociationOutcome" role="status" class="form-hint mb-sm hidden"></div>
         <button type="button" class="btn btn-primary btn-sm hidden" id="btnGigahostAssociationConfirm">
             <span>{{ _ "gigahost_association_confirm" }}</span>
             <div class="spinner spinner-sm hidden" id="gigahostAssociationSpinner"></div>
         </button>
+
+        <!-- Statements already recorded, each with the reversal that takes it back. A
+             statement is a decision, so the administrator who made it has to be able to
+             see it afterwards and correct it. Withdrawing one stops future omissions
+             counting; it does not un-retire a deployment already recorded as gone. -->
+        <div class="settings-subsection settings-subsection-spaced">
+            <h4 class="settings-list-title">{{ _ "gigahost_association_stated_title" }}</h4>
+            <div id="gigahostStatedOrders" class="settings-list">
+                <span class="text-muted">...</span>
+            </div>
+        </div>
     </div>
 </div>
 {{- end }}

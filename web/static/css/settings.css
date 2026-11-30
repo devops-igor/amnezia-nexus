@@ -520,7 +520,16 @@
    sidebar is a vertical drawer with smaller targets, so the label size, the
    padding and the 40 px minimum are this row's own; the hue, the pill shape and
    the selection shadow are shared. Nothing paints at rest, and a long
-   translation wraps inside its pill instead of being clipped. */
+   translation wraps inside its pill instead of being clipped.
+
+   The link carries the same landing clearance as the section it names, out of
+   the same token. A keyboard return from a landing hands focus back to the
+   preceding link, and the browser answers that by scrolling the link into view
+   the way it scrolls any focused element - to the very top of the viewport,
+   without knowing the shell's bar is over it. The margin is what tells the
+   engine where its landing line is, so the ring arrives below the bar instead
+   of behind it. It is deliberately the rail's OWN property and not a stickiness:
+   the row still leaves with the page. */
 .settings-subnav-link {
     box-sizing: border-box;
     display: inline-flex;
@@ -535,6 +544,7 @@
     overflow-wrap: anywhere;
     text-align: start;
     color: var(--text-secondary);
+    scroll-margin-top: var(--vpn-landing-offset, var(--shell-chrome-height, 88px));
 }
 
 /* Only a link that is not the current group responds to hover, so hovering never
@@ -565,17 +575,17 @@
     }
 }
 
-/* From the width where the sidebar is in flow the nav stays at the top of the
-   viewport, so a group can be reached from anywhere on a long page. Below it the
-   shell already spends 60 px on a sticky top bar and 60 px on a bottom bar. */
+/* From the width where the sidebar is in flow the rail keeps its divider and the
+   space around it, and nothing else. It is part of the page, so it scrolls away
+   with the content it names: a transparent band cannot stay at the top of the
+   viewport over that content, because no backing keeps bare labels readable there
+   without painting the fill this row deliberately does not have. The divider is
+   what still separates the row from the page heading above it, and the bottom
+   margin from `.settings-subnav` separates it from the first group. */
 @media (min-width: 1024px) {
     .settings-subnav {
-        position: sticky;
-        top: 0;
-        z-index: 5;
         padding-block: var(--space-sm);
         border-bottom: 1px solid var(--border-color);
-        background: var(--bg-primary);
     }
 
     .settings-group {

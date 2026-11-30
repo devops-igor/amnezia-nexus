@@ -67,7 +67,52 @@ func (d *DB) runMigrationsLocked(ctx context.Context) error {
 	if err := d.migrateServersProviderAbsenceAccount(ctx); err != nil {
 		return err
 	}
+	if err := d.migrateGigahostAssociationAuthorityUnstatedOrders(ctx); err != nil {
+		return err
+	}
 	return d.migratePeerLifecycle(ctx)
+}
+
+// migrateGigahostAssociationAuthorityUnstatedOrders adds the column that records which
+// unlisted ledger orders one preview offered, so a confirmation can be applied to exactly
+// the rows the administrator was shown.
+//
+// The table is created by schema.sql on a new database; a database written before this
+// column existed keeps its rows and starts with an empty list, which is correct: that
+// consent was taken for a preview that offered no orders by hand, and honoring it for
+// orders nobody was shown would be a broader act than the one confirmed.
+func (d *DB) migrateGigahostAssociationAuthorityUnstatedOrders(ctx context.Context) error {
+	rows, err := d.sqlDB.QueryContext(ctx, "PRAGMA table_info(gigahost_association_authority)")
+	if err != nil {
+		return fmt.Errorf("failed to inspect the association authority schema: %w", err)
+	}
+	defer rows.Close()
+
+	hasColumn := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, "unstated_orders") {
+			hasColumn = true
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if hasColumn {
+		return nil
+	}
+	if _, err := d.sqlDB.ExecContext(ctx,
+		`ALTER TABLE gigahost_association_authority ADD COLUMN unstated_orders TEXT NOT NULL DEFAULT '[]'`,
+	); err != nil {
+		return fmt.Errorf("failed to add the association authority unstated-orders column: %w", err)
+	}
+	return nil
 }
 
 // migrateServersProviderAbsence adds the provider_absent_at column to servers.

@@ -70,7 +70,7 @@ const (
 func (h *Handlers) issueGigahostAssociationPreview(
 	ctx context.Context, admin string, plan gigahostAccountPlan, config gigahostAssociationConfig,
 ) (string, error) {
-	if plan.account == "" || len(plan.attributed)+len(plan.unlisted) == 0 {
+	if plan.account == "" || len(plan.attributed)+len(plan.unlisted)+len(plan.unstatedOrders) == 0 {
 		// Nothing to write: the new screen withdraws the previous authority and offers
 		// no replacement, so an earlier token can no longer be presented.
 		if _, err := h.db.ClearGigahostAssociationAuthority(ctx, admin); err != nil {
@@ -96,6 +96,7 @@ func (h *Handlers) issueGigahostAssociationPreview(
 		ConfigGeneration: config.generation,
 		ConfigScope:      config.scope,
 		Unlisted:         unlisted,
+		UnstatedOrders:   plan.unstatedOrders,
 		ExpiresAt:        time.Now().Add(gigahostAssociationPreviewTTL),
 	}
 	if err := h.db.StoreGigahostAssociationAuthority(ctx, authority); err != nil {

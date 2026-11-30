@@ -421,6 +421,13 @@ func (d *DB) SetServerProviderAbsence(ctx context.Context, id int64, observedAt 
 // unknown is never judged. It is written only from a provider answer that named
 // this order or the server it registered, never inferred from whichever
 // credential happens to be configured.
+//
+// A provider answer outranks a person's statement, so this write supersedes the
+// statement's authority: the attribution is now something the panel observed rather
+// than something somebody decided, and it must stop being withdrawable. What it does
+// NOT do is erase who made the earlier decision or when. Those columns are history, and
+// the whole point of keeping them is that a later reader can still audit the decision a
+// provider answer overrode.
 func (d *DB) SetGigahostOrderProviderAccount(ctx context.Context, orderID, accountID string) error {
 	orderID = strings.TrimSpace(orderID)
 	accountID = strings.TrimSpace(accountID)
@@ -431,16 +438,20 @@ func (d *DB) SetGigahostOrderProviderAccount(ctx context.Context, orderID, accou
 		return err
 	}
 	q := `UPDATE gigahost_orders
-	      SET provider_account_id = ?, updated_at = ?
+	      SET provider_account_id = ?, updated_at = ?,
+	          provider_account_statement = ?
 	      WHERE order_id = ? AND provider_account_id != ?`
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
-	res, err := d.sqlDB.ExecContext(ctx, q, accountID, time.Now().UTC().Format(time.RFC3339), orderID, accountID)
+	_, err := d.recordGigahostAccountDecisionWrite(ctx, q,
+		[]any{
+			accountID, time.Now().UTC().Format(time.RFC3339),
+			models.GigahostAccountStatementNone,
+			orderID, accountID,
+		},
+		orderID, GigahostAccountDecisionObserved, accountID, "", time.Now())
 	if err != nil {
 		return fmt.Errorf("failed to record the provider account of order %q: %w", orderID, err)
-	}
-	if _, err := res.RowsAffected(); err != nil {
-		return fmt.Errorf("failed to confirm the provider account write for order %q: %w", orderID, err)
 	}
 	return nil
 }
@@ -472,15 +483,56 @@ func (d *DB) SetGigahostOrderAbsence(
 	      SET provider_absent_at = ?, provider_absent_account_id = ?,
 	          provider_observed_at = ?, updated_at = ?
 	      WHERE order_id = ?`
-	return d.gigahostOrderExistenceWrite(ctx, orderID, observedAt,
-		func(orderID, observed string) error {
-			if _, err := d.sqlDB.ExecContext(ctx, q,
+	return d.gigahostOrderExistenceWrite(ctx, orderID, observedAt, gigahostAbsenceStillAuthorized(account, absent),
+		func(ex gigahostAccountDecisionRunner, orderID, observed string) error {
+			if _, err := ex.ExecContext(ctx, q,
 				stamp, account, observed, time.Now().UTC().Format(time.RFC3339), orderID,
 			); err != nil {
 				return fmt.Errorf("failed to record the existence state of order %q: %w", orderID, err)
 			}
 			return nil
 		})
+}
+
+// gigahostAbsenceStillAuthorized is the fence an omission passes at commit time, read
+// against the row as it stands rather than against the copy the caller decided from.
+//
+// An inventory read loads the ledger, waits on the provider, and only then writes; the
+// association that authorized its answer can be withdrawn or replaced while it waits. Its
+// answer describes the instant it was requested, so the association it was attributed
+// under is re-checked here, in the same critical section as the write:
+//
+//   - a row that still records the answering account is authorized - that is the
+//     association the omission was decided from;
+//   - a row that records a different account is not - the owner was replaced, and this
+//     answer is about an account that no longer owns the order;
+//   - a row that records no account is authorized only while its attribution was never
+//     withdrawn, because the caller may legitimately have resolved the owner from the
+//     server row this order registered. A withdrawal is the operator saying the account
+//     they named was wrong, and an omission must not outlive it through that fallback.
+//
+// Clearing an absence (absent false) needs none of this: it is positive evidence.
+func gigahostAbsenceStillAuthorized(account string, absent bool) func(*models.GigahostOrder) error {
+	if !absent {
+		return nil
+	}
+	return func(recorded *models.GigahostOrder) error {
+		if recorded == nil {
+			return nil
+		}
+		if owner := strings.TrimSpace(recorded.ProviderAccountID); owner != "" {
+			if owner == account {
+				return nil
+			}
+			return fmt.Errorf("%w: order %s records account %q, so an omission read under %q may not retire it",
+				ErrGigahostAbsenceAuthorityChanged, recorded.OrderID, owner, account)
+		}
+		if recorded.ProviderAccountWithdrawn() {
+			return fmt.Errorf("%w: order %s holds no owner, and the statement naming one was withdrawn, so an omission may not retire it",
+				ErrGigahostAbsenceAuthorityChanged, recorded.OrderID)
+		}
+		return nil
+	}
 }
 
 // SetGigahostOrderPresenceObservation records that a listing named this order at
@@ -503,6 +555,13 @@ func (d *DB) SetGigahostOrderAbsence(
 //
 // updated_at moves only when the statement changed the row's existence record, which keeps
 // its meaning as "this row changed" rather than "this order was re-read".
+//
+// The attribution's lifecycle is reset here, and the statement's actor and instant are NOT.
+// A listing that names this order is the provider stating who owns it, which outranks a
+// person's statement about it, so the row must stop reading as a decision somebody can take
+// back. The decision itself stays on the row - and in the decision record beside it - because
+// erasing who stated an owner and when turned the panel's record of an administrative
+// decision into nothing the moment a routine refresh named the order.
 func (d *DB) SetGigahostOrderPresenceObservation(ctx context.Context, orderID string, observedAt time.Time) error {
 	const q = `UPDATE gigahost_orders
 	      SET provider_absent_at = '', provider_absent_account_id = '',
@@ -510,12 +569,14 @@ func (d *DB) SetGigahostOrderPresenceObservation(ctx context.Context, orderID st
 	          updated_at = CASE
 	                         WHEN provider_absent_at != '' OR provider_absent_account_id != ''
 	                         THEN ? ELSE updated_at
-	                       END
+	                       END,
+	          provider_account_statement = ?
 	      WHERE order_id = ?`
-	return d.gigahostOrderExistenceWrite(ctx, orderID, observedAt,
-		func(orderID, observed string) error {
-			if _, err := d.sqlDB.ExecContext(ctx, q,
-				observed, time.Now().UTC().Format(time.RFC3339), orderID,
+	return d.gigahostOrderExistenceWrite(ctx, orderID, observedAt, nil,
+		func(ex gigahostAccountDecisionRunner, orderID, observed string) error {
+			if _, err := ex.ExecContext(ctx, q,
+				observed, time.Now().UTC().Format(time.RFC3339),
+				models.GigahostAccountStatementNone, orderID,
 			); err != nil {
 				return fmt.Errorf("failed to record the presence observation of order %q: %w", orderID, err)
 			}
@@ -530,10 +591,17 @@ func (d *DB) SetGigahostOrderPresenceObservation(ctx context.Context, orderID st
 // this preamble would be two places to forget the comparison, and the failure mode of
 // forgetting it is silent - the older answer simply wins.
 //
-// write runs under the write mutex, against a row that has just been read and admitted.
+// authorizes, when non-nil, is the decision only the row AS IT STANDS can make - not the
+// copy the caller loaded before it waited on the provider. It runs inside this critical
+// section, immediately before the write, and its refusal changes nothing.
+//
+// write runs under the write mutex, against a row that has just been read and admitted, and
+// commits in one transaction. It is handed the runner to write through rather than closing
+// over the database handle, so a writer can journal its decision with the column it wrote.
 func (d *DB) gigahostOrderExistenceWrite(
 	ctx context.Context, orderID string, observedAt time.Time,
-	write func(orderID, observedAt string) error,
+	authorizes func(recorded *models.GigahostOrder) error,
+	write func(ex gigahostAccountDecisionRunner, orderID, observedAt string) error,
 ) error {
 	orderID = strings.TrimSpace(orderID)
 	if d == nil || d.sqlDB == nil || orderID == "" || observedAt.IsZero() {
@@ -544,6 +612,19 @@ func (d *DB) gigahostOrderExistenceWrite(
 	}
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
+	if err := d.admitGigahostExistenceWrite(ctx, orderID, observedAt, authorizes); err != nil {
+		return err
+	}
+	return d.commitGigahostExistenceWrite(ctx, orderID, observedAt, write)
+}
+
+// admitGigahostExistenceWrite is the read-and-decide half of the preamble: the row is loaded
+// under the write mutex, ordered against the instant this answer describes, and handed to the
+// caller's authority check. It runs whole or refuses whole, and the caller holds the mutex.
+func (d *DB) admitGigahostExistenceWrite(
+	ctx context.Context, orderID string, observedAt time.Time,
+	authorizes func(recorded *models.GigahostOrder) error,
+) error {
 	recorded, err := d.gigahostOrderForWriteLocked(ctx, &models.GigahostOrder{OrderID: orderID})
 	if err != nil {
 		return err
@@ -552,7 +633,33 @@ func (d *DB) gigahostOrderExistenceWrite(
 		return fmt.Errorf("%w: order %s records an observation at %q",
 			ErrStaleGigahostObservation, orderID, recorded.ProviderObservedAt)
 	}
-	return write(orderID, observedAt.UTC().Format(time.RFC3339Nano))
+	if authorizes == nil {
+		return nil
+	}
+	return authorizes(recorded)
+}
+
+// commitGigahostExistenceWrite runs one existence writer and commits it, so the column and the
+// decision record the writer appends land together or not at all.
+//
+// It is separate from the decision above because it is a different phase: the read and the
+// admission are the store's judgment, and this is the commit of what that judgment produced.
+func (d *DB) commitGigahostExistenceWrite(
+	ctx context.Context, orderID string, observedAt time.Time,
+	write func(ex gigahostAccountDecisionRunner, orderID, observedAt string) error,
+) error {
+	tx, err := d.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin the existence write for order %q: %w", orderID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := write(tx, orderID, observedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit the existence write for order %q: %w", orderID, err)
+	}
+	return nil
 }
 
 // gigahostObservationIsNewer reports whether an inventory answer describes a later instant

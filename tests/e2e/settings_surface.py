@@ -185,11 +185,31 @@ SETTINGS_NAV_PROBE = """() => {
   }) : [];
   const current = document.querySelector('[aria-current="true"]');
   const active = document.activeElement;
+  // The band the links sit on: it carries a divider and no fill of its own. Reported
+  // whether or not the navigation exists, like every other field here.
+  const ns = nav ? getComputedStyle(nav) : null;
   return {
     navPresent: !!nav,
     label: nav ? (nav.getAttribute('aria-label') || '') : '',
     links,
     navTop: r ? r.top : null, navHeight: r ? r.height : null,
+    // A transparent band paints nothing of its own: no colour, no image layer, no
+    // shadow and no backdrop filter. `position` is reported rather than assumed so a
+    // band that starts sticking over the content it names is caught here.
+    band: ns ? {
+      position: ns.position,
+      zIndex: ns.zIndex,
+      background: ns.backgroundColor,
+      backgroundImage: ns.backgroundImage,
+      boxShadow: ns.boxShadow,
+      backdropFilter: ns.backdropFilter,
+      borderBottomWidth: ns.borderBottomWidth,
+      borderBottomStyle: ns.borderBottomStyle,
+      borderBottomColor: ns.borderBottomColor,
+      paddingTop: ns.paddingTop,
+      paddingBottom: ns.paddingBottom,
+      marginBottom: ns.marginBottom,
+    } : null,
     clientWidth: de.clientWidth, scrollWidth: de.scrollWidth,
     activeId: active ? (active.id || '') : '',
     activeTag: active ? active.tagName : '',

@@ -21,9 +21,9 @@ from playwright.sync_api import Page
 from tests.e2e.settings_surface import SETTINGS_NAV_PROBE
 
 @pytest.mark.e2e
-@pytest.mark.parametrize("width,sticky", [(1440, True), (390, False)])
+@pytest.mark.parametrize("width", [1440, 1024, 1023, 390])
 def test_settings_subnav_names_and_moves_between_groups(
-    authenticated_page: Page, base_url: str, width: int, sticky: bool
+    authenticated_page: Page, base_url: str, width: int
 ) -> None:
     """The sub-navigation names every group, marks the one in view and hands focus over."""
     page = authenticated_page
@@ -75,6 +75,32 @@ def test_settings_subnav_names_and_moves_between_groups(
     if width == 390:
         assert probe["scrollWidth"] == probe["clientWidth"], probe
 
+    # The BAND the links sit on paints nothing of its own and sits in the page. The
+    # links are unchanged; this is about the row behind them, which used to carry the
+    # page fill and stick to the top of the viewport. A fill, an image layer, a shadow
+    # or a backdrop filter would each put a surface back across the row, and a sticky
+    # position is what made one necessary.
+    band = probe["band"]
+    assert band is not None, probe
+    assert band["position"] == "static", band
+    assert band["zIndex"] in ("auto", "0"), band
+    assert band["background"] in ("rgba(0, 0, 0, 0)", "transparent"), band
+    assert band["backgroundImage"] == "none", band
+    assert band["boxShadow"] == "none", band
+    assert band["backdropFilter"] in ("none", ""), band
+    # The desktop divider is the one thing the band does paint, and the contract puts
+    # it at >=1024 only: 1 px of the border colour, with the 8 px of space around the
+    # row on each side. Below that the band is plain, as Settings always was on a phone.
+    if width >= 1024:
+        assert band["borderBottomWidth"] == "1px", band
+        assert band["borderBottomStyle"] == "solid", band
+        assert band["borderBottomColor"] != "rgba(0, 0, 0, 0)", band
+        assert band["paddingTop"] == "8px" and band["paddingBottom"] == "8px", band
+        assert band["marginBottom"] == "24px", band
+    else:
+        assert band["borderBottomWidth"] == "0px", band
+        assert band["paddingTop"] == "0px" and band["paddingBottom"] == "0px", band
+
     # At the top of the page the first group is the current one, exactly once.
     page.evaluate("window.scrollTo(0, 0)")
     page.wait_for_function(
@@ -109,23 +135,37 @@ def test_settings_subnav_names_and_moves_between_groups(
     assert after["activeTag"] == "H2", after
     assert after["currentHref"] == "#group-notifications", after
 
-    # Stuck to the top from the width where the sidebar is in flow, and scrolled
-    # away below it: a third sticky band would eat a phone's viewport. The offset is
-    # bounded by what the document can actually scroll, so a page that got shorter
-    # with the move does not make this case depend on a scroll that never happens.
+    # The rail is part of the page at BOTH widths now: it scrolls away with the content
+    # it names instead of staying at the top of the viewport. "It left" is proven against
+    # its OWN position at the top of the page, not against scrollY - the page heading above
+    # it is part of the flow too, so the rail starts part-way down. A rail that stayed put
+    # would report the same viewport top at both offsets.
+    #
+    # The offset is established BEFORE the resting position is read: the page asks for
+    # smooth scrolling, so a scrollTo followed by a rect read measures a frame of the
+    # animation rather than the destination.
+    page.evaluate("window.scrollTo(0, 0)")
+    page.wait_for_function("window.scrollY === 0")
+    page.wait_for_timeout(200)
+    top_of_page = page.evaluate(
+        "() => document.querySelector('.app-main nav').getBoundingClientRect().top"
+    )
     page.evaluate(
         "() => { const y = Math.min(1200, document.documentElement.scrollHeight - window.innerHeight - 5);"
         " window.__scrolledTo = y; window.scrollTo(0, y); }"
     )
     page.wait_for_function("Math.abs(window.scrollY - window.__scrolledTo) < 2")
     page.wait_for_timeout(200)
-    nav_top = page.evaluate(
-        "() => document.querySelector('.app-main nav').getBoundingClientRect().top"
+    scrolled = page.evaluate(
+        "() => ({navTop: document.querySelector('.app-main nav').getBoundingClientRect().top,"
+        " scrollY: window.scrollY})"
     )
-    if sticky:
-        assert abs(nav_top) < 1, nav_top
-    else:
-        assert nav_top < 0, nav_top
+    assert scrolled["scrollY"] > 100, scrolled
+    assert scrolled["navTop"] < top_of_page - scrolled["scrollY"] / 2, (
+        "the rail did not leave with the content: "
+        f"top={scrolled['navTop']:.1f} at scrollY={scrolled['scrollY']:.0f}, "
+        f"resting top={top_of_page:.1f}"
+    )
 
     # SET2-16, read where it can be told apart from the mark: the shared focus
     # ring must appear on a link that is NOT current. That link carries no pill

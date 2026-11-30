@@ -12,6 +12,14 @@
        the top of the viewport, so anything that lands under this bar would be hidden
        behind it; the landing targets use this as their scroll margin. */
     --shell-chrome-height: 88px;
+    /* The clearance a fragment landing reserves, published for the landing targets and
+       for the VPN page's section marker, which must measure against the same line. It is
+       the shell's top bar plus the landing spacing where that bar is shown, and just the
+       spacing where it is not, so each value is stated in its own media block below.
+       Values, not measurements: a plain fragment link has to land correctly with the page
+       script off. The jump rail is not part of it - the rail sits in the page and scrolls
+       away with the content. */
+    --vpn-landing-offset: var(--space-md);
     --bg-primary: #090a0f;
     --bg-surface: #0d0e15;
     --bg-secondary: #12131c;
@@ -186,4 +194,5 @@
 [data-theme="light"] .theme-toggle:hover {
     background: rgba(0, 0, 0, 0.08);
 }
+
 

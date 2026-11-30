@@ -201,6 +201,7 @@ The existing platform coverage matrix is retained below, with eight read-only di
 | `test_vpn_health_surface.py` | `test_vpn_dashboard_navigation_and_banner` | `/vpn/diagnostics` (Forwarder Health Dashboard) | None (health banner and retired-tile absence) | GET (UI) |
 | `test_vpn_health_surface.py` | `test_vpn_overview_signals` | `/vpn` (Forwarder Health Dashboard) | `/api/vpn/status` | GET (UI) |
 | `test_vpn_health_surface.py` | `test_vpn_diagnostic_panels` | `/vpn/diagnostics` (Advanced Diagnostics) | `/api/vpn/status` | GET (UI) |
+| `test_vpn_health_surface.py` | `test_vpn_route_disclosure_badge_names_its_population` | `/vpn/diagnostics` (Problem-First Routes fold) | `/api/vpn/status` | GET (UI) |
 | `test_vpn_diagnostics.py` | `test_vpn_sparklines_window_toggle` | `/vpn/diagnostics` (Interactive Trends) | None (15m/1h/24h toggle interaction) | GET (UI) |
 | `test_vpn_diagnostics.py` | `test_vpn_problem_routes_toggle` | `/vpn/diagnostics` (Problem Routes Section) | None (Problem / all routes toggle) | GET (UI) |
 | `test_vpn_diagnostics.py` | `test_vpn_status_api` | None (Direct REST API) | `/api/vpn/status` | GET |
