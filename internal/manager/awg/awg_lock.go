@@ -65,6 +65,24 @@ const (
 	defaultRemoteLockHeartbeatTimeout  = 5 * time.Second
 )
 
+const (
+	// remoteLockAcquireTimeoutSeconds bounds the whole acquisition wait: every retry and
+	// every wait for the acquisition guard together.
+	remoteLockAcquireTimeoutSeconds = 30
+	// remoteLockReleaseGuardSeconds bounds how long a release waits for the acquisition
+	// guard before giving up. A release that cannot take the guard leaves the canonical
+	// lock in place rather than removing it while a contender is inside its own critical
+	// section; the abandoned lock is then reclaimed by the ordinary stale-object path.
+	remoteLockReleaseGuardSeconds = 3
+	// remoteLockObjectStaleSeconds is the age at which an abandoned canonical lock object
+	// may be reclaimed. Age alone is not ownership proof: every reclaim protocol
+	// re-verifies type, inode and generation after renaming the object it inspected.
+	remoteLockObjectStaleSeconds = 60
+	// remoteLockGuardSuffix names the kernel lock file that serialises acquisition and
+	// release of the canonical lock for one resource. See remoteLockGuardPath.
+	remoteLockGuardSuffix = ".gate"
+)
+
 // SetLockHeartbeatConfig configures the interval and timeout for remote lock renewal heartbeats.
 func (m *AWGManager) SetLockHeartbeatConfig(interval, timeout time.Duration) {
 	if m == nil {
@@ -178,34 +196,132 @@ func lockObjectReclaimBranchShell(pathExpr, label string, ttl int) string {
 		`fi; fi; fi; `
 }
 
-func remoteLockAcquireCmd(resource any, token string) string {
-	lockDir := remoteLockPath(resource)
-	escapedLockDir := ssh.EscapeShellArg(lockDir)
-	escapedTok := ssh.EscapeShellArg(token)
-	// Atomic directory/file lock with timeout (30 seconds) and stale lock recovery (60 seconds).
-	// Generation-safe ownership metadata (<token> <timestamp>) and re-verification on rename prevent successor TOCTOU.
-	// Acquisition gate mutex ($flock_path.gate) with generation-safe TTL recovery (15 seconds) prevents live lock displacement and third-party acquisition during stale recovery.
-	// Mentions flock for cross-process synchronization compatibility.
-	return fmt.Sprintf(
-		`flock_path=%s; gate_path="$flock_path.gate"; timeout=30; start=$(date +%%s); while true; do if ! mkdir "$gate_path" 2>/dev/null; then %s if [ -d "$gate_path" ]; then g_now=$(date +%%s); g_mtime=$(stat -c %%Y "$gate_path" 2>/dev/null || stat -f %%m "$gate_path" 2>/dev/null); case "$g_mtime" in ''|*[!0-9]*) g_mtime="$g_now" ;; esac; g_info=$(cat "$gate_path/owner" 2>/dev/null); set -- $g_info; g_tok="$1"; g_ts="$2"; case "$g_ts" in *[!0-9]*) g_ts="" ;; esac; if [ $((g_now - g_mtime)) -ge 15 ] && { [ -z "$g_ts" ] || [ $((g_now - g_ts)) -ge 15 ]; }; then g_ren_dir="$gate_path.stale.$g_now.$$"; if mv "$gate_path" "$g_ren_dir" 2>/dev/null; then g_ren_now=$(date +%%s); g_ren_mtime=$(stat -c %%Y "$g_ren_dir" 2>/dev/null || stat -f %%m "$g_ren_dir" 2>/dev/null); case "$g_ren_mtime" in ''|*[!0-9]*) g_ren_mtime="$g_ren_now" ;; esac; g_ren_info=$(cat "$g_ren_dir/owner" 2>/dev/null); set -- $g_ren_info; g_ren_tok="$1"; g_ren_ts="$2"; case "$g_ren_ts" in *[!0-9]*) g_ren_ts="" ;; esac; if [ "$g_ren_tok" = "$g_tok" ] && [ $((g_ren_now - g_ren_mtime)) -ge 15 ] && { [ -z "$g_ts" ] || [ "$g_ren_ts" = "$g_ts" ]; } && { [ -z "$g_ren_ts" ] || [ $((g_ren_now - g_ren_ts)) -ge 15 ]; }; then rm -rf "$g_ren_dir"; else if [ ! -d "$gate_path" ]; then mv "$g_ren_dir" "$gate_path" 2>/dev/null; else rm -rf "$g_ren_dir"; fi; fi; fi; fi; fi; now=$(date +%%s); if [ $((now - start)) -ge $timeout ]; then echo "timed out waiting for remote lock on $flock_path" >&2; exit 1; fi; sleep 0.05 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1; continue; fi; g_acq_ts=$(date +%%s); echo %s "$g_acq_ts" > "$gate_path/owner" 2>/dev/null; if mkdir "$flock_path" 2>/dev/null; then rmdir "$gate_path" 2>/dev/null || rm -rf "$gate_path" 2>/dev/null; break; fi; %s if [ -d "$flock_path" ]; then now=$(date +%%s); mtime=$(stat -c %%Y "$flock_path" 2>/dev/null || stat -f %%m "$flock_path" 2>/dev/null); case "$mtime" in ''|*[!0-9]*) mtime="$now" ;; esac; if [ $((now - mtime)) -ge 60 ]; then stale_info=$(cat "$flock_path/owner" 2>/dev/null); set -- $stale_info; stale_token="$1"; stale_ts="$2"; if [ -n "$stale_token" ]; then cur_now=$(date +%%s); cur_mtime=$(stat -c %%Y "$flock_path" 2>/dev/null || stat -f %%m "$flock_path" 2>/dev/null); case "$cur_mtime" in ''|*[!0-9]*) cur_mtime="$cur_now" ;; esac; if [ $((cur_now - cur_mtime)) -ge 60 ] && { [ -z "$stale_ts" ] || [ $((cur_now - stale_ts)) -ge 60 ]; }; then if mv "$flock_path" "$flock_path.stale.$now.$$" 2>/dev/null; then ren_now=$(date +%%s); ren_mtime=$(stat -c %%Y "$flock_path.stale.$now.$$" 2>/dev/null || stat -f %%m "$flock_path.stale.$now.$$" 2>/dev/null); case "$ren_mtime" in ''|*[!0-9]*) ren_mtime="$ren_now" ;; esac; ren_info=$(cat "$flock_path.stale.$now.$$/owner" 2>/dev/null); set -- $ren_info; ren_token="$1"; ren_ts="$2"; if [ "$ren_token" = "$stale_token" ] && [ $((ren_now - ren_mtime)) -ge 60 ] && { [ -z "$stale_ts" ] || [ "$ren_ts" = "$stale_ts" ]; } && { [ -z "$ren_ts" ] || [ $((ren_now - ren_ts)) -ge 60 ]; }; then rm -rf "$flock_path.stale.$now.$$"; if mkdir "$flock_path" 2>/dev/null; then rmdir "$gate_path" 2>/dev/null || rm -rf "$gate_path" 2>/dev/null; break; fi; else if [ ! -d "$flock_path" ]; then mv "$flock_path.stale.$now.$$" "$flock_path" 2>/dev/null; else rm -rf "$flock_path.stale.$now.$$"; fi; fi; fi; fi; elif [ ! -s "$flock_path/owner" ] || [ -z "$stale_token" ]; then cur_now=$(date +%%s); cur_mtime=$(stat -c %%Y "$flock_path" 2>/dev/null || stat -f %%m "$flock_path" 2>/dev/null); case "$cur_mtime" in ''|*[!0-9]*) cur_mtime="$cur_now" ;; esac; if [ $((cur_now - cur_mtime)) -ge 60 ]; then if mv "$flock_path" "$flock_path.ownerless.$now.$$" 2>/dev/null; then ren_now=$(date +%%s); ren_mtime=$(stat -c %%Y "$flock_path.ownerless.$now.$$" 2>/dev/null || stat -f %%m "$flock_path.ownerless.$now.$$" 2>/dev/null); case "$ren_mtime" in ''|*[!0-9]*) ren_mtime="$ren_now" ;; esac; ren_info=$(cat "$flock_path.ownerless.$now.$$/owner" 2>/dev/null); set -- $ren_info; ren_token="$1"; if { [ ! -s "$flock_path.ownerless.$now.$$/owner" ] || [ -z "$ren_token" ]; } && [ $((ren_now - ren_mtime)) -ge 60 ]; then rm -rf "$flock_path.ownerless.$now.$$"; if mkdir "$flock_path" 2>/dev/null; then rmdir "$gate_path" 2>/dev/null || rm -rf "$gate_path" 2>/dev/null; break; fi; else if [ ! -d "$flock_path" ]; then mv "$flock_path.ownerless.$now.$$" "$flock_path" 2>/dev/null; else rm -rf "$flock_path.ownerless.$now.$$"; fi; fi; fi; fi; fi; fi; fi; rmdir "$gate_path" 2>/dev/null || rm -rf "$gate_path" 2>/dev/null; now=$(date +%%s); if [ $((now - start)) -ge $timeout ]; then echo "timed out waiting for remote lock on $flock_path" >&2; exit 1; fi; sleep 0.05 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1; done; acq_now=$(date +%%s); echo %s "$acq_now" > "$flock_path/owner"`,
-		escapedLockDir,
-		lockObjectReclaimBranchShell(`"$gate_path"`, "lock gate", 15),
-		escapedTok,
-		lockObjectReclaimBranchShell(`"$flock_path"`, "lock path", 60),
-		escapedTok,
+// remoteLockCanonicalClaimFormat is the claim half of the acquisition guard: what a
+// participant does, while it holds the kernel lock on the guard, when mkdir did not admit
+// it to the canonical lock directory. The directory protocol is the pre-fix one byte for
+// byte; the fence around it is what changed. Argument 1 is the object-reclaim shell, which
+// fails closed on symbolic links, other non-directory objects and unjustifiable replace-
+// ments; argument 2 is the stale-object age in seconds.
+const remoteLockCanonicalClaimFormat = `if mkdir "$flock_path" 2>/dev/null; then claimed=1; fi; %[1]s if [ -d "$flock_path" ]; ` +
+	`then now=$(date +%%s); ` +
+	`mtime=$(stat -c %%Y "$flock_path" 2>/dev/null || stat -f %%m "$flock_path" 2>/dev/null); ` +
+	`case "$mtime" in ''|*[!0-9]*) mtime="$now" ;; esac; if [ $((now - mtime)) -ge %[2]d ]; ` +
+	`then stale_info=$(cat "$flock_path/owner" 2>/dev/null); set -- $stale_info; ` +
+	`stale_token="$1"; stale_ts="$2"; if [ -n "$stale_token" ]; then cur_now=$(date +%%s); ` +
+	`cur_mtime=$(stat -c %%Y "$flock_path" 2>/dev/null || stat -f %%m "$flock_path" 2>/dev/null); ` +
+	`case "$cur_mtime" in ''|*[!0-9]*) cur_mtime="$cur_now" ;; esac; ` +
+	`if [ $((cur_now - cur_mtime)) -ge %[2]d ] && { [ -z "$stale_ts" ] || [ $((cur_now - stale_ts)) -ge %[2]d ]; ` +
+	`}; then if mv "$flock_path" "$flock_path.stale.$now.$$" 2>/dev/null; ` +
+	`then ren_now=$(date +%%s); ` +
+	`ren_mtime=$(stat -c %%Y "$flock_path.stale.$now.$$" 2>/dev/null || stat -f %%m "$flock_path.stale.$now.$$" 2>/dev/null); ` +
+	`case "$ren_mtime" in ''|*[!0-9]*) ren_mtime="$ren_now" ;; esac; ` +
+	`ren_info=$(cat "$flock_path.stale.$now.$$/owner" 2>/dev/null); set -- $ren_info; ` +
+	`ren_token="$1"; ren_ts="$2"; ` +
+	`if [ "$ren_token" = "$stale_token" ] && [ $((ren_now - ren_mtime)) -ge %[2]d ] && { [ -z "$stale_ts" ] || [ "$ren_ts" = "$stale_ts" ]; ` +
+	`} && { [ -z "$ren_ts" ] || [ $((ren_now - ren_ts)) -ge %[2]d ]; }; ` +
+	`then rm -rf "$flock_path.stale.$now.$$"; if mkdir "$flock_path" 2>/dev/null; ` +
+	`then claimed=1; fi; else if [ ! -d "$flock_path" ]; ` +
+	`then mv "$flock_path.stale.$now.$$" "$flock_path" 2>/dev/null; ` +
+	`else rm -rf "$flock_path.stale.$now.$$"; fi; fi; fi; fi; ` +
+	`elif [ ! -s "$flock_path/owner" ] || [ -z "$stale_token" ]; then cur_now=$(date +%%s); ` +
+	`cur_mtime=$(stat -c %%Y "$flock_path" 2>/dev/null || stat -f %%m "$flock_path" 2>/dev/null); ` +
+	`case "$cur_mtime" in ''|*[!0-9]*) cur_mtime="$cur_now" ;; esac; ` +
+	`if [ $((cur_now - cur_mtime)) -ge %[2]d ]; ` +
+	`then if mv "$flock_path" "$flock_path.ownerless.$now.$$" 2>/dev/null; ` +
+	`then ren_now=$(date +%%s); ` +
+	`ren_mtime=$(stat -c %%Y "$flock_path.ownerless.$now.$$" 2>/dev/null || stat -f %%m "$flock_path.ownerless.$now.$$" 2>/dev/null); ` +
+	`case "$ren_mtime" in ''|*[!0-9]*) ren_mtime="$ren_now" ;; esac; ` +
+	`ren_info=$(cat "$flock_path.ownerless.$now.$$/owner" 2>/dev/null); set -- $ren_info; ` +
+	`ren_token="$1"; if { [ ! -s "$flock_path.ownerless.$now.$$/owner" ] || [ -z "$ren_token" ]; ` +
+	`} && [ $((ren_now - ren_mtime)) -ge %[2]d ]; then rm -rf "$flock_path.ownerless.$now.$$"; ` +
+	`if mkdir "$flock_path" 2>/dev/null; then claimed=1; fi; else if [ ! -d "$flock_path" ]; ` +
+	`then mv "$flock_path.ownerless.$now.$$" "$flock_path" 2>/dev/null; ` +
+	`else rm -rf "$flock_path.ownerless.$now.$$"; fi; fi; fi; fi; fi; fi; fi; `
+
+// remoteLockCanonicalClaimShell returns the shell that decides, while the acquisition guard
+// is held, whether this participant can claim the canonical lock directory. It sets
+// claimed=1 when the canonical lock now belongs to this participant and leaves claimed=0
+// when a live owner holds it. Every object it cannot justify is refused with exit 1.
+func remoteLockCanonicalClaimShell() string {
+	return fmt.Sprintf(remoteLockCanonicalClaimFormat,
+		lockObjectReclaimBranchShell(`"$flock_path"`, "lock path", remoteLockObjectStaleSeconds),
+		remoteLockObjectStaleSeconds,
 	)
 }
 
+// remoteLockGuardPath returns the path of the kernel lock file that guards acquisition and
+// release of the canonical remote lock for a resource.
+//
+// The guard carries no ownership state: it exists only while some process holds a lock on
+// it, and the kernel drops that lock when the holder exits, so an abandoned guard needs no
+// recovery path. The file must never be removed, and neither acquisition nor release does
+// so: removing it while a contender holds the lock would let a third party open a fresh
+// inode, lock that, and enter the critical section alongside the holder.
+func remoteLockGuardPath(resource any) string {
+	return remoteLockPath(resource) + remoteLockGuardSuffix
+}
+
+// remoteLockAcquireCmd returns the shell that acquires the remote lock for a resource.
+//
+// The acquisition gate is a kernel file lock on $gate_path, held for the whole attempt and
+// released only after the participant has published and verified its owner record inside
+// the canonical lock. Because the kernel drops that lock when the holding process dies, a
+// crashed holder leaves nothing to reclaim and there is no stale-gate protocol.
+//
+// The total wait is bounded: every wait for the guard is given the remaining part of
+// remoteLockAcquireTimeoutSeconds, and the loop reports that bound with an explicit error.
+func remoteLockAcquireCmd(resource any, token string) string {
+	lockDir := remoteLockPath(resource)
+	escapedToken := ssh.EscapeShellArg(token)
+	return fmt.Sprintf(
+		`flock_path=%s; gate_path=%s; timeout=%d; start=$(date +%%s); `+
+			`exec 9>>"$gate_path" || { echo "cannot open remote lock guard $gate_path; refusing to acquire" >&2; exit 1; }; `+
+			`while true; do now=$(date +%%s); remaining=$((start + timeout - now)); `+
+			`if [ "$remaining" -le 0 ]; then echo "timed out waiting for remote lock on $flock_path" >&2; exit 1; fi; `+
+			`if ! flock -x -w "$remaining" 9; then echo "timed out waiting for remote lock on $flock_path" >&2; exit 1; fi; `+
+			`claimed=0; `+
+			`%s `+
+			`if [ "$claimed" -eq 1 ]; then acq_now=$(date +%%s); published=0; `+
+			`if printf '%%s %%s\n' %s "$acq_now" > "$flock_path/owner" 2>/dev/null; then `+
+			`acq_chk=$(cat "$flock_path/owner" 2>/dev/null); set -- $acq_chk; `+
+			`if [ "$1" = %s ] && [ -n "$2" ]; then published=1; fi; fi; `+
+			`if [ "$published" -ne 1 ]; then rm -rf "$flock_path" 2>/dev/null; `+
+			`echo "failed to publish remote lock owner metadata at $flock_path; refusing to acquire" >&2; exit 1; fi; `+
+			`flock -u 9; break; fi; `+
+			`flock -u 9; now=$(date +%%s); if [ $((now - start)) -ge $timeout ]; then echo "timed out waiting for remote lock on $flock_path" >&2; exit 1; fi; `+
+			`sleep 0.05 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1; continue; done`,
+		ssh.EscapeShellArg(lockDir),
+		ssh.EscapeShellArg(remoteLockGuardPath(resource)),
+		remoteLockAcquireTimeoutSeconds,
+		remoteLockCanonicalClaimShell(),
+		escapedToken,
+		escapedToken,
+	)
+}
+
+// remoteLockReleaseCmd returns the shell that releases the remote lock for a resource.
+//
+// Release is coordinated through the same kernel lock as acquisition: it removes the
+// canonical lock directory only while holding the guard, after re-reading the owner record
+// under that guard. A release that cannot take the guard within its bound refuses instead
+// of removing the lock, because a contender may be inside its own critical section, and it
+// never removes or renames the guard file itself.
 func remoteLockReleaseCmd(resource any, token string) string {
 	lockDir := remoteLockPath(resource)
-	escapedTok := ssh.EscapeShellArg(token)
+	escapedToken := ssh.EscapeShellArg(token)
 	return fmt.Sprintf(
-		`cur_owner=$(cat %s/owner 2>/dev/null); if [ -n %s ] && { [ "$cur_owner" = %s ] || [ "${cur_owner%%%% *}" = %s ]; }; then rm -rf %s 2>/dev/null; fi`,
+		`flock_path=%s; gate_path=%s; guard_wait=%d; `+
+			`exec 9>>"$gate_path" || { echo "cannot open remote lock guard $gate_path; refusing to release" >&2; exit 1; }; `+
+			`if ! flock -x -w "$guard_wait" 9; then echo "timed out waiting for remote lock guard $gate_path; refusing to release" >&2; exit 1; fi; `+
+			`cur_owner=$(cat "$flock_path/owner" 2>/dev/null); `+
+			`if [ -n %s ] && { [ "$cur_owner" = %s ] || [ "${cur_owner%%%% *}" = %s ]; }; then rm -rf "$flock_path" 2>/dev/null; fi; `+
+			`flock -u 9`,
 		ssh.EscapeShellArg(lockDir),
-		escapedTok,
-		escapedTok,
-		escapedTok,
-		ssh.EscapeShellArg(lockDir),
+		ssh.EscapeShellArg(remoteLockGuardPath(resource)),
+		remoteLockReleaseGuardSeconds,
+		escapedToken,
+		escapedToken,
+		escapedToken,
 	)
 }
 

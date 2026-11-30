@@ -12,6 +12,7 @@ var (
 	RemoteLockReleaseCmd   = remoteLockReleaseCmd
 	RemoteLockHeartbeatCmd = remoteLockHeartbeatCmd
 	RemoteLockPath         = remoteLockPath
+	RemoteLockGuardPath    = remoteLockGuardPath
 	RemoteLockResourcePath = remoteLockResourcePath
 	GenerateLockToken      = generateLockToken
 )
