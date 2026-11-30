@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - Rigel - 2026-11-30
+
+A release that makes an operator's statement about a legacy order count as evidence, removes finished deployments from the section that manages live servers, and settles several places where the panel named a number without saying what it counted.
+
+### Added
+- An administrator can declare which provider account owns a legacy order, choosing the offered orders individually, so a successful inventory read that omits one can retire it. The statement is kept as durable history naming who made it; withdrawal stops future omissions without undoing a retirement already recorded (#1015).
+- The Settings and VPN section rails sit in normal page flow with no filled band behind them, and mark the current section by weight and underline instead of a block. The rail no longer sticks to the top (#1018).
+
+### Changed
+- The connection diagnostics badge names its subject, so a session count can no longer be read as a problem count, and the route disclosure names whether it is counting problem routes or all routes (#1016).
+- In-page navigation scrolls to its section without painting a focus ring on the heading, while keyboard focus still moves there (#1017).
+
+### Fixed
+- The Servers section no longer lists deployments whose order has ended. They remain in the deployment history with their DELETED state, and nothing that can carry traffic is hidden (#1014).
+- An order recorded as ended is preserved as the authoritative record, and an older observation can no longer overwrite it.
+- A keyboard return to the section rail lands clear of the mobile header instead of hiding the focused link behind it.
+
 ## [4.1.0] - Vega - 2026-11-29
 
 A release that puts the VPN subject back on one page, brings every server and deployment into one Servers section, and makes the retirement of a finished hosting order a decision the whole panel obeys.
