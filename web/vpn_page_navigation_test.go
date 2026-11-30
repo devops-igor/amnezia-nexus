@@ -18,6 +18,7 @@ package web
 //	             permanent control
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -286,22 +287,232 @@ func TestVPNPageOverviewColdSessionsFragmentFocusesANamedHeading(t *testing.T) {
 // a landing on #vpn-forwarder-card focuses the Health heading, so that heading needs
 // the shell-chrome scroll margin the other landing targets carry. The delivered bundle
 // is asserted, not the module, because the bundle is what the page links.
+//
+// The margin's base is `--vpn-landing-offset` alone now: the jump rail scrolls with the
+// page, so the clearance is the shell's top bar plus the stylesheet's own spacing rather
+// than a rectangle measured from a stuck rail. The fallback stays, because a target
+// whose landing offset did not resolve must still clear the shell bar instead of
+// landing at the very top of the viewport.
 func TestVPNSessionsCardHeadingCarriesTheLandingMargin(t *testing.T) {
 	bundle, err := StaticFS.ReadFile("static/css/style.css")
 	if err != nil {
 		t.Fatalf("read the delivered bundle: %v", err)
 	}
 	css := string(bundle)
-	rule := css[strings.Index(css, "/* ===== Fragment landing geometry ====="):]
-	if end := strings.Index(rule, "}"); end > 0 {
-		rule = rule[:end]
+	// The landing margin is read from the browser's fixed offset token: the assertion is
+	// about which selectors carry the margin and what the margin resolves to, not about
+	// the prose above the rule, so a banner marker would make a comment edit look like a
+	// lost rule. The landing rule is the one that declares the margin at all.
+	value, ok := cssRuleDeclares(css, ".vpn-page-title", "scroll-margin-top")
+	if !ok {
+		t.Fatalf("no rule declares a scroll margin on .vpn-page-title, so a landing on it sits behind the shell bar")
 	}
-	for _, want := range []string{".vpn-health-title", ".vpn-page-title", "#vpn-troubleshooting-title"} {
-		if !strings.Contains(rule, want) {
-			t.Errorf("the landing margin rule does not cover %s, so a landing on it sits behind the shell bar:\n%s", want, rule)
+	for _, want := range []string{".vpn-health-title", "#vpn-troubleshooting-title", "#vpn-traffic-performance-title"} {
+		if _, declared := cssRuleDeclares(css, want, "scroll-margin-top"); !declared {
+			t.Errorf("the landing margin rule does not cover %s, so a landing on it sits behind the shell bar", want)
 		}
 	}
-	if !strings.Contains(rule, "scroll-margin-top") || !strings.Contains(rule, "--shell-chrome-height") {
-		t.Errorf("the landing margin rule lost its offset:\n%s", rule)
+	if !strings.Contains(value, "--vpn-landing-offset") {
+		t.Errorf("the landing margin does not read the published offset: %q", value)
+	}
+	if !strings.Contains(value, "--shell-chrome-height") {
+		t.Errorf("the landing margin lost its fallback, so an unresolved offset lands at the very top: %q", value)
+	}
+}
+
+// cssRulePattern matches one style rule: its selector list, then its declarations.
+// cssRuleBodies feeds it text whose at-rule preludes have been blanked.
+var cssRulePattern = regexp.MustCompile(`(?s)([^{}]+)\{([^{}]*)\}`)
+
+// atRulePreludePattern matches the `@media (...)`, `@supports (...)`, `@layer x` style
+// prelude that opens an at-rule block, and the opening brace with it, so a brace walk
+// over the result sees only real selectors.
+var atRulePreludePattern = regexp.MustCompile(`@[a-zA-Z-][^{};]*(\s*;|{)`)
+
+// cssRuleBodies returns the declaration bodies of every rule whose selector list
+// contains selector, as an exact selector (not a substring), in source order.
+//
+// Comments and at-rule preludes are removed first. A rule inside `@media (...) { ... }`
+// otherwise has the prelude sitting between the previous closing brace and its own
+// selector, so a brace-walking reader reports `@media (max-width: 1023px)` as the
+// selector and finds nothing; and a comment above a rule becomes part of that rule's
+// selector head, so the same reader misses it too. Both are the failure that matters
+// here: the caller's negative assertion would pass for a rule it never saw.
+func cssRuleBodies(css, selector string) []string {
+	css = cssCommentPattern.ReplaceAllString(css, "")
+	css = atRulePreludePattern.ReplaceAllString(css, "{")
+	var bodies []string
+	for _, match := range cssRulePattern.FindAllStringSubmatch(css, -1) {
+		for _, candidate := range strings.Split(match[1], ",") {
+			if strings.TrimSpace(candidate) == selector {
+				bodies = append(bodies, match[2])
+				break
+			}
+		}
+	}
+	return bodies
+}
+
+// cssRuleDeclares reports whether a rule for selector declares property, and with what
+// value. The last declaration wins, as it does in the cascade for equally specific
+// selectors.
+func cssRuleDeclares(css, selector, property string) (string, bool) {
+	value, found := "", false
+	for _, body := range cssRuleBodies(css, selector) {
+		for _, decl := range strings.Split(body, ";") {
+			name, rest, ok := strings.Cut(decl, ":")
+			if !ok || strings.TrimSpace(name) != property {
+				continue
+			}
+			value, found = strings.TrimSpace(rest), true
+		}
+	}
+	return value, found
+}
+
+// TestVPNLandingOffsetClearsTheShellChromeAndNotTheRail pins the geometry this delivery
+// changed: the clearance a landing reserves is the shell's own chrome, declared in the
+// stylesheet, and NOT the jump rail. It is asserted from values rather than from a
+// measured box, because a fragment link has to land correctly with the page script off.
+func TestVPNLandingOffsetClearsTheShellChromeAndNotTheRail(t *testing.T) {
+	vpnCSS, err := StaticFS.ReadFile("static/css/vpn.css")
+	if err != nil {
+		t.Fatalf("read vpn.css: %v", err)
+	}
+	css := string(vpnCSS)
+
+	// The base value must not depend on the shell bar: at >=1024 the sidebar is a column
+	// beside the content, so nothing of the shell covers the top of a landing. The base
+	// declaration and both overrides live in tokens.css, with the value they modify.
+	tokensCSS, err := StaticFS.ReadFile("static/css/tokens.css")
+	if err != nil {
+		t.Fatalf("read tokens.css: %v", err)
+	}
+	tokens := string(tokensCSS)
+	baseScope := tokens
+	// The base declaration is the one outside any at-rule, so an override declared inside
+	// a media block can never be read as the default.
+	if cut := strings.Index(tokens, "@media"); cut >= 0 {
+		baseScope = tokens[:cut]
+	}
+	baseValue, ok := cssRuleDeclares(baseScope, ":root", "--vpn-landing-offset")
+	if !ok {
+		t.Fatalf("--vpn-landing-offset has no base declaration in tokens.css")
+	}
+	if strings.Contains(baseValue, "--topbar-height") {
+		t.Errorf("the desktop landing offset is %q, but no shell bar covers the top there", baseValue)
+	}
+	if !strings.Contains(baseValue, "--space-md") {
+		t.Errorf("the desktop landing offset is %q, want the stylesheet's landing spacing", baseValue)
+	}
+
+	// Below 1024 the shell shows its sticky top bar, so the clearance is that bar plus
+	// the same spacing. The override is declared next to the rule that consumes it, in
+	// vpn.css, so it is read from there; the base above must not stand in for it.
+	narrowStart := strings.Index(css, "@media (max-width: 1023px)")
+	if narrowStart < 0 {
+		t.Fatalf("vpn.css has no max-width: 1023px block carrying the landing override")
+	}
+	narrowValue, ok := cssRuleDeclares(css[narrowStart:], ":root", "--vpn-landing-offset")
+	if !ok {
+		t.Fatalf("the narrow-width landing offset is not declared in vpn.css")
+	}
+	if !strings.Contains(narrowValue, "--topbar-height") || !strings.Contains(narrowValue, "--space-md") {
+		t.Errorf("the narrow landing offset is %q, want the shell's top bar plus the landing spacing", narrowValue)
+	}
+
+	// The rail sits in the page, so nothing positions it - on either sheet, because
+	// Settings and /vpn share the band. A `position` here is what made a measured
+	// rectangle necessary in the first place.
+	settingsCSS, err := StaticFS.ReadFile("static/css/settings.css")
+	if err != nil {
+		t.Fatalf("read settings.css: %v", err)
+	}
+	for _, sheet := range []struct{ name, css string }{
+		{"vpn.css", css},
+		{"settings.css", string(settingsCSS)},
+	} {
+		for _, selector := range []string{"#vpnSubnav", ".settings-subnav"} {
+			if len(cssRuleBodies(sheet.css, selector)) == 0 {
+				continue
+			}
+			for _, property := range []string{"position", "top", "z-index"} {
+				if value, declared := cssRuleDeclares(sheet.css, selector, property); declared {
+					t.Errorf("%s: %s declares %s: %s, so the rail is positioned outside the page flow",
+						sheet.name, selector, property, value)
+				}
+			}
+		}
+	}
+
+	// The divider survives, and only from the width where the sidebar is in flow.
+	divider, ok := cssRuleDeclares(string(settingsCSS), ".settings-subnav", "border-bottom")
+	if !ok {
+		t.Fatalf("the rail lost its desktop divider")
+	}
+	if !strings.Contains(divider, "1px solid") {
+		t.Errorf("the rail divider is %q, want a 1 px border", divider)
+	}
+	dividerAt := strings.Index(string(settingsCSS), divider)
+	wideStart := strings.Index(string(settingsCSS), "@media (min-width: 1024px)")
+	if wideStart < 0 || dividerAt < wideStart {
+		t.Errorf("the divider is not inside the min-width: 1024px block, so the narrow rail would paint it too")
+	}
+}
+
+// TestVPNRailLinksCarryTheLandingClearance pins the second consumer of the landing
+// clearance: the rail links themselves.
+//
+// Taking the rail out of the viewport means the browser, not the page, scrolls it -
+// and a focused element is scrolled to the viewport top, where the shell's sticky
+// bar is. A keyboard return from a landing (Enter on a rail link, Shift+Tab back to
+// the one before it) therefore put the returning link's focus ring behind that bar.
+// The link carries the SAME clearance as the section it names so the engine's own
+// scroll lands clear of it, which is why this asserts the value is derived from the
+// published token rather than restating a number here: two literals in two places is
+// the drift this check exists to prevent. The measured browser proof that the
+// clearance actually clears the bar is the Playwright case; a stylesheet rule cannot
+// demonstrate a scroll.
+func TestVPNRailLinksCarryTheLandingClearance(t *testing.T) {
+	settingsCSS, err := StaticFS.ReadFile("static/css/settings.css")
+	if err != nil {
+		t.Fatalf("read settings.css: %v", err)
+	}
+	linkMargin, ok := cssRuleDeclares(string(settingsCSS), ".settings-subnav-link", "scroll-margin-top")
+	if !ok {
+		t.Fatalf("the rail link declares no scroll-margin-top, so the browser scrolls a " +
+			"keyboard-focused link to the viewport top and its focus ring lands behind the shell bar")
+	}
+
+	// The landing targets' own margin, from the sheet that declares it.
+	vpnCSS, err := StaticFS.ReadFile("static/css/vpn.css")
+	if err != nil {
+		t.Fatalf("read vpn.css: %v", err)
+	}
+	targetMargin, ok := cssRuleDeclares(string(vpnCSS), ".vpn-page-title", "scroll-margin-top")
+	if !ok {
+		t.Fatalf("the landing targets declare no scroll-margin-top")
+	}
+
+	// Both READ the same published token, and a similarity check would pass a
+	// copy-pasted number: the token name has to be there, with the same fallback.
+	if linkMargin != targetMargin {
+		t.Errorf("the rail link's clearance is %q but a landing target's is %q; the two surfaces "+
+			"scroll against one line, so one of them is now derived from something else", linkMargin, targetMargin)
+	}
+	if !strings.Contains(linkMargin, "--vpn-landing-offset") {
+		t.Errorf("the rail link's clearance is %q, want the published --vpn-landing-offset", linkMargin)
+	}
+	if !strings.Contains(linkMargin, "--shell-chrome-height") {
+		t.Errorf("the rail link's clearance lost its fallback, so an unresolved offset puts the ring "+
+			"at the very top: %q", linkMargin)
+	}
+
+	// The narrow override is what carries the shell bar's own height, and the rail is
+	// on screen at those widths. A rail link reading the desktop value would clear 16 px
+	// and still sit 44 px behind a 60 px bar, which is the defect restated.
+	if !strings.Contains(string(vpnCSS), "calc(var(--topbar-height) + var(--space-md))") {
+		t.Errorf("vpn.css no longer publishes a narrow clearance built from --topbar-height, " +
+			"so the rail link under the shell bar clears nothing")
 	}
 }

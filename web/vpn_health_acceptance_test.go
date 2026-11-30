@@ -955,6 +955,8 @@ func TestVPN955ChangedSurfaceStaysWithinSizeCeilings(t *testing.T) {
 		// This stylesheet has an approved per-PR SG1 exception for the fragment
 		// landing rule. Pin that exact physical size: the exception allows no
 		// further growth; architecture_health checks the PR-level justification.
+		// #1018 removed the sticky rail override and added the narrow landing
+		// clearance, which left the file one line shorter than it was.
 		{"vpn stylesheet", "static/css/vpn.css", 1016},
 		{"health summary module", "static/js/vpn/health_summary.js", 1000},
 		{"health problems module", "static/js/vpn/health_problems.js", 1000},
