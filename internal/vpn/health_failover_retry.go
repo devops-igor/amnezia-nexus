@@ -26,12 +26,14 @@ import (
 // become eligible again.
 //
 // The registry is package-level keyed by *Service, mirroring the existing
-// canarySuccessCallbacks registry in health_canary.go. That keeps the
-// Service-owned state attachable without adding a field to the fenced Service
-// struct in vpn.go, and it cannot leak: entries are only added for a live
-// Service that received a health-disable notification, the sweep clears them
-// when the debt is settled or superseded, and Service.Stop drops every entry
-// for its own instance so a stopped service never stays registered.
+// canarySuccessCallbacks registry in health_canary.go. That keeps the debt map
+// out of the fenced Service struct in vpn.go, whose only participation is the
+// small lifetime flag (failoverRegistrySealed) that fences it. It cannot leak:
+// entries are only added for a live Service that received a health-disable
+// notification, the sweep clears them when the debt is settled or superseded,
+// and Service.Stop seals the instance — refusing later inserts and deleting
+// every entry in one critical section — so a stopped service never stays
+// registered even when a callback admitted before shutdown finishes afterwards.
 
 // healthFailoverDebt is one outstanding automatic failover, keyed by the source
 // tunnel identity so a deleted-and-recreated tunnel is never mistaken for the
@@ -57,6 +59,16 @@ func (r *healthFailoverRegistry) record(s *Service, tun *models.BackendTunnel) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// A sealed service is shutting down. A health-disable callback admitted
+	// before cancellation can reach here after every worker has been joined
+	// (its context is deliberately detached from the service's lifetime), so
+	// this check is the fence that stops it from re-creating the key after
+	// seal deleted it. It shares the lock with seal, so the two cannot
+	// interleave: an insert either happens first and seal removes it, or seal
+	// happens first and this returns.
+	if s.failoverRegistrySealed.Load() {
+		return
+	}
 	perService := r.entries[s]
 	if perService == nil {
 		perService = make(map[int64]healthFailoverDebt)
@@ -81,16 +93,33 @@ func (r *healthFailoverRegistry) clear(s *Service, tunnelID int64) {
 	}
 }
 
-// clearAll forgets every debt recorded for s, including nothing when the
-// service has none. It is the shutdown release for the package-level registry:
-// deleting an absent key is a no-op, so a repeated call is harmless.
-func (r *healthFailoverRegistry) clearAll(s *Service) {
+// seal closes the service's pending-failover bookkeeping for shutdown: it
+// refuses every later record and forgets every debt currently recorded, in one
+// critical section shared with record. That combination is what makes the
+// order irrelevant — an insert either lands before this and is deleted here, or
+// it lands after and record refuses it — so no callback admitted before
+// cancellation can leave the stopped service registered, including an
+// independent ProbeTunnel caller that no worker join covers. Idempotent.
+func (r *healthFailoverRegistry) seal(s *Service) {
 	if r == nil || s == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	s.failoverRegistrySealed.Store(true)
 	delete(r.entries, s)
+}
+
+// unseal reopens recording for a service that is starting a new lifetime. A
+// restarted Service must be able to record fresh debts; the previous
+// lifetime's entries were removed by seal.
+func (r *healthFailoverRegistry) unseal(s *Service) {
+	if r == nil || s == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s.failoverRegistrySealed.Store(false)
 }
 
 func (r *healthFailoverRegistry) snapshot(s *Service) []healthFailoverDebt {
@@ -131,13 +160,21 @@ func (s *Service) clearHealthFailoverDebt(tunnelID int64) {
 	pendingHealthFailovers.clear(s, tunnelID)
 }
 
-// clearAllHealthFailoverDebts drops every pending failover debt recorded for
-// this Service. Stop owns the lifecycle of its own registry entries: shutdown
-// is final for the instance, so no connected session — and no later retry
-// sweep — is needed to release them. Deleting an empty or absent set is a
-// no-op, which is what makes a repeated Stop safe.
-func (s *Service) clearAllHealthFailoverDebts() {
-	pendingHealthFailovers.clearAll(s)
+// sealHealthFailoverRegistry drops every pending failover debt recorded for
+// this Service and stops new ones from being recorded until Start reopens the
+// lifetime. Stop owns this transition: shutdown is final for the instance, so
+// no connected session — and no later retry sweep — is needed to release the
+// entries. A second Stop is a no-op on an already sealed instance.
+func (s *Service) sealHealthFailoverRegistry() {
+	pendingHealthFailovers.seal(s)
+}
+
+// reopenHealthFailoverRegistry clears the shutdown seal for a Service that is
+// starting a new lifetime. Start calls it before any prober or reconnect
+// worker can report a health disable, so a restarted service records debts
+// again exactly as a fresh one does.
+func (s *Service) reopenHealthFailoverRegistry() {
+	pendingHealthFailovers.unseal(s)
 }
 
 // hasPendingHealthFailover reports whether an automatic failover is still owed

@@ -2,12 +2,15 @@ package vpn
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/tunnel"
 )
 
 func TestService_Start_Idempotency(t *testing.T) {
@@ -109,10 +112,9 @@ func TestService_Stop_ClearsPendingHealthFailoverDebts(t *testing.T) {
 	ctx := t.Context()
 	db := setupTestDB(t)
 	svc, sid, _, _, _ := setupTestVPNService(t, db)
-	t.Cleanup(func() {
-		svc.clearAllHealthFailoverDebts()
-		_ = svc.Stop()
-	})
+	// Stop is the subject, so cleanup uses it directly: it releases this
+	// service's entries unconditionally, even when an assertion above failed.
+	t.Cleanup(func() { _ = svc.Stop() })
 	if err := svc.pool.SyncFromDB(ctx); err != nil {
 		t.Fatalf("sync tunnels: %v", err)
 	}
@@ -146,10 +148,7 @@ func TestService_Stop_TwiceClearsPendingHealthFailoverDebts(t *testing.T) {
 	ctx := t.Context()
 	db := setupTestDB(t)
 	svc, sid, _, _, _ := setupTestVPNService(t, db)
-	t.Cleanup(func() {
-		svc.clearAllHealthFailoverDebts()
-		_ = svc.Stop()
-	})
+	t.Cleanup(func() { _ = svc.Stop() })
 	if err := svc.pool.SyncFromDB(ctx); err != nil {
 		t.Fatalf("sync tunnels: %v", err)
 	}
@@ -193,6 +192,190 @@ func TestService_Stop_WithoutSessionsLeavesNoFailoverDebt(t *testing.T) {
 	}
 	if got := pendingHealthFailovers.snapshot(svc); len(got) != 0 {
 		t.Fatalf("Stop left %d pending failover entr(ies) on a service that had none", len(got))
+	}
+}
+
+// TestService_Stop_SealsPendingFailoverWriters pins the shutdown invariant
+// beyond sequential ordering: a health-disable callback that was already
+// admitted before Stop began can finish after the owner's join and try to
+// record a fresh pending-failover debt. Stop must refuse that late insert, not
+// merely delete before the joins. Every worker involved is the production one
+// (real reconnect loop / real prober loops, real health-disable transition,
+// SQLite, production notifier); only the callback barrier and the injected
+// probe failure are fixtures.
+func TestService_Stop_SealsPendingFailoverWriters(t *testing.T) {
+	t.Run("reconnect callback admitted before Stop leaves no registry key", func(t *testing.T) {
+		svc, ctx, source := failoverShutdownFixture(t)
+		entered, release, finished := admittedFailoverCallback(svc)
+		svc.reconnectMgr.SetConfig(tunnel.ReconnectConfig{
+			InitialBackoff: time.Millisecond,
+			MaxBackoff:     time.Millisecond,
+			Multiplier:     2.0,
+			MaxRetries:     100,
+			CheckInterval:  time.Millisecond,
+		})
+		svc.reconnectMgr.Start(ctx)
+		markServiceRunningForShutdownTest(t, svc)
+
+		waitForTestSignal(t, entered, "the real notifier to enter from the reconnect worker")
+		stopDone := make(chan error, 1)
+		go func() { stopDone <- svc.Stop() }()
+		waitForTestCondition(t, func() bool { return !svc.reconnectMgr.IsRunning() },
+			"the reconnect worker Stop to begin joining")
+		close(release)
+		waitForTestSignal(t, finished, "the admitted notifier body to complete")
+		if err := <-stopDone; err != nil {
+			t.Fatalf("Stop failed: %v", err)
+		}
+		requireNoPendingFailoverKey(t, svc, source.ID)
+	})
+
+	t.Run("periodic prober callback admitted before Stop leaves no registry key", func(t *testing.T) {
+		svc, ctx, source := failoverShutdownFixture(t)
+		entered, release, finished := admittedFailoverCallback(svc)
+		// Leave the source one failure short of its threshold; the prober's own
+		// initial sweep then commits the health disable inside the prober-owned
+		// goroutine that Stop joins.
+		threshold := svc.prober.Config().FailureThreshold
+		for i := 0; i < threshold-1; i++ {
+			if _, err := svc.prober.ProbeTunnel(ctx, source); err == nil {
+				t.Fatalf("failure %d unexpectedly probed healthy", i+1)
+			}
+		}
+		markServiceRunningForShutdownTest(t, svc)
+		svc.prober.Start(ctx)
+
+		waitForTestSignal(t, entered, "the real notifier to enter from the periodic prober")
+		stopDone := make(chan error, 1)
+		go func() { stopDone <- svc.Stop() }()
+		waitForTestCondition(t, func() bool { return !svc.prober.IsRunning() },
+			"the prober Stop to begin joining")
+		close(release)
+		waitForTestSignal(t, finished, "the admitted notifier body to complete")
+		if err := <-stopDone; err != nil {
+			t.Fatalf("Stop failed: %v", err)
+		}
+		requireNoPendingFailoverKey(t, svc, source.ID)
+	})
+	t.Run("independent probe caller cannot record after Stop returns", func(t *testing.T) {
+		svc, _, source := failoverShutdownFixture(t)
+		// Control: while the service is live the same write is accepted.
+		svc.recordHealthFailoverDebt(source)
+		if !svc.hasPendingHealthFailover(source.ID) {
+			t.Fatal("control: the debt was not recorded on a live service")
+		}
+		if err := svc.Stop(); err != nil {
+			t.Fatalf("Stop failed: %v", err)
+		}
+		// A health-disable callback carries a detached context and can therefore
+		// reach this write after Stop returns, including an independent
+		// ProbeTunnel caller that no worker join covers. The seal must refuse it.
+		svc.recordHealthFailoverDebt(source)
+		requireNoPendingFailoverKey(t, svc, source.ID)
+	})
+}
+
+// failoverShutdownFixture builds the production situation that records a
+// pending failover debt: an enabled, degraded source with no eligible
+// alternative, a failing outer probe and no canary prober.
+func failoverShutdownFixture(t *testing.T) (*Service, context.Context, *models.BackendTunnel) {
+	t.Helper()
+	ctx := t.Context()
+	db := setupTestDB(t)
+	svc, sid, tid, _, _ := setupTestVPNService(t, db)
+	t.Cleanup(func() { _ = svc.Stop() })
+	if err := svc.pool.SyncFromDB(ctx); err != nil {
+		t.Fatalf("sync tunnels: %v", err)
+	}
+	source, err := svc.pool.GetTunnel(sid)
+	if err != nil {
+		t.Fatalf("read source tunnel: %v", err)
+	}
+	// No eligible alternative: the health disable has nowhere to migrate, which
+	// is exactly the condition that records the debt this fixture follows.
+	if err := svc.pool.SetTunnelStatusWithReason(ctx, tid, models.TunnelStatusDisabled, models.DisableReasonHealth, 0); err != nil {
+		t.Fatalf("take the alternative out of the active set: %v", err)
+	}
+	// A reconnect candidate: enabled and not active.
+	if err := svc.pool.SetTunnelStatusWithReason(ctx, sid, models.TunnelStatusDegraded, models.DisableReasonNone, 0); err != nil {
+		t.Fatalf("mark the source degraded: %v", err)
+	}
+	// A mock outer probe installs a tolerant default canary; clear it afterwards
+	// (the setter's documented order) so the outer failure streak owns the
+	// health decision and the disable reaches the notifier.
+	svc.SetProbeFunc(func(context.Context, string, string, string, string, string, any, any, int, int, time.Duration) (time.Duration, error) {
+		return 0, errors.New("outer probe failed")
+	})
+	svc.SetCanaryProbeFunc(nil)
+	return svc, ctx, source
+}
+
+// admittedFailoverCallback installs the production notifier behind a barrier:
+// it reports that the real health-disable commit admitted a callback, blocks
+// until the test releases it, then runs the production notifier body and
+// reports completion. No production hook is added; only the registration of
+// this wrapper is test-specific.
+func admittedFailoverCallback(svc *Service) (entered, release, finished chan struct{}) {
+	entered = make(chan struct{})
+	release = make(chan struct{})
+	finished = make(chan struct{})
+	var enterOnce, finishOnce sync.Once
+	svc.SetHealthDisabledNotifier(func(ctx context.Context, tun *models.BackendTunnel) error {
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		err := svc.BackendHealthDisabled(ctx, tun)
+		finishOnce.Do(func() { close(finished) })
+		return err
+	})
+	return entered, release, finished
+}
+
+// markServiceRunningForShutdownTest puts the fixture into the state Stop needs
+// to run its real teardown; the subtests start only the owner under test.
+func markServiceRunningForShutdownTest(t *testing.T, svc *Service) {
+	t.Helper()
+	svc.mu.Lock()
+	svc.running = true
+	svc.startedAt = time.Now().UTC()
+	svc.mu.Unlock()
+}
+
+// waitForTestSignal fails the test when want does not arrive in time, so a
+// missing callback fails instead of hanging the package.
+func waitForTestSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// waitForTestCondition polls a state predicate with a bounded deadline; the
+// interval is a polling cadence, not an ordering sleep.
+func waitForTestCondition(t *testing.T, pred func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !pred() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// requireNoPendingFailoverKey inspects the registry key itself, not just the
+// reader, so a retained service is caught even if its debt map is empty.
+func requireNoPendingFailoverKey(t *testing.T, svc *Service, tunnelID int64) {
+	t.Helper()
+	if svc.hasPendingHealthFailover(tunnelID) {
+		t.Fatalf("pending failover debt for tunnel %d survived Stop", tunnelID)
+	}
+	pendingHealthFailovers.mu.RLock()
+	_, present := pendingHealthFailovers.entries[svc]
+	pendingHealthFailovers.mu.RUnlock()
+	if present {
+		t.Fatal("the stopped service is still registered in the pending-failover registry")
 	}
 }
 

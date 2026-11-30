@@ -21,6 +21,11 @@ func (s *Service) Start(ctx context.Context) error {
 	s.retiredBackendDeviceDrops = backendDeviceDropStats{}
 	s.mu.Unlock()
 
+	// This Start begins a new lifetime: lift the shutdown seal a previous Stop
+	// placed on the pending-failover bookkeeping, before any prober, reconnect
+	// worker or qualification path can report a health disable for this service.
+	s.reopenHealthFailoverRegistry()
+
 	// No client transport keys, endpoints, or forwarder routes survive a process
 	// restart. Atomically discard persisted sessions and their pool gauges
 	// before any backend device or packet pump can receive traffic. If cleanup
@@ -426,6 +431,18 @@ func (s *Service) runMaintenanceLoop(ctx context.Context, ticks <-chan time.Time
 
 // Stop gracefully shuts down the VPN subsystem.
 func (s *Service) Stop() error {
+	// Seal the pending-failover bookkeeping first, before any owner is torn
+	// down. The registry is package-level state keyed by *Service, and a
+	// health-disable callback admitted before shutdown runs its bookkeeping on
+	// a deliberately detached context, so it can still finish after every
+	// worker join — including an independent ProbeTunnel caller that no join
+	// covers. Sealing refuses that late insert and deletes the debts this
+	// service already has in one critical section, so ordering cannot leave the
+	// stopped service registered. Unconditional and before the running guard: a
+	// service that was never started and a repeated Stop are sealed the same
+	// way, and no connected session is needed. Start unseals a new lifetime.
+	s.sealHealthFailoverRegistry()
+
 	// Stop the policy scheduling loop and release the policy data path first and
 	// unconditionally. The loop is detached from any request lifetime (issue #678
 	// F678-01), so shutdown is one of its two termination paths. It must run
@@ -434,16 +451,6 @@ func (s *Service) Stop() error {
 	// leave that fetcher running and the WAN device name owned against a stopped
 	// service. StopPolicyRouting is idempotent when nothing was activated.
 	s.StopPolicyRouting()
-
-	// The pending-failover registry is package-level state keyed by *Service, so
-	// nothing else releases this instance's entries once it stops. Clear them
-	// unconditionally and before the running guard: a Stop on a service that was
-	// never started (or a second Stop) must still leave no debt behind, and the
-	// release must not depend on connected sessions because the retry sweep may
-	// never run for this instance again. Later, after the prober is joined, the
-	// registry is cleared once more so a debt a shutdown-racing probe recorded is
-	// not retained either.
-	s.clearAllHealthFailoverDebts()
 
 	s.mu.Lock()
 	if !s.running {
@@ -476,10 +483,6 @@ func (s *Service) Stop() error {
 	if s.prober != nil {
 		s.prober.Stop()
 	}
-	// Prober loops are joined above: any debt an in-flight sweep recorded while
-	// this Stop was already running describes a service that is now shut down,
-	// so retire it with the instance.
-	s.clearAllHealthFailoverDebts()
 	if s.reconnectMgr != nil {
 		s.reconnectMgr.Stop()
 	}
