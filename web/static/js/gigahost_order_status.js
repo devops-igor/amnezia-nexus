@@ -774,17 +774,21 @@ async function gigahostOrderStatusReadOnce(signal) {
 }
 
 /* GIGAHOST_ORDER_STATUS_RECENT_LIMIT is how many orders the recent list shows by
- * default. The cap is pre-existing and unchanged: only a row the view classifies as
- * deleted is rendered beyond it, because such a row is hidden from the Servers grid by
- * design and would otherwise have no surface that names its order at all. */
+ * default. The cap is pre-existing and unchanged: a row the Servers section refuses is
+ * rendered beyond it, because the history is then the only surface that names the order or
+ * offers the control its state allows. That set is `gigahostOrderStatusCardRetires` - a
+ * recorded deletion, and a failure with the panel's own journal behind it - so the rule
+ * that hides a row from the grid and the rule that keeps it visible here are one decision,
+ * never two lists that could drift into leaving a retry unreachable. */
 const GIGAHOST_ORDER_STATUS_RECENT_LIMIT = 5;
 
 /* gigahostOrderStatusRenderList renders the recent list: the default five, plus every
- * older row that reads as deleted, and keeps any stale notice above them so a stale
+ * older row the Servers section refuses, and keeps any stale notice above them so a stale
  * label survives a rerender of the same rows.
  *
  * One classification per order decides both what the row says and whether it is
- * rendered, so the surface and its affordances cannot disagree about the same order. */
+ * rendered, so the surface and its affordances cannot disagree about the same order - and
+ * the predicate that decides the overflow row is the same one that removes the grid card. */
 function gigahostOrderStatusRenderList(container, merged, details, setupIndex, observations, checkedAt) {
     const list = document.createElement('div');
     list.style.display = 'flex';
@@ -794,7 +798,10 @@ function gigahostOrderStatusRenderList(container, merged, details, setupIndex, o
         gigahostOrderStatusContext(order, details[index], setupIndex, checkedAt, observations));
     const models = merged.map((order, index) => gigahostOrderStatusModel(order, contexts[index]));
     merged.forEach((order, index) => {
-        if (index >= GIGAHOST_ORDER_STATUS_RECENT_LIMIT && models[index].stage !== 'deleted') return;
+        // Beyond the default five, only a row the Servers section refuses is rendered: the
+        // grid is not another place to read it, so dropping it here would lose the record
+        // and the one control its state offers.
+        if (index >= GIGAHOST_ORDER_STATUS_RECENT_LIMIT && !gigahostOrderStatusCardRetires(models[index])) return;
         list.appendChild(gigahostOrderStatusRow(order, contexts[index], models[index]));
     });
     const stale = container.querySelector('#recentOrdersStale');

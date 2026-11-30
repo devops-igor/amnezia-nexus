@@ -54,9 +54,14 @@ const (
 	gigahostDeploymentStageUnknown   = "unknown"
 )
 
-// The one action a deployment card can offer. A card with no action is not a state this
+// The actions a deployment card can name. A card with no action is not a state this
 // section renders: every listed deployment is live, so it is either waiting for setup or
 // retryable.
+//
+// Both values stay in the vocabulary even though the filter below now removes every order
+// the retry could describe. The card renders the action its state allows, so if the rule
+// were ever narrowed again a failed deployment would come back with its Retry rather than
+// wearing Setup - and Recent Deployments reads the same two words for the same states.
 const (
 	gigahostDeploymentActionSetup = "setup"
 	gigahostDeploymentActionRetry = "retry"
@@ -89,9 +94,10 @@ type gigahostDeploymentRow struct {
 	// read may judge this order, so a deletion the provider really performed will not
 	// be reflected until someone states the association.
 	OwnershipUnknown bool
-	// Action names the one control this state allows. It is never empty: this section
-	// lists only live deployments, and a live one is either waiting for setup or
-	// retryable, so no listed card offers nothing.
+	// Action names the one control this state allows. It is never empty, because a listed
+	// card is a live deployment that has not failed, and such a card is waiting for the
+	// setup that finishes it. The retry value stays in the vocabulary for the failed state
+	// this section refuses; the history renders that control on the same order.
 	Action string
 }
 
@@ -153,6 +159,11 @@ func gigahostDeploymentStageForStatus(status string) string {
 // gigahostDeploymentAction names the one control a presented state allows: a failed
 // deployment offers the retry its state allows, and anything else offers the setup that is
 // the reason the card exists.
+//
+// The failed branch is unreachable from the grid, because gigahostDeploymentsForServers
+// refuses every failed order. It is kept so the two surfaces cannot disagree if that
+// filter is ever narrowed: a failed card would come back offering Retry, which is the
+// control the deployment history offers for the same state today.
 func gigahostDeploymentAction(stage string) string {
 	if stage == gigahostDeploymentStageFailed {
 		return gigahostDeploymentActionRetry
@@ -177,6 +188,15 @@ func gigahostDeploymentAction(stage string) string {
 // an administrator cannot remove was the reported defect. Its record is not lost, because
 // Recent Deployments still renders it as the deletion it is.
 //
+// A recorded failure is left out by the same argument, through its own predicate rather
+// than through Retired(): a journal-backed failure is deliberately not retired (the
+// operator's install may still be retried), so it reached this section despite having no
+// panel server, no working address and no control this section could not also offer
+// elsewhere. The retry it allows is not lost, because the deployment history lists the
+// order and offers it from the same model - see gigahostOrderStatusCardRetires in
+// web/static/js/gigahost_order_status_model.js, which applies this rule to a card already
+// on the page. The two are asserted together so neither can be changed alone.
+//
 // Nothing that can carry traffic is hidden by this rule: a server row is decided by
 // serversListedOnServersPage, never here, and a deployment that registered one is already
 // out of this list by the check above.
@@ -192,6 +212,11 @@ func gigahostDeploymentsForServers(orders []models.GigahostOrder, servers []mode
 		// guard - so an order cannot read as finished on one surface and as a live
 		// deployment on another.
 		if order.Retired() {
+			continue
+		}
+		// A failure is not a server that can be worked with, whatever the panel's journal
+		// recorded about the install. The history keeps the order and its Retry.
+		if models.IsGigahostOrderFailedStatus(order.Status) {
 			continue
 		}
 		if gigahostDeploymentHasServer(order, servers) {

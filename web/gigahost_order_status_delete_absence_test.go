@@ -81,16 +81,29 @@ func TestRecentDeploymentsKeepsARecordedAbsenceAcrossAFailedDetailRead(t *testin
    'a deleted deployment offers no contact action when the detail read succeeds either');
 
  // PHASE 3 - the durable record is corrected (the provider lists the server again).
- // The row returns to its ordinary treatment, which for an order older than the five
- // shown means the list's ordinary five-row window: no row reads deleted, so the
- // presentation follows the record rather than the traversal.
+ // Nothing reads deleted any more, so the presentation follows the record rather than the
+ // traversal: the five newest rows are the ordinary window, and the sixth is still shown
+ // because it is a recorded failure, which the Servers grid refuses and therefore leaves
+ // this list as its only home. Its Retry is the control that makes that necessary.
  absenceByOrder = {};
  await w.loadRecentOrders();
  const corrected = Array.from(container().querySelectorAll('.gigahost-order-row'));
+ // The five newest keep the outcome their own journal records. The sixth is the same
+ // row the record was corrected for: with no absence it is an ordinary setup failure, and
+ // an ordinary setup failure presents the provider axis as unknown rather than wearing
+ // the install's outcome - the pre-existing rule, unchanged here.
  assert.deepEqual(corrected.map(r => r.querySelector('.gigahost-order-status').getAttribute('data-stage')),
-   ['failed','failed','failed','failed','failed'],
-   'a corrected record must restore the ordinary list, got ' +
+   ['failed','failed','failed','failed','failed','unknown'],
+   'a corrected record must restore the ordinary treatment, got ' +
    JSON.stringify(corrected.map(r => r.querySelector('.gigahost-order-status').getAttribute('data-stage'))));
+ assert.ok(corrected.every(r => r.querySelector('.gigahost-order-status').getAttribute('data-stage') !== 'deleted'),
+   'no row may read deleted once the record is corrected');
+ const correctedTail = corrected[5];
+ assert.deepEqual(
+   Array.from(correctedTail.querySelectorAll('button:not(.gigahost-order-status-toggle)')).map(b => b.textContent),
+   ['deploy_retry_btn'],
+   'the refused failure must keep the retry that leaves the grid, got ' +
+   JSON.stringify(Array.from(correctedTail.querySelectorAll('button:not(.gigahost-order-status-toggle)')).map(b => b.textContent)));
 `)
 }
 

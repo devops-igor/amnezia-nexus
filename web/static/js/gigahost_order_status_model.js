@@ -587,6 +587,29 @@ function gigahostOrderStatusModel(order, context) {
  * second label. */
 const gigahostOrderStatusRetiredStage = 'deleted';
 
+/* gigahostOrderStatusCardRetires reports whether a card for this deployment must leave the
+ * Servers section altogether, and it names the whole rule.
+ *
+ * The section lists deployments that can be worked with as servers, and two states are not
+ * that: a finished order, which has no panel server and no control, and a recorded failure,
+ * which has no working address and whose Retry the deployment history offers from this same
+ * model. They arrive through different predicates - a journal-backed failure is deliberately
+ * not retired, because the operator's install may still be retried - so a check for the
+ * retired stage alone left a failed deployment a card in a section about servers that can
+ * carry traffic. That was the reported defect.
+ *
+ * It reads the classification, never the raw status column, so the failure question is the
+ * one this module already answers: `recoverableFailure` is a recorded failure with the
+ * panel's own journal behind it. A provider-final failure has no journal, and the stage
+ * covers it for the same reason it covers a deletion.
+ *
+ * `recoverableFailure` is what the history row's Retry control reads, so the control that
+ * leaves this section is exactly the one the history offers. */
+function gigahostOrderStatusCardRetires(model) {
+    if (!model) return false;
+    return model.stage === gigahostOrderStatusRetiredStage || model.recoverableFailure === true;
+}
+
 /* gigahostOrderStatusGridCardOrderID classifies one Servers-grid card from the row the
  * successful orders refresh already returned.
  *
@@ -595,15 +618,15 @@ const gigahostOrderStatusRetiredStage = 'deleted';
  * classification Recent Deployments performs - one order, one model, one stage - so the
  * two surfaces cannot disagree about a deployment that exists on both.
  *
- * It returns the order id when this refresh presents the order as finished, and null
- * otherwise: an order the model still calls live keeps the state the page rendered,
- * because a read that says "still running" is not a reason to change the grid.
+ * It returns the order id when this refresh presents the order as one this section does not
+ * list, and null otherwise: an order the model still calls live keeps the state the page
+ * rendered, because a read that says "still running" is not a reason to change the grid.
  */
 function gigahostOrderStatusGridCardOrderID(order, detail, setupIndex, observations, checkedAt) {
     if (!order) return null;
     const context = gigahostOrderStatusContext(order, detail, setupIndex, checkedAt, observations);
     const model = gigahostOrderStatusModel(order, context);
-    if (model.stage !== gigahostOrderStatusRetiredStage) return null;
+    if (!gigahostOrderStatusCardRetires(model)) return null;
     return String(order.order_id || '');
 }
 
