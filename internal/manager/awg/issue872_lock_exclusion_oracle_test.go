@@ -161,7 +161,7 @@ func newIssue872Oracle(t *testing.T, resName string) *issue872Oracle {
 		scratch:      scratch,
 		prodLockPath: prodLockPath,
 		lockPath:     lockPath,
-		gatePath:     lockPath + ".gate",
+		gatePath:     lockPath + strings.TrimPrefix(remoteLockGuardPath(resName), prodLockPath),
 		journalPath:  filepath.Join(scratch, "lock.journal"),
 		gatePark:     filepath.Join(scratch, "gate.park"),
 		gateResume:   filepath.Join(scratch, "gate.resume"),

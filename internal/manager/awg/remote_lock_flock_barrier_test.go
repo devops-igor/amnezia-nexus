@@ -388,7 +388,7 @@ func TestRemoteLock_ReleaseDoesNotDisplaceContenderHoldingGuard(t *testing.T) {
 
 	t.Run("pre-fix release removes the lock under a parked contender", func(t *testing.T) {
 		res, lockPath := scratchLock(t)
-		gatePath := lockPath + ".gate"
+		gatePath := remoteLockLegacyGatePath(res)
 
 		if code, out := runShell(t, legacyAcquireCmd(res, holderToken)); code != 0 {
 			t.Fatalf("pre-fix acquire failed: exit=%d out=%s", code, out)
@@ -458,8 +458,8 @@ func TestRemoteLock_GuardReleasedWhenHolderDies(t *testing.T) {
 	})
 
 	t.Run("pre-fix gate directory survives its holder", func(t *testing.T) {
-		res, lockPath := scratchLock(t)
-		gatePath := lockPath + ".gate"
+		res, _ := scratchLock(t)
+		gatePath := remoteLockLegacyGatePath(res)
 
 		snippet, waitHit, _ := barrier(t)
 		gateOwnerWrite := `echo '` + dyingHolder + `' "$g_acq_ts" > "$gate_path/owner" 2>/dev/null;`

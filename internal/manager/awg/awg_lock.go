@@ -80,7 +80,26 @@ const (
 	remoteLockObjectStaleSeconds = 60
 	// remoteLockGuardSuffix names the kernel lock file that serializes acquisition and
 	// release of the canonical lock for one resource. See remoteLockGuardPath.
-	remoteLockGuardSuffix = ".gate"
+	//
+	// It is deliberately a different name from the one the pre-#222 shell protocol used for
+	// its acquisition gate. That protocol created a *directory* at
+	// remoteLockLegacyGateSuffix, and an interrupted holder leaves one behind on a target
+	// host whose /tmp survives a panel restart. A guard that reused that name could not be
+	// opened while such a directory existed, which failed every later operation for the
+	// resource; the two namespaces stay separate for good.
+	remoteLockGuardSuffix = ".guard"
+	// remoteLockLegacyGateSuffix names the directory the pre-#222 protocol used as its
+	// acquisition gate. It is only inspected, and removed only when provably stale.
+	remoteLockLegacyGateSuffix = ".gate"
+	// remoteLockLegacyGateStaleSeconds is the pre-#222 protocol's own documented gate
+	// bound. That protocol reclaimed a gate directory once both the directory and the
+	// ownership record inside it were older than 15 seconds, and a holder of it could not
+	// exceed its own 30 s acquisition budget, so a directory younger than this may still be
+	// held by an old binary and is never disturbed.
+	remoteLockLegacyGateStaleSeconds = 15
+	// legacyGateNoticePrefix marks the diagnostic line the acquisition command writes to
+	// stdout when it leaves legacy gate debris in place; the caller logs it once.
+	legacyGateNoticePrefix = "legacy-gate-notice: "
 )
 
 // SetLockHeartbeatConfig configures the interval and timeout for remote lock renewal heartbeats.
@@ -250,7 +269,9 @@ func remoteLockCanonicalClaimShell() string {
 }
 
 // remoteLockGuardPath returns the path of the kernel lock file that guards acquisition and
-// release of the canonical remote lock for a resource.
+// release of the canonical remote lock for a resource. The name is deliberately distinct from
+// the legacy gate directory the pre-#222 protocol left behind (remoteLockLegacyGatePath), so
+// such debris can never be opened as the guard.
 //
 // The guard carries no ownership state: it exists only while some process holds a lock on
 // it, and the kernel drops that lock when the holder exits, so an abandoned guard needs no
@@ -259,6 +280,69 @@ func remoteLockCanonicalClaimShell() string {
 // inode, lock that, and enter the critical section alongside the holder.
 func remoteLockGuardPath(resource any) string {
 	return remoteLockPath(resource) + remoteLockGuardSuffix
+}
+
+// remoteLockLegacyGatePath returns the path of the directory the pre-#222 shell protocol
+// used as its acquisition gate for a resource.
+func remoteLockLegacyGatePath(resource any) string {
+	return remoteLockPath(resource) + remoteLockLegacyGateSuffix
+}
+
+// remoteLockLegacyGateSweepShell returns the best-effort step that clears a legacy
+// acquisition gate directory, so an upgrade cannot inherit one as a guard.
+//
+// The old protocol created that directory and wrote "<token> <timestamp>" into it right
+// after acquiring it, and never refreshed either the directory or the record. A directory is
+// therefore provably stale when both its own modification time and its recorded timestamp
+// are older than that protocol's own gate bound (remoteLockLegacyGateStaleSeconds), and
+// provably abandoned when it carries no usable ownership record and is that old. Anything
+// else - above all a directory whose recorded owner is younger than the bound, which an old
+// binary in a rolling upgrade can still be holding - is left completely alone.
+//
+// Reclaiming keeps the old protocol's generation-safe shape: rename the directory, re-verify
+// the object that was actually moved (same ownership record, still stale, legacy name still
+// free) and only then remove it; otherwise put it back. The step never fails the acquisition
+// and never deletes anything it cannot prove stale. While debris survives it prints exactly
+// one diagnostic line to stdout, which legacyGateNotice reads and the caller logs once.
+func remoteLockLegacyGateSweepShell() string {
+	ttl := remoteLockLegacyGateStaleSeconds
+	return `legacy_path="$flock_path` + remoteLockLegacyGateSuffix + `"; ` +
+		`if [ -d "$legacy_path" ] && [ ! -L "$legacy_path" ]; then ` +
+		fmt.Sprintf(`gate_now=$(date +%%s); gate_mtime=$(stat -c %%Y "$legacy_path" 2>/dev/null || stat -f %%m "$legacy_path" 2>/dev/null); `+
+			`case "$gate_mtime" in ''|*[!0-9]*) gate_mtime="$gate_now" ;; esac; `+
+			`gate_info=$(cat "$legacy_path/owner" 2>/dev/null); set -- $gate_info; gate_token="$1"; gate_ts="$2"; `+
+			`case "$gate_ts" in ''|*[!0-9]*) gate_ts="" ;; esac; `+
+			`if [ $((gate_now - gate_mtime)) -ge %d ] && { [ -z "$gate_ts" ] || [ $((gate_now - gate_ts)) -ge %d ]; }; then `+
+			`gate_ren="$legacy_path.reclaimed.$gate_now.$$"; `+
+			`if mv "$legacy_path" "$gate_ren" 2>/dev/null; then `+
+			`ren_now=$(date +%%s); ren_mtime=$(stat -c %%Y "$gate_ren" 2>/dev/null || stat -f %%m "$gate_ren" 2>/dev/null); `+
+			`case "$ren_mtime" in ''|*[!0-9]*) ren_mtime="$ren_now" ;; esac; `+
+			`ren_info=$(cat "$gate_ren/owner" 2>/dev/null); set -- $ren_info; ren_token="$1"; ren_ts="$2"; `+
+			`case "$ren_ts" in ''|*[!0-9]*) ren_ts="" ;; esac; `+
+			`if [ "$ren_token" = "$gate_token" ] && [ "$ren_ts" = "$gate_ts" ] && [ $((ren_now - ren_mtime)) -ge %d ] && { [ -z "$ren_ts" ] || [ $((ren_now - ren_ts)) -ge %d ]; } && [ ! -e "$legacy_path" ] && [ ! -L "$legacy_path" ]; then rm -rf "$gate_ren"; `+
+			`elif [ ! -e "$legacy_path" ] && [ ! -L "$legacy_path" ]; then mv "$gate_ren" "$legacy_path" 2>/dev/null; fi; fi; fi; `+
+			`if [ -d "$legacy_path" ] && [ ! -L "$legacy_path" ]; then printf '%%slegacy gate directory %%s is not provably stale; continuing on %%s\n' %s "$legacy_path" "$gate_path"; fi; `,
+			ttl, ttl, ttl, ttl, ssh.EscapeShellArg(legacyGateNoticePrefix)) +
+		`fi; `
+}
+
+// logLegacyGateNotice reports, exactly once per acquisition, that the command left legacy
+// gate debris in place and continued on the kernel guard.
+func logLegacyGateNotice(resource any, stdout string) {
+	if notice := legacyGateNotice(stdout); notice != "" {
+		slog.Warn("remote lock acquisition left legacy gate debris in place", "resource", resource, "detail", notice)
+	}
+}
+
+// legacyGateNotice returns the diagnostic the acquisition command emitted when it left
+// legacy gate debris in place, with its marker removed, or "" when it emitted none.
+func legacyGateNotice(stdout string) string {
+	for _, line := range strings.Split(stdout, "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), legacyGateNoticePrefix); ok {
+			return rest
+		}
+	}
+	return ""
 }
 
 // remoteLockAcquireCmd returns the shell that acquires the remote lock for a resource.
@@ -276,6 +360,7 @@ func remoteLockAcquireCmd(resource any, token string) string {
 	return fmt.Sprintf(
 		`flock_path=%s; gate_path=%s; timeout=%d; `+
 			`command -v flock >/dev/null 2>&1 || { echo "flock is not available on this host; refusing to acquire remote lock on $flock_path" >&2; exit 1; }; `+
+			`%s`+
 			`start=$(date +%%s); `+
 			`exec 9>>"$gate_path" || { echo "cannot open remote lock guard $gate_path; refusing to acquire" >&2; exit 1; }; `+
 			`while true; do now=$(date +%%s); remaining=$((start + timeout - now)); `+
@@ -295,6 +380,7 @@ func remoteLockAcquireCmd(resource any, token string) string {
 		ssh.EscapeShellArg(lockDir),
 		ssh.EscapeShellArg(remoteLockGuardPath(resource)),
 		remoteLockAcquireTimeoutSeconds,
+		remoteLockLegacyGateSweepShell(),
 		remoteLockCanonicalClaimShell(),
 		escapedToken,
 		escapedToken,
@@ -382,10 +468,11 @@ func AcquireRemoteServerLockWithHeartbeat(ctx context.Context, client ssh.SSHCli
 	}
 	token := generateLockToken()
 	cmd := remoteLockAcquireCmd(resource, token)
-	_, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	stdout, errOut, code, err := client.RunSudoCommand(ctx, cmd)
 	if err != nil || code != 0 {
 		return nil, fmt.Errorf("failed to acquire remote server lock on resource %v (exit code %d): %s: %w", resource, code, strings.TrimSpace(errOut), err)
 	}
+	logLegacyGateNotice(resource, stdout)
 
 	if interval <= 0 {
 		interval = defaultRemoteLockHeartbeatInterval

@@ -27,7 +27,14 @@ func scratchLock(t *testing.T) (res, lockPath string) {
 	if _, err := os.Lstat(lockPath); err == nil {
 		t.Skipf("refusing to reuse pre-existing lock path %s", lockPath)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(lockPath); _ = os.RemoveAll(remoteLockGuardPath(res)) })
+	t.Cleanup(func() {
+		_ = os.RemoveAll(lockPath)
+		_ = os.RemoveAll(remoteLockGuardPath(res))
+		_ = os.RemoveAll(remoteLockLegacyGatePath(res))
+		for _, staged := range mustGlob(t, remoteLockLegacyGatePath(res)+".reclaimed.*") {
+			_ = os.RemoveAll(staged)
+		}
+	})
 	return res, lockPath
 }
 

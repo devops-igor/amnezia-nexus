@@ -39,6 +39,19 @@ func TestRemoteLock_CanonicalClaimProtectsSuccessors(t *testing.T) {
 			t.Fatalf("remoteLockAcquireCmd missing expected claim-protocol snippet:\nExpected: %s\nGot cmd: %s", expected, cmdStr)
 		}
 	}
+	// The guard must live on a name the pre-#222 directory gate never used, so a leftover
+	// directory cannot block acquisition, and the legacy path may only be inspected.
+	guardPath := remoteLockGuardPath("test_resource")
+	if !strings.Contains(cmdStr, guardPath) {
+		t.Fatalf("acquisition guard is not at the non-colliding guard path %q:\n%s", guardPath, cmdStr)
+	}
+	if strings.Contains(cmdStr, `gate_path=`+ssh.EscapeShellArg(remoteLockLegacyGatePath("test_resource"))) {
+		t.Fatalf("acquisition guard reuses the legacy gate directory path:\n%s", cmdStr)
+	}
+	if !strings.Contains(cmdStr, "legacy_path=") || !strings.Contains(cmdStr, "not provably stale") {
+		t.Fatalf("acquisition command is missing the legacy gate sweep:\n%s", cmdStr)
+	}
+
 	// The pre-fix gate directory must be gone: no gate owner record, no gate mkdir, and no
 	// stale-gate recovery branch.
 	for _, retired := range []string{`"$gate_path/owner"`, `mkdir "$gate_path"`, `mkdir "$flock_path.gate"`, `.stale.$g_now.`} {
@@ -459,10 +472,12 @@ func TestRemoteLock_DiscoveryFailureAndRecovery_ZeroLostUpdates(t *testing.T) {
 
 	canonicalLockPath := "/tmp/amnezia_awg_iface_awg0.lock"
 	_ = os.RemoveAll(canonicalLockPath)
-	_ = os.RemoveAll(canonicalLockPath + ".gate")
+	_ = os.RemoveAll(remoteLockGuardPath("iface_awg0"))
+	_ = os.RemoveAll(remoteLockLegacyGatePath("iface_awg0"))
 	defer func() {
 		_ = os.RemoveAll(canonicalLockPath)
-		_ = os.RemoveAll(canonicalLockPath + ".gate")
+		_ = os.RemoveAll(remoteLockGuardPath("iface_awg0"))
+		_ = os.RemoveAll(remoteLockLegacyGatePath("iface_awg0"))
 	}()
 
 	tempDir := t.TempDir()

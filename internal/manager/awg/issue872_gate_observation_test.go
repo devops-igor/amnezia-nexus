@@ -282,7 +282,7 @@ func TestRemoteLock_SimultaneousStaleReclaimers_OnlyOneEntersLock(t *testing.T) 
 	scratch := t.TempDir()
 	prodLockPath := remoteLockPath(resName)
 	lockPath := filepath.Join(scratch, filepath.Base(prodLockPath))
-	gatePath := lockPath + ".gate"
+	gatePath := lockPath + strings.TrimPrefix(remoteLockGuardPath(resName), prodLockPath)
 	journalPath := filepath.Join(scratch, "gate.journal")
 
 	// Setup an abandoned lock (120s old) with crashed owner metadata.
