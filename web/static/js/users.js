@@ -859,7 +859,27 @@ function openShareModal(dataset) {
     if (document.getElementById('shareUserId')) document.getElementById('shareUserId').value = dataset.id;
     if (document.getElementById('shareUsername')) document.getElementById('shareUsername').value = dataset.username;
     document.getElementById('shareEnabled').checked = dataset.enabled === 'true';
-    document.getElementById('sharePassword').value = '';
+    const passwordInput = document.getElementById('sharePassword');
+    passwordInput.value = '';
+
+    // The remove control only exists for a share that has a password to remove,
+    // and it is never pre-selected: a blank field keeps the stored password and
+    // removal has to be chosen (issue #340 review).
+    const hasPassword = dataset.haspassword === 'true';
+    const clearField = document.getElementById('shareClearPassword');
+    const clearRow = document.getElementById('shareClearPasswordRow');
+    if (clearField) clearField.checked = false;
+    if (clearRow) clearRow.style.display = hasPassword ? '' : 'none';
+    // Setting and removing in one save is contradictory; the two controls clear
+    // each other so the operator always submits one intent.
+    passwordInput.oninput = () => {
+        if (passwordInput.value && clearField) clearField.checked = false;
+    };
+    if (clearField) {
+        clearField.onchange = () => {
+            if (clearField.checked) passwordInput.value = '';
+        };
+    }
 
     let token = dataset.token;
     if (!token || token === '') {
@@ -889,10 +909,19 @@ async function saveShareSetup() {
     if (spinner) spinner.classList.remove('hidden');
 
     try {
-        const body = {
-            enabled: document.getElementById('shareEnabled').checked,
-            password: document.getElementById('sharePassword').value
-        };
+        const enabled = document.getElementById('shareEnabled').checked;
+        const passwordInput = document.getElementById('sharePassword');
+        const clearField = document.getElementById('shareClearPassword');
+        const body = { enabled: enabled };
+        // Blank keeps the stored verifier, so the password travels only when the
+        // operator typed one. Removal is its own explicit flag; without it the
+        // handler never clears protection (issue #340 review).
+        if (passwordInput.value) {
+            body.password = passwordInput.value;
+        }
+        if (clearField && clearField.checked && !passwordInput.value) {
+            body.clear_password = true;
+        }
         const result = await API.post(`/api/users/${currentSharedUser}/share/setup`, body);
         if (result.share_token) {
             const link = window.location.origin + '/share/' + result.share_token;

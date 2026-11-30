@@ -14,19 +14,27 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
-// backupDownload exports the panel through its HTTP surface as an administrator.
-func backupDownload(t *testing.T, h *Handlers) []byte {
+// backupDownloadAs exports the panel through its HTTP surface as one role. The
+// role matters: the metadata export is reachable by Support as well as Admin, so
+// a payload assertion has to hold for both (#340 review).
+func backupDownloadAs(t *testing.T, h *Handlers, role models.UserRole) []byte {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/api/settings/backup/download", nil)
 	req = req.WithContext(middleware.WithSession(req.Context(), &models.SessionData{
-		UserID: "backup-admin", Role: models.RoleAdmin,
+		UserID: "backup-caller", Role: role,
 	}))
 	w := httptest.NewRecorder()
 	setupFullSettingsRouter(h).ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Fatalf("backup download = %d, want 200 (body: %s)", w.Code, w.Body.String())
+		t.Fatalf("%s backup download = %d, want 200 (body: %s)", role, w.Code, w.Body.String())
 	}
 	return w.Body.Bytes()
+}
+
+// backupDownload exports the panel as an administrator.
+func backupDownload(t *testing.T, h *Handlers) []byte {
+	t.Helper()
+	return backupDownloadAs(t, h, models.RoleAdmin)
 }
 
 // backupRestore posts an archive through the restore endpoint as an administrator.
@@ -60,11 +68,108 @@ func shareCall(h *Handlers, method, path string) *httptest.ResponseRecorder {
 	return w
 }
 
-// TestBackupRoundTripPreservesShareProtection covers issue #340 on a real
-// export/import round trip: a protected share link must not come back as a
-// token-only share, and the token distributed before the backup must not resolve
-// on the restored panel.
-func TestBackupRoundTripPreservesShareProtection(t *testing.T) {
+// shareCallWithSession performs one request against the share endpoints carrying
+// a share session for token, which is what a visitor who entered the password has.
+func shareCallWithSession(h *Handlers, token, method, path string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
+	req = req.WithContext(middleware.WithSession(req.Context(), &models.SessionData{
+		ShareAuthenticated: map[string]bool{token: true},
+	}))
+	w := httptest.NewRecorder()
+	setupFullShareRouter(h).ServeHTTP(w, req)
+	return w
+}
+
+// TestBackupExportCarriesNoShareVerifier is the AUD-340-01 regression: the
+// metadata export is credential-free for every role that may download it, so no
+// stored share password verifier may appear in the response bytes, while the
+// non-secret protection indicator must.
+func TestBackupExportCarriesNoShareVerifier(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	ctx := context.Background()
+
+	const password = "ShareSecret123!"
+	verifier := fixturePasswordHash(t, password)
+	for _, seeded := range []struct {
+		id, username string
+		share        *string
+	}{
+		{"u-protected-other", "protectedother", &verifier},
+		{"u-passwordless", "passwordlessother", nil},
+	} {
+		user := &models.User{
+			ID: seeded.id, Username: seeded.username, PasswordHash: "login-hash",
+			Role: models.RoleUser, Enabled: true, CreatedAt: time.Now(),
+		}
+		if seeded.share != nil {
+			user.ShareEnabled = true
+			user.SharePasswordHash = seeded.share
+		}
+		if _, err := db.CreateUser(ctx, user); err != nil {
+			t.Fatalf("seed %s: %v", seeded.username, err)
+		}
+	}
+
+	for _, role := range []models.UserRole{models.RoleSupport, models.RoleAdmin} {
+		body := backupDownloadAs(t, h, role)
+
+		// The verifier is the fixture's cost-12 bcrypt string. A response that
+		// carries it hands reusable verification material to the caller, which is
+		// exactly what the credential-free contract forbids.
+		if strings.Contains(string(body), verifier) {
+			t.Errorf("%s export leaked the share password verifier", role)
+		}
+		if strings.Contains(string(body), `"share_password_hash"`) {
+			t.Errorf("%s export still carries a share_password_hash field", role)
+		}
+
+		// The indicator travels instead, and ordinary metadata survives, so the
+		// assertions above are not passing on an empty payload.
+		var payload models.BackupData
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("decode %s export: %v", role, err)
+		}
+		indicators := map[string]bool{}
+		names := map[string]bool{}
+		for _, um := range payload.Users {
+			username, _ := um["username"].(string)
+			names[username] = true
+			switch um["id"] {
+			case "u-protected-other":
+				protected, ok := um["share_password_protected"].(bool)
+				if !ok || !protected {
+					t.Errorf("%s export: protected user indicator = %#v, want true", role, um["share_password_protected"])
+				}
+				indicators["protected"] = true
+			case "u-passwordless":
+				protected, ok := um["share_password_protected"].(bool)
+				if !ok || protected {
+					t.Errorf("%s export: passwordless user indicator = %#v, want explicit false", role, um["share_password_protected"])
+				}
+				indicators["passwordless"] = true
+			}
+		}
+		if !indicators["protected"] || !indicators["passwordless"] {
+			t.Errorf("%s export: missing indicator rows (protected=%v passwordless=%v)",
+				role, indicators["protected"], indicators["passwordless"])
+		}
+		if !names["protectedother"] {
+			t.Errorf("%s export lost ordinary user metadata", role)
+		}
+		for _, banned := range []string{"share_password_hash", "share_token"} {
+			if strings.Contains(string(body), `"`+banned+`"`) {
+				t.Errorf("%s export carries %q", role, banned)
+			}
+		}
+	}
+}
+
+// TestBackupRoundTripRequiresFreshSharePassword covers issue #340 on a real
+// export/import round trip with the credential-free payload: the archive states
+// that a share was protected but cannot carry the verifier, so the restore
+// disables the link, clears its token, counts it, and the owner sets a fresh
+// password. The previously distributed token never resolves again.
+func TestBackupRoundTripRequiresFreshSharePassword(t *testing.T) {
 	const (
 		sharePassword = "ShareSecret123!"
 		oldToken      = "share-token-before-restore"
@@ -89,8 +194,8 @@ func TestBackupRoundTripPreservesShareProtection(t *testing.T) {
 	}
 
 	archive := backupDownload(t, src)
-	if !strings.Contains(string(archive), verifier) {
-		t.Fatal("export dropped the share password verifier: a restore cannot keep the link protected")
+	if strings.Contains(string(archive), verifier) {
+		t.Fatal("export carried the share password verifier")
 	}
 	if strings.Contains(string(archive), oldToken) {
 		t.Error("export carried the share bearer token")
@@ -104,25 +209,25 @@ func TestBackupRoundTripPreservesShareProtection(t *testing.T) {
 	if strings.Contains(string(body), verifier) || strings.Contains(string(body), oldToken) {
 		t.Error("restore result exposed share material")
 	}
-	if got := restoredCounts(t, body)["shares_disabled_no_password"]; got != 0 {
-		t.Errorf("shares_disabled_no_password = %d, want 0 for an archive that states the requirement", got)
+	if got := restoredCounts(t, body)["shares_disabled_no_password"]; got != 1 {
+		t.Errorf("shares_disabled_no_password = %d, want 1 for a protected archive entry", got)
 	}
 
 	restoredUser, err := dstDB.GetUserByUsername(ctx, "rtprotected")
 	if err != nil || restoredUser == nil {
 		t.Fatalf("restored user not found: %v", err)
 	}
-	if restoredUser.SharePasswordHash == nil || *restoredUser.SharePasswordHash != verifier {
-		t.Fatal("restore dropped the share password verifier")
+	if restoredUser.ShareEnabled {
+		t.Error("a protected share cannot be restored protected, so it must be disabled")
 	}
 	if restoredUser.ShareToken != nil && *restoredUser.ShareToken != "" {
-		t.Error("restore must not carry the previously distributed token forward")
+		t.Error("the previously distributed token must not survive the restore")
 	}
-	if restoredUser.ShareEnabled {
-		t.Error("a tokenless share must be restored disabled until the owner re-enables it")
+	if restoredUser.SharePasswordHash != nil && *restoredUser.SharePasswordHash != "" {
+		t.Error("a credential-free archive must not restore a password verifier")
 	}
 
-	// The old link must not resolve on the restored panel.
+	// The old link is dead on the restored panel.
 	if w := shareCall(dst, http.MethodGet, "/api/share/"+oldToken+"/connections"); w.Code != http.StatusForbidden {
 		t.Errorf("old token connection list = %d, want 403 (body: %s)", w.Code, w.Body.String())
 	}
@@ -130,68 +235,44 @@ func TestBackupRoundTripPreservesShareProtection(t *testing.T) {
 		t.Errorf("old token config download = %d, want 403 (body: %s)", w.Code, w.Body.String())
 	}
 
-	// A deliberate re-enable mints a fresh token and must still demand the
-	// restored password: that is what "the requirement survived" means.
-	enableBody, _ := json.Marshal(map[string]any{"enabled": true})
-	enableReq := httptest.NewRequest(http.MethodPost, "/api/users/"+restoredUser.ID+"/share/setup", bytes.NewReader(enableBody))
-	enableReq = enableReq.WithContext(middleware.WithSession(enableReq.Context(), &models.SessionData{
-		UserID: "backup-admin", Role: models.RoleAdmin,
-	}))
-	enableW := httptest.NewRecorder()
-	setupFullUsersRouter(dst).ServeHTTP(enableW, enableReq)
-	if enableW.Code != http.StatusOK {
-		t.Fatalf("re-enable share = %d, want 200 (body: %s)", enableW.Code, enableW.Body.String())
+	// The required reissue: a fresh protected setup through the handler.
+	const freshPassword = "FreshSharePass123!"
+	code, freshToken := shareSetup(t, dst, restoredUser.ID, map[string]any{"enabled": true, "password": freshPassword})
+	if code != http.StatusOK {
+		t.Fatalf("fresh share setup = %d, want 200", code)
 	}
-	var setup struct {
-		ShareToken string `json:"share_token"`
+	if freshToken == "" || freshToken == oldToken {
+		t.Fatalf("fresh setup minted %q, want a token distinct from the archived %q", freshToken, oldToken)
 	}
-	if err := json.Unmarshal(enableW.Body.Bytes(), &setup); err != nil {
-		t.Fatalf("decode re-enable result: %v", err)
-	}
-	if setup.ShareToken == "" || setup.ShareToken == oldToken {
-		t.Fatalf("re-enable minted %q, want a fresh token distinct from the restored archive's %q", setup.ShareToken, oldToken)
-	}
-
-	if w := shareCall(dst, http.MethodGet, "/api/share/"+setup.ShareToken+"/connections"); w.Code != http.StatusUnauthorized {
+	if w := shareCall(dst, http.MethodGet, "/api/share/"+freshToken+"/connections"); w.Code != http.StatusUnauthorized {
 		t.Errorf("connection list with no share session = %d, want 401 (body: %s)", w.Code, w.Body.String())
 	}
-	if w := shareCall(dst, http.MethodPost, "/api/share/"+setup.ShareToken+"/config/rt-conn"); w.Code != http.StatusUnauthorized {
+	if w := shareCall(dst, http.MethodPost, "/api/share/"+freshToken+"/config/rt-conn"); w.Code != http.StatusUnauthorized {
 		t.Errorf("config download with no share session = %d, want 401 (body: %s)", w.Code, w.Body.String())
 	}
 	wrongPass, _ := json.Marshal(map[string]any{"password": "not-the-share-password"})
 	authW := httptest.NewRecorder()
 	setupFullShareRouter(dst).ServeHTTP(authW, httptest.NewRequest(
-		http.MethodPost, "/api/share/"+setup.ShareToken+"/auth", bytes.NewReader(wrongPass)))
+		http.MethodPost, "/api/share/"+freshToken+"/auth", bytes.NewReader(wrongPass)))
 	if authW.Code != http.StatusUnauthorized {
 		t.Errorf("wrong share password = %d, want 401 (body: %s)", authW.Code, authW.Body.String())
 	}
-	rightPass, _ := json.Marshal(map[string]any{"password": sharePassword})
+	rightPass, _ := json.Marshal(map[string]any{"password": freshPassword})
 	authW = httptest.NewRecorder()
 	setupFullShareRouter(dst).ServeHTTP(authW, httptest.NewRequest(
-		http.MethodPost, "/api/share/"+setup.ShareToken+"/auth", bytes.NewReader(rightPass)))
+		http.MethodPost, "/api/share/"+freshToken+"/auth", bytes.NewReader(rightPass)))
 	if authW.Code != http.StatusOK {
-		t.Errorf("restored share password = %d, want 200 (body: %s)", authW.Code, authW.Body.String())
+		t.Errorf("fresh share password = %d, want 200 (body: %s)", authW.Code, authW.Body.String())
 	}
-
-	// With the share session the list is served, so the 401s above are the
-	// password gate rather than a dead link.
-	sessionReq := httptest.NewRequest(http.MethodGet, "/api/share/"+setup.ShareToken+"/connections", nil)
-	sessionReq = sessionReq.WithContext(middleware.WithSession(sessionReq.Context(), &models.SessionData{
-		ShareAuthenticated: map[string]bool{setup.ShareToken: true},
-	}))
-	sessionW := httptest.NewRecorder()
-	setupFullShareRouter(dst).ServeHTTP(sessionW, sessionReq)
-	if sessionW.Code != http.StatusOK {
-		t.Errorf("connection list with a share session = %d, want 200 (body: %s)", sessionW.Code, sessionW.Body.String())
+	if w := shareCallWithSession(dst, freshToken, http.MethodGet, "/api/share/"+freshToken+"/connections"); w.Code != http.StatusOK {
+		t.Errorf("connection list with a share session = %d, want 200 (body: %s)", w.Code, w.Body.String())
 	}
 }
 
-// TestRestoreLegacyShareWithoutPasswordIsDisabled covers the settled policy for
-// archives written before the export carried password metadata: an enabled share
-// that carries a token and no verifier cannot be told apart from a protected
-// one, so it is restored disabled with its token cleared and the count reaches
-// the operator.
-func TestRestoreLegacyShareWithoutPasswordIsDisabled(t *testing.T) {
+// TestRestoreProtectsAgainstLegacyTokenOnlyArchive covers the legacy shape: an
+// archive that enables a share carrying a token and no protection metadata
+// cannot be shown to be unprotected, so the token is revoked and counted.
+func TestRestoreProtectsAgainstLegacyTokenOnlyArchive(t *testing.T) {
 	h, db, _ := setupTestHandlers(t)
 	ctx := context.Background()
 
@@ -231,7 +312,7 @@ func TestRestoreLegacyShareWithoutPasswordIsDisabled(t *testing.T) {
 		t.Fatalf("legacy user not restored: %v", err)
 	}
 	if legacy.ShareEnabled {
-		t.Error("an enabled share with no password metadata must not stay enabled")
+		t.Error("an enabled share with no protection metadata must not stay enabled")
 	}
 	if legacy.ShareToken != nil && *legacy.ShareToken != "" {
 		t.Error("its token must be cleared, or re-enabling the share would revive the distributed link")
@@ -256,9 +337,8 @@ func TestRestoreLegacyShareWithoutPasswordIsDisabled(t *testing.T) {
 	}
 }
 
-// TestRestorePasswordlessShareStaysUsable covers the other half of the settled
-// policy: an archive that explicitly states a share had no password keeps it
-// enabled and usable through its token.
+// TestRestorePasswordlessShareStaysUsable covers the archive that states a share
+// had no password: it keeps that state and stays usable through its token.
 func TestRestorePasswordlessShareStaysUsable(t *testing.T) {
 	h, db, _ := setupTestHandlers(t)
 	ctx := context.Background()
@@ -269,7 +349,7 @@ func TestRestorePasswordlessShareStaysUsable(t *testing.T) {
 		Users: []map[string]any{{
 			"id": "passwordless-user", "username": "passwordlessuser", "role": "user",
 			"enabled": true, "share_enabled": true, "share_token": passwordlessToken,
-			"share_password_hash": "",
+			"share_password_protected": false,
 		}},
 	})
 	if err != nil {
@@ -304,25 +384,40 @@ func TestRestorePasswordlessShareStaysUsable(t *testing.T) {
 }
 
 // TestRestoreBackupShare pins the decision for each shape of share metadata an
-// archive can carry, including the fail-safe reading of a null field.
+// archive can carry, including the fail-safe reading of a null indicator.
 func TestRestoreBackupShare(t *testing.T) {
 	cases := []struct {
 		name        string
 		entry       map[string]any
 		wantEnabled bool
 		wantToken   string
-		wantHash    string
 		wantCounted bool
 	}{
 		{
-			name:        "verifier and token are restored as archived",
-			entry:       map[string]any{"share_enabled": true, "share_token": "t", "share_password_hash": "$2a$12$verifier"},
-			wantEnabled: true, wantToken: "t", wantHash: "$2a$12$verifier",
+			// A protected share never returns as a token-only share.
+			name:        "protected share is written off and counted",
+			entry:       map[string]any{"share_enabled": true, "share_token": "t", "share_password_protected": true},
+			wantCounted: true,
 		},
 		{
-			name:     "verifier without a token cannot stay enabled",
-			entry:    map[string]any{"share_enabled": true, "share_password_hash": "$2a$12$verifier"},
-			wantHash: "$2a$12$verifier",
+			name:        "protected share without a token is still written off",
+			entry:       map[string]any{"share_enabled": true, "share_password_protected": true},
+			wantCounted: true,
+		},
+		{
+			// The operator still has to set a password before using it.
+			name:        "protected share the archive says was off is counted too",
+			entry:       map[string]any{"share_enabled": false, "share_password_protected": true},
+			wantCounted: true,
+		},
+		{
+			name:        "stated passwordless share keeps its link",
+			entry:       map[string]any{"share_enabled": true, "share_token": "pwless", "share_password_protected": false},
+			wantEnabled: true, wantToken: "pwless",
+		},
+		{
+			name:  "stated passwordless share without a token cannot stay enabled",
+			entry: map[string]any{"share_enabled": true, "share_password_protected": false},
 		},
 		{
 			name:        "legacy enabled token without metadata is revoked",
@@ -339,13 +434,13 @@ func TestRestoreBackupShare(t *testing.T) {
 			wantToken: "dormant",
 		},
 		{
-			name:        "explicit empty marker keeps a passwordless share enabled",
-			entry:       map[string]any{"share_enabled": true, "share_token": "pwless", "share_password_hash": ""},
-			wantEnabled: true, wantToken: "pwless",
+			name:        "null indicator is treated as absent, not passwordless",
+			entry:       map[string]any{"share_enabled": true, "share_token": "nullmeta", "share_password_protected": nil},
+			wantCounted: true,
 		},
 		{
-			name:        "null metadata is treated as absent, not passwordless",
-			entry:       map[string]any{"share_enabled": true, "share_token": "nullhash", "share_password_hash": nil},
+			name:        "string indicator is not trusted as a bool",
+			entry:       map[string]any{"share_enabled": true, "share_token": "stringmeta", "share_password_protected": "true"},
 			wantCounted: true,
 		},
 	}
@@ -361,8 +456,8 @@ func TestRestoreBackupShare(t *testing.T) {
 			if got := tokenOrEmpty(u.ShareToken); got != tc.wantToken {
 				t.Errorf("ShareToken = %q, want %q", got, tc.wantToken)
 			}
-			if got := tokenOrEmpty(u.SharePasswordHash); got != tc.wantHash {
-				t.Errorf("SharePasswordHash = %q, want %q", got, tc.wantHash)
+			if u.SharePasswordHash != nil {
+				t.Errorf("restore assigned a password verifier from the archive: %q", *u.SharePasswordHash)
 			}
 			if counted != tc.wantCounted {
 				t.Errorf("counted = %v, want %v", counted, tc.wantCounted)
