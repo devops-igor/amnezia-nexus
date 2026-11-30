@@ -29,8 +29,9 @@ import (
 // canarySuccessCallbacks registry in health_canary.go. That keeps the
 // Service-owned state attachable without adding a field to the fenced Service
 // struct in vpn.go, and it cannot leak: entries are only added for a live
-// Service that received a health-disable notification, and the sweep clears
-// them when the debt is settled or superseded.
+// Service that received a health-disable notification, the sweep clears them
+// when the debt is settled or superseded, and Service.Stop drops every entry
+// for its own instance so a stopped service never stays registered.
 
 // healthFailoverDebt is one outstanding automatic failover, keyed by the source
 // tunnel identity so a deleted-and-recreated tunnel is never mistaken for the
@@ -80,6 +81,18 @@ func (r *healthFailoverRegistry) clear(s *Service, tunnelID int64) {
 	}
 }
 
+// clearAll forgets every debt recorded for s, including nothing when the
+// service has none. It is the shutdown release for the package-level registry:
+// deleting an absent key is a no-op, so a repeated call is harmless.
+func (r *healthFailoverRegistry) clearAll(s *Service) {
+	if r == nil || s == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.entries, s)
+}
+
 func (r *healthFailoverRegistry) snapshot(s *Service) []healthFailoverDebt {
 	if r == nil || s == nil {
 		return nil
@@ -116,6 +129,15 @@ func (s *Service) recordHealthFailoverDebt(tun *models.BackendTunnel) {
 // clearHealthFailoverDebt retires a debt that was settled or superseded.
 func (s *Service) clearHealthFailoverDebt(tunnelID int64) {
 	pendingHealthFailovers.clear(s, tunnelID)
+}
+
+// clearAllHealthFailoverDebts drops every pending failover debt recorded for
+// this Service. Stop owns the lifecycle of its own registry entries: shutdown
+// is final for the instance, so no connected session — and no later retry
+// sweep — is needed to release them. Deleting an empty or absent set is a
+// no-op, which is what makes a repeated Stop safe.
+func (s *Service) clearAllHealthFailoverDebts() {
+	pendingHealthFailovers.clearAll(s)
 }
 
 // hasPendingHealthFailover reports whether an automatic failover is still owed

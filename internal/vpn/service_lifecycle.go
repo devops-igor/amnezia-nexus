@@ -435,6 +435,16 @@ func (s *Service) Stop() error {
 	// service. StopPolicyRouting is idempotent when nothing was activated.
 	s.StopPolicyRouting()
 
+	// The pending-failover registry is package-level state keyed by *Service, so
+	// nothing else releases this instance's entries once it stops. Clear them
+	// unconditionally and before the running guard: a Stop on a service that was
+	// never started (or a second Stop) must still leave no debt behind, and the
+	// release must not depend on connected sessions because the retry sweep may
+	// never run for this instance again. Later, after the prober is joined, the
+	// registry is cleared once more so a debt a shutdown-racing probe recorded is
+	// not retained either.
+	s.clearAllHealthFailoverDebts()
+
 	s.mu.Lock()
 	if !s.running {
 		s.mu.Unlock()
@@ -466,6 +476,10 @@ func (s *Service) Stop() error {
 	if s.prober != nil {
 		s.prober.Stop()
 	}
+	// Prober loops are joined above: any debt an in-flight sweep recorded while
+	// this Stop was already running describes a service that is now shut down,
+	// so retire it with the instance.
+	s.clearAllHealthFailoverDebts()
 	if s.reconnectMgr != nil {
 		s.reconnectMgr.Stop()
 	}

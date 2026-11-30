@@ -101,6 +101,101 @@ func TestService_Stop_Idempotency(t *testing.T) {
 	})
 }
 
+// TestService_Stop_ClearsPendingHealthFailoverDebts covers the shutdown release
+// for the package-level pending-failover registry: a debt recorded for a live
+// service must not outlive that service's Stop, and the release must not need a
+// connected session to happen.
+func TestService_Stop_ClearsPendingHealthFailoverDebts(t *testing.T) {
+	ctx := t.Context()
+	db := setupTestDB(t)
+	svc, sid, _, _, _ := setupTestVPNService(t, db)
+	t.Cleanup(func() {
+		svc.clearAllHealthFailoverDebts()
+		_ = svc.Stop()
+	})
+	if err := svc.pool.SyncFromDB(ctx); err != nil {
+		t.Fatalf("sync tunnels: %v", err)
+	}
+	source, err := svc.pool.GetTunnel(sid)
+	if err != nil {
+		t.Fatalf("read source tunnel: %v", err)
+	}
+
+	// No session is created on the source: releasing the debt at shutdown must
+	// not depend on there being one to migrate.
+	svc.recordHealthFailoverDebt(source)
+	if !svc.hasPendingHealthFailover(source.ID) {
+		t.Fatal("precondition: debt was not recorded for the service")
+	}
+
+	if err := svc.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	if svc.hasPendingHealthFailover(source.ID) {
+		t.Fatalf("Stop retained the pending failover debt for tunnel %d", source.ID)
+	}
+	if got := pendingHealthFailovers.snapshot(svc); len(got) != 0 {
+		t.Fatalf("Stop retained %d pending failover entr(ies) for the stopped service", len(got))
+	}
+}
+
+// TestService_Stop_TwiceClearsPendingHealthFailoverDebts pins the idempotent
+// direction: a second Stop on an already stopped service neither panics nor
+// re-adds registry entries.
+func TestService_Stop_TwiceClearsPendingHealthFailoverDebts(t *testing.T) {
+	ctx := t.Context()
+	db := setupTestDB(t)
+	svc, sid, _, _, _ := setupTestVPNService(t, db)
+	t.Cleanup(func() {
+		svc.clearAllHealthFailoverDebts()
+		_ = svc.Stop()
+	})
+	if err := svc.pool.SyncFromDB(ctx); err != nil {
+		t.Fatalf("sync tunnels: %v", err)
+	}
+	source, err := svc.pool.GetTunnel(sid)
+	if err != nil {
+		t.Fatalf("read source tunnel: %v", err)
+	}
+	svc.recordHealthFailoverDebt(source)
+
+	if err := svc.Stop(); err != nil {
+		t.Fatalf("first Stop failed: %v", err)
+	}
+	if got := pendingHealthFailovers.snapshot(svc); len(got) != 0 {
+		t.Fatalf("first Stop retained %d pending failover entr(ies)", len(got))
+	}
+
+	if err := svc.Stop(); err != nil {
+		t.Fatalf("second Stop failed: %v", err)
+	}
+	if got := pendingHealthFailovers.snapshot(svc); len(got) != 0 {
+		t.Fatalf("second Stop re-added %d pending failover entr(ies)", len(got))
+	}
+	if svc.hasPendingHealthFailover(source.ID) {
+		t.Fatalf("second Stop re-added the pending failover debt for tunnel %d", source.ID)
+	}
+}
+
+// TestService_Stop_WithoutSessionsLeavesNoFailoverDebt is the control for the
+// shutdown release: a service that never recorded a debt has nothing
+// registered, and Stop neither invents nor retains an entry.
+func TestService_Stop_WithoutSessionsLeavesNoFailoverDebt(t *testing.T) {
+	db := setupTestDB(t)
+	svc, _, _, _, _ := setupTestVPNService(t, db)
+	t.Cleanup(func() { _ = svc.Stop() })
+
+	if got := pendingHealthFailovers.snapshot(svc); len(got) != 0 {
+		t.Fatalf("fresh service already has %d pending failover entr(ies)", len(got))
+	}
+	if err := svc.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	if got := pendingHealthFailovers.snapshot(svc); len(got) != 0 {
+		t.Fatalf("Stop left %d pending failover entr(ies) on a service that had none", len(got))
+	}
+}
+
 func TestService_CleanupEngineStartupFailure(t *testing.T) {
 	db := setupTestDB(t)
 	svc, _, _, _, _ := setupTestVPNService(t, db)
