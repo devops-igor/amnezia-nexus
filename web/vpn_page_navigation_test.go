@@ -459,3 +459,60 @@ func TestVPNLandingOffsetClearsTheShellChromeAndNotTheRail(t *testing.T) {
 		t.Errorf("the divider is not inside the min-width: 1024px block, so the narrow rail would paint it too")
 	}
 }
+
+// TestVPNRailLinksCarryTheLandingClearance pins the second consumer of the landing
+// clearance: the rail links themselves.
+//
+// Taking the rail out of the viewport means the browser, not the page, scrolls it -
+// and a focused element is scrolled to the viewport top, where the shell's sticky
+// bar is. A keyboard return from a landing (Enter on a rail link, Shift+Tab back to
+// the one before it) therefore put the returning link's focus ring behind that bar.
+// The link carries the SAME clearance as the section it names so the engine's own
+// scroll lands clear of it, which is why this asserts the value is derived from the
+// published token rather than restating a number here: two literals in two places is
+// the drift this check exists to prevent. The measured browser proof that the
+// clearance actually clears the bar is the Playwright case; a stylesheet rule cannot
+// demonstrate a scroll.
+func TestVPNRailLinksCarryTheLandingClearance(t *testing.T) {
+	settingsCSS, err := StaticFS.ReadFile("static/css/settings.css")
+	if err != nil {
+		t.Fatalf("read settings.css: %v", err)
+	}
+	linkMargin, ok := cssRuleDeclares(string(settingsCSS), ".settings-subnav-link", "scroll-margin-top")
+	if !ok {
+		t.Fatalf("the rail link declares no scroll-margin-top, so the browser scrolls a " +
+			"keyboard-focused link to the viewport top and its focus ring lands behind the shell bar")
+	}
+
+	// The landing targets' own margin, from the sheet that declares it.
+	vpnCSS, err := StaticFS.ReadFile("static/css/vpn.css")
+	if err != nil {
+		t.Fatalf("read vpn.css: %v", err)
+	}
+	targetMargin, ok := cssRuleDeclares(string(vpnCSS), ".vpn-page-title", "scroll-margin-top")
+	if !ok {
+		t.Fatalf("the landing targets declare no scroll-margin-top")
+	}
+
+	// Both READ the same published token, and a similarity check would pass a
+	// copy-pasted number: the token name has to be there, with the same fallback.
+	if linkMargin != targetMargin {
+		t.Errorf("the rail link's clearance is %q but a landing target's is %q; the two surfaces "+
+			"scroll against one line, so one of them is now derived from something else", linkMargin, targetMargin)
+	}
+	if !strings.Contains(linkMargin, "--vpn-landing-offset") {
+		t.Errorf("the rail link's clearance is %q, want the published --vpn-landing-offset", linkMargin)
+	}
+	if !strings.Contains(linkMargin, "--shell-chrome-height") {
+		t.Errorf("the rail link's clearance lost its fallback, so an unresolved offset puts the ring "+
+			"at the very top: %q", linkMargin)
+	}
+
+	// The narrow override is what carries the shell bar's own height, and the rail is
+	// on screen at those widths. A rail link reading the desktop value would clear 16 px
+	// and still sit 44 px behind a 60 px bar, which is the defect restated.
+	if !strings.Contains(string(vpnCSS), "calc(var(--topbar-height) + var(--space-md))") {
+		t.Errorf("vpn.css no longer publishes a narrow clearance built from --topbar-height, " +
+			"so the rail link under the shell bar clears nothing")
+	}
+}

@@ -275,6 +275,101 @@ def test_vpn_jump_rail_scrolls_away_and_still_reaches_every_section(
         )
 
 
+def _tab_to_rail_link(page: Page, href: str, limit: int = 40) -> None:
+    """Press Tab until the named rail link holds focus.
+
+    Keyboard, not `focus()`: the subject is the scroll the BROWSER performs when a
+    keyboard-focused element is brought into view, which a scripted focus can bypass.
+    """
+    for _ in range(limit):
+        page.keyboard.press("Tab")
+        current = page.evaluate(
+            "() => { const a = document.activeElement;"
+            " const l = a && a.closest && a.closest('.settings-subnav-link');"
+            " return l ? l.getAttribute('href') : null; }"
+        )
+        if current == href:
+            return
+    raise AssertionError(f"the keyboard never reached the {href} rail link")
+
+
+def _focused_rail_link_geometry(page: Page) -> dict:
+    """Where the focused rail link, its focus ring and the shell bar are."""
+    return page.evaluate(
+        """() => {
+          const bar = document.querySelector('.mobile-topbar');
+          const barBox = bar && getComputedStyle(bar).display !== 'none'
+              ? bar.getBoundingClientRect() : null;
+          const active = document.activeElement;
+          const link = active && active.closest ? active.closest('.settings-subnav-link') : null;
+          const box = link ? link.getBoundingClientRect() : null;
+          const s = link ? getComputedStyle(link) : null;
+          return {
+            href: link ? link.getAttribute('href') : null,
+            focusVisible: link ? link.matches(':focus-visible') : false,
+            top: box ? box.top : null,
+            bottom: box ? box.bottom : null,
+            ring: s ? (parseFloat(s.outlineWidth) || 0) + (parseFloat(s.outlineOffset) || 0) : 0,
+            barShown: !!barBox,
+            barBottom: barBox ? barBox.bottom : 0,
+            scrollY: window.scrollY,
+          };
+        }"""
+    )
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("theme", THEMES)
+@pytest.mark.parametrize("width", (320, 390, 1023))
+def test_vpn_rail_link_focus_returns_clear_of_the_shell_bar(
+    authenticated_page: Page, base_url: str, width: int, theme: str
+) -> None:
+    """A keyboard return to the rail leaves the focused link below the shell bar.
+
+    The rail is in the page now, so the browser is the one that scrolls it: a
+    landing hands focus to the section heading, and Shift+Tab back to the preceding
+    link makes the engine scroll that link into view the way it scrolls any focused
+    element - to the viewport top, where the sticky header is. The rail links carry
+    the same landing clearance the section targets do, so the browser's own scroll
+    lands clear instead of putting the ring behind the bar.
+
+    The assertion is on geometry produced by a real keyboard-driven scroll, not on
+    a style: the focused link's box and the ring around it must sit entirely below
+    the shell bar. A page that scrolls nothing fails this, so an unscrolled rail
+    cannot pass it by accident.
+    """
+    page = authenticated_page
+    _open(page, base_url, width, 640, theme)
+
+    _tab_to_rail_link(page, "#overview")
+    page.keyboard.press("Enter")
+    _wait_for_scroll_settled(page)
+    page.wait_for_function(
+        "() => document.activeElement && document.activeElement.id === 'overview'"
+    )
+
+    page.keyboard.press("Shift+Tab")
+    _wait_for_scroll_settled(page)
+    returned = _focused_rail_link_geometry(page)
+
+    assert returned["href"] == "#diagnostics", (
+        f"Shift+Tab must return to the link before Overview, got {returned['href']!r}"
+    )
+    assert returned["focusVisible"] is True, returned
+    assert returned["barShown"] is True, "the shell bar is the thing that covers the ring"
+    assert returned["scrollY"] > 0, "the browser did not scroll the returned link into view"
+    # The ring is drawn OUTSIDE the box, so the edge that must clear the bar is the
+    # box top minus the outline's width and offset. Using the box alone would pass a
+    # link whose ring is still behind the header.
+    ring_edge = returned["top"] - returned["ring"]
+    assert ring_edge >= returned["barBottom"], (
+        f"the returned link's focus ring is behind the shell bar: "
+        f"ring edge {ring_edge:.1f}, bar bottom {returned['barBottom']:.1f} "
+        f"(link {returned['top']:.1f}-{returned['bottom']:.1f}, ring {returned['ring']:.0f})"
+    )
+    assert returned["bottom"] <= 640, returned
+
+
 @pytest.mark.e2e
 def test_vpn_retired_routes_redirect_into_their_section(authenticated_page: Page, base_url: str) -> None:
     """The retired child routes answer with a redirect into the merged page.
