@@ -152,7 +152,8 @@ func TestVPNPageDiagnosticsNoSnapshotRefusal(t *testing.T) {
     await w.vpnLoadDiagnostics();
     assert.ok(tbody.textContent.indexOf('alice') >= 0, 'the session rendered after recovery');
     assert.strictEqual(tbody.querySelector('#vpnSessionsStaleBanner'), null, 'a successful read clears the stale banner');
-    assert.strictEqual(badge.textContent, '1', 'the count is measured again');
+    assert.strictEqual(badge.textContent, (w._('vpn_sessions_count') || 'Sessions: %d').replace('%d', '1'),
+        'the count is measured again, and labelled with its subject');
 
     // 3. A later failure keeps the cached row and states the staleness.
     mode = 'reject';

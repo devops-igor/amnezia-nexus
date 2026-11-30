@@ -182,3 +182,126 @@ def test_vpn_diagnostic_panels(authenticated_page: Page, base_url: str) -> None:
         "#vpn-diag-res-gc",
     ):
         expect(page.locator(obsolete)).to_have_count(0)
+
+
+@pytest.mark.e2e
+def test_vpn_route_disclosure_badge_names_its_population(
+    authenticated_page: Page, base_url: str
+) -> None:
+    """The route fold's badge names the population it counted, in both toggle states.
+
+    Issue #1016 (second half). The disclosure heading names problem routes, while the
+    badge beside it changed population with the toggle: problem routes by default and
+    every route once "Show All Routes" is on. On a healthy fleet it therefore rendered
+    a bare total-route count directly beside a heading about problems, which reads as
+    "22 problems" over an empty problem list.
+
+    This check supplies 22 healthy routes and no problem route at the status boundary,
+    so the two populations differ in a way the assertions can tell apart, then drives
+    the real toggle. Both states must carry a labelled count, the two labels must
+    differ, and neither may be a bare numeral.
+    """
+    page = authenticated_page
+
+    def healthy_routes(n: int) -> list[dict]:
+        return [
+            {
+                "peer_key": f"peer{i:02d}…",
+                "assigned_ip": f"10.8.0.{(i % 250) + 2}",
+                "occupancy": 3 + (i % 7),
+                "capacity": 1024,
+                "high_water": 12,
+                "drops": 0,
+                "queue_full_drops_recent": 0,
+                "write_errors_recent": 0,
+                "write_stalls_recent": 0,
+                "p95_write_ms": 2.5,
+                "p95_write_samples": 40,
+                "write_count": 1200 + i,
+                "has_pressure": False,
+                "pressure_note": "",
+                "traffic": {"available": True, "rx_bps": 120000 + i, "tx_bps": 90000 + i},
+            }
+            for i in range(n)
+        ]
+
+    routes = healthy_routes(22)
+    page.route(
+        "**/api/vpn/status",
+        lambda route: route.fulfill(
+            json={
+                "forwarder_available": True,
+                "listener_running": True,
+                "forwarder_queue_capacity": 1024,
+                "all_routes": routes,
+                "problem_routes": [],
+                "health_assessment": {
+                    "status": "HEALTHY",
+                    "summary_key": "vpn_diag_summary_healthy",
+                    "actionable_problems": [],
+                    "conditions": [],
+                },
+            }
+        ),
+    )
+
+    page.goto(f"{base_url}/vpn#diagnostics")
+    page.wait_for_load_state("networkidle")
+    # Readiness is about the SAMPLE having landed, not about this change's attributes:
+    # a predicate on the new labels would time out on the pre-fix build instead of
+    # letting the label assertion below report the defect.
+    page.wait_for_function(
+        "() => { const s = vpnCurrentStatusSample();"
+        " return !!s && Array.isArray(s.all_routes) && s.all_routes.length === 22; }"
+    )
+    _ensure_diagnostics_open(page)
+
+    fold = page.locator("#vpn-fwd-routes-details")
+    if not fold.evaluate("el => el.open"):
+        # The "Show All Routes" control lives INSIDE the summary, so a centre click
+        # lands on it, toggles the population and leaves the fold closed. Click the
+        # summary's leading edge, which belongs to the disclosure itself.
+        fold.locator("summary").click(position={"x": 8, "y": 8})
+    expect(fold).to_have_js_property("open", True)
+
+    badge = page.locator("#vpn-fwd-routes-badge")
+    toggle = page.locator("#vpn-routes-toggle-all-btn")
+
+    def assert_labelled(state: str) -> str:
+        text = badge.inner_text().strip()
+        assert not re.fullmatch(r"\d+", text), (
+            f"the route badge rendered a bare numeral in the {state} state: {text!r}"
+        )
+        assert re.search(r"\d", text), (
+            f"the labelled badge lost its measured count in the {state} state: {text!r}"
+        )
+        return text
+
+    # Default state: the problem-route population the heading names.
+    problem_text = assert_labelled("problem-routes")
+    assert problem_text.endswith("0"), (
+        f"no problem route exists here, so the problem count must be 0: {problem_text!r}"
+    )
+    expect(badge).to_have_attribute("data-count-population", "problem")
+
+    # The reported state: "Show All Routes" selected on a healthy fleet.
+    toggle.click()
+    all_text = assert_labelled("all-routes")
+    expect(badge).to_have_attribute("data-count-population", "all")
+    assert all_text.endswith("22"), (
+        f"the all-routes state must count every route: {all_text!r}"
+    )
+    assert all_text != problem_text, (
+        "the two states mean different things and must not read the same: "
+        f"{all_text!r} vs {problem_text!r}"
+    )
+
+    # Back to the problem list: the labelled form returns with the population.
+    toggle.click()
+    expect(badge).to_have_attribute("data-count-population", "problem")
+    assert assert_labelled("problem-routes again") == problem_text
+
+    # The heading is untouched: this names the number, it does not rename the fold.
+    heading = fold.locator("summary .vpn-fold-label > span").first
+    expect(heading).not_to_be_empty()
+
