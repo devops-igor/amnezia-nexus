@@ -294,7 +294,7 @@ func TestUpdateConfig_AllowsListenPortChangeWhenIdle(t *testing.T) {
 // --- Issue #16: VPN_LISTEN_PORT env wiring (C1/C4) ---
 
 // TestVPNPortWiring_EnvPortWinsOnFirstBootThenPersists constructs the C1
-// wiring sequence that cmd/panel/main.go and cmd/server/main.go run before
+// wiring sequence that cmd/panel/main.go runs before
 // vpnSvc.Start: GetConfig -> set port from env -> UpdateConfig. It asserts
 // the port is persisted to the DB config,
 // rendered into the client config endpoint, and read back

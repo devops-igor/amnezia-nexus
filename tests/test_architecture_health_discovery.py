@@ -49,12 +49,12 @@ def test_get_tracked_files_real_repo() -> None:
 
 def test_get_tracked_files_mocked() -> None:
     """Verify git ls-files output parsing handles whitespace and sorts cleanly."""
-    mock_stdout = "  internal/vpn/vpn.go \n\n web/templates/vpn.html\r\ncmd/server/main.go\n"
+    mock_stdout = "  internal/vpn/vpn.go \n\n web/templates/vpn.html\r\ncmd/qualification-subject/main.go\n"
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(stdout=mock_stdout, returncode=0)
         files = get_tracked_files(Path("/fake/repo"))
         assert files == [
-            "cmd/server/main.go",
+            "cmd/qualification-subject/main.go",
             "internal/vpn/vpn.go",
             "web/templates/vpn.html",
         ]
@@ -145,7 +145,7 @@ def test_classify_component() -> None:
     assert classify_component("internal/vpn/vpn.go") == "Go Core VPN"
     assert classify_component("web/templates/vpn.html") == "Web Templates"
     assert classify_component("web/static/css/admin.css") == "CSS Styles"
-    assert classify_component("cmd/server/main.go") == "Go Production (CLI & Entrypoints)"
+    assert classify_component("cmd/qualification-subject/main.go") == "Go Production (CLI & Entrypoints)"
     assert classify_component("internal/service/auth.go") == "Go Production (Services)"
     assert classify_component("internal/manager/awg.go") == "Go Production (WireGuard Manager)"
     assert classify_component("internal/handlers/user.go") == "Go Production (Handlers & Router)"
@@ -178,7 +178,7 @@ def test_compute_git_churn_deterministic_boundary() -> None:
     mock_log = (
         f"COMMIT:sha1:{ref_epoch - 100}\n"
         "internal/vpn/vpn.go\n"
-        "cmd/server/main.go\n"
+        "cmd/qualification-subject/main.go\n"
         f"COMMIT:sha2:{ref_epoch - (20 * 86400)}\n"
         "internal/vpn/vpn.go\n"
         f"COMMIT:sha3:{ref_epoch - (45 * 86400)}\n"
@@ -194,11 +194,11 @@ def test_compute_git_churn_deterministic_boundary() -> None:
             Path("/fake/repo"), "baseline_sha", ref_epoch, days_short=30, days_long=90
         )
         assert churn_30["internal/vpn/vpn.go"] == 2
-        assert churn_30["cmd/server/main.go"] == 1
+        assert churn_30["cmd/qualification-subject/main.go"] == 1
         assert "web/static/js/vpn.js" not in churn_30
 
         assert churn_90["internal/vpn/vpn.go"] == 3
-        assert churn_90["cmd/server/main.go"] == 1
+        assert churn_90["cmd/qualification-subject/main.go"] == 1
         assert churn_90["web/static/js/vpn.js"] == 1
 
 
