@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
@@ -152,20 +153,7 @@ func (h *Handlers) SaveServerConfigHandler(w http.ResponseWriter, r *http.Reques
 			return err
 		})
 		if saveErr != nil {
-			if errors.Is(saveErr, awg.ErrConfigurationRollbackFailed) && h.vpnSvc != nil {
-				quarantineCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				quarantineErr := h.vpnSvc.DisableBackend(quarantineCtx, server.ID)
-				cancel()
-				if quarantineErr != nil {
-					saveErr = errors.Join(saveErr, fmt.Errorf("persist backend quarantine after remote rollback failure: %w", quarantineErr))
-				}
-				slog.Error("AWG rollback failed; backend quarantined before response", "server_id", server.ID, "error", saveErr)
-			}
-			if errors.Is(saveErr, awg.ErrConfigurationPostApply) {
-				h.JSONError(w, http.StatusInternalServerError, "reconcile_failed", "Failed to reconcile AWG server identity")
-			} else {
-				h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to apply AWG configuration")
-			}
+			h.writeAWGSaveError(w, ctx, server, saveErr)
 			return
 		}
 
@@ -177,6 +165,72 @@ func (h *Handlers) SaveServerConfigHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	h.saveRawServerConfig(w, r, client, req)
+}
+
+// writeXrayOrNaiveSaveError maps a NaiveProxy or Xray save failure to its response: the fixed
+// quiesce instruction first, then the invalid-configuration detail, then the generic failure.
+func (h *Handlers) writeXrayOrNaiveSaveError(w http.ResponseWriter, serverID int64, saveErr error) {
+	if h.writeRemoteLockQuiesceError(w, serverID, saveErr) {
+		return
+	}
+	if errors.Is(saveErr, xray.ErrInvalidConfiguration) || errors.Is(saveErr, naive.ErrInvalidConfiguration) {
+		h.JSONError(w, http.StatusBadRequest, "validation_failed", saveErr.Error())
+		return
+	}
+	h.JSONError(w, http.StatusInternalServerError, "apply_failed", "Failed to apply config")
+}
+
+// writeInstallError maps a protocol install failure to its response: the fixed quiesce
+// instruction first, then the pre-flight DNS validation detail, then the generic failure.
+func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err error) {
+	if h.writeRemoteLockQuiesceError(w, serverID, err) {
+		return
+	}
+	if errors.Is(err, naive.ErrDNSValidation) || strings.Contains(err.Error(), "pre-flight DNS validation failed") {
+		h.JSONError(w, http.StatusBadRequest, "dns_validation_failed", err.Error())
+		return
+	}
+	h.JSONError(w, http.StatusInternalServerError, "install_failed", "Failed to install protocol")
+}
+
+// writeAWGSaveError maps an AWG configuration-save failure to its response: a remote-lock
+// quiesce refusal first, then the quarantine the remote rollback failure requires, then the
+// existing post-apply and generic outcomes.
+func (h *Handlers) writeAWGSaveError(w http.ResponseWriter, ctx context.Context, server *models.Server, saveErr error) {
+	if h.writeRemoteLockQuiesceError(w, server.ID, saveErr) {
+		return
+	}
+	if errors.Is(saveErr, awg.ErrConfigurationRollbackFailed) && h.vpnSvc != nil {
+		quarantineCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		quarantineErr := h.vpnSvc.DisableBackend(quarantineCtx, server.ID)
+		cancel()
+		if quarantineErr != nil {
+			saveErr = errors.Join(saveErr, fmt.Errorf("persist backend quarantine after remote rollback failure: %w", quarantineErr))
+		}
+		slog.Error("AWG rollback failed; backend quarantined before response", "server_id", server.ID, "error", saveErr)
+	}
+	if errors.Is(saveErr, awg.ErrConfigurationPostApply) {
+		h.JSONError(w, http.StatusInternalServerError, "reconcile_failed", "Failed to reconcile AWG server identity")
+		return
+	}
+	h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to apply AWG configuration")
+}
+
+// remoteLockQuiesceDetail is the fixed, safe instruction returned when a remote lock
+// acquisition is refused because the target host still has an unfinished operation from an
+// older panel version. It names the required action, and being a constant it cannot carry
+// remote command output to an operator.
+const remoteLockQuiesceDetail = "The server still has an unfinished operation from an older panel version. Let those remote operations finish, or clear the leftover lock gate directory on the server once no older panel is running, then try again."
+
+// writeRemoteLockQuiesceError writes the fixed operator response for a quiesce refusal and
+// reports whether it handled the error. Every other failure keeps its existing handling.
+func (h *Handlers) writeRemoteLockQuiesceError(w http.ResponseWriter, serverID int64, err error) bool {
+	if !errors.Is(err, awg.ErrRemoteLockLegacyGateUnproven) {
+		return false
+	}
+	slog.Warn("remote lock quiesce refusal reported to the operator", "server_id", serverID, "error", err)
+	h.JSONError(w, http.StatusConflict, "remote_lock_quiesce_required", remoteLockQuiesceDetail)
+	return true
 }
 
 func (h *Handlers) saveRawServerConfig(
@@ -215,11 +269,7 @@ func (h *Handlers) saveXrayOrNaiveConfig(
 		saveErr = h.naiveMgr.WriteConfiguration(r.Context(), server, req.Config)
 	}
 	if saveErr != nil {
-		if errors.Is(saveErr, xray.ErrInvalidConfiguration) || errors.Is(saveErr, naive.ErrInvalidConfiguration) {
-			h.JSONError(w, http.StatusBadRequest, "validation_failed", saveErr.Error())
-		} else {
-			h.JSONError(w, http.StatusInternalServerError, "apply_failed", "Failed to apply config")
-		}
+		h.writeXrayOrNaiveSaveError(w, server.ID, saveErr)
 		return true
 	}
 

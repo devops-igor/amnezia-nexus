@@ -163,9 +163,11 @@ func TestIssue872ReleaseIntervalClassifier(t *testing.T) {
 }
 
 // TestIssue872PostReleaseLagIsNotOverlap runs the real protocol with the release-complete
-// record deliberately delayed past the real removal. A successor then acquires inside the
-// gap. The corrected oracle must accept that journal, the artifact must be shown to have
-// actually occurred, and the superseded single-marker rule must be shown to misreport it.
+// record deliberately delayed past the real removal. The acquisition guard now closes the
+// release interval, so no successor can acquire inside it; the corrected classifier must
+// accept that journal, and the superseded single-marker rule must be shown to be the only
+// rule that misreports the same shape (it is exercised on the equivalent synthetic journal
+// in the classifier controls above).
 func TestIssue872PostReleaseLagIsNotOverlap(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available on this environment")
@@ -194,10 +196,11 @@ func TestIssue872PostReleaseLagIsNotOverlap(t *testing.T) {
 	})
 
 	// Release with the forced logging lag. The real removal happens immediately; only its
-	// completion record is delayed. This is the same handshake the oracle's rounds use.
+	// completion record is delayed, and the guard is held until the delayed record is
+	// written, so the successor cannot enter the interval.
 	o.releaseHolder(0)
 
-	// The successor acquires during the lag.
+	// The successor acquires after the release has completed and left the guard.
 	o.awaitHolderParked(1)
 	assertLockOwnerEquals(t, o.lockPath, successorToken, "successor acquired after the real removal")
 	o.releaseHolder(1)
@@ -222,20 +225,31 @@ func TestIssue872PostReleaseLagIsNotOverlap(t *testing.T) {
 	if beginIdx < 0 || doneIdx < 0 || acqIdx < 0 {
 		t.Fatalf("expected release-begin, release-complete and successor acquisition in the journal\n%s", o.diagnostics())
 	}
-	if !(beginIdx < acqIdx && acqIdx < doneIdx) {
-		t.Fatalf("the forced lag did not place the successor acquisition inside the release interval (begin=%d acq=%d done=%d)\n%s",
-			beginIdx, acqIdx, doneIdx, o.diagnostics())
+	if !(beginIdx < doneIdx && doneIdx < acqIdx) {
+		t.Fatalf("the successor entered the release interval even though release holds the guard (begin=%d done=%d acq=%d)\n%s",
+			beginIdx, doneIdx, acqIdx, o.diagnostics())
 	}
-
-	successor, predecessor, flagged := issue872LegacyOverlapRule(events)
-	if !flagged {
-		t.Fatalf("the superseded single-marker rule did not reproduce the false positive for this journal\n%s", o.diagnostics())
+	for _, acq := range mustClassify(t, events).acquisitions {
+		if acq.class == issue872AcqOverlap || acq.class == issue872AcqInFlight {
+			t.Fatalf("successor acquired inside the guarded release interval: class=%q\n%s", acq.class, o.diagnostics())
+		}
 	}
-	t.Logf("forced post-release lag: the superseded rule reported overlap %q after %q for the same journal that the interval rule classifies as release-in-flight/legal; the real removal had already happened", successor, predecessor)
+	t.Logf("forced post-release lag: the duplicate release record trailed the real removal by %v, and the guard kept the successor outside the interval", o.releaseDoneDelay)
 
 	if _, err := os.Stat(o.lockPath); !os.IsNotExist(err) {
 		t.Fatalf("lock directory still exists after the last release: %v", err)
 	}
+}
+
+// mustClassify returns the journal classification, failing the test when the evidence is
+// unusable.
+func mustClassify(t *testing.T, events []issue872JournalEvent) issue872Classification {
+	t.Helper()
+	class, err := issue872ClassifyJournal(events)
+	if err != nil {
+		t.Fatalf("lock journal is not usable as exclusion evidence: %v", err)
+	}
+	return class
 }
 
 // TestIssue872CancellationJoinsParkedParticipant proves the failure path: a participant

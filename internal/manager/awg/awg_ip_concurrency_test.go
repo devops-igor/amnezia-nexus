@@ -102,25 +102,24 @@ func (m *threadSafeMockSSHClient) RunCommand(ctx context.Context, cmd string) (s
 }
 
 func (m *threadSafeMockSSHClient) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
-	if strings.Contains(cmd, "amnezia_awg_") && (strings.Contains(cmd, "mkdir") || strings.Contains(cmd, "flock")) {
-		key := extractLockKey(cmd)
-		ch := getMockRemoteLock(key)
-		select {
-		case <-ctx.Done():
-			return "", "lock acquisition cancelled", 1, ctx.Err()
-		case <-ch:
-			return "OK", "", 0, nil
-		}
-	}
-
-	if strings.Contains(cmd, "amnezia_awg_") && (strings.Contains(cmd, "rm -rf") || strings.Contains(cmd, "rmdir") || strings.Contains(cmd, "unlock")) {
-		key := extractLockKey(cmd)
-		ch := getMockRemoteLock(key)
+	// Release first: both generated commands hold a kernel guard, so the guard call alone no
+	// longer identifies an acquisition; the ownership re-read is what release does.
+	if strings.Contains(cmd, "amnezia_awg_") && strings.Contains(cmd, "cur_owner=") {
+		ch := getMockRemoteLock(extractLockKey(cmd))
 		select {
 		case ch <- struct{}{}:
 		default:
 		}
 		return "OK", "", 0, nil
+	}
+
+	if strings.Contains(cmd, "amnezia_awg_") && (strings.Contains(cmd, "mkdir") || strings.Contains(cmd, "flock")) {
+		select {
+		case <-ctx.Done():
+			return "", "lock acquisition cancelled", 1, ctx.Err()
+		case <-getMockRemoteLock(extractLockKey(cmd)):
+			return "OK", "", 0, nil
+		}
 	}
 
 	if strings.Contains(cmd, "amnezia_awg_") && strings.Contains(cmd, "touch -m") {

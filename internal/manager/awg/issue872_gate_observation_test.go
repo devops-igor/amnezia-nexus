@@ -16,30 +16,31 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
 
-// This file holds the simultaneous stale-gate test together with the observations a
+// This file holds the simultaneous stale-lock reclaim test together with the observations a
 // recurrence needs in order to be attributable.
 //
-// The assertions are the originals: three reclaimers race one 20 s-old stale gate, the
-// lock is held for 50 ms, each holder's ownership record must name that holder, and at
-// most one participant may be inside the critical section at any moment.
+// The assertions are the originals: three reclaimers race one 120 s-old abandoned lock, the
+// lock is held for 50 ms, each holder's ownership record must name that holder, and at most
+// one participant may be inside the critical section at any moment.
 //
-// What is added is observation only, at the points where a gate race is decided: the
-// canonical mkdir that admits a participant, the trailing ownership publication, the
-// acquire subprocess exit, the release begin, and the release exit. Every entry carries
-// the participant token, a wall clock, the owner record as it read at that instant, and
-// whether the canonical directory and the gate directory existed with what modification
-// time. Inode numbers are recorded as a supplementary hint only: an inode can be reused
-// immediately after removal, so it is never treated as proof of which lock generation an
-// observation belongs to, and the wall clock and mtimes are samples, not an atomic
-// generation check.
+// What is added is observation only, at the points where the race is decided: the canonical
+// mkdir that admits a participant, the ownership publication, the acquire subprocess exit,
+// the release begin, and the release exit. Every entry carries the participant token, a wall
+// clock, the owner record as it read at that instant, and whether the canonical directory
+// and the acquisition guard existed with what modification time. Inode numbers are recorded
+// as a supplementary hint only: an inode can be reused immediately after removal, so it is
+// never treated as proof of which lock generation an observation belongs to, and the wall
+// clock and mtimes are samples, not an atomic generation check.
 //
 // The executable shell is unchanged apart from the lock root: every insertion is a
 // self-contained statement, and each instrumented command is proven to reduce back to the
 // redirected generated command when those statements are removed.
 
 const (
-	// gateObsAcquireCreated is recorded when a participant's canonical mkdir succeeded.
-	gateObsAcquireCreated = "MKOK"
+	// gateObsClaimAttempt is recorded when a participant enters the guarded claim decision.
+	// A reclaimer enters it once per pass, so this is an attempt count, not an admission
+	// count; the ownership publication below is what proves a participant became the holder.
+	gateObsClaimAttempt = "CLAIM"
 	// gateObsOwnerPublished is recorded when the trailing ownership write completed.
 	gateObsOwnerPublished = "OWNPUB"
 	// gateObsReleaseBegin is recorded when a participant's release entered its removal branch.
@@ -98,7 +99,7 @@ func gateObsState(lockPath, gatePath string) string {
 
 	for _, probe := range []struct{ label, path string }{
 		{label: "lock", path: lockPath},
-		{label: "gate", path: gatePath},
+		{label: "guard", path: gatePath},
 	} {
 		info, err := os.Stat(probe.path)
 		switch {
@@ -127,15 +128,15 @@ func gateObsState(lockPath, gatePath string) string {
 func gateObsShellRecord(kind, token, journalPath, lockPath, gatePath string) string {
 	owner := fmt.Sprintf(`"$(cat %s/owner 2>/dev/null)"`, ssh.EscapeShellArg(lockPath))
 	lockPresence := fmt.Sprintf(`"$([ -d %s ] && echo present || echo absent)"`, ssh.EscapeShellArg(lockPath))
-	gatePresence := fmt.Sprintf(`"$([ -d %s ] && echo present || echo absent)"`, ssh.EscapeShellArg(gatePath))
+	guardPresence := fmt.Sprintf(`"$([ -e %s ] && echo present || echo absent)"`, ssh.EscapeShellArg(gatePath))
 
 	return fmt.Sprintf(
-		`go_ts=$(date +%%s%%N 2>/dev/null); case "$go_ts" in ''|*[!0-9]*) go_ts=$(date +%%s) ;; esac; printf '%%s %%s %%s owner=%%s lock=%%s gate=%%s\n' %s "$go_ts" %s %s %s %s >> %s`,
+		`go_ts=$(date +%%s%%N 2>/dev/null); case "$go_ts" in ''|*[!0-9]*) go_ts=$(date +%%s) ;; esac; printf '%%s %%s %%s owner=%%s lock=%%s guard=%%s\n' %s "$go_ts" %s %s %s %s >> %s`,
 		ssh.EscapeShellArg(kind),
 		ssh.EscapeShellArg(token),
 		owner,
 		lockPresence,
-		gatePresence,
+		guardPresence,
 		ssh.EscapeShellArg(journalPath),
 	)
 }
@@ -189,14 +190,12 @@ func gateObsInstrumentAcquire(t *testing.T, cmd, token, journalPath, lockPath, g
 
 	var inserted []string
 
-	// The canonical mkdir that admits this participant. Anchored on the preceding gate
-	// owner write so it is distinguished from the identical mkdir inside the stale-lock
-	// reclaim branches.
-	mkdirAnchor := fmt.Sprintf(`echo %s "$g_acq_ts" > "$gate_path/owner" 2>/dev/null; if mkdir "$flock_path" 2>/dev/null; then `,
-		ssh.EscapeShellArg(token))
+	// Entry into the guarded claim decision, immediately after the acquisition guard is
+	// held and before the canonical lock is examined.
+	claimAnchor := `claimed=0; `
 	var statement string
-	statement = gateObsShellRecord(gateObsAcquireCreated, token, journalPath, lockPath, gatePath) + "; "
-	cmd, used := gateObsInsert(t, cmd, mkdirAnchor, statement)
+	statement = gateObsShellRecord(gateObsClaimAttempt, token, journalPath, lockPath, gatePath) + "; "
+	cmd, used := gateObsInsert(t, cmd, claimAnchor, statement)
 	inserted = append(inserted, used)
 
 	// The trailing path-based ownership publication, the last statement of the script.
@@ -216,7 +215,7 @@ func gateObsInstrumentRelease(t *testing.T, cmd, token, journalPath, lockPath, g
 	t.Helper()
 
 	statement := gateObsShellRecord(gateObsReleaseBegin, token, journalPath, lockPath, gatePath) + "; "
-	instrumented, used := gateObsInsert(t, cmd, "; then ", statement)
+	instrumented, used := gateObsInsert(t, cmd, "}; then ", statement)
 	return instrumented, []string{used}
 }
 
@@ -271,10 +270,10 @@ func gateObsReport(audit *gateObsAudit, journalPath, lockPath, gatePath string) 
 	return b.String()
 }
 
-// TestRemoteLock_SimultaneousGateReclaimers_OnlyOneEntersGate verifies that three
-// reclaimers racing one abandoned stale gate still admit at most one of them to the
-// canonical lock, and that each admitted holder owns the record it exits on.
-func TestRemoteLock_SimultaneousGateReclaimers_OnlyOneEntersGate(t *testing.T) {
+// TestRemoteLock_SimultaneousStaleReclaimers_OnlyOneEntersLock verifies that three
+// reclaimers racing one abandoned lock still admit at most one of them to the canonical
+// lock, and that each admitted holder owns the record it exits on.
+func TestRemoteLock_SimultaneousStaleReclaimers_OnlyOneEntersLock(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available on this environment")
 	}
@@ -283,15 +282,15 @@ func TestRemoteLock_SimultaneousGateReclaimers_OnlyOneEntersGate(t *testing.T) {
 	scratch := t.TempDir()
 	prodLockPath := remoteLockPath(resName)
 	lockPath := filepath.Join(scratch, filepath.Base(prodLockPath))
-	gatePath := lockPath + ".gate"
+	gatePath := lockPath + strings.TrimPrefix(remoteLockGuardPath(resName), prodLockPath)
 	journalPath := filepath.Join(scratch, "gate.journal")
 
-	// Setup a stale gate directory (20s old) with crashed owner metadata.
-	setupAbandonedStaleGate(t, gatePath, "crashed-gate-token-99", 20*time.Second)
+	// Setup an abandoned lock (120s old) with crashed owner metadata.
+	setupAbandonedStaleLock(t, lockPath, "crashed-gate-token-99", 120*time.Second)
 
 	audit := &gateObsAudit{}
 	audit.recordf("lock root: production %q redirected to owned scratch %q", prodLockPath, lockPath)
-	audit.recordf("stale gate prepared token=crashed-gate-token-99 %s", gateObsState(lockPath, gatePath))
+	audit.recordf("abandoned lock prepared token=crashed-gate-token-99 %s", gateObsState(lockPath, gatePath))
 
 	tokens := []string{"reclaimer-race-alpha", "reclaimer-race-beta", "reclaimer-race-gamma"}
 	const numReclaimers = 3
@@ -414,16 +413,17 @@ func TestRemoteLock_SimultaneousGateReclaimers_OnlyOneEntersGate(t *testing.T) {
 	}
 
 	if max := maxConcurrent.Load(); max != 1 {
-		t.Fatalf("MUTUAL EXCLUSION BROKEN on stale gate race: expected maxConcurrent=1, got %d\n%s",
+		t.Fatalf("MUTUAL EXCLUSION BROKEN on stale reclaim race: expected maxConcurrent=1, got %d\n%s",
 			max, gateObsReport(audit, journalPath, lockPath, gatePath))
 	}
 
-	// Each participant must have been admitted exactly once and published its ownership
-	// once; that is what makes the observations above attributable to the real protocol.
+	// Each participant must have entered the guarded claim decision at least once and
+	// published its ownership exactly once; that is what makes the observations above
+	// attributable to the real protocol.
 	journalLines := gateObsJournalLines(journalPath)
 	for _, tok := range tokens {
-		if got := gateObsCountKind(journalLines, gateObsAcquireCreated, tok); got != 1 {
-			t.Fatalf("expected exactly 1 canonical admission for %s, observed %d\n%s",
+		if got := gateObsCountKind(journalLines, gateObsClaimAttempt, tok); got < 1 {
+			t.Fatalf("expected at least 1 guarded claim attempt for %s, observed %d\n%s",
 				tok, got, gateObsReport(audit, journalPath, lockPath, gatePath))
 		}
 		if got := gateObsCountKind(journalLines, gateObsOwnerPublished, tok); got != 1 {
@@ -435,12 +435,17 @@ func TestRemoteLock_SimultaneousGateReclaimers_OnlyOneEntersGate(t *testing.T) {
 	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
 		t.Fatalf("lock directory still exists after all completed\n%s", gateObsReport(audit, journalPath, lockPath, gatePath))
 	}
-	if _, err := os.Stat(gatePath); !os.IsNotExist(err) {
-		t.Fatalf("gate directory still exists after all completed\n%s", gateObsReport(audit, journalPath, lockPath, gatePath))
+	if _, err := os.Stat(gatePath); err != nil {
+		t.Fatalf("acquisition guard was removed, so a later contender could lock a fresh inode: %v\n%s",
+			err, gateObsReport(audit, journalPath, lockPath, gatePath))
+	}
+	if code, out := runShell(t, "flock -n "+ssh.EscapeShellArg(gatePath)+" -c true"); code != 0 {
+		t.Fatalf("acquisition guard is still held after every participant completed: exit=%d out=%s\n%s",
+			code, out, gateObsReport(audit, journalPath, lockPath, gatePath))
 	}
 
 	if t.Failed() {
-		t.Logf("gate race observation trail:\n%s", gateObsReport(audit, journalPath, lockPath, gatePath))
+		t.Logf("stale reclaim observation trail:\n%s", gateObsReport(audit, journalPath, lockPath, gatePath))
 	}
 }
 

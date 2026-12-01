@@ -27,7 +27,14 @@ func scratchLock(t *testing.T) (res, lockPath string) {
 	if _, err := os.Lstat(lockPath); err == nil {
 		t.Skipf("refusing to reuse pre-existing lock path %s", lockPath)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(lockPath); _ = os.RemoveAll(lockPath + ".gate") })
+	t.Cleanup(func() {
+		_ = os.RemoveAll(lockPath)
+		_ = os.RemoveAll(remoteLockGuardPath(res))
+		_ = os.RemoveAll(remoteLockLegacyGatePath(res))
+		for _, staged := range mustGlob(t, remoteLockLegacyGatePath(res)+".reclaimed.*") {
+			_ = os.RemoveAll(staged)
+		}
+	})
 	return res, lockPath
 }
 
@@ -107,43 +114,30 @@ func barrier(t *testing.T) (snippet string, waitHit func(), resume func()) {
 
 type pathCase struct {
 	res, lockPath, target, label, pathVar string
-	gate                                  bool
 }
 
-// bothPaths runs fn for the canonical lock path and for its acquisition gate.
-func bothPaths(t *testing.T, fn func(t *testing.T, c pathCase)) {
-	for _, gate := range []bool{false, true} {
-		label, pv := "LockPath", "$flock_path"
-		if gate {
-			label, pv = "GatePath", "$gate_path"
-		}
-		t.Run(label, func(t *testing.T) {
-			res, lockPath := scratchLock(t)
-			target := lockPath
-			if gate {
-				target += ".gate"
-			}
-			fn(t, pathCase{res, lockPath, target, label, pv, gate})
-		})
-	}
+// canonicalLockPath runs fn against a fresh scratch canonical lock path. The acquisition
+// guard is a kernel lock on a plain file, so it has no object protocol of its own to
+// exercise here; every lock object this file inspects lives at the canonical path.
+func canonicalLockPath(t *testing.T, fn func(t *testing.T, c pathCase)) {
+	t.Run("LockPath", func(t *testing.T) {
+		res, lockPath := scratchLock(t)
+		fn(t, pathCase{res, lockPath, lockPath, "LockPath", "$flock_path"})
+	})
 }
 
-// TestRemoteLock_StaleFileReclaimedAtBothPaths covers the demonstrated outage shape.
-func TestRemoteLock_StaleFileReclaimedAtBothPaths(t *testing.T) {
-	bothPaths(t, func(t *testing.T, c pathCase) {
+// TestRemoteLock_StaleFileReclaimedAtLockPath covers the demonstrated outage shape.
+func TestRemoteLock_StaleFileReclaimedAtLockPath(t *testing.T) {
+	canonicalLockPath(t, func(t *testing.T, c pathCase) {
 		staleFile(t, c.target, time.Hour)
 		token := "reclaimer-" + c.label
 		if code, out := runShell(t, remoteLockAcquireCmd(c.res, token)); code != 0 {
 			t.Fatalf("%s: acquire over stale file: exit=%d out=%s", c.label, code, out)
 		}
 		assertLockOwnerEquals(t, c.lockPath, token, c.label+" reclaimed")
-		if !c.gate {
-			// The canonical path now holds our own lock directory, owned by token.
-			if fi, err := os.Lstat(c.target); err != nil || !fi.IsDir() {
-				t.Fatalf("%s: lock path is not our acquired directory: err=%v", c.label, err)
-			}
-		} else if _, err := os.Lstat(c.target); !os.IsNotExist(err) {
-			t.Fatalf("%s: gate obstruction survived acquisition", c.label)
+		// The canonical path now holds our own lock directory, owned by token.
+		if fi, err := os.Lstat(c.target); err != nil || !fi.IsDir() {
+			t.Fatalf("%s: lock path is not our acquired directory: err=%v", c.label, err)
 		}
 		releaseLockAssertSuccess(t, context.Background(), c.res, token)
 		if _, err := os.Lstat(c.lockPath); !os.IsNotExist(err) {
@@ -202,7 +196,7 @@ func TestRemoteLock_UnsafeObjectsFailClosed(t *testing.T) {
 			t.Fatalf("unsafe object removed instead of refused: %v", err)
 		}
 	})
-	bothPaths(t, func(t *testing.T, c pathCase) {
+	canonicalLockPath(t, func(t *testing.T, c pathCase) {
 		dir := filepath.Join(t.TempDir(), "symlink-target")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("failed to create target: %v", err)
@@ -270,7 +264,7 @@ func TestRemoteLock_HeartbeatRaceAfterRelease(t *testing.T) {
 // rename keeps its identity at the canonical path, is never acquired over, and is never
 // nested inside the staging directory by mv semantics.
 func TestRemoteLock_ReclaimPreservesSuccessor(t *testing.T) {
-	bothPaths(t, func(t *testing.T, c pathCase) {
+	canonicalLockPath(t, func(t *testing.T, c pathCase) {
 		staleFile(t, c.target, time.Hour)
 		swapDir := c.target + "." + c.label + ".orig"
 		script := fmt.Sprintf("mv %s %s; mkdir %s; printf 'live-successor %d\\n' > %s/owner; touch -m -c %s",
@@ -316,7 +310,7 @@ func TestRemoteLock_StagingReplacementRefused(t *testing.T) {
 // revalidation. Its token and content stay canonical, it is never nested or deleted, and the
 // contender never becomes a second holder.
 func TestRemoteLock_CanonicalSuccessorAfterReclaim(t *testing.T) {
-	bothPaths(t, func(t *testing.T, c pathCase) {
+	canonicalLockPath(t, func(t *testing.T, c pathCase) {
 		staleFile(t, c.target, time.Hour)
 		successorTok := "post-reclaim-successor"
 		// Our reclaim rename already landed, so the canonical path is free for a live successor.

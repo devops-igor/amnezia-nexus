@@ -16,25 +16,52 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
 
-func TestRemoteLock_SuccessorLockTOCTOU_PreservesSuccessor(t *testing.T) {
+// TestRemoteLock_CanonicalClaimProtectsSuccessors pins the claim protocol's generation-safe
+// reclamation and proves it functionally below. The acquisition guard is a kernel lock, so
+// these snippets are the canonical lock's own protocol and nothing else.
+func TestRemoteLock_CanonicalClaimProtectsSuccessors(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Verify that remoteLockAcquireCmd contains the generation-safe TOCTOU verification and rollback logic
+	// 1. Verify that the generated claim protocol keeps the generation-safe TOCTOU
+	//    verification and rollback, and that it is fenced by the kernel guard rather than by
+	//    a gate directory.
 	cmdStr := remoteLockAcquireCmd("test_resource", "test_token")
 	expectedTokens := []string{
-		`gate_path="$flock_path.gate"`,
-		`if ! mkdir "$gate_path" 2>/dev/null; then`,
-		`g_info=$(cat "$gate_path/owner" 2>/dev/null)`,
-		`if [ $((g_now - g_mtime)) -ge 15 ] && { [ -z "$g_ts" ] || [ $((g_now - g_ts)) -ge 15 ]; }; then`,
-		`g_ren_dir="$gate_path.stale.$g_now.$$"`,
-		`if [ "$g_ren_tok" = "$g_tok" ] && [ $((g_ren_now - g_ren_mtime)) -ge 15 ] && { [ -z "$g_ts" ] || [ "$g_ren_ts" = "$g_ts" ]; } && { [ -z "$g_ren_ts" ] || [ $((g_ren_now - g_ren_ts)) -ge 15 ]; }; then rm -rf "$g_ren_dir"; else if [ ! -d "$gate_path" ]; then mv "$g_ren_dir" "$gate_path" 2>/dev/null; else rm -rf "$g_ren_dir"; fi; fi`,
-		`g_acq_ts=$(date +%s); echo 'test_token' "$g_acq_ts" > "$gate_path/owner" 2>/dev/null;`,
-		`if [ "$ren_token" = "$stale_token" ] && [ $((ren_now - ren_mtime)) -ge 60 ] && { [ -z "$stale_ts" ] || [ "$ren_ts" = "$stale_ts" ]; } && { [ -z "$ren_ts" ] || [ $((ren_now - ren_ts)) -ge 60 ]; }; then rm -rf "$flock_path.stale.$now.$$"; if mkdir "$flock_path" 2>/dev/null; then rmdir "$gate_path" 2>/dev/null || rm -rf "$gate_path" 2>/dev/null; break; fi; else if [ ! -d "$flock_path" ]; then mv "$flock_path.stale.$now.$$" "$flock_path" 2>/dev/null; else rm -rf "$flock_path.stale.$now.$$"; fi; fi`,
-		`if { [ ! -s "$flock_path.ownerless.$now.$$/owner" ] || [ -z "$ren_token" ]; } && [ $((ren_now - ren_mtime)) -ge 60 ]; then rm -rf "$flock_path.ownerless.$now.$$"; if mkdir "$flock_path" 2>/dev/null; then rmdir "$gate_path" 2>/dev/null || rm -rf "$gate_path" 2>/dev/null; break; fi; else if [ ! -d "$flock_path" ]; then mv "$flock_path.ownerless.$now.$$" "$flock_path" 2>/dev/null; else rm -rf "$flock_path.ownerless.$now.$$"; fi; fi`,
+		`exec 9>>"$gate_path"`,
+		`if ! flock -x -w "$remaining" 9; then`,
+		`if [ "$claimed" -eq 1 ]; then acq_now=$(date +%s); published=0;`,
+		`if [ "$ren_token" = "$stale_token" ] && [ $((ren_now - ren_mtime)) -ge 60 ] && { [ -z "$stale_ts" ] || [ "$ren_ts" = "$stale_ts" ]; } && { [ -z "$ren_ts" ] || [ $((ren_now - ren_ts)) -ge 60 ]; }; then rm -rf "$flock_path.stale.$now.$$"; if mkdir "$flock_path" 2>/dev/null; then claimed=1; fi;`,
+		`if { [ ! -s "$flock_path.ownerless.$now.$$/owner" ] || [ -z "$ren_token" ]; } && [ $((ren_now - ren_mtime)) -ge 60 ]; then rm -rf "$flock_path.ownerless.$now.$$"; if mkdir "$flock_path" 2>/dev/null; then claimed=1; fi;`,
+		`if [ "$published" -ne 1 ]; then rm -rf "$flock_path" 2>/dev/null;`,
 	}
 	for _, expected := range expectedTokens {
 		if !strings.Contains(cmdStr, expected) {
-			t.Fatalf("remoteLockAcquireCmd missing expected TOCTOU protection snippet:\nExpected: %s\nGot cmd: %s", expected, cmdStr)
+			t.Fatalf("remoteLockAcquireCmd missing expected claim-protocol snippet:\nExpected: %s\nGot cmd: %s", expected, cmdStr)
+		}
+	}
+	// The guard must live on a name the pre-#222 directory gate never used, so a leftover
+	// directory cannot block acquisition, and the legacy path may only be inspected.
+	guardPath := remoteLockGuardPath("test_resource")
+	if !strings.Contains(cmdStr, guardPath) {
+		t.Fatalf("acquisition guard is not at the non-colliding guard path %q:\n%s", guardPath, cmdStr)
+	}
+	if strings.Contains(cmdStr, `gate_path=`+ssh.EscapeShellArg(remoteLockLegacyGatePath("test_resource"))) {
+		t.Fatalf("acquisition guard reuses the legacy gate directory path:\n%s", cmdStr)
+	}
+	if !strings.Contains(cmdStr, "legacy_path=") || !strings.Contains(cmdStr, "before this version runs") {
+		t.Fatalf("acquisition command is missing the quiesce refusal for legacy gate debris:\n%s", cmdStr)
+	}
+	// The retired mixed-version behaviour must not come back: an unproven legacy directory is
+	// refused, never reported as a notice while acquisition proceeds beside it.
+	if strings.Contains(cmdStr, "legacy-gate-notice") {
+		t.Fatalf("acquisition command still carries the retired proceed-alongside notice:\n%s", cmdStr)
+	}
+
+	// The pre-fix gate directory must be gone: no gate owner record, no gate mkdir, and no
+	// stale-gate recovery branch.
+	for _, retired := range []string{`"$gate_path/owner"`, `mkdir "$gate_path"`, `mkdir "$flock_path.gate"`, `.stale.$g_now.`} {
+		if strings.Contains(cmdStr, retired) {
+			t.Fatalf("remoteLockAcquireCmd still carries the retired directory-gate step %q:\n%s", retired, cmdStr)
 		}
 	}
 
@@ -229,22 +256,6 @@ func setupAbandonedStaleLock(t *testing.T, lockPath, token string, age time.Dura
 	}
 }
 
-func setupAbandonedStaleGate(t *testing.T, gatePath, token string, age time.Duration) {
-	t.Helper()
-	if err := os.MkdirAll(gatePath, 0755); err != nil {
-		t.Fatalf("failed to create initial gate dir: %v", err)
-	}
-	pastTime := time.Now().Add(-age)
-	if token != "" {
-		if err := os.WriteFile(filepath.Join(gatePath, "owner"), []byte(fmt.Sprintf("%s %d\n", token, pastTime.Unix())), 0644); err != nil {
-			t.Fatalf("failed to write initial gate owner: %v", err)
-		}
-	}
-	if err := os.Chtimes(gatePath, pastTime, pastTime); err != nil {
-		t.Fatalf("failed to set past mtime on gate: %v", err)
-	}
-}
-
 func waitForBarrierFile(t *testing.T, barrierFile string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -277,99 +288,6 @@ func releaseLockAssertSuccess(t *testing.T, ctx context.Context, resName, token 
 	out, err := exec.CommandContext(ctx, "bash", "-c", relCmd).CombinedOutput()
 	if err != nil {
 		t.Fatalf("failed to release lock for %s: %v (out: %s)", token, err, string(out))
-	}
-}
-
-func TestRemoteLock_GenerationRace_StaleReclaimerPreservesActiveSuccessor(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available on this environment")
-	}
-
-	ctx := context.Background()
-	resName := fmt.Sprintf("gen_race_%d", time.Now().UnixNano())
-	lockPath := remoteLockPath(resName)
-	_ = os.RemoveAll(lockPath)
-	defer os.RemoveAll(lockPath)
-
-	tempDir := t.TempDir()
-	barrierReached := filepath.Join(tempDir, "barrier_reached")
-	barrierResume := filepath.Join(tempDir, "barrier_resume")
-
-	// 1. Setup an abandoned stale lock directory with past timestamp (>60s)
-	setupAbandonedStaleLock(t, lockPath, "abandoned-owner-101", 120*time.Second)
-
-	// 2. Slow Reclaimer command with an artificial barrier between the timestamp measurement and the token inspection
-	slowToken := "slow-reclaimer-token"
-	slowCmd := remoteLockAcquireCmd(resName, slowToken)
-
-	barrierInjection := fmt.Sprintf(
-		`if [ $((now - mtime)) -ge 60 ]; then rmdir "$gate_path" 2>/dev/null || rm -rf "$gate_path" 2>/dev/null; touch %s; while [ ! -f %s ]; do sleep 0.01; done; while ! mkdir "$gate_path" 2>/dev/null; do sleep 0.01; done;`,
-		ssh.EscapeShellArg(barrierReached),
-		ssh.EscapeShellArg(barrierResume),
-	)
-	targetPattern := `if [ $((now - mtime)) -ge 60 ]; then`
-	if !strings.Contains(slowCmd, targetPattern) {
-		t.Fatalf("slowCmd missing target pattern for barrier injection: %s", slowCmd)
-	}
-	slowInjectedCmd := strings.Replace(slowCmd, targetPattern, barrierInjection, 1)
-
-	// 3. Launch Slow Reclaimer in a background goroutine
-	slowDone := make(chan error, 1)
-	go func() {
-		cmd := exec.CommandContext(ctx, "bash", "-c", slowInjectedCmd)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			slowDone <- fmt.Errorf("slow reclaimer exited with error: %w (out: %s)", err, string(out))
-			return
-		}
-		slowDone <- nil
-	}()
-
-	// 4. Wait deterministically until Slow Reclaimer has measured the old mtime and paused at the barrier
-	waitForBarrierFile(t, barrierReached, 5*time.Second)
-
-	// 5. Fast Reclaimer executes standard acquisition: reclaims stale lock, acquires fresh lock
-	fastToken := "fast-reclaimer-token"
-	fastCmd := remoteLockAcquireCmd(resName, fastToken)
-	if fastOut, fastErr := exec.CommandContext(ctx, "bash", "-c", fastCmd).CombinedOutput(); fastErr != nil {
-		t.Fatalf("fast reclaimer failed to acquire: %v (out: %s)", fastErr, string(fastOut))
-	}
-	assertLockOwnerEquals(t, lockPath, fastToken, "after fast acquire")
-
-	// 6. Signal Slow Reclaimer to resume
-	if err := os.WriteFile(barrierResume, []byte("ok"), 0644); err != nil {
-		t.Fatalf("failed to write barrier resume: %v", err)
-	}
-
-	// 7. Verify Slow Reclaimer DOES NOT steal or delete Fast Reclaimer's active lock
-	select {
-	case err := <-slowDone:
-		t.Fatalf("MUTUAL EXCLUSION BROKEN: slow reclaimer acquired or exited while fast reclaimer was active: %v", err)
-	case <-time.After(350 * time.Millisecond):
-		// Expected: slow reclaimer is blocked
-	}
-	assertLockOwnerEquals(t, lockPath, fastToken, "while fast active")
-
-	// 8. Fast Reclaimer releases the lock
-	releaseLockAssertSuccess(t, ctx, resName, fastToken)
-
-	// 9. Now Slow Reclaimer can proceed to acquire the lock
-	select {
-	case err := <-slowDone:
-		if err != nil {
-			t.Fatalf("slow reclaimer failed to acquire after fast release: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("slow reclaimer timed out waiting to acquire lock after release")
-	}
-	assertLockOwnerEquals(t, lockPath, slowToken, "after slow reclaimer acquired")
-
-	// 10. Clean up: Slow Reclaimer releases lock
-	releaseLockAssertSuccess(t, ctx, resName, slowToken)
-
-	// Lock dir must be gone
-	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
-		t.Fatalf("lock directory still exists after final release")
 	}
 }
 
@@ -460,297 +378,6 @@ func TestAWGManager_ResolveLockResource_StableUnderTransientDiscoveryGlitch(t *t
 			t.Fatalf("distinct server IDs must resolve to identical lock resource: %s != %s", res1, res2)
 		}
 	})
-}
-
-func TestRemoteLock_GenerationRace_PauseBeforeRename_PreservesSuccessor(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available on this environment")
-	}
-
-	ctx := context.Background()
-	resName := fmt.Sprintf("gen_race_rename_%d", time.Now().UnixNano())
-	lockPath := remoteLockPath(resName)
-	_ = os.RemoveAll(lockPath)
-	defer os.RemoveAll(lockPath)
-
-	tempDir := t.TempDir()
-	barrierReached := filepath.Join(tempDir, "barrier_reached")
-	barrierResume := filepath.Join(tempDir, "barrier_resume")
-
-	// 1. Setup an abandoned stale lock directory with past timestamp (>60s)
-	setupAbandonedStaleLock(t, lockPath, "abandoned-owner-202", 120*time.Second)
-
-	// 2. Slow Reclaimer command with barrier injected right before mv rename
-	slowToken := "slow-reclaimer-token-2"
-	slowCmd := remoteLockAcquireCmd(resName, slowToken)
-
-	targetPattern := `if mv "$flock_path" "$flock_path.stale.$now.$$"`
-	barrierInjection := fmt.Sprintf(
-		`rmdir "$gate_path" 2>/dev/null || rm -rf "$gate_path" 2>/dev/null; touch %s; while [ ! -f %s ]; do sleep 0.01; done; while ! mkdir "$gate_path" 2>/dev/null; do sleep 0.01; done; if mv "$flock_path" "$flock_path.stale.$now.$$"`,
-		ssh.EscapeShellArg(barrierReached),
-		ssh.EscapeShellArg(barrierResume),
-	)
-	if !strings.Contains(slowCmd, targetPattern) {
-		t.Fatalf("slowCmd missing target pattern for barrier injection: %s", slowCmd)
-	}
-	slowInjectedCmd := strings.Replace(slowCmd, targetPattern, barrierInjection, 1)
-
-	// 3. Launch Slow Reclaimer in a background goroutine
-	slowDone := make(chan error, 1)
-	go func() {
-		cmd := exec.CommandContext(ctx, "bash", "-c", slowInjectedCmd)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			slowDone <- fmt.Errorf("slow reclaimer exited with error: %w (out: %s)", err, string(out))
-			return
-		}
-		slowDone <- nil
-	}()
-
-	// 4. Wait until Slow Reclaimer has verified the old mtime and paused right before mv
-	waitForBarrierFile(t, barrierReached, 5*time.Second)
-
-	// 5. Fast Reclaimer acquires fresh lock
-	fastToken := "fast-reclaimer-token-2"
-	fastCmd := remoteLockAcquireCmd(resName, fastToken)
-	if fastOut, fastErr := exec.CommandContext(ctx, "bash", "-c", fastCmd).CombinedOutput(); fastErr != nil {
-		t.Fatalf("fast reclaimer failed to acquire: %v (out: %s)", fastErr, string(fastOut))
-	}
-	assertLockOwnerEquals(t, lockPath, fastToken, "after fast acquire")
-
-	// 6. Signal Slow Reclaimer to resume and attempt mv
-	if err := os.WriteFile(barrierResume, []byte("ok"), 0644); err != nil {
-		t.Fatalf("failed to write barrier resume: %v", err)
-	}
-
-	// 7. Slow Reclaimer renames, detects token/timestamp mismatch inside renamed directory,
-	// and rolls back (restoring Fast Reclaimer's lock). Slow Reclaimer remains blocked.
-	select {
-	case err := <-slowDone:
-		t.Fatalf("MUTUAL EXCLUSION BROKEN: slow reclaimer acquired or exited while fast reclaimer was active: %v", err)
-	case <-time.After(350 * time.Millisecond):
-		// Expected: slow reclaimer is blocked
-	}
-	assertLockOwnerEquals(t, lockPath, fastToken, "while fast active")
-
-	// 8. Fast Reclaimer releases the lock
-	releaseLockAssertSuccess(t, ctx, resName, fastToken)
-
-	// 9. Now Slow Reclaimer acquires the lock
-	select {
-	case err := <-slowDone:
-		if err != nil {
-			t.Fatalf("slow reclaimer failed to acquire after fast release: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("slow reclaimer timed out waiting to acquire lock after release")
-	}
-	assertLockOwnerEquals(t, lockPath, slowToken, "after slow reclaimer acquired")
-
-	// 10. Clean up
-	releaseLockAssertSuccess(t, ctx, resName, slowToken)
-}
-
-func prepareSlowReclaimerInjectedCmd(t *testing.T, resName, slowToken, b1Reached, b1Resume, b2Reached, b2Resume string) string {
-	t.Helper()
-	slowCmd := remoteLockAcquireCmd(resName, slowToken)
-
-	targetPattern1 := `if mv "$flock_path" "$flock_path.stale.$now.$$"`
-	barrier1Injection := fmt.Sprintf(
-		`rmdir "$gate_path" 2>/dev/null || rm -rf "$gate_path" 2>/dev/null; touch %s; while [ ! -f %s ]; do sleep 0.01; done; while ! mkdir "$gate_path" 2>/dev/null; do sleep 0.01; done; if mv "$flock_path" "$flock_path.stale.$now.$$"`,
-		ssh.EscapeShellArg(b1Reached),
-		ssh.EscapeShellArg(b1Resume),
-	)
-	if !strings.Contains(slowCmd, targetPattern1) {
-		t.Fatalf("slowCmd missing targetPattern1 for barrier1 injection: %s", slowCmd)
-	}
-	injected := strings.Replace(slowCmd, targetPattern1, barrier1Injection, 1)
-
-	targetPattern2 := `else if [ ! -d "$flock_path" ]; then`
-	barrier2Injection := fmt.Sprintf(
-		`else touch %s; while [ ! -f %s ]; do sleep 0.01; done; if [ ! -d "$flock_path" ]; then`,
-		ssh.EscapeShellArg(b2Reached),
-		ssh.EscapeShellArg(b2Resume),
-	)
-	if !strings.Contains(injected, targetPattern2) {
-		t.Fatalf("slowInjectedCmd missing targetPattern2 for barrier2 injection: %s", injected)
-	}
-	return strings.Replace(injected, targetPattern2, barrier2Injection, 1)
-}
-
-func verifyContenderCBlocked(t *testing.T, cDone chan error, lockPath, contenderToken string) {
-	t.Helper()
-	select {
-	case err := <-cDone:
-		t.Fatalf("MUTUAL EXCLUSION BROKEN: contender C acquired lock during reclamation window: %v", err)
-	case <-time.After(350 * time.Millisecond):
-		// Expected: contender C is blocked waiting on acquisition gate
-	}
-
-	if ownerBytes, err := os.ReadFile(filepath.Join(lockPath, "owner")); err == nil {
-		if strings.Contains(string(ownerBytes), contenderToken) {
-			t.Fatalf("MUTUAL EXCLUSION BROKEN: Contender C stole lock during reclamation window")
-		}
-	}
-}
-
-func verifySubsequentWinnersSerialized(t *testing.T, ctx context.Context, resName, lockPath, slowToken, contenderToken string, slowDone, cDone chan error) {
-	t.Helper()
-
-	var firstWinner string
-	var otherDone chan error
-	var otherToken string
-
-	select {
-	case err := <-slowDone:
-		if err != nil {
-			t.Fatalf("Slow Reclaimer A failed to acquire after B release: %v", err)
-		}
-		firstWinner = slowToken
-		otherDone = cDone
-		otherToken = contenderToken
-	case err := <-cDone:
-		if err != nil {
-			t.Fatalf("Contender C failed to acquire after B release: %v", err)
-		}
-		firstWinner = contenderToken
-		otherDone = slowDone
-		otherToken = slowToken
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for next contender (A or C) to acquire lock after B release")
-	}
-
-	assertLockOwnerEquals(t, lockPath, firstWinner, "first winner holds lock")
-	releaseLockAssertSuccess(t, ctx, resName, firstWinner)
-
-	select {
-	case err := <-otherDone:
-		if err != nil {
-			t.Fatalf("second contender failed to acquire after first winner release: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for second contender to acquire lock")
-	}
-
-	assertLockOwnerEquals(t, lockPath, otherToken, "second contender holds lock")
-	releaseLockAssertSuccess(t, ctx, resName, otherToken)
-}
-
-func TestRemoteLock_ThreeContender_StaleRecoveryDoesNotDisplaceLiveSuccessorToThirdParty(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available on this environment")
-	}
-
-	ctx := context.Background()
-	resName := fmt.Sprintf("three_contender_%d", time.Now().UnixNano())
-	lockPath := remoteLockPath(resName)
-	gatePath := lockPath + ".gate"
-	_ = os.RemoveAll(lockPath)
-	_ = os.RemoveAll(gatePath)
-	defer func() {
-		_ = os.RemoveAll(lockPath)
-		_ = os.RemoveAll(gatePath)
-	}()
-
-	tempDir := t.TempDir()
-	barrier1Reached := filepath.Join(tempDir, "barrier1_reached")
-	barrier1Resume := filepath.Join(tempDir, "barrier1_resume")
-	barrier2Reached := filepath.Join(tempDir, "barrier2_reached")
-	barrier2Resume := filepath.Join(tempDir, "barrier2_resume")
-
-	// 1. Setup an abandoned stale lock directory with past timestamp (>60s)
-	setupAbandonedStaleLock(t, lockPath, "abandoned-owner-303", 120*time.Second)
-
-	// 2. Prepare Slow Reclaimer A command with two synchronization barriers
-	slowToken := "slow-reclaimer-token-A"
-	slowInjectedCmd := prepareSlowReclaimerInjectedCmd(
-		t, resName, slowToken,
-		barrier1Reached, barrier1Resume,
-		barrier2Reached, barrier2Resume,
-	)
-
-	// 3. Launch Slow Reclaimer A in a background goroutine
-	slowDone := make(chan error, 1)
-	go func() {
-		cmd := exec.CommandContext(ctx, "bash", "-c", slowInjectedCmd)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			slowDone <- fmt.Errorf("slow reclaimer A exited with error: %w (out: %s)", err, string(out))
-			return
-		}
-		slowDone <- nil
-	}()
-
-	// 4. Wait deterministically until Slow Reclaimer A pauses at Barrier 1 (before rename)
-	waitForBarrierFile(t, barrier1Reached, 5*time.Second)
-
-	// 5. Fast Successor B executes standard acquisition, reclaims stale lock, and becomes active owner
-	fastToken := "fast-successor-token-B"
-	fastCmd := remoteLockAcquireCmd(resName, fastToken)
-	if fastOut, fastErr := exec.CommandContext(ctx, "bash", "-c", fastCmd).CombinedOutput(); fastErr != nil {
-		t.Fatalf("fast successor B failed to acquire lock: %v (out: %s)", fastErr, string(fastOut))
-	}
-	assertLockOwnerEquals(t, lockPath, fastToken, "after fast successor B acquire")
-
-	// 6. Signal Slow Reclaimer A to resume from Barrier 1 and execute rename
-	if err := os.WriteFile(barrier1Resume, []byte("ok"), 0644); err != nil {
-		t.Fatalf("failed to write barrier1 resume: %v", err)
-	}
-
-	// 7. Wait until Slow Reclaimer A executes rename and pauses at Barrier 2 (between rename and restore)
-	waitForBarrierFile(t, barrier2Reached, 5*time.Second)
-
-	// Verify that canonical lock path does NOT exist at this moment (it was renamed to .stale...)
-	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
-		t.Fatalf("expected canonical lock path to be absent during rename window, but it exists")
-	}
-
-	// 8. Contender C attempts to acquire the lock during this window
-	contenderToken := "contender-token-C"
-	contenderCmd := remoteLockAcquireCmd(resName, contenderToken)
-	cDone := make(chan error, 1)
-	go func() {
-		cmd := exec.CommandContext(ctx, "bash", "-c", contenderCmd)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			cDone <- fmt.Errorf("contender C exited with error: %w (out: %s)", err, string(out))
-			return
-		}
-		cDone <- nil
-	}()
-
-	// 9. Assert that Contender C CANNOT acquire canonical lock or steal B's active ownership
-	verifyContenderCBlocked(t, cDone, lockPath, contenderToken)
-
-	// 10. Signal Slow Reclaimer A to resume from Barrier 2 (execute rollback/restoration)
-	if err := os.WriteFile(barrier2Resume, []byte("ok"), 0644); err != nil {
-		t.Fatalf("failed to write barrier2 resume: %v", err)
-	}
-
-	// Give A time to restore B's lock and verify B's ownership remains intact
-	time.Sleep(100 * time.Millisecond)
-	assertLockOwnerEquals(t, lockPath, fastToken, "after Slow Reclaimer A restored Fast Successor B lock")
-
-	// Verify neither Slow Reclaimer A nor Contender C acquired while Fast Successor B is active
-	select {
-	case err := <-slowDone:
-		t.Fatalf("MUTUAL EXCLUSION BROKEN: Slow Reclaimer A acquired while B was active: %v", err)
-	case err := <-cDone:
-		t.Fatalf("MUTUAL EXCLUSION BROKEN: Contender C acquired while B was active: %v", err)
-	case <-time.After(200 * time.Millisecond):
-		// Expected: both A and C remain blocked while B holds the lock
-	}
-
-	// 11. Fast Successor B finishes critical section and releases lock
-	releaseLockAssertSuccess(t, ctx, resName, fastToken)
-
-	// 12-15. Verify subsequent contenders (A and C) serialize cleanly and release
-	verifySubsequentWinnersSerialized(t, ctx, resName, lockPath, slowToken, contenderToken, slowDone, cDone)
-
-	// Final verification: lock directory is completely cleaned up
-	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
-		t.Fatalf("canonical lock directory still exists after final release")
-	}
 }
 
 func newSharedHostSSHClient(serverID int64, dockerHealthy *atomic.Bool, configPath string) *mockAWGSSHClient {
@@ -850,10 +477,12 @@ func TestRemoteLock_DiscoveryFailureAndRecovery_ZeroLostUpdates(t *testing.T) {
 
 	canonicalLockPath := "/tmp/amnezia_awg_iface_awg0.lock"
 	_ = os.RemoveAll(canonicalLockPath)
-	_ = os.RemoveAll(canonicalLockPath + ".gate")
+	_ = os.RemoveAll(remoteLockGuardPath("iface_awg0"))
+	_ = os.RemoveAll(remoteLockLegacyGatePath("iface_awg0"))
 	defer func() {
 		_ = os.RemoveAll(canonicalLockPath)
-		_ = os.RemoveAll(canonicalLockPath + ".gate")
+		_ = os.RemoveAll(remoteLockGuardPath("iface_awg0"))
+		_ = os.RemoveAll(remoteLockLegacyGatePath("iface_awg0"))
 	}()
 
 	tempDir := t.TempDir()
@@ -938,144 +567,6 @@ func TestRemoteLock_DiscoveryFailureAndRecovery_ZeroLostUpdates(t *testing.T) {
 	}
 }
 
-func TestRemoteLock_AtomicGateMutex_FencesCanonicalLockAndStaleReclamation(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available on this environment")
-	}
-
-	ctx := context.Background()
-
-	t.Run("LiveGateBlocksContenderFromVacantCanonicalLock", func(t *testing.T) {
-		resName := fmt.Sprintf("gate_block_%d", time.Now().UnixNano())
-		lockPath := remoteLockPath(resName)
-		gatePath := lockPath + ".gate"
-		_ = os.RemoveAll(lockPath)
-		_ = os.RemoveAll(gatePath)
-		defer func() {
-			_ = os.RemoveAll(lockPath)
-			_ = os.RemoveAll(gatePath)
-		}()
-
-		// Create active gate mutex; canonical lock path is intentionally left absent/vacant
-		if err := os.MkdirAll(gatePath, 0755); err != nil {
-			t.Fatalf("failed to create gate dir: %v", err)
-		}
-
-		contenderToken := "contender-blocked-token"
-		contenderCmd := remoteLockAcquireCmd(resName, contenderToken)
-
-		done := make(chan error, 1)
-		go func() {
-			out, err := exec.CommandContext(ctx, "bash", "-c", contenderCmd).CombinedOutput()
-			if err != nil {
-				done <- fmt.Errorf("contender error: %w (out: %s)", err, string(out))
-				return
-			}
-			done <- nil
-		}()
-
-		// Contender must be blocked by the gate mutex even though canonical lock path is absent
-		select {
-		case err := <-done:
-			t.Fatalf("MUTUAL EXCLUSION BROKEN: contender acquired vacant lock while gate mutex was held: %v", err)
-		case <-time.After(350 * time.Millisecond):
-			// Expected: blocked
-		}
-
-		if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
-			t.Fatalf("canonical lock was created while gate mutex was held!")
-		}
-
-		// Release the gate mutex
-		if err := os.RemoveAll(gatePath); err != nil {
-			t.Fatalf("failed to remove gate dir: %v", err)
-		}
-
-		// Contender should now acquire the lock
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("contender failed to acquire after gate release: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("contender timed out waiting to acquire after gate release")
-		}
-
-		assertLockOwnerEquals(t, lockPath, contenderToken, "after gate release")
-		releaseLockAssertSuccess(t, ctx, resName, contenderToken)
-	})
-
-	t.Run("StaleGateCleanedUpAndLockAcquired", func(t *testing.T) {
-		resName := fmt.Sprintf("gate_stale_%d", time.Now().UnixNano())
-		lockPath := remoteLockPath(resName)
-		gatePath := lockPath + ".gate"
-		_ = os.RemoveAll(lockPath)
-		_ = os.RemoveAll(gatePath)
-		defer func() {
-			_ = os.RemoveAll(lockPath)
-			_ = os.RemoveAll(gatePath)
-		}()
-
-		// Create stale gate mutex (>= 15s old)
-		if err := os.MkdirAll(gatePath, 0755); err != nil {
-			t.Fatalf("failed to create gate dir: %v", err)
-		}
-		pastTime := time.Now().Add(-20 * time.Second)
-		if err := os.Chtimes(gatePath, pastTime, pastTime); err != nil {
-			t.Fatalf("failed to set past mtime on gate: %v", err)
-		}
-
-		token := "reclaimer-stale-gate-token"
-		cmdStr := remoteLockAcquireCmd(resName, token)
-		out, err := exec.CommandContext(ctx, "bash", "-c", cmdStr).CombinedOutput()
-		if err != nil {
-			t.Fatalf("failed to acquire lock with stale gate: %v (out: %s)", err, string(out))
-		}
-
-		assertLockOwnerEquals(t, lockPath, token, "acquired after stale gate cleanup")
-		releaseLockAssertSuccess(t, ctx, resName, token)
-
-		if _, err := os.Stat(gatePath); !os.IsNotExist(err) {
-			t.Fatalf("gate path still exists after acquisition and release")
-		}
-	})
-}
-
-func launchContenderAcquire(ctx context.Context, resName, token string) chan error {
-	done := make(chan error, 1)
-	cmd := remoteLockAcquireCmd(resName, token)
-	go func() {
-		out, err := exec.CommandContext(ctx, "bash", "-c", cmd).CombinedOutput()
-		if err != nil {
-			done <- fmt.Errorf("contender exited with error: %w (out: %s)", err, string(out))
-			return
-		}
-		done <- nil
-	}()
-	return done
-}
-
-func assertContenderBlocked(t *testing.T, done chan error, waitDuration time.Duration, errMsg string) {
-	t.Helper()
-	select {
-	case err := <-done:
-		t.Fatalf("%s: %v", errMsg, err)
-	case <-time.After(waitDuration):
-	}
-}
-
-func awaitCommandSuccess(t *testing.T, done chan error, timeout time.Duration, errMsg string) {
-	t.Helper()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("%s: %v", errMsg, err)
-		}
-	case <-time.After(timeout):
-		t.Fatalf("%s: timed out after %v", errMsg, timeout)
-	}
-}
-
 func awaitNextContenderAcquisition(t *testing.T, numContenders int, completed []bool, contenderAcquired []chan struct{}, contenderErrs []chan error) int {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -1110,286 +601,4 @@ func assertNoOtherContenderAcquired(t *testing.T, winnerIdx int, numContenders i
 		default:
 		}
 	}
-}
-
-func TestRemoteLock_ContenderSerializedBehindGateMutex_DuringStaleReclamation(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available on this environment")
-	}
-
-	ctx := context.Background()
-	resName := fmt.Sprintf("gate_ser_%d", time.Now().UnixNano())
-	lockPath := remoteLockPath(resName)
-	gatePath := lockPath + ".gate"
-	_ = os.RemoveAll(lockPath)
-	_ = os.RemoveAll(gatePath)
-	defer func() {
-		_ = os.RemoveAll(lockPath)
-		_ = os.RemoveAll(gatePath)
-	}()
-
-	tempDir := t.TempDir()
-	barrierReached := filepath.Join(tempDir, "barrier_reached")
-	barrierResume := filepath.Join(tempDir, "barrier_resume")
-
-	// 1. Setup an abandoned stale lock directory with past timestamp (>60s)
-	staleToken := "stale-owner-ser-101"
-	setupAbandonedStaleLock(t, lockPath, staleToken, 120*time.Second)
-
-	// 2. Reclaimer A starts acquiring. Inject barrier right after gate is acquired and owner written,
-	// before it inspects or renames $flock_path.
-	reclaimerToken := "reclaimer-gate-token-A"
-	reclaimerCmd := remoteLockAcquireCmd(resName, reclaimerToken)
-
-	targetPattern := fmt.Sprintf(`echo %s "$g_acq_ts" > "$gate_path/owner" 2>/dev/null;`, ssh.EscapeShellArg(reclaimerToken))
-	if !strings.Contains(reclaimerCmd, targetPattern) {
-		t.Fatalf("reclaimerCmd missing target pattern for gate barrier injection: %s", reclaimerCmd)
-	}
-
-	barrierInjection := fmt.Sprintf(
-		`%s touch %s; while [ ! -f %s ]; do sleep 0.01; done;`,
-		targetPattern,
-		ssh.EscapeShellArg(barrierReached),
-		ssh.EscapeShellArg(barrierResume),
-	)
-	reclaimerInjectedCmd := strings.Replace(reclaimerCmd, targetPattern, barrierInjection, 1)
-
-	reclaimerDone := make(chan error, 1)
-	go func() {
-		out, err := exec.CommandContext(ctx, "bash", "-c", reclaimerInjectedCmd).CombinedOutput()
-		if err != nil {
-			reclaimerDone <- fmt.Errorf("reclaimer exited with error: %w (out: %s)", err, string(out))
-			return
-		}
-		reclaimerDone <- nil
-	}()
-
-	// 3. Wait until Reclaimer A has acquired gate mutex and paused
-	waitForBarrierFile(t, barrierReached, 5*time.Second)
-
-	// Verify Reclaimer A holds the gate mutex
-	if _, err := os.Stat(gatePath); os.IsNotExist(err) {
-		t.Fatalf("expected gate directory to exist while Reclaimer A is inside critical section")
-	}
-	assertLockOwnerEquals(t, gatePath, reclaimerToken, "reclaimer holding gate")
-
-	// 4. Start Contender B attempting to acquire the lock
-	contenderToken := "contender-gate-token-B"
-	contenderDone := launchContenderAcquire(ctx, resName, contenderToken)
-
-	// 5. Verify Contender B is strictly blocked behind the gate mutex
-	assertContenderBlocked(t, contenderDone, 350*time.Millisecond, "MUTUAL EXCLUSION BROKEN: contender acquired or exited while reclaimer held gate")
-
-	// 6. Verify Contender B DID NOT touch or alter $flock_path
-	assertLockOwnerEquals(t, lockPath, staleToken, "stale lock must remain untouched while contender is blocked")
-
-	// Verify no stale rename dirs created by contender
-	matches, _ := filepath.Glob(lockPath + ".stale.*")
-	if len(matches) > 0 {
-		t.Fatalf("unexpected stale renamed directory created before reclaimer executed: %v", matches)
-	}
-
-	// 7. Unblock Reclaimer A to proceed with stale reclamation
-	if err := os.WriteFile(barrierResume, []byte("ok"), 0644); err != nil {
-		t.Fatalf("failed to write barrier resume: %v", err)
-	}
-
-	// 8. Wait for Reclaimer A to complete stale reclamation and acquire canonical lock
-	awaitCommandSuccess(t, reclaimerDone, 5*time.Second, "reclaimer failed")
-	assertLockOwnerEquals(t, lockPath, reclaimerToken, "after reclaimer acquired")
-
-	// 9. Contender B is now waiting on the active lock held by Reclaimer A
-	assertContenderBlocked(t, contenderDone, 350*time.Millisecond, "contender acquired while reclaimer is actively holding lock")
-
-	// 10. Reclaimer A releases the lock
-	releaseLockAssertSuccess(t, ctx, resName, reclaimerToken)
-
-	// 11. Contender B should now successfully acquire the lock
-	awaitCommandSuccess(t, contenderDone, 5*time.Second, "contender failed to acquire lock after reclaimer release")
-	assertLockOwnerEquals(t, lockPath, contenderToken, "after contender acquired")
-	releaseLockAssertSuccess(t, ctx, resName, contenderToken)
-
-	// Verify all lock directories are cleaned up
-	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
-		t.Fatalf("lock directory still exists after release")
-	}
-	if _, err := os.Stat(gatePath); !os.IsNotExist(err) {
-		t.Fatalf("gate directory still exists after release")
-	}
-}
-
-func TestRemoteLock_AbandonedGateRecovery_OwnerGenerationValidation(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available on this environment")
-	}
-
-	ctx := context.Background()
-
-	t.Run("FreshGateWithMetadata_ProtectedFromEviction", func(t *testing.T) {
-		resName := fmt.Sprintf("gate_fresh_%d", time.Now().UnixNano())
-		lockPath := remoteLockPath(resName)
-		gatePath := lockPath + ".gate"
-		_ = os.RemoveAll(lockPath)
-		_ = os.RemoveAll(gatePath)
-		defer func() {
-			_ = os.RemoveAll(lockPath)
-			_ = os.RemoveAll(gatePath)
-		}()
-
-		// Create fresh gate (2s old)
-		setupAbandonedStaleGate(t, gatePath, "active-gate-tok", 2*time.Second)
-
-		contenderCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
-		defer cancel()
-
-		cmdStr := remoteLockAcquireCmd(resName, "contender-tok")
-		out, err := exec.CommandContext(contenderCtx, "bash", "-c", cmdStr).CombinedOutput()
-		if err == nil {
-			t.Fatalf("expected contender to fail/timeout on fresh gate, but acquired! out: %s", string(out))
-		}
-
-		// Gate must remain intact
-		if _, statErr := os.Stat(gatePath); os.IsNotExist(statErr) {
-			t.Fatalf("fresh gate was erroneously evicted!")
-		}
-		assertLockOwnerEquals(t, gatePath, "active-gate-tok", "fresh gate owner preserved")
-	})
-
-	t.Run("ExpiredGateWithMetadata_SafelyReclaimed", func(t *testing.T) {
-		resName := fmt.Sprintf("gate_exp_%d", time.Now().UnixNano())
-		lockPath := remoteLockPath(resName)
-		gatePath := lockPath + ".gate"
-		_ = os.RemoveAll(lockPath)
-		_ = os.RemoveAll(gatePath)
-		defer func() {
-			_ = os.RemoveAll(lockPath)
-			_ = os.RemoveAll(gatePath)
-		}()
-
-		// Create expired gate (20s old)
-		setupAbandonedStaleGate(t, gatePath, "stale-gate-tok", 20*time.Second)
-
-		reclaimerToken := "reclaimer-gate-success"
-		cmdStr := remoteLockAcquireCmd(resName, reclaimerToken)
-		out, err := exec.CommandContext(ctx, "bash", "-c", cmdStr).CombinedOutput()
-		if err != nil {
-			t.Fatalf("failed to acquire lock with expired gate: %v (out: %s)", err, string(out))
-		}
-
-		assertLockOwnerEquals(t, lockPath, reclaimerToken, "reclaimed lock owner")
-		releaseLockAssertSuccess(t, ctx, resName, reclaimerToken)
-
-		if _, statErr := os.Stat(gatePath); !os.IsNotExist(statErr) {
-			t.Fatalf("gate directory still exists after release")
-		}
-	})
-
-	t.Run("MtimeExpiredButTimestampFresh_ProtectedFromEviction", func(t *testing.T) {
-		resName := fmt.Sprintf("gate_mtime_skew_%d", time.Now().UnixNano())
-		lockPath := remoteLockPath(resName)
-		gatePath := lockPath + ".gate"
-		_ = os.RemoveAll(lockPath)
-		_ = os.RemoveAll(gatePath)
-		defer func() {
-			_ = os.RemoveAll(lockPath)
-			_ = os.RemoveAll(gatePath)
-		}()
-
-		// Gate directory mtime is expired (25s ago), but owner timestamp is fresh (now)
-		if err := os.MkdirAll(gatePath, 0755); err != nil {
-			t.Fatalf("failed to create gate dir: %v", err)
-		}
-		nowTs := time.Now().Unix()
-		if err := os.WriteFile(filepath.Join(gatePath, "owner"), []byte(fmt.Sprintf("skew-token %d\n", nowTs)), 0644); err != nil {
-			t.Fatalf("failed to write owner: %v", err)
-		}
-		pastTime := time.Now().Add(-25 * time.Second)
-		if err := os.Chtimes(gatePath, pastTime, pastTime); err != nil {
-			t.Fatalf("failed to set past mtime: %v", err)
-		}
-
-		contenderCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
-		defer cancel()
-
-		cmdStr := remoteLockAcquireCmd(resName, "contender-tok")
-		out, err := exec.CommandContext(contenderCtx, "bash", "-c", cmdStr).CombinedOutput()
-		if err == nil {
-			t.Fatalf("expected contender to fail/timeout when gate timestamp is fresh, but acquired! out: %s", string(out))
-		}
-
-		// Gate must NOT be evicted because owner timestamp is fresh
-		if _, statErr := os.Stat(gatePath); os.IsNotExist(statErr) {
-			t.Fatalf("gate with fresh timestamp was erroneously evicted!")
-		}
-		assertLockOwnerEquals(t, gatePath, "skew-token", "skew gate owner preserved")
-	})
-
-	t.Run("TimestampExpiredButMtimeFresh_ProtectedFromEviction", func(t *testing.T) {
-		resName := fmt.Sprintf("gate_ts_skew_%d", time.Now().UnixNano())
-		lockPath := remoteLockPath(resName)
-		gatePath := lockPath + ".gate"
-		_ = os.RemoveAll(lockPath)
-		_ = os.RemoveAll(gatePath)
-		defer func() {
-			_ = os.RemoveAll(lockPath)
-			_ = os.RemoveAll(gatePath)
-		}()
-
-		// Owner timestamp is expired (25s ago), but directory mtime is fresh (now)
-		if err := os.MkdirAll(gatePath, 0755); err != nil {
-			t.Fatalf("failed to create gate dir: %v", err)
-		}
-		pastTs := time.Now().Add(-25 * time.Second).Unix()
-		if err := os.WriteFile(filepath.Join(gatePath, "owner"), []byte(fmt.Sprintf("ts-skew-token %d\n", pastTs)), 0644); err != nil {
-			t.Fatalf("failed to write owner: %v", err)
-		}
-		now := time.Now()
-		if err := os.Chtimes(gatePath, now, now); err != nil {
-			t.Fatalf("failed to set fresh mtime: %v", err)
-		}
-
-		contenderCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
-		defer cancel()
-
-		cmdStr := remoteLockAcquireCmd(resName, "contender-tok")
-		out, err := exec.CommandContext(contenderCtx, "bash", "-c", cmdStr).CombinedOutput()
-		if err == nil {
-			t.Fatalf("expected contender to fail/timeout when gate mtime is fresh, but acquired! out: %s", string(out))
-		}
-
-		// Gate must NOT be evicted because directory mtime is fresh
-		if _, statErr := os.Stat(gatePath); os.IsNotExist(statErr) {
-			t.Fatalf("gate with fresh mtime was erroneously evicted!")
-		}
-		assertLockOwnerEquals(t, gatePath, "ts-skew-token", "ts-skew gate owner preserved")
-	})
-
-	t.Run("OwnerlessCrashedGate_Expired_SafelyReclaimed", func(t *testing.T) {
-		resName := fmt.Sprintf("gate_ownerless_%d", time.Now().UnixNano())
-		lockPath := remoteLockPath(resName)
-		gatePath := lockPath + ".gate"
-		_ = os.RemoveAll(lockPath)
-		_ = os.RemoveAll(gatePath)
-		defer func() {
-			_ = os.RemoveAll(lockPath)
-			_ = os.RemoveAll(gatePath)
-		}()
-
-		// Ownerless gate (token=""), expired 20s ago
-		setupAbandonedStaleGate(t, gatePath, "", 20*time.Second)
-
-		reclaimerToken := "reclaimer-ownerless-gate"
-		cmdStr := remoteLockAcquireCmd(resName, reclaimerToken)
-		out, err := exec.CommandContext(ctx, "bash", "-c", cmdStr).CombinedOutput()
-		if err != nil {
-			t.Fatalf("failed to acquire lock with expired ownerless gate: %v (out: %s)", err, string(out))
-		}
-
-		assertLockOwnerEquals(t, lockPath, reclaimerToken, "ownerless reclaimed lock owner")
-		releaseLockAssertSuccess(t, ctx, resName, reclaimerToken)
-
-		if _, statErr := os.Stat(gatePath); !os.IsNotExist(statErr) {
-			t.Fatalf("gate directory still exists after release")
-		}
-	})
 }
