@@ -44,21 +44,82 @@ import (
 	"github.com/devops-igor/amnezia-nexus/web"
 )
 
-// versionQuery finds every version query in template source: the parameter may be
-// the first one or follow another. Any occurrence is an offender, because the
-// identity of an asset is its own bytes and only asset_url spells that query.
+// versionQuery finds a version parameter in a PLAIN query spelling. Template text
+// is not a plain spelling: an attribute may carry the separator as "&amp;" or
+// "&#38;", and a URL may percent-encode the separator or the key ("%26v%3D",
+// "%3Fv%3D", "%76="). A scan over the raw line misses those and reports a clean
+// template that still ships a version-locked asset, so a line is decoded the way
+// the HTML parser and the URL parser decode it before this is matched. It is
+// applied to every decoded spelling by versionQueryOffenders.
 var versionQuery = regexp.MustCompile(`[?&]v=`)
 
 // versionQueryOffenders returns "line N: text" for every line of src that spells a
-// version query.
+// version query in any spelling that resolves to one.
 func versionQueryOffenders(src string) []string {
 	var offenders []string
 	for i, line := range strings.Split(src, "\n") {
-		if versionQuery.MatchString(line) {
+		if lineSpellsVersionQuery(line) {
 			offenders = append(offenders, "line "+strconv.Itoa(i+1)+": "+strings.TrimSpace(line))
 		}
 	}
 	return offenders
+}
+
+// lineSpellsVersionQuery reports whether one line of template source carries a
+// version query in any spelling that a browser resolves to the same query.
+func lineSpellsVersionQuery(line string) bool {
+	for _, spelling := range decodedSpellings(line) {
+		if spellsVersionQuery(spelling) {
+			return true
+		}
+	}
+	return false
+}
+
+// decodedSpellings returns line and every form of it that HTML-entity and
+// percent-decoding produce, until decoding stops changing it. A template can spell
+// a separator or a query key in any of these forms and a browser reads them all as
+// the same query, so the scan has to read them the same way too.
+func decodedSpellings(line string) []string {
+	spellings := []string{line}
+	current := line
+	for i := 0; i < 4; i++ {
+		decoded := html.UnescapeString(percentDecode(current))
+		if decoded == current {
+			break
+		}
+		spellings = append(spellings, decoded)
+		current = decoded
+	}
+	return spellings
+}
+
+// percentDecode decodes the percent-escapes of one URL fragment and returns the
+// input unchanged when it carries none — a stylesheet's "width: 100%" is not an
+// escape. The result is only ever used to decide whether a version parameter
+// appears, never as a URL to request.
+func percentDecode(s string) string {
+	decoded, err := url.PathUnescape(s)
+	if err != nil {
+		return s
+	}
+	return decoded
+}
+
+// spellsVersionQuery reports whether one spelling carries a version parameter. The
+// literal form is matched directly, and the candidate is also parsed as a URL so
+// the parameter is found wherever it sits in the query and a spelling that differs
+// only by escaping is read the way a browser reads it.
+func spellsVersionQuery(candidate string) bool {
+	if versionQuery.MatchString(candidate) {
+		return true
+	}
+	parsed, err := url.Parse(candidate)
+	if err != nil {
+		return false
+	}
+	_, ok := parsed.Query()["v"]
+	return ok
 }
 
 func TestAssetVersionScannerRejectsEveryVersionQuery(t *testing.T) {
@@ -76,6 +137,18 @@ func TestAssetVersionScannerRejectsEveryVersionQuery(t *testing.T) {
 		{"other action", `<link href="/a.css?v={{ .something_else }}">`, 1},
 		{"empty value", `<link href="/a.css?v=">`, 1},
 		{"version after another parameter", `<link href="/a.css?theme=dark&v=abc">`, 1},
+		// A separator spelled as an HTML entity is the same query to a browser, so
+		// a scan that read the raw text would accept it.
+		{"html-escaped separator", `<link href="/static/css/a.css?theme=dark&amp;v=abc">`, 1},
+		{"numeric-entity separator", `<link href="/static/css/a.css?theme=dark&#38;v=abc">`, 1},
+		// Percent-encoded separators and keys decode to the same parameter.
+		{"percent-encoded separator", `<link href="/static/css/a.css?theme=dark%26v%3Dabc">`, 1},
+		{"percent-encoded query start", `<link href="/static/css/a.css%3Fv%3Dabc">`, 1},
+		{"percent-encoded key", `<link href="/static/css/a.css?%76=abc">`, 1},
+		// Controls: the decoded forms must not turn an unrelated parameter into a
+		// version, and an escaped separator alone is not a defect.
+		{"another parameter behind an escaped separator", `<link href="/static/css/a.css?theme=dark&amp;lang=en">`, 0},
+		{"a parameter whose name starts with v", `<link href="/static/css/a.css?version=2">`, 0},
 		{"no query", `<link href="/static/css/a.css">`, 0},
 		{"one bad line among good ones", "a?v={{ .app_version }}\nb{{ asset_url \"/static/x.js\" }}\nc?v=9", 2},
 	}
@@ -131,36 +204,29 @@ func assetVersionParam(rawURL string) (string, bool) {
 	return versions[0], true
 }
 
-// assetByteFindings reports every script or stylesheet reference in one rendered
-// shell that is not requested under the digest of the bytes this build ships. The
-// reviewed bare assets (untouchedBareShellAssets, owned by the delivery
-// enumeration) are the only references accepted without a version, and they are
-// accepted only bare: a version query there would claim an identity the file's
-// bytes do not derive.
+// assetByteFindings reports every asset reference in one rendered shell that is not
+// requested under the digest of the bytes this build ships. Every reference counts —
+// a stylesheet, a script and the favicon, which /static serves under the same
+// one-day lifetime — and no bare form is accepted: a reference with no version is
+// the defect, reported like any other identity that does not follow the bytes.
 func assetByteFindings(t *testing.T, shell, markup string) []string {
 	t.Helper()
 	links := collectShellLinks(t, markup)
 	var findings []string
-	for _, ref := range append(append([]string{}, links.stylesheets...), links.scripts...) {
-		path, _, hasQuery := strings.Cut(ref, "?")
-		if slices.Contains(untouchedBareShellAssets, path) {
-			if hasQuery {
-				findings = append(findings, shell+": "+path+" is a declared-bare asset but is requested at "+
-					quoteURL(ref)+"; its URL has to stay bare or leave the bare list")
-			}
+	for _, ref := range links.all() {
+		path, _, _ := strings.Cut(ref, "?")
+		want := shippedAssetDigest(t, path)
+		version, ok := assetVersionParam(ref)
+		if ok && version == want {
 			continue
 		}
-		version, ok := assetVersionParam(ref)
 		if !ok {
 			findings = append(findings, shell+": "+path+" is requested without a version parameter ("+
 				quoteURL(ref)+"), so a browser keeps the predecessor copy for up to a day")
 			continue
 		}
-		want := shippedAssetDigest(t, path)
-		if version != want {
-			findings = append(findings, shell+": "+path+" is requested at version "+quoteURL(version)+
-				", want the digest of its bytes "+quoteURL(want)+" (the URL is "+quoteURL(ref)+")")
-		}
+		findings = append(findings, shell+": "+path+" is requested at version "+quoteURL(version)+
+			", want the digest of its bytes "+quoteURL(want)+" (the URL is "+quoteURL(ref)+")")
 	}
 	return findings
 }
@@ -209,10 +275,25 @@ func TestNoTemplateSpellsAVersionQuery(t *testing.T) {
 	}
 }
 
-// shellLinks are the local stylesheet and script references in a rendered page.
+// shellLinks are the local asset references in a rendered page. Every kind is
+// collected, because every one of them is served from /static under the same
+// one-day lifetime and therefore has to carry the identity of its own bytes.
 type shellLinks struct {
 	stylesheets []string
 	scripts     []string
+	// icons are the favicon references. An icon is not a code path, but it is a
+	// cached /static response like the rest, and the issue's requirement is every
+	// asset reference: leaving it out of the collection is exactly how it stayed
+	// bare behind a green guard.
+	icons []string
+}
+
+// all returns every asset reference the page makes.
+func (l shellLinks) all() []string {
+	refs := make([]string, 0, len(l.stylesheets)+len(l.scripts)+len(l.icons))
+	refs = append(refs, l.stylesheets...)
+	refs = append(refs, l.scripts...)
+	return append(refs, l.icons...)
 }
 
 func collectShellLinks(t *testing.T, body string) shellLinks {
@@ -236,6 +317,10 @@ func collectShellLinks(t *testing.T, body string) shellLinks {
 		case strings.EqualFold(tok.Data, "link") && strings.EqualFold(attrs["rel"], "stylesheet"):
 			if strings.HasPrefix(attrs["href"], "/static/") {
 				links.stylesheets = append(links.stylesheets, attrs["href"])
+			}
+		case strings.EqualFold(tok.Data, "link") && strings.EqualFold(attrs["rel"], "icon"):
+			if strings.HasPrefix(attrs["href"], "/static/") {
+				links.icons = append(links.icons, attrs["href"])
 			}
 		case strings.EqualFold(tok.Data, "script"):
 			if strings.HasPrefix(attrs["src"], "/static/") {

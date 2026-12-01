@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ if .site_settings.Title }}{{ .site_settings.Title }}{{ else }}Amnezia Nexus{{ end }} — {{ _ "login" }}</title>
-    <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+    <link rel="icon" type="image/svg+xml" href="{{ asset_url "/static/favicon.svg" }}">
     <link rel="stylesheet" href="{{ asset_url "/static/css/tokens.css" }}">
     <link rel="stylesheet" href="{{ asset_url "/static/css/base.css" }}">
     <link rel="stylesheet" href="{{ asset_url "/static/css/layout.css" }}">
@@ -18,7 +18,7 @@
     <script>!function () { var t = localStorage.getItem('theme') || 'dark'; document.documentElement.setAttribute('data-theme', t) }()</script>
     <script src="{{ asset_url "/static/js/api.js" }}"></script>
     <script src="{{ asset_url "/static/js/ui.js" }}"></script>
-    <script src="/static/js/captcha.js" defer></script>
+    <script src="{{ asset_url "/static/js/captcha.js" }}" defer></script>
     <style>
         .login-wrapper {
             min-height: 100vh;
