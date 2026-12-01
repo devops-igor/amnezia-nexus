@@ -106,7 +106,7 @@ func decodeJSON(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 func TestGetPolicyDefaultsToDisabled(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, adminRequest(t, http.MethodGet, "/api/vpn/policy", nil))
@@ -130,7 +130,7 @@ func TestGetPolicyDefaultsToDisabled(t *testing.T) {
 func TestPolicyEndpointsRejectNonAdmin(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	validBody, err := json.Marshal(policy.DefaultSettings())
 	if err != nil {
@@ -181,7 +181,7 @@ func TestPolicyEndpointsRejectNonAdmin(t *testing.T) {
 func TestPutPolicyRejectsInvalidWithoutOverwriting(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	// Store a known-good record first (enabled=false so activation is a no-op).
 	good := policy.DefaultSettings()
@@ -257,7 +257,7 @@ func TestPutPolicyRejectsInvalidWithoutOverwriting(t *testing.T) {
 func TestPolicySettingsSurviveRestart(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	saved := policy.DefaultSettings()
 	saved.ProxyExceptions = []string{"198.51.100.0/24"}
@@ -274,7 +274,7 @@ func TestPolicySettingsSurviveRestart(t *testing.T) {
 
 	// "Restart": a brand new router instance over the same DB handle, which is what
 	// a process restart produces once the row is durable.
-	r2 := NewRouter(cfg, db, nil)
+	r2 := newTestRouter(t, cfg, db, nil)
 	wGet := httptest.NewRecorder()
 	r2.ServeHTTP(wGet, adminRequest(t, http.MethodGet, "/api/vpn/policy", nil))
 	if wGet.Code != http.StatusOK {
@@ -300,7 +300,7 @@ func TestPolicySettingsSurviveRestart(t *testing.T) {
 func TestPutPolicyEnableFailsClosedWithoutDataPlane(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	enable := policy.DefaultSettings()
 	enable.Enabled = true
@@ -333,7 +333,7 @@ func TestSyncPolicyWithoutStartReportsFailure(t *testing.T) {
 	seedPolicySessions(t, db)
 
 	// 1. No VPN service at all (management-only deployment): 503.
-	rNoSvc := NewRouter(cfg, db, nil)
+	rNoSvc := newTestRouter(t, cfg, db, nil)
 	wNoSvc := httptest.NewRecorder()
 	rNoSvc.ServeHTTP(wNoSvc, adminRequest(t, http.MethodPost, "/api/vpn/policy/sync", nil))
 	if wNoSvc.Code != http.StatusServiceUnavailable {
@@ -452,7 +452,7 @@ func TestPolicyStoreDirResolvesUnderDataDir(t *testing.T) {
 func TestPolicyStatsExposeAggregateCountersOnly(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, adminRequest(t, http.MethodGet, "/api/vpn/policy/stats", nil))

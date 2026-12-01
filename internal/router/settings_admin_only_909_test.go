@@ -63,7 +63,7 @@ func newSettingsRoleRouter(t *testing.T) (http.Handler, func() models.Appearance
 	t.Helper()
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 	readAppearance := func() models.AppearanceSettings {
 		var a models.AppearanceSettings
 		_ = db.GetSetting(context.Background(), "appearance", &a)

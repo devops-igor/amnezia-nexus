@@ -82,7 +82,7 @@ func TestServerLifecyclePlainHTTP(t *testing.T) {
 	_ = ln.Close()
 
 	cfg.Port = port
-	r := NewRouter(cfg, nil, nil)
+	r := newTestRouter(t, cfg, nil, nil)
 	srv := NewServer(cfg, r)
 
 	errCh := make(chan error, 1)
@@ -159,7 +159,7 @@ func TestServerDynamicTLS(t *testing.T) {
 		SecretKey: testSecretKey,
 	}
 
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 	srv := NewServer(cfg, r, db)
 
 	// Test LoadTLSCertificate
@@ -235,7 +235,7 @@ func TestServerCookiePolicyTracksTLS(t *testing.T) {
 		SecretKey: testSecretKey,
 	}
 
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 	srv := NewServer(cfg, r, db)
 
 	policy := srv.cookiePolicy

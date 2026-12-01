@@ -261,6 +261,7 @@ type User struct {
 	ShareEnabled           bool                 `json:"share_enabled" db:"share_enabled"`
 	ShareToken             *string              `json:"share_token,omitempty" db:"share_token"`
 	SharePasswordHash      *string              `json:"-" db:"share_password_hash"`
+	ShareProtectionPending bool                 `json:"-" db:"share_protection_pending"`
 	CreatedAt              time.Time            `json:"created_at" db:"created_at"`
 	LastResetAt            *string              `json:"last_reset_at,omitempty" db:"last_reset_at"`
 	ExpirationDate         *time.Time           `json:"expiration_date,omitempty" db:"expiration_date"`
