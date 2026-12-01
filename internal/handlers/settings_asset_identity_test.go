@@ -9,12 +9,12 @@ package handlers
 // returning administrator reached it with no unusual input. No script or
 // stylesheet a settings template loads may go without a cache identity.
 //
-// The release version is the identity of the whole build: it covers the assets a
-// release changed, and nothing else. A controller edited between releases keeps
-// the predecessor's ?v=<release> URL, so a returning browser runs the old bytes
-// against the new markup. A template that loads such an asset asks for its URL
-// with asset_url, whose query is derived from that asset's own bytes; the sources
-// a release version still covers keep ?v={{ .app_version }}.
+// The release version is the identity of the whole build: it moves only on a
+// release, so an asset edited between releases keeps the predecessor's
+// ?v=<release> URL and a returning browser runs the old bytes against the new
+// markup. A template therefore asks for the asset's URL with asset_url, whose
+// query is derived from that asset's own bytes, and no settings template may
+// identify an asset any other way.
 //
 // Three checks, because each catches what the others cannot:
 //
@@ -30,8 +30,6 @@ package handlers
 //     different contents never share one identity.
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"io/fs"
 	"regexp"
 	"slices"
@@ -98,7 +96,9 @@ type assetIdentity int
 const (
 	// identityUnversioned is the predecessor URL: no identity at all.
 	identityUnversioned assetIdentity = iota
-	// identityReleaseVersion is ?v={{ .app_version }}.
+	// identityReleaseVersion is ?v={{ .app_version }}. No settings template may
+	// declare it: it moves on a release, not when the asset's bytes change, so the
+	// scan reports it as a defect rather than accepting it.
 	identityReleaseVersion
 	// identityAssetBytes is {{ asset_url "/static/…" }}.
 	identityAssetBytes
@@ -176,7 +176,7 @@ func classifyAssetRef(tag, value string) (settingsAssetRef, bool) {
 		return settingsAssetRef{}, false
 	}
 	path, query, hasQuery := strings.Cut(value, "?")
-	if hasQuery && versionAction.MatchString("?"+query) {
+	if hasQuery && versionQuery.MatchString("?"+query) {
 		return settingsAssetRef{path: path, identity: identityReleaseVersion, declared: value}, true
 	}
 	return settingsAssetRef{path: path, identity: identityUnversioned, declared: value}, true
@@ -192,6 +192,10 @@ type settingsSurfaceScan struct {
 	// unversioned are "template: reference" for every reference that declares no
 	// cache identity at all.
 	unversioned []string
+	// releaseVersioned are "template: reference" for every reference identified by
+	// the release version. That identity does not move when the asset's bytes do,
+	// so it is a defect in a settings template.
+	releaseVersioned []string
 }
 
 // scanSettingsSurface reads every settings template and records the assets it
@@ -220,6 +224,9 @@ func scanSettingsSurface(t *testing.T) settingsSurfaceScan {
 			}
 			if ref.identity == identityUnversioned {
 				scan.unversioned = append(scan.unversioned, p+": "+ref.declared)
+			}
+			if ref.identity == identityReleaseVersion {
+				scan.releaseVersioned = append(scan.releaseVersioned, p+": "+ref.declared)
 			}
 		}
 		return nil
@@ -288,65 +295,30 @@ func TestSettingsTemplatesVersionEveryAsset(t *testing.T) {
 	}
 
 	if len(scan.unversioned) > 0 {
-		t.Fatalf("every script and stylesheet a settings template loads must carry a cache identity: "+
-			"?v={{ .app_version }} where the release version still covers the asset, or "+
-			`{{ asset_url "/static/…" }} where the asset's bytes changed without a release. `+
-			"Without one, a browser keeps the previous build's copy for up to a day and runs it "+
-			"against this markup:\n%s", strings.Join(scan.unversioned, "\n"))
+		t.Fatalf("every script and stylesheet a settings template loads must carry the cache identity of "+
+			"its own bytes: `{{ asset_url \"/static/…\" }}. Without one, a browser keeps the previous "+
+			"build's copy for up to a day and runs it against this markup:\n%s",
+			strings.Join(scan.unversioned, "\n"))
 	}
-}
-
-// versionedAssetURL is the URL a template that carries {{ .app_version }} emits
-// for path. It is the release version, so it moves only when a release moves the
-// version: an asset edited between releases keeps its predecessor's URL, which is
-// why an asset that changed without a release is referenced through asset_url
-// instead.
-func versionedAssetURL(path string) string {
-	return path + "?v=" + config.AppVersion
-}
-
-// deliveredAssetDigest is the reference computation for a content-derived URL:
-// the SHA-256 of the bytes this build embeds for path, in hex. It is computed
-// here rather than read from the helper under test, so neither a helper that
-// returned a constant nor a template that skipped the helper can satisfy it.
-func deliveredAssetDigest(t *testing.T, path string) string {
-	t.Helper()
-	body, err := web.StaticFS.ReadFile(strings.TrimPrefix(path, "/"))
-	if err != nil {
-		t.Fatalf("read the embedded asset %s: %v", path, err)
+	if len(scan.releaseVersioned) > 0 {
+		t.Fatalf("a settings template identifies an asset by the release version, which does not move "+
+			"when that asset's bytes change, so a returning browser keeps the predecessor copy; ask for "+
+			"the asset with `{{ asset_url \"/static/…\" }} instead:\n%s",
+			strings.Join(scan.releaseVersioned, "\n"))
 	}
-	sum := sha256.Sum256(body)
-	return hex.EncodeToString(sum[:])
 }
 
 // expectedAssetURL is the URL the page must emit for a reference the template
-// declared: the release version, or the digest of the delivered bytes. A form
-// this helper does not know fails the test instead of passing unexamined.
+// declared: the digest of the delivered bytes. A reference the template declares
+// any other way fails the test instead of passing unexamined — no settings
+// template may carry the release version or a bare path any more.
 func expectedAssetURL(t *testing.T, ref settingsAssetRef) string {
 	t.Helper()
-	switch ref.identity {
-	case identityReleaseVersion:
-		return versionedAssetURL(ref.path)
-	case identityAssetBytes:
-		return ref.path + "?v=" + deliveredAssetDigest(t, ref.path)
-	default:
-		t.Fatalf("%s has %s in the template (%q), so the page cannot cache-identify it",
-			ref.path, ref.identity, ref.declared)
-		return ""
+	if ref.identity != identityAssetBytes {
+		t.Fatalf("%s is declared as %s in the template (%q); a settings template must ask for the "+
+			"asset's own bytes through {{ asset_url \"/static/…\" }}", ref.path, ref.identity, ref.declared)
 	}
-}
-
-// declaredAssetQueries maps every asset a settings template loads to the query
-// that template declared for it: the release version, or the digest of the
-// asset's bytes. A script no settings template loads keeps the release version,
-// which is where the layout's own api.js comes from.
-func declaredAssetQueries(t *testing.T) map[string]string {
-	t.Helper()
-	queries := make(map[string]string)
-	for _, ref := range scanSettingsSurface(t).assets {
-		queries[ref.path] = strings.TrimPrefix(expectedAssetURL(t, ref), ref.path)
-	}
-	return queries
+	return ref.path + "?v=" + shippedAssetDigest(t, ref.path)
 }
 
 // TestPagesLoadEveryControllerUnderItsAssetIdentity proves each page emits the
@@ -430,7 +402,7 @@ func TestSettingsControllerURLCarriesTheAssetBytes(t *testing.T) {
 		}
 	}
 
-	digest := deliveredAssetDigest(t, controller)
+	digest := shippedAssetDigest(t, controller)
 	want := controller + "?v=" + digest
 	if emitted != want {
 		t.Fatalf("the page requests %s at %q, want %q; a browser that cached this controller under "+
@@ -449,13 +421,14 @@ func TestSettingsControllerURLCarriesTheAssetBytes(t *testing.T) {
 // still hold the module that never re-read a paused job under it while the page it
 // runs against is the new one.
 //
-// Two directions, because the identity rule and the registration can fail apart:
+// Two directions, because the identity and the registration are different facts:
 //   - the rendered page requests the module at the digest of the bytes this build
 //     ships, not at the release version;
-//   - withdrawing the registration from web.DeliveredAssets is reported by the
-//     delivery rule, so the entry is load-bearing rather than decorative. The
-//     unmutated render is accepted first, so the rejection is attributable to the
-//     withdrawal.
+//   - the registration is bookkeeping, not the source of the identity: withdrawing
+//     it from web.DeliveredAssets leaves the page requesting the module under the
+//     same digest and leaves the page accepted by the cache-identity rule. An asset
+//     whose URL depended on a list could be served stale by editing that list, and
+//     the registration is required only so the enumeration still reaches the asset.
 func TestSettingsSavedJobsModuleIsRequestedUnderItsBytes(t *testing.T) {
 	const module = "/static/js/gigahost_setup_intents.js"
 
@@ -469,7 +442,7 @@ func TestSettingsSavedJobsModuleIsRequestedUnderItsBytes(t *testing.T) {
 			emitted = src
 		}
 	}
-	want := module + "?v=" + deliveredAssetDigest(t, module)
+	want := module + "?v=" + shippedAssetDigest(t, module)
 	if emitted != want {
 		t.Fatalf("the settings page requests %s at %q, want %q; a browser that cached the "+
 			"previous module under another URL — the release-version URL the predecessor also "+
@@ -482,8 +455,8 @@ func TestSettingsSavedJobsModuleIsRequestedUnderItsBytes(t *testing.T) {
 			"its identity again", module)
 	}
 
-	// Positive control: the shipped render satisfies the delivery rule, so the
-	// findings below are attributable to the withdrawal.
+	// Positive control: the shipped render satisfies the cache-identity rule, so the
+	// comparison below is attributable to the withdrawal.
 	if findings := shellAssetFindings(t, "settings.html", body); len(findings) != 0 {
 		t.Fatalf("the shipped settings page is reported as broken, so the withdrawal control "+
 			"below would prove nothing: %v", findings)
@@ -502,13 +475,23 @@ func TestSettingsSavedJobsModuleIsRequestedUnderItsBytes(t *testing.T) {
 	web.DeliveredAssets = withdrawn
 	t.Cleanup(func() { web.DeliveredAssets = saved })
 
-	findings := shellAssetFindings(t, "settings.html", body)
-	if len(findings) == 0 {
-		t.Fatalf("withdrawing %s from web.DeliveredAssets was accepted, so the content "+
-			"identity on the page is unchecked", module)
+	// The identity is derived from the asset's bytes, so withdrawing the
+	// registration cannot withdraw it: the page still emits the same URL and the
+	// rule still accepts it. A URL that a registration controlled could be made
+	// stale by editing a list, which is the defect this delivery removes.
+	stillEmitted := ""
+	for _, src := range collectShellLinks(t, body).scripts {
+		if path, _, _ := strings.Cut(src, "?"); path == module {
+			stillEmitted = src
+		}
 	}
-	if !strings.Contains(strings.Join(findings, "\n"), module) {
-		t.Fatalf("the finding for the withdrawn registration does not name %s: %v", module, findings)
+	if stillEmitted != want {
+		t.Fatalf("with %s withdrawn from web.DeliveredAssets the page requests it at %q, want %q; "+
+			"the URL must follow the bytes rather than a registration", module, stillEmitted, want)
+	}
+	if findings := shellAssetFindings(t, "settings.html", body); len(findings) != 0 {
+		t.Fatalf("with %s withdrawn from web.DeliveredAssets the shipped page is still reported "+
+			"as broken, so the withdrawal was never an input to the rule: %v", module, findings)
 	}
 }
 

@@ -133,7 +133,7 @@ func TestGigahostAccountAssociationTemplateWiring(t *testing.T) {
 	}
 
 	templates := serversHostingTemplateText(t)
-	if !strings.Contains(templates, versionedTemplateAsset("/static/js/gigahost_account_association.js")) {
+	if !strings.Contains(templates, assetTemplateRef("/static/js/gigahost_account_association.js")) {
 		t.Fatal("settings.html does not load the account association controller")
 	}
 }

@@ -184,6 +184,36 @@ func deliveredStaticCopy(t *testing.T, paths ...string) fstest.MapFS {
 	return root
 }
 
+// templateAssetURLPaths returns every /static path the given shipped template files
+// resolve through asset_url, in document order and without duplicates. A fixture
+// root built from this list cannot be missing an asset the shell asks for, so a
+// shell that starts linking one more asset fails on the missing file instead of
+// rendering against a root nobody remembered to update.
+func templateAssetURLPaths(t *testing.T, files ...string) []string {
+	t.Helper()
+	templatesFS, err := GetTemplatesSubFS()
+	if err != nil {
+		t.Fatalf("GetTemplatesSubFS: %v", err)
+	}
+	var paths []string
+	for _, name := range files {
+		body, err := fs.ReadFile(templatesFS, name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		for _, m := range assetURLActionPattern.FindAllStringSubmatch(string(body), -1) {
+			if !slices.Contains(paths, m[1]) {
+				paths = append(paths, m[1])
+			}
+		}
+	}
+	if len(paths) == 0 {
+		t.Fatalf("no template in %v names an asset through asset_url, so a fixture root built "+
+			"from it would exercise nothing", files)
+	}
+	return paths
+}
+
 // TestVPNScriptsCarryTheAssetBytes reads the shipped scripts block and requires
 // each module's URL to be its path with the digest of the bytes this build
 // ships, in the dependency order the page needs. The resolver the fixture binds
@@ -291,11 +321,11 @@ func deliveredAssetDigestOf(t *testing.T, root fs.FS, path string) string {
 // changed in between, and only that link may move.
 func TestVPNStylesheetURLMovesWithTheAssetBytes(t *testing.T) {
 	const changed = "/static/css/vpn.css"
-	// The whole delivered set is copied, not just the stylesheet: base.html also
-	// requests the table engine through asset_url now, and AssetURL refuses a path
-	// the root does not hold. Copying only the asset under test would make this
-	// check fail for a reason unrelated to the stylesheet it exercises.
-	root := deliveredStaticCopy(t, DeliveredAssets...)
+	// Every asset base.html resolves through asset_url is copied, read from the
+	// shipped template: AssetURLFor refuses a path the root does not hold, and a
+	// hand-kept list would make this check fail for a reason unrelated to the
+	// stylesheet it exercises.
+	root := deliveredStaticCopy(t, templateAssetURLPaths(t, "base.html")...)
 
 	before := stylesheetHrefs(t, renderFileWith(t, "base.html", shellFuncMapWith(assetResolverFor(root))))
 	if got := stylesheetHrefFor(t, before, changed); got != changed+"?v="+deliveredAssetDigest(t, changed) {

@@ -4,30 +4,37 @@ package handlers
 //
 // /static/* is served with Cache-Control: public, max-age=86400, so a browser
 // that already holds a stylesheet keeps using it for up to a day unless the URL
-// changes. The URL changes only if the version query is the release version. A
-// literal such as ?v=1.1.0 never changes, so a corrected stylesheet can sit
-// behind a stale cache entry.
+// changes. The release version in a query changes only when a release moves it,
+// so an asset edited inside one release keeps the URL its predecessor served and
+// a returning browser runs the old bytes against the new markup. Every asset
+// reference therefore asks for the URL derived from that asset's own bytes
+// (asset_url), and a version query is a defect in any form.
 //
-// Two checks, because each catches what the other cannot:
+// Three checks, because each catches what the others cannot:
 //
-//   - a source scan: no template may spell a version query as anything but
-//     {{ .app_version }}. A render check alone cannot see a hardcoded value that
-//     happens to equal the current version (api.js?v=2.5.0 did), and it would
-//     pass the day before the next release breaks it;
-//   - a render check: the four shells (the layout that every signed-in page
-//     extends, and the three standalone pages) really emit the current version
-//     on every stylesheet and every versioned script, and nothing else about
-//     those links differs.
+//   - a source scan: no template may spell a version query at all, and the shells
+//     that must link assets through asset_url really do. A render check alone
+//     cannot see a literal path left in a template nothing renders;
+//   - a render check: every /static script and stylesheet the four shells emit is
+//     requested under the digest of the bytes this build ships, parsed as a query
+//     parameter so the version is found wherever it sits;
+//   - a byte-change check: changing one asset's bytes moves its URL and leaves an
+//     unchanged asset's URL alone. Pinning the emitted query would pass for both
+//     contents and prove nothing.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"golang.org/x/net/html"
 
@@ -37,59 +44,135 @@ import (
 	"github.com/devops-igor/amnezia-nexus/web"
 )
 
-// versionQuery finds every version query; versionAction is the only accepted
-// continuation of one.
-var (
-	versionQuery  = regexp.MustCompile(`\?v=`)
-	versionAction = regexp.MustCompile(`^\?v=\{\{\s*\.app_version\s*\}\}`)
-)
+// versionQuery finds every version query in template source: the parameter may be
+// the first one or follow another. Any occurrence is an offender, because the
+// identity of an asset is its own bytes and only asset_url spells that query.
+var versionQuery = regexp.MustCompile(`[?&]v=`)
 
-// hardcodedAssetVersions returns "line N: text" for every version query in src
-// that is not followed by the app_version action.
-func hardcodedAssetVersions(src string) []string {
+// versionQueryOffenders returns "line N: text" for every line of src that spells a
+// version query.
+func versionQueryOffenders(src string) []string {
 	var offenders []string
 	for i, line := range strings.Split(src, "\n") {
-		for _, loc := range versionQuery.FindAllStringIndex(line, -1) {
-			if !versionAction.MatchString(line[loc[0]:]) {
-				offenders = append(offenders, "line "+strconv.Itoa(i+1)+": "+strings.TrimSpace(line))
-				break
-			}
+		if versionQuery.MatchString(line) {
+			offenders = append(offenders, "line "+strconv.Itoa(i+1)+": "+strings.TrimSpace(line))
 		}
 	}
 	return offenders
 }
 
-func TestAssetVersionScannerRecognisesOnlyTheAppVersionAction(t *testing.T) {
+func TestAssetVersionScannerRejectsEveryVersionQuery(t *testing.T) {
 	cases := []struct {
 		name string
 		src  string
 		want int
 	}{
-		{"action", `<link href="/static/css/a.css?v={{ .app_version }}">`, 0},
-		{"action without spaces", `<script src="/x.js?v={{.app_version}}"></script>`, 0},
+		{"content identity", `<link href="{{ asset_url "/static/css/a.css" }}">`, 0},
+		{"content identity without spaces", `<script src="{{asset_url "/x.js"}}"></script>`, 0},
+		{"release version action", `<link href="/static/css/a.css?v={{ .app_version }}">`, 1},
+		{"release version without spaces", `<script src="/x.js?v={{.app_version}}"></script>`, 1},
 		{"literal version", `<link href="/static/css/a.css?v=1.1.0">`, 1},
 		{"literal matching the release", `<script src="/x.js?v=2.5.0"></script>`, 1},
 		{"other action", `<link href="/a.css?v={{ .something_else }}">`, 1},
 		{"empty value", `<link href="/a.css?v=">`, 1},
+		{"version after another parameter", `<link href="/a.css?theme=dark&v=abc">`, 1},
 		{"no query", `<link href="/static/css/a.css">`, 0},
-		{"one bad line among good ones", "a?v={{ .app_version }}\nb?v=9\nc?v={{ .app_version }}", 1},
+		{"one bad line among good ones", "a?v={{ .app_version }}\nb{{ asset_url \"/static/x.js\" }}\nc?v=9", 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := hardcodedAssetVersions(tc.src); len(got) != tc.want {
-				t.Fatalf("hardcodedAssetVersions(%q) = %v, want %d offender(s)", tc.src, got, tc.want)
+			if got := versionQueryOffenders(tc.src); len(got) != tc.want {
+				t.Fatalf("versionQueryOffenders(%q) = %v, want %d offender(s)", tc.src, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestNoTemplateHardcodesAnAssetVersion(t *testing.T) {
+// TestAssetVersionParamReadsTheQueryNotThePrefix is the control for the parser the
+// render check uses. The version is a query PARAMETER: a URL that spells another
+// parameter first still carries it, and a matcher for a leading "?v=" would report
+// such an asset as unversioned and accept a URL whose version it never read.
+func TestAssetVersionParamReadsTheQueryNotThePrefix(t *testing.T) {
+	cases := []struct {
+		name   string
+		url    string
+		want   string
+		wantOK bool
+	}{
+		{"version only", "/static/css/a.css?v=abc123", "abc123", true},
+		{"version after another parameter", "/static/css/a.css?theme=dark&v=abc123", "abc123", true},
+		{"version before another parameter", "/static/css/a.css?v=abc123&theme=dark", "abc123", true},
+		{"another parameter only", "/static/css/a.css?theme=dark", "", false},
+		{"no query at all", "/static/css/a.css", "", false},
+		{"empty version", "/static/css/a.css?v=", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := assetVersionParam(tc.url)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("assetVersionParam(%q) = (%q, %v), want (%q, %v)", tc.url, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+// assetVersionParam returns the v parameter of one asset URL, whether or not it is
+// the first parameter. The second result distinguishes "no version parameter" from
+// "an empty one", which a URL with a trailing "?v=" would otherwise hide.
+func assetVersionParam(rawURL string) (string, bool) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false
+	}
+	versions, ok := parsed.Query()["v"]
+	if !ok || len(versions) == 0 {
+		return "", false
+	}
+	return versions[0], true
+}
+
+// assetByteFindings reports every script or stylesheet reference in one rendered
+// shell that is not requested under the digest of the bytes this build ships. The
+// reviewed bare assets (untouchedBareShellAssets, owned by the delivery
+// enumeration) are the only references accepted without a version, and they are
+// accepted only bare: a version query there would claim an identity the file's
+// bytes do not derive.
+func assetByteFindings(t *testing.T, shell, markup string) []string {
+	t.Helper()
+	links := collectShellLinks(t, markup)
+	var findings []string
+	for _, ref := range append(append([]string{}, links.stylesheets...), links.scripts...) {
+		path, _, hasQuery := strings.Cut(ref, "?")
+		if slices.Contains(untouchedBareShellAssets, path) {
+			if hasQuery {
+				findings = append(findings, shell+": "+path+" is a declared-bare asset but is requested at "+
+					quoteURL(ref)+"; its URL has to stay bare or leave the bare list")
+			}
+			continue
+		}
+		version, ok := assetVersionParam(ref)
+		if !ok {
+			findings = append(findings, shell+": "+path+" is requested without a version parameter ("+
+				quoteURL(ref)+"), so a browser keeps the predecessor copy for up to a day")
+			continue
+		}
+		want := shippedAssetDigest(t, path)
+		if version != want {
+			findings = append(findings, shell+": "+path+" is requested at version "+quoteURL(version)+
+				", want the digest of its bytes "+quoteURL(want)+" (the URL is "+quoteURL(ref)+")")
+		}
+	}
+	return findings
+}
+
+func TestNoTemplateSpellsAVersionQuery(t *testing.T) {
 	templates, err := web.GetTemplatesSubFS()
 	if err != nil {
 		t.Fatalf("GetTemplatesSubFS: %v", err)
 	}
 	var scanned []string
 	var offenders []string
+	contentAddressed := map[string]int{}
 	walkErr := fs.WalkDir(templates, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".html") {
 			return err
@@ -99,7 +182,8 @@ func TestNoTemplateHardcodesAnAssetVersion(t *testing.T) {
 			return readErr
 		}
 		scanned = append(scanned, path)
-		for _, o := range hardcodedAssetVersions(string(body)) {
+		contentAddressed[path] = len(assetURLAction.FindAllString(string(body), -1))
+		for _, o := range versionQueryOffenders(string(body)) {
 			offenders = append(offenders, path+": "+o)
 		}
 		return nil
@@ -111,10 +195,17 @@ func TestNoTemplateHardcodesAnAssetVersion(t *testing.T) {
 		if !slices.Contains(scanned, shell) {
 			t.Fatalf("the scan did not reach %s (scanned %d files); an empty scan proves nothing", shell, len(scanned))
 		}
+		// The conversion is the point of this check: a shell that spells no version
+		// query because it stopped linking anything would pass the scan above while
+		// serving every asset bare.
+		if contentAddressed[shell] == 0 {
+			t.Fatalf("%s links no asset through asset_url, so the scan above found nothing to protect", shell)
+		}
 	}
 	if len(offenders) > 0 {
-		t.Fatalf("a hardcoded asset version never changes, so a corrected asset can stay cached for "+
-			"up to a day; use ?v={{ .app_version }}:\n%s", strings.Join(offenders, "\n"))
+		t.Fatalf("an asset URL must be derived from the asset's bytes, not from a version query: "+
+			"a release constant does not move when the file changes, so a corrected asset stays "+
+			"cached for up to a day; use {{ asset_url \"/static/…\" }}:\n%s", strings.Join(offenders, "\n"))
 	}
 }
 
@@ -198,36 +289,6 @@ func renderChangePasswordPage(t *testing.T) string {
 	return w.Body.String()
 }
 
-// shellDeclaredAsset is one asset a shell template links, with the identity the
-// template declared for it.
-type shellDeclaredAsset struct {
-	query    string
-	identity assetIdentity
-}
-
-// shellDeclaredAssets maps every /static asset one shell template declares to
-// the identity that template declared for it. The declared form is read from the
-// shipped template rather than from a list kept here, so a second copy of "which
-// asset uses which form" cannot drift from the page.
-func shellDeclaredAssets(t *testing.T, shell string) map[string]shellDeclaredAsset {
-	t.Helper()
-	body, err := web.TemplatesFS.ReadFile("templates/" + shell)
-	if err != nil {
-		t.Fatalf("read %s: %v", shell, err)
-	}
-	assets := make(map[string]shellDeclaredAsset)
-	for _, ref := range settingsSurfaceAssets(string(body)) {
-		declared := shellDeclaredAsset{identity: ref.identity}
-		if ref.identity != identityUnversioned {
-			declared.query = strings.TrimPrefix(expectedAssetURL(t, ref), ref.path)
-		}
-		assets[ref.path] = declared
-	}
-	return assets
-}
-
-// renderVPNPageFor returns one of the three VPN documents through its production
-// handler, so the render is the application's own path and not a test assembly.
 // renderVPNPageFor returns the VPN page through its production handler, so the
 // render is the application's own path and not a test assembly.
 //
@@ -315,21 +376,18 @@ func assertPageLoadsModulesUnderTheirBytes(t *testing.T, page string, wantOrder 
 		if got := emitted[path]; got != want {
 			t.Errorf("%s is served at %q, want %q", path, got, want)
 		}
-		if strings.HasSuffix(emitted[path], "?v="+config.AppVersion) {
-			t.Errorf("%s is identified by the release version, which did not move in this delivery", path)
+		if version, _ := assetVersionParam(emitted[path]); version == config.AppVersion {
+			t.Errorf("%s is identified by the release version %q, which does not move with its bytes",
+				path, config.AppVersion)
 		}
 	}
 }
 
-func TestShellsRenderTheCurrentAppVersionOnVersionedAssets(t *testing.T) {
-	if config.AppVersion == "" {
-		t.Fatal("config.AppVersion is empty, so a missing value could not be told from a present one")
-	}
-	want := "?v=" + config.AppVersion
-
-	// The stylesheet set and order are not part of this change, so they are
-	// pinned here to prove the links differ in the identity query and nothing
-	// else.
+// TestEveryShellAssetLinkCarriesItsOwnBytes renders the four shells through their
+// production handlers and requires every asset they load to be requested under the
+// digest of its own bytes. The stylesheet set and order are pinned here so the
+// links are shown to differ in the identity query and nothing else.
+func TestEveryShellAssetLinkCarriesItsOwnBytes(t *testing.T) {
 	wantStylesheets := []string{
 		"/static/css/tokens.css", "/static/css/base.css", "/static/css/layout.css",
 		"/static/css/components.css", "/static/css/tables.css", "/static/css/server.css",
@@ -339,15 +397,11 @@ func TestShellsRenderTheCurrentAppVersionOnVersionedAssets(t *testing.T) {
 	shells := []struct {
 		name   string
 		render func(t *testing.T) string
-		// versionedScripts are the script paths that carry the release version as
-		// their query today.
-		versionedScripts []string
+		// scripts are the script paths the shell must still load; a shell that
+		// dropped one would pass the identity check by linking nothing.
+		scripts []string
 	}{
 		{"base.html (layout, via /settings)", func(t *testing.T) string { return renderSettingsPage(t, models.RoleAdmin) },
-			// The layout's own versioned script, then every settings controller. Each
-			// one's query is the identity the template that loads it declares — the
-			// release version, or the digest of the asset's bytes — so the two checks
-			// read the same templates and cannot drift.
 			append([]string{"/static/js/api.js"}, settingsSurfaceControllers...)},
 		{"login.html", renderLoginPage, []string{"/static/js/api.js"}},
 		{"setup.html", renderSetupPage, nil},
@@ -362,72 +416,186 @@ func TestShellsRenderTheCurrentAppVersionOnVersionedAssets(t *testing.T) {
 			}
 			links := collectShellLinks(t, body)
 
-			// Each shell declares exactly one identity per asset it links. A
-			// stylesheet or controller this change replaced carries the digest of
-			// its own bytes, because the release version is the URL its
-			// predecessor also served.
-			declared := shellDeclaredAssets(t, strings.Fields(shell.name)[0])
-
 			var gotPaths []string
 			for _, href := range links.stylesheets {
-				path, query, _ := strings.Cut(href, "?")
+				path, _, _ := strings.Cut(href, "?")
 				gotPaths = append(gotPaths, path)
-				declaration, ok := declared[path]
-				if !ok {
-					t.Errorf("stylesheet %s is linked but no shell template declares its identity", path)
-					continue
-				}
-				// The assets this change replaced must be cache-identified;
-				// the others keep the identity they already carry, including the
-				// layout's own bare scripts, which are not part of this change.
-				if path == "/static/css/vpn.css" && declaration.identity != identityAssetBytes {
-					t.Errorf("stylesheet %s is declared as %s; this delivery changed its bytes without "+
-						"moving the release, so it must be identified by the bytes themselves", path, declaration.identity)
-				}
-				if declaration.identity == identityUnversioned {
-					continue
-				}
-				if "?"+query != declaration.query {
-					t.Errorf("stylesheet %s carries %q, want %q (declared in the template)", path, "?"+query, declaration.query)
-				}
 			}
 			if !slices.Equal(gotPaths, wantStylesheets) {
 				t.Errorf("stylesheet links changed:\n got: %v\nwant: %v", gotPaths, wantStylesheets)
 			}
 
-			seen := map[string]string{}
-			for _, src := range links.scripts {
-				path, query, hasQuery := strings.Cut(src, "?")
-				if !hasQuery {
-					continue
+			for _, path := range shell.scripts {
+				found := false
+				for _, src := range links.scripts {
+					if base, _, _ := strings.Cut(src, "?"); base == path {
+						found = true
+						break
+					}
 				}
-				seen[path] = "?" + query
-			}
-			// A settings controller is compared with the identity its own template
-			// declares. A script this delivery changed carries the digest of its
-			// bytes — the layout's table engine is one, and it must not be held to
-			// the release version the predecessor also served. Anything else must
-			// carry the release version.
-			controllers := declaredAssetQueries(t)
-			for path, query := range seen {
-				wantQuery, ok := controllers[path]
-				if !ok && slices.Contains(web.DeliveredAssets, path) {
-					delivered := expectedAssetURL(t, settingsAssetRef{path: path, identity: identityAssetBytes})
-					wantQuery = strings.TrimPrefix(delivered, path)
-					ok = true
-				}
-				if !ok {
-					wantQuery = want
-				}
-				if query != wantQuery {
-					t.Errorf("script %s carries %q, want %q", path, query, wantQuery)
+				if !found {
+					t.Errorf("%s no longer loads %s (scripts seen: %v)", shell.name, path, links.scripts)
 				}
 			}
-			for _, path := range shell.versionedScripts {
-				if _, ok := seen[path]; !ok {
-					t.Errorf("script %s lost its cache-identity query (versioned scripts seen: %v)", path, seen)
-				}
+
+			if findings := assetByteFindings(t, strings.Fields(shell.name)[0], body); len(findings) > 0 {
+				t.Fatalf("every asset a shell loads must be requested under its own bytes:\n%s",
+					strings.Join(findings, "\n"))
 			}
 		})
+	}
+}
+
+// TestAssetByteCheckRejectsTheReleaseVersionAndReadsLaterParameters is the control
+// for the render check above: it works on a real render, rewrites one reference,
+// and requires the rule to report it. It also carries the case the check exists to
+// get right — the version sitting behind another query parameter — in both
+// directions, so a matcher for a leading "?v=" could not pass it.
+func TestAssetByteCheckRejectsTheReleaseVersionAndReadsLaterParameters(t *testing.T) {
+	const path = "/static/css/tokens.css"
+
+	body := renderSettingsPage(t, models.RoleAdmin)
+	links := collectShellLinks(t, body)
+	emitted := ""
+	for _, href := range links.stylesheets {
+		if base, _, _ := strings.Cut(href, "?"); base == path {
+			emitted = href
+		}
+	}
+	if emitted == "" {
+		t.Fatalf("the shell does not link %s, so this control has nothing to mutate", path)
+	}
+
+	// Positive control: the shipped render is accepted, so a rejection below is
+	// attributable to the mutation rather than to the rule failing always.
+	if findings := assetByteFindings(t, "settings.html", body); len(findings) != 0 {
+		t.Fatalf("the shipped render is reported as broken, so the controls below would prove nothing: %v",
+			findings)
+	}
+
+	digest := shippedAssetDigest(t, path)
+	if digest == config.AppVersion {
+		t.Fatalf("the digest of %s equals the release version, so this control cannot tell them apart", path)
+	}
+
+	mutations := []struct {
+		name  string
+		url   string
+		wantF bool
+	}{
+		// The version behind another parameter still identifies the asset, so the
+		// check has to find it: a matcher for a leading "?v=" would accept the next
+		// line, which carries the release constant.
+		{"digest after another parameter", path + "?theme=dark&v=" + digest, false},
+		{"release version after another parameter", path + "?theme=dark&v=" + config.AppVersion, true},
+		{"release version alone", path + "?v=" + config.AppVersion, true},
+		{"no version at all", path, true},
+	}
+	for _, m := range mutations {
+		t.Run(m.name, func(t *testing.T) {
+			mutated := strings.Replace(body, `href="`+emitted+`"`, `href="`+m.url+`"`, 1)
+			if mutated == body {
+				t.Fatalf("could not rewrite the %s reference; the control would pass without exercising the rule", path)
+			}
+			findings := assetByteFindings(t, "settings.html", mutated)
+			if m.wantF {
+				if len(findings) == 0 {
+					t.Fatalf("a shell requesting %s at %q was accepted; the check cannot fail on the defect "+
+						"it exists to catch", path, m.url)
+				}
+				if !strings.Contains(strings.Join(findings, "\n"), path) {
+					t.Fatalf("the finding does not name %s: %v", path, findings)
+				}
+				return
+			}
+			if len(findings) != 0 {
+				t.Fatalf("%s at %q carries the right version behind another parameter, but was reported: %v",
+					path, m.url, findings)
+			}
+		})
+	}
+}
+
+// TestTemplateAssetURLFallsBackToTheUnversionedPath pins the one decision the
+// template helper makes on its own. A path this build cannot read is returned as it
+// was rather than failing the page render: one stale asset reference must not take
+// the whole panel down, and an unversioned URL is exactly what the page emitted
+// before asset_url existed. The delivery rule reports such a reference, so the
+// degradation is caught in the templates rather than being invisible at runtime.
+func TestTemplateAssetURLFallsBackToTheUnversionedPath(t *testing.T) {
+	known, err := web.AssetURL("/static/css/tokens.css")
+	if err != nil {
+		t.Fatalf("AssetURL(tokens.css): %v", err)
+	}
+	if got := templateAssetURL("/static/css/tokens.css"); got != known {
+		t.Fatalf("templateAssetURL(tokens.css) = %q, want the production URL %q", got, known)
+	}
+
+	for _, path := range []string{
+		"/static/js/absent-delivery.js", // shipped path prefix, no such file
+		"https://cdn.example/x.js",      // not a /static asset at all
+		"",
+	} {
+		if got := templateAssetURL(path); got != path {
+			t.Fatalf("templateAssetURL(%q) = %q, want the path unchanged so the render still "+
+				"produces a page", path, got)
+		}
+	}
+}
+
+// TestRenderedAssetURLFollowsTheAssetBytes proves the query is an identity rather
+// than a constant that happens to be right today. The shell is rendered twice with
+// one converted asset's bytes changed between the renders; its URL must move, and
+// an asset whose bytes did not change must keep its URL.
+//
+// The first half reads the production render and compares with the digest of the
+// shipped bytes, so the assertion does not depend on the release version at all.
+func TestRenderedAssetURLFollowsTheAssetBytes(t *testing.T) {
+	const changed = "/static/js/api.js"
+	const unchanged = "/static/css/tokens.css"
+
+	body := renderLoginPage(t)
+	links := collectShellLinks(t, body)
+	if want := changed + "?v=" + shippedAssetDigest(t, changed); !slices.Contains(links.scripts, want) {
+		t.Fatalf("the login shell requests %v, want %s at %q (the digest of the shipped bytes)",
+			links.scripts, changed, want)
+	}
+
+	// The fixture renders the same template logic over a mutable copy of the bytes,
+	// so one asset can change and every other reference stays shipped. The root is
+	// derived from the shipped template, so it carries every asset the shell asks
+	// for.
+	root := deliveredStaticCopyFor(t, "base.html")
+	before := renderBaseShellWithIdentityRoot(t, root)
+	beforeURL := urlForAsset(t, before, changed)
+	if beforeURL == "" {
+		t.Fatalf("the shell does not request %s, so its cache identity is not exercised", changed)
+	}
+	if want := changed + "?v=" + shippedAssetDigest(t, changed); beforeURL != want {
+		t.Fatalf("the shell requests %s at %q, want %q", changed, beforeURL, want)
+	}
+
+	unchangedURL := urlForAsset(t, before, unchanged)
+	if unchangedURL == "" {
+		t.Fatalf("the shell does not request %s, so the unchanged-URL control proves nothing", unchanged)
+	}
+
+	// Change exactly one asset's bytes, the way editing that file does.
+	name := strings.TrimPrefix(changed, "/")
+	root[name] = &fstest.MapFile{Data: append(append([]byte{}, root[name].Data...), []byte("\n// edited\n")...)}
+
+	after := renderBaseShellWithIdentityRoot(t, root)
+	afterURL := urlForAsset(t, after, changed)
+	if afterURL == beforeURL {
+		t.Fatalf("%s is requested at %q before and after its bytes changed, so the URL does not follow "+
+			"the bytes and a browser keeps the predecessor copy", changed, beforeURL)
+	}
+	sum := sha256.Sum256(root[name].Data)
+	if want := changed + "?v=" + hex.EncodeToString(sum[:]); afterURL != want {
+		t.Fatalf("%s is requested at %q after its bytes changed, want %q", changed, afterURL, want)
+	}
+	if got := urlForAsset(t, after, unchanged); got != unchangedURL {
+		t.Fatalf("%s moved from %q to %q when another asset changed; an unchanged asset must keep its "+
+			"URL or every visit refetches the whole set", unchanged, unchangedURL, got)
 	}
 }
