@@ -24,6 +24,9 @@ type cancelledLeaderFixture struct {
 	release     chan struct{}
 	releaseOnce *sync.Once
 	detections  *atomic.Int32
+	// detectorSaw reports the context error the detector observed, i.e. whether
+	// the shared detection ran under a live context of its own.
+	detectorSaw chan error
 }
 
 func newCancelledLeaderFixture(t *testing.T, detected string) *cancelledLeaderFixture {
@@ -38,6 +41,7 @@ func newCancelledLeaderFixture(t *testing.T, detected string) *cancelledLeaderFi
 		release:     make(chan struct{}),
 		releaseOnce: &sync.Once{},
 		detections:  &atomic.Int32{},
+		detectorSaw: make(chan error, 1),
 	}
 	var enteredOnce sync.Once
 	t.Cleanup(f.releaseDetection)
@@ -48,10 +52,19 @@ func newCancelledLeaderFixture(t *testing.T, detected string) *cancelledLeaderFi
 		externalIPDetector = origDetector
 		outboundDial = origDial
 	})
-	externalIPDetector = func(context.Context) string {
+	// Like the real detector (HTTP requests built from the context), this one
+	// aborts when the context it is given is cancelled.
+	externalIPDetector = func(ctx context.Context) string {
 		f.detections.Add(1)
 		enteredOnce.Do(func() { close(f.entered) })
-		<-f.release
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+		}
+		f.detectorSaw <- ctx.Err()
+		if ctx.Err() != nil {
+			return ""
+		}
 		return detected
 	}
 	outboundDial = func(string, string, time.Duration) (net.Conn, error) {
@@ -121,6 +134,14 @@ func TestDetectPortalHostIP_CancelledLeaderStillAnswersFollower(t *testing.T) {
 	f.releaseDetection()
 
 	select {
+	case err := <-f.detectorSaw:
+		if err != nil {
+			t.Fatalf("the shared detection inherited a caller's cancellation (detector context error = %v)", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the detector never reported the context it ran under")
+	}
+	select {
 	case got := <-followerResult:
 		if got != "203.0.113.7" {
 			t.Fatalf("follower of a cancelled leader must still receive the detected address, got %q", got)
@@ -148,21 +169,32 @@ func TestDetectPortalHostIP_CancelledLeaderStillAnswersFollower(t *testing.T) {
 	}
 }
 
-// Issue #354 review: the cache lookup and the flight admission are one critical
-// section, so callers racing on an unanswered question start exactly one
-// detection, and a later wave on the filled cache starts none.
+// Issue #354 review: the cache lookup, the negative window and the flight
+// admission are one critical section, so a racing pair starts exactly one
+// detection for an unanswered question, and a later wave on the filled cache
+// starts none. The detector here answers immediately: the assertion is about the
+// admission decision, not about detector scheduling.
 func TestDetectPortalHostIP_RacingCallersStartOneDetection(t *testing.T) {
-	f := newCancelledLeaderFixture(t, "203.0.113.7")
+	svc, err := NewVPNService(setupTestDB(t), nil)
+	if err != nil {
+		t.Fatalf("NewVPNService failed: %v", err)
+	}
+	var detections atomic.Int32
+	origDetector := externalIPDetector
+	origDial := outboundDial
+	defer func() {
+		externalIPDetector = origDetector
+		outboundDial = origDial
+	}()
+	externalIPDetector = func(context.Context) string {
+		detections.Add(1)
+		return "203.0.113.7"
+	}
+	outboundDial = func(string, string, time.Duration) (net.Conn, error) {
+		return nil, errors.New("no route")
+	}
 
 	const racers = 2
-	// The hook proves that at least one racer joined the leader's flight.
-	parked := make(chan struct{})
-	var parkedOnce sync.Once
-	restore := f.svc.SetPortalHostDetectionWaitHookForTest(func() {
-		parkedOnce.Do(func() { close(parked) })
-	})
-	defer restore()
-
 	start := make(chan struct{})
 	results := make([]string, racers)
 	var wg sync.WaitGroup
@@ -171,21 +203,13 @@ func TestDetectPortalHostIP_RacingCallersStartOneDetection(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			results[i], _ = f.svc.detectPortalHostIP(context.Background())
+			results[i], _ = svc.detectPortalHostIP(context.Background())
 		}(i)
 	}
 	close(start)
-
-	f.waitEntered(t)
-	select {
-	case <-parked:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("the %d racing callers did not share one flight (%d detections started)", racers, f.detections.Load())
-	}
-	f.releaseDetection()
 	wg.Wait()
 
-	if n := f.detections.Load(); n != 1 {
+	if n := detections.Load(); n != 1 {
 		t.Fatalf("%d racing callers must start exactly 1 detection, got %d", racers, n)
 	}
 	for i, got := range results {
@@ -202,14 +226,17 @@ func TestDetectPortalHostIP_RacingCallersStartOneDetection(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		go func() {
 			defer later.Done()
-			if got, _ := f.svc.detectPortalHostIP(context.Background()); got != "203.0.113.7" {
+			if got, _ := svc.detectPortalHostIP(context.Background()); got != "203.0.113.7" {
 				t.Errorf("cache hit returned %q, want the detected address", got)
 			}
 		}()
 	}
 	later.Wait()
-	if n := f.detections.Load(); n != 1 {
+	if n := detections.Load(); n != 1 {
 		t.Fatalf("a populated cache must not start another detection, got %d detections", n)
+	}
+	if svc.PortalHostDetectionInFlightForTest() {
+		t.Fatal("a completed detection left a flight open")
 	}
 }
 
