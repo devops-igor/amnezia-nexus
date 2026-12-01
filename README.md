@@ -96,6 +96,9 @@ services:
     image: ghcr.io/devops-igor/amnezia-nexus:v4.2.0
     container_name: amnezia-panel
     restart: unless-stopped
+    # Docker's default stop grace is 10 seconds, which is shorter than the panel's
+    # bounded shutdown path. See "Stop grace" below before lowering this.
+    stop_grace_period: 120s
     ports:
       - "8080:5000"           # Web panel
       - "51820:51820/udp"     # VPN port
@@ -130,6 +133,20 @@ services:
 volumes:
   panel-data:
 ```
+
+**Stop grace.** The panel's stop grace is 120 seconds, and that number is part of
+the shutdown contract, not decoration. A stop runs four bounded steps before the
+panel either releases the SSH pool and the VPN service or deliberately leaves them
+for process exit: the HTTP drain (15 s), the admitted-request settlement (15 s), the
+supervisor stop (15 s) and the supervisor join (15 s) — 60 seconds in total.
+Docker's ten-second default sends `SIGKILL` in the middle of that path, which can cut
+an in-flight install between replacing a container and recording the result. The
+shipped 120 seconds is twice the budget, which leaves headroom for a slower host. If
+you lower it, keep it above the total of those four steps:
+`TestShippedStopGraceCoversShutdownBudget` fails when the configured grace stops
+covering the application's budgets. The image uses an exec-form `ENTRYPOINT`, so the
+panel is PID 1 and receives `SIGTERM` directly — no shell wrapper delays or swallows
+the signal.
 
 `NET_ADMIN` alone is not enough: opening the raw packet socket that captures direct-WAN reply traffic requires `NET_RAW`, and the panel reports a missing capability instead of silently routing everything through the proxy. Check a running deployment with:
 
