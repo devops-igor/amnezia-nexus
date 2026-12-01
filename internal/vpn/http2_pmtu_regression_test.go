@@ -63,6 +63,7 @@ func generateTestTLSCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
 // eliminating the previous MTU 1420 mismatch that caused PMTU black hole drops.
 func TestClientConfig_MTU_DefaultsTo1280(t *testing.T) {
 	ctx := context.Background()
+	stubPublicEndpointDetection(t)
 	db, err := database.New(":memory:", "test-secret")
 	if err != nil {
 		t.Fatalf("database.New failed: %v", err)
@@ -107,6 +108,7 @@ func TestClientConfig_MTU_DefaultsTo1280(t *testing.T) {
 // in connection ClientParams is honored during client configuration rendering.
 func TestClientConfig_MTU_CustomClientParams(t *testing.T) {
 	ctx := context.Background()
+	stubPublicEndpointDetection(t)
 	db, err := database.New(":memory:", "test-secret")
 	if err != nil {
 		t.Fatalf("database.New failed: %v", err)
