@@ -172,6 +172,12 @@ func TestRework2_FreshProxyHostBootstrapsDocker(t *testing.T) {
 }
 
 // TestRework2_AWGRetryPreservesIdentity verifies that retrying AWG does not wipe containers or mismatch DB (F2).
+//
+// The retry is a RESUME of an interrupted install, which is the state this guarantee is about, and
+// it is staged as one: since #1024 an order whose onboarding COMPLETED is refused at the endpoint
+// (gigahost_deploy_admitted.go), because that attempt disables the live backend before reinstalling
+// it. Marking the journal interrupted - what a crash after installation leaves - keeps every
+// assertion below and exercises the same AWG manager path.
 func TestRework2_AWGRetryPreservesIdentity(t *testing.T) {
 	h, _, _ := setupDeployTestEnv(t)
 	ctx := context.Background()
@@ -179,6 +185,17 @@ func TestRework2_AWGRetryPreservesIdentity(t *testing.T) {
 	first, err := h.DeployGigahostOrder(ctx, req)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The completed order is refused, so a retry on it cannot reach the manager at all.
+	if refused := h.refuseAdmittedOnboarding(ctx, req.OrderID); !errors.Is(refused, ErrOrderAlreadySetUp) {
+		t.Fatalf("a completed onboarding must be refused at the endpoint, got %v", refused)
+	}
+	if err := h.updateDeployOrderStatus(ctx, req.OrderID, DeployStatusInstallingProtocol,
+		DeployStatusInstallingProtocol, "", first.ProviderServerID, first.ServerID, first.AssignedIP); err != nil {
+		t.Fatalf("mark the journal as interrupted: %v", err)
+	}
+	if permitted := h.refuseAdmittedOnboarding(ctx, req.OrderID); permitted != nil {
+		t.Fatalf("an interrupted install must still be deployable, got %v", permitted)
 	}
 
 	destructive := false
@@ -253,6 +270,10 @@ func TestRework2_AWGRetryPreservesIdentity(t *testing.T) {
 }
 
 // TestRework2_RetryFailureDisablesBackend verifies that retry failure quarantines the backend (F2).
+//
+// As above, the retry is a resume of an interrupted install: a completed onboarding is refused at
+// the endpoint since #1024, so the failing attempt is staged the way a crash after installation
+// leaves the journal.
 func TestRework2_RetryFailureDisablesBackend(t *testing.T) {
 	h, _, _ := setupDeployTestEnv(t)
 	ctx := context.Background()
@@ -260,6 +281,16 @@ func TestRework2_RetryFailureDisablesBackend(t *testing.T) {
 	first, err := h.DeployGigahostOrder(ctx, req)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if refused := h.refuseAdmittedOnboarding(ctx, req.OrderID); !errors.Is(refused, ErrOrderAlreadySetUp) {
+		t.Fatalf("a completed onboarding must be refused at the endpoint, got %v", refused)
+	}
+	if err := h.updateDeployOrderStatus(ctx, req.OrderID, DeployStatusInstallingProtocol,
+		DeployStatusInstallingProtocol, "", first.ProviderServerID, first.ServerID, first.AssignedIP); err != nil {
+		t.Fatalf("mark the journal as interrupted: %v", err)
+	}
+	if permitted := h.refuseAdmittedOnboarding(ctx, req.OrderID); permitted != nil {
+		t.Fatalf("an interrupted install must still be deployable, got %v", permitted)
 	}
 
 	h.registry.Register(&mockProtocolManager{

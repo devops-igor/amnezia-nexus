@@ -784,6 +784,14 @@ func (h *Handlers) beginGigahostDeploy(
 		release()
 		return nil, nil, 0, nil, endErr
 	}
+	// The order's onboarding may also have COMPLETED while this dialog was open: a control rendered
+	// before the saved installer finished can still be submitted after the backend is admitted and
+	// serving, and this path's first effect would be to disable it. Asked here, before anything is
+	// read from the provider or written, so the refusal leaves no trace.
+	if admittedErr := h.refuseAdmittedOnboarding(ctx, req.OrderID); admittedErr != nil {
+		release()
+		return nil, nil, 0, nil, admittedErr
+	}
 	return client, order, nexusServerID, release, nil
 }
 
@@ -796,6 +804,12 @@ func (h *Handlers) installAndEnableDeploy(
 	providerServerID, nexusServerID int64,
 	assignedIP string,
 ) (*GigahostDeployStatus, error) {
+	// The entry refusal is a snapshot, and the saved installer is not serialized with this attempt:
+	// it can finish during the SSH work above. The disable below is the irreversible effect that
+	// guard exists to prevent, so the question is asked once more immediately before it.
+	if admittedErr := h.refuseAdmittedOnboarding(ctx, req.OrderID); admittedErr != nil {
+		return nil, admittedErr
+	}
 	// 4. Protocol Installation
 	if nexusServerID > 0 && h.vpnSvc != nil {
 		_ = h.vpnSvc.DisableBackend(ctx, nexusServerID)

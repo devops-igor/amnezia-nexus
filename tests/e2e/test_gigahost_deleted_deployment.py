@@ -91,6 +91,13 @@ DELETED_DEPLOYMENT = {
             # it before deciding whether a status request is worth issuing, so a fixture
             # without it makes the row retired for a reason this state does not have.
             "step": "installing_protocol",
+            # The two decisions the real handler states for a row like this one: no panel
+            # server exists for the order and its onboarding never completed, so the setup
+            # action is offered. They are authored here because this fixture replaces the
+            # orders response wholesale - the page reads these answers and derives neither,
+            # and a fixture that omits them is a panel that cannot say (no action at all).
+            "panel_server": "none",
+            "setup_action": "offered",
         }
     ],
     "intents": [],

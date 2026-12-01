@@ -83,6 +83,17 @@ func (h *Handlers) writeGigahostDeployFailure(w http.ResponseWriter, status *Gig
 		})
 		return
 	}
+	if errors.Is(err, ErrOrderAlreadySetUp) {
+		// A stale offer: the control the administrator pressed predates the installer finishing.
+		// Nothing was attempted - no provider read, no journal step, no disable - so this is a
+		// refusal carrying the answer they need, not an upstream fault.
+		h.JSON(w, http.StatusConflict, map[string]any{
+			"status": DeployStatusFailed,
+			"code":   orderAlreadySetUpCode,
+			"error":  err.Error(),
+		})
+		return
+	}
 	if errors.Is(err, tunnel.ErrProviderAbsent) {
 		h.serverNotMeasured(w)
 		return
