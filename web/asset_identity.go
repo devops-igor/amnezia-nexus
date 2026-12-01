@@ -83,6 +83,7 @@ var DeliveredAssets = []string{
 	"/static/js/settings_nav.js",
 	"/static/js/tables.js",
 	"/static/js/ui.js",
+	"/static/js/users.js",
 	"/static/js/vpn/anchor_handoff.js",
 	"/static/js/vpn/backends.js",
 	"/static/js/vpn/backends_page.js",
