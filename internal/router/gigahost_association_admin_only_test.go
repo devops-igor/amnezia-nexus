@@ -18,7 +18,7 @@ const gigahostAssociationPath = "/api/admin/hosting/gigahost/account-association
 func TestGigahostAccountAssociationIsAdministratorOnly(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		for _, role := range []models.UserRole{models.RoleSupport, models.RoleUser} {
@@ -46,7 +46,7 @@ func TestGigahostAccountAssociationIsAdministratorOnly(t *testing.T) {
 func TestGigahostAccountAssociationReachesTheHandlerForAnAdministrator(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	t.Run("GET", func(t *testing.T) {
 		w := serveAs(t, r, models.RoleAdmin, settingsEntryPoint{"association", http.MethodGet, gigahostAssociationPath, ""})

@@ -63,7 +63,7 @@ func setupTestRouterDB(t *testing.T) (*database.DB, *config.Config) {
 
 func TestRouterHealthEndpoint(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
 	w := httptest.NewRecorder()
@@ -86,7 +86,7 @@ func TestRouterHealthEndpoint(t *testing.T) {
 
 func TestRouterVersionEndpoint(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/version", nil)
 	w := httptest.NewRecorder()
@@ -112,7 +112,7 @@ func TestRouterVersionEndpoint(t *testing.T) {
 
 func TestRouterStaticAssetServing(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/static/favicon.svg", nil)
 	w := httptest.NewRecorder()
@@ -145,7 +145,7 @@ func TestRouterAuthProtectedRoutes(t *testing.T) {
 		Enabled:   true,
 		CreatedAt: time.Now(),
 	})
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	// 1. Unauthenticated request to /api/connections/add with CSRF token -> 401
 	reqUnauth := httptest.NewRequest(http.MethodPost, "/api/connections/add", nil)
@@ -210,7 +210,7 @@ func TestRouterIndexRouteAccess(t *testing.T) {
 		Enabled:   true,
 		CreatedAt: time.Now(),
 	})
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	// 1. Unauthenticated request to GET / -> 302 Found to /login
 	reqUnauth := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -259,7 +259,7 @@ func TestRouterIndexRouteAccess(t *testing.T) {
 
 func TestSetLangEndpoint(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/set_lang/ru", nil)
 	req.Header.Set("Referer", "/dashboard")
@@ -289,7 +289,7 @@ func TestSetLangEndpoint(t *testing.T) {
 
 func TestRouterEndpointDispatch(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	adminSession := &models.SessionData{
 		UserID: "admin-id",
@@ -369,7 +369,7 @@ func TestAuthSetupEndpointWithZeroUsers(t *testing.T) {
 		Port:       5000,
 		SecretKey:  testSecretKey,
 	}
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	body, _ := json.Marshal(models.SetupRequest{
 		Username:        "newadmin",
@@ -427,7 +427,7 @@ func TestRouterServersRoleBasedAccess(t *testing.T) {
 	})
 	_ = db.UpdateServerReachability(ctx, sID, models.ReachabilityOnline)
 
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	// 1. Regular user calling GET /api/servers -> 200 OK + sanitized
 	for _, path := range []string{"/api/servers", "/api/servers/"} {
@@ -609,7 +609,7 @@ func TestCanonicalConnectionsRoutes(t *testing.T) {
 		}
 	}
 
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	userCtx := middleware.WithSession(ctx, &models.SessionData{
 		UserID:   "user-legacy-1",
@@ -663,7 +663,7 @@ func TestRetiredLegacyRouteAliasesReturn404(t *testing.T) {
 		t.Fatalf("failed to create user: %v", err)
 	}
 
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	userSession := &models.SessionData{UserID: "user-legacy-1", Username: "legacy_user", Role: models.RoleUser}
 	adminSession := &models.SessionData{UserID: "admin-id", Username: "admin", Role: models.RoleAdmin}
@@ -722,7 +722,7 @@ func TestRetiredLegacyRouteAliasesReturn404(t *testing.T) {
 
 func TestRouterVPNPage(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	ctx := context.Background()
 	adminUser := &models.User{
@@ -811,7 +811,7 @@ func TestRouterVPNPage(t *testing.T) {
 
 func TestRouterServerRename(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 	ctx := context.Background()
 
 	adminUser := &models.User{
@@ -910,7 +910,7 @@ func TestRouterServerRename(t *testing.T) {
 
 func TestRouter_LogoutAllRoutes(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	// 1. GET /logout-all must return 404 Not Found (removed to prevent CSRF logout DoS)
 	reqGet := httptest.NewRequest(http.MethodGet, "/logout-all", nil)
@@ -931,7 +931,7 @@ func TestRouter_LogoutAllRoutes(t *testing.T) {
 
 func TestRouter_UpstreamStatusAuth(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 	ctx := context.Background()
 
 	// Seed regular user
