@@ -368,9 +368,15 @@ func (s *Service) detectPortalHostIP(ctx context.Context) (string, string) {
 		return entry.ip, entry.source
 	}
 	if entry.leader {
-		// The flight belongs to its own goroutine, never to the request that
-		// happened to start it (issue #354 review finding #354-R2-01).
-		go s.runPortalHostFlight(entry.flight)
+		// The flight owns its lifetime: this context is created for the flight
+		// itself, detached from the request that happened to admit it, and the
+		// flight terminates on its own budget rather than on any caller's
+		// cancellation (issue #354 review findings #354-R2-01 and G118).
+		flightCtx, cancelFlight := context.WithTimeout(context.Background(), portalHostDetectionTimeout)
+		go func() {
+			defer cancelFlight()
+			s.runPortalHostFlight(flightCtx, entry.flight)
+		}()
 	}
 	// Every caller waits on the flight with its own request context: the leader
 	// included, so ending any request's context ends only that request's wait.
@@ -419,20 +425,20 @@ func (s *Service) awaitPortalHostFlight(ctx context.Context, flight *portalHostF
 	}
 }
 
-// runPortalHostFlight performs one detection on its own goroutine under a
-// context the detector owns, then publishes to the callers that joined it.
+// runPortalHostFlight performs one detection on its own goroutine under the
+// flight-owned context its caller created, then publishes to the callers that
+// joined it.
 //
 // The flight owns the result: it publishes exactly once, and a caller that has
 // already given up is never a reason to skip publication.
 //
-// The result is shared, so it must not inherit any single request's deadline or
-// cancellation: an administrator closing the status page used to cancel the
-// shared detection and hand its failure to an unrelated configuration request
-// (issue #354). Publication is deferred, so the flight is closed even when
-// detection panics — and because this runs outside any request goroutine, a
-// panic is recovered here rather than crashing the process that owns the HTTP
-// server; the recovered panic is published as the documented failure.
-func (s *Service) runPortalHostFlight(flight *portalHostFlight) {
+// The context passed in is deliberately not request-scoped, so that no caller's
+// deadline or cancellation can fail the shared result for anyone else (issue
+// #354). Publication is deferred, so the flight is closed even when detection
+// panics — and because this runs outside any request goroutine, a panic is
+// recovered here rather than crashing the process that owns the HTTP server; the
+// recovered panic is published as the documented failure.
+func (s *Service) runPortalHostFlight(ctx context.Context, flight *portalHostFlight) {
 	detected, source := "", endpointSourceFallback
 	defer func() {
 		if r := recover(); r != nil {
@@ -443,8 +449,6 @@ func (s *Service) runPortalHostFlight(flight *portalHostFlight) {
 		s.finishPortalHostFlight(flight, detected, source)
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), portalHostDetectionTimeout)
-	defer cancel()
 	detected, source = detectPortalHostIPFallback(ctx)
 }
 
