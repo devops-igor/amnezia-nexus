@@ -1,11 +1,8 @@
 package awg
 
 import (
-	"bytes"
-	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -98,18 +95,20 @@ func round1AcquireCmd(resName, token string) string {
 // Upgrade controls for the acquisition guard.
 //
 // The pre-#222 protocol used a *directory* at remoteLockLegacyGateSuffix as its acquisition
-// gate. An interrupted holder leaves one on the target host, /tmp survives a panel restart,
-// and a guard that opened that name would fail on it forever. These tests pin three things:
-// the upgrade state acquires anyway, a legacy directory that is not provably stale survives
-// untouched (an old binary in a rolling upgrade can still hold it), and the staleness rule
-// reclaims only what the old protocol itself would have recovered.
+// gate, and that directory is an independent fence from the kernel guard: neither excludes
+// the other. Upgrades are therefore quiescent only. These tests pin the contract:
+//
+//   - a provably stale legacy directory is reclaimed and the operation proceeds;
+//   - a directory that cannot be proven stale makes acquisition REFUSE, naming the quiesce
+//     requirement, without touching the directory and without opening the guard;
+//   - the two removed mixed-version behaviours (proceeding beside a live directory, and
+//     reporting it as a warning) cannot come back.
 //
 // Every delivered assertion is paired with the round 1 command on the same state, rendered
 // from the round 1 head and preserved verbatim above.
 
 // runShellStreams runs a generated command and reports exit status, stdout and stderr
-// separately: the legacy-debris notice is a stdout diagnostic and must not be confused with
-// a failure message on stderr.
+// separately, so a refusal is proven to be a failure on stderr and not a diagnostic.
 func runShellStreams(t *testing.T, cmd string) (code int, stdout, stderr string) {
 	t.Helper()
 	c := exec.Command("bash", "-c", cmd)
@@ -131,8 +130,7 @@ func runShellStreams(t *testing.T, cmd string) (code int, stdout, stderr string)
 // seedLegacyGate stages the state the pre-#222 protocol leaves behind: a directory at the
 // legacy gate path, optionally holding the "<token> <timestamp>" ownership record that
 // protocol wrote there. mtimeAge and ownerAge are how far the directory and its record sit
-// behind the wall clock; a negative ownerAge or an empty token stages the corresponding
-// homeless/fresh variants.
+// behind the wall clock.
 func seedLegacyGate(t *testing.T, legacyPath, token string, mtimeAge, ownerAge time.Duration) {
 	t.Helper()
 	if err := os.MkdirAll(legacyPath, 0o755); err != nil {
@@ -176,7 +174,35 @@ func assertLegacyGateSurvives(t *testing.T, legacyPath, wantRecord string) {
 		t.Fatalf("legacy gate owner record changed: %q -> %q", wantRecord, got)
 	}
 	if staged := mustGlob(t, legacyPath+".reclaimed.*"); len(staged) != 0 {
-		t.Fatalf("the sweep staged a directory it was not allowed to reclaim: %v", staged)
+		t.Fatalf("a refused acquisition staged the directory it must leave alone: %v", staged)
+	}
+}
+
+// assertQuiesceRefusal proves the refusal names the quiesce requirement and both paths, and
+// that nothing on the host was touched by it.
+func assertQuiesceRefusal(t *testing.T, res, legacyPath, stdout, stderr string, code int) {
+	t.Helper()
+	if code != 1 {
+		t.Fatalf("expected the acquisition to fail closed (exit 1), got exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	for _, want := range []string{
+		"cannot be proven stale",
+		"before this version runs",
+		legacyPath,
+		remoteLockPath(res),
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("refusal does not mention %q: stderr=%q", want, stderr)
+		}
+	}
+	if strings.TrimSpace(stdout) != "" {
+		t.Fatalf("a refusal wrote to stdout, so a caller could read it as progress: %q", stdout)
+	}
+	if _, err := os.Lstat(remoteLockPath(res)); !os.IsNotExist(err) {
+		t.Fatalf("a refused acquisition created the canonical lock: %v", err)
+	}
+	if _, err := os.Lstat(remoteLockGuardPath(res)); !os.IsNotExist(err) {
+		t.Fatalf("a refused acquisition opened or created the guard: %v", err)
 	}
 }
 
@@ -192,7 +218,7 @@ func TestRemoteLock_UpgradeFromLegacyDirectoryGate(t *testing.T) {
 
 		code, stdout, stderr := runShellStreams(t, bounded(remoteLockAcquireCmd(res, newHolder)))
 		if code != 0 {
-			t.Fatalf("acquisition did not survive an abandoned legacy gate directory: exit=%d stdout=%q stderr=%q",
+			t.Fatalf("acquisition did not reclaim a provably stale legacy gate directory: exit=%d stdout=%q stderr=%q",
 				code, stdout, stderr)
 		}
 		assertLockOwnerEquals(t, lockPath, newHolder, "canonical owner published by the upgraded command")
@@ -201,9 +227,6 @@ func TestRemoteLock_UpgradeFromLegacyDirectoryGate(t *testing.T) {
 		}
 		if staged := mustGlob(t, legacyPath+".reclaimed.*"); len(staged) != 0 {
 			t.Fatalf("reclaim left staging debris behind: %v", staged)
-		}
-		if strings.Contains(stdout, legacyGateNoticePrefix) {
-			t.Fatalf("a reclaimed legacy gate still produced a leftover notice: %q", stdout)
 		}
 		releaseLockAssertSuccess(t, t.Context(), res, newHolder)
 	})
@@ -226,32 +249,40 @@ func TestRemoteLock_UpgradeFromLegacyDirectoryGate(t *testing.T) {
 	})
 }
 
-// TestRemoteLock_LiveLegacyGateIsNotDisturbed pins PM's second decision: a legacy directory
-// an old binary can still be holding is never reclaimed, and the upgrade proceeds anyway.
-func TestRemoteLock_LiveLegacyGateIsNotDisturbed(t *testing.T) {
-	const newHolder = "live-upgrade-holder"
+// TestRemoteLock_UnprovenLegacyGateRefuses replaces the round 2 regression that asserted
+// acquisition alongside a live legacy gate. That behaviour was rejected: the two guard kinds
+// do not exclude each other, so proceeding beside a possibly live old gate can hand the
+// canonical lock to two owners. The upgrade contract is quiescent only.
+func TestRemoteLock_UnprovenLegacyGateRefuses(t *testing.T) {
+	const newHolder = "quiesce-holder"
 
-	t.Run("acquisition proceeds and leaves the live legacy gate alone", func(t *testing.T) {
-		res, lockPath := scratchLock(t)
+	t.Run("acquisition refuses and names the quiesce requirement", func(t *testing.T) {
+		res, _ := scratchLock(t)
 		legacyPath := remoteLockLegacyGatePath(res)
 		seedLegacyGate(t, legacyPath, "legacy-live-owner", 0, 0)
 		before := legacyGateRecord(t, legacyPath)
 
 		code, stdout, stderr := runShellStreams(t, bounded(remoteLockAcquireCmd(res, newHolder)))
-		if code != 0 {
-			t.Fatalf("acquisition did not proceed past a live legacy gate: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
-		}
-		assertLockOwnerEquals(t, lockPath, newHolder, "canonical owner published while the legacy gate was live")
+		assertQuiesceRefusal(t, res, legacyPath, stdout, stderr, code)
 		assertLegacyGateSurvives(t, legacyPath, before)
-		if got := strings.Count(stdout, legacyGateNoticePrefix); got != 1 {
-			t.Fatalf("expected exactly 1 legacy-debris notice, got %d (stdout=%q)", got, stdout)
-		}
-		if strings.Contains(stderr, legacyGateNoticePrefix) {
-			t.Fatalf("the notice must be a stdout diagnostic, not a failure on stderr: %q", stderr)
-		}
 
-		releaseLockAssertSuccess(t, t.Context(), res, newHolder)
+		// Retrying changes nothing until the host is quiesced: that is the contract, and it
+		// is what tells the operator to finish old work instead of retrying blindly.
+		code, stdout, stderr = runShellStreams(t, bounded(remoteLockAcquireCmd(res, newHolder)))
+		assertQuiesceRefusal(t, res, legacyPath, stdout, stderr, code)
 		assertLegacyGateSurvives(t, legacyPath, before)
+
+		// Once the legacy directory is gone - the operator cleared it after old work settled,
+		// or it aged past the bound - the same command acquires. The debris really was the
+		// only obstacle.
+		if err := os.RemoveAll(legacyPath); err != nil {
+			t.Fatalf("failed to clear the legacy directory for the recovery control: %v", err)
+		}
+		if code, out := runShell(t, bounded(remoteLockAcquireCmd(res, newHolder))); code != 0 {
+			t.Fatalf("acquisition did not proceed after the legacy directory was cleared: exit=%d out=%s", code, out)
+		}
+		assertLockOwnerEquals(t, remoteLockPath(res), newHolder, "canonical owner published after quiescing")
+		releaseLockAssertSuccess(t, t.Context(), res, newHolder)
 	})
 
 	t.Run("round 1 head fails on the same state, twice", func(t *testing.T) {
@@ -260,8 +291,8 @@ func TestRemoteLock_LiveLegacyGateIsNotDisturbed(t *testing.T) {
 		seedLegacyGate(t, legacyPath, "legacy-live-owner", 0, 0)
 		before := legacyGateRecord(t, legacyPath)
 
-		// The harm is permanent: retrying changes nothing until somebody deletes the
-		// directory by hand.
+		// Round 1 refused for a different reason and permanently: it could not open the
+		// directory as a guard, and retrying never changed that.
 		for attempt := 1; attempt <= 2; attempt++ {
 			code, out := runShell(t, bounded(round1AcquireCmd(res, newHolder)))
 			if code != 1 || !strings.Contains(out, "cannot open remote lock guard") {
@@ -272,8 +303,8 @@ func TestRemoteLock_LiveLegacyGateIsNotDisturbed(t *testing.T) {
 	})
 }
 
-// TestRemoteLock_LegacyGateStalenessBound pins the reclaim rule in both directions: the old
-// protocol's own 15 s bound on the directory and on the ownership record it left.
+// TestRemoteLock_LegacyGateStalenessBound pins the reclaim/refuse boundary in both
+// directions: reclaim only on the old protocol's own 15 s evidence, refuse everything else.
 func TestRemoteLock_LegacyGateStalenessBound(t *testing.T) {
 	const longAgo = 5 * time.Minute
 	cases := []struct {
@@ -305,75 +336,21 @@ func TestRemoteLock_LegacyGateStalenessBound(t *testing.T) {
 			assertLegacyGateSurvives(t, legacyPath, before)
 
 			code, stdout, stderr := runShellStreams(t, bounded(remoteLockAcquireCmd(res, "staleness-holder")))
+
+			if !tc.wantReclaimed {
+				assertQuiesceRefusal(t, res, legacyPath, stdout, stderr, code)
+				assertLegacyGateSurvives(t, legacyPath, before)
+				return
+			}
+
 			if code != 0 {
-				t.Fatalf("acquisition failed over legacy debris: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+				t.Fatalf("acquisition did not reclaim provably stale debris: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 			}
 			assertLockOwnerEquals(t, lockPath, "staleness-holder", "canonical owner published")
-
-			_, statErr := os.Lstat(legacyPath)
-			reclaimed := os.IsNotExist(statErr)
-			if reclaimed != tc.wantReclaimed {
-				t.Fatalf("reclaimed=%t, want %t (stderr=%q)", reclaimed, tc.wantReclaimed, stderr)
-			}
-			if !tc.wantReclaimed {
-				assertLegacyGateSurvives(t, legacyPath, before)
-				if got := strings.Count(stdout, legacyGateNoticePrefix); got != 1 {
-					t.Fatalf("expected exactly 1 leftover notice, got %d (stdout=%q)", got, stdout)
-				}
-			} else if strings.Contains(stdout, legacyGateNoticePrefix) {
-				t.Fatalf("reclaimed debris still produced a leftover notice: %q", stdout)
+			if _, err := os.Lstat(legacyPath); !os.IsNotExist(err) {
+				t.Fatalf("provably stale legacy directory was not reclaimed: %v", err)
 			}
 			releaseLockAssertSuccess(t, t.Context(), res, "staleness-holder")
 		})
-	}
-}
-
-// TestLegacyGateNotice pins the stdout marker reader the caller uses to log the leftover
-// exactly once.
-func TestLegacyGateNotice(t *testing.T) {
-	cases := []struct {
-		name   string
-		stdout string
-		want   string
-	}{
-		{name: "no output", stdout: "", want: ""},
-		{name: "unrelated output", stdout: "OK\n", want: ""},
-		{name: "marker only", stdout: legacyGateNoticePrefix + "detail\n", want: "detail"},
-		{name: "marker after noise", stdout: "noise\n" + legacyGateNoticePrefix + "legacy gate directory x is not provably stale\n", want: "legacy gate directory x is not provably stale"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := legacyGateNotice(tc.stdout); got != tc.want {
-				t.Fatalf("legacyGateNotice(%q) = %q, want %q", tc.stdout, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestRemoteLock_LegacyGateNoticeLoggedOnce proves the caller reports the leftover instead of
-// failing or waiting, and reports it exactly once per acquisition.
-func TestRemoteLock_LegacyGateNoticeLoggedOnce(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-
-	client := newMockAWGSSHClient()
-	notice := "legacy gate directory /tmp/amnezia_awg_iface_awg0.lock.gate is not provably stale; continuing on /tmp/amnezia_awg_iface_awg0.lock.guard"
-	client.sudoCmdHandler = func(cmd string) (string, string, int, error) {
-		if strings.Contains(cmd, "cur_owner=") {
-			return "", "", 0, nil
-		}
-		return legacyGateNoticePrefix + notice + "\n", "", 0, nil
-	}
-
-	unlock, err := AcquireRemoteServerLockWithHeartbeat(context.Background(), client, "server_9101", time.Hour, time.Second)
-	if err != nil {
-		t.Fatalf("acquisition with leftover legacy debris failed: %v", err)
-	}
-	unlock()
-
-	if got := strings.Count(logs.String(), notice); got != 1 {
-		t.Fatalf("the leftover was reported %d times, want exactly 1. logs:\n%s", got, logs.String())
 	}
 }

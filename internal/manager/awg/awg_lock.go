@@ -87,6 +87,17 @@ const (
 	// host whose /tmp survives a panel restart. A guard that reused that name could not be
 	// opened while such a directory existed, which failed every later operation for the
 	// resource; the two namespaces stay separate for good.
+	//
+	// The two kinds of guard do not exclude each other, so a mixed-version window is not a
+	// supported state: while an older panel is still working on a host, an old command could
+	// reclaim the canonical lock that a stalled new command holds under this guard, and both
+	// would believe they own it. Upgrades are therefore quiescent only - every remote
+	// mutation command started by the old version must settle before this version runs, and
+	// acquisition refuses while a legacy gate directory cannot be proven stale instead of
+	// proceeding beside it. See remoteLockLegacyGateSweepShell.
+	//
+	// Target hosts need util-linux `flock` for AWG, NaiveProxy and Xray management, because
+	// acquisition and release of their remote lock both take this guard.
 	remoteLockGuardSuffix = ".guard"
 	// remoteLockLegacyGateSuffix names the directory the pre-#222 protocol used as its
 	// acquisition gate. It is only inspected, and removed only when provably stale.
@@ -97,9 +108,6 @@ const (
 	// exceed its own 30 s acquisition budget, so a directory younger than this may still be
 	// held by an old binary and is never disturbed.
 	remoteLockLegacyGateStaleSeconds = 15
-	// legacyGateNoticePrefix marks the diagnostic line the acquisition command writes to
-	// stdout when it leaves legacy gate debris in place; the caller logs it once.
-	legacyGateNoticePrefix = "legacy-gate-notice: "
 )
 
 // SetLockHeartbeatConfig configures the interval and timeout for remote lock renewal heartbeats.
@@ -273,6 +281,11 @@ func remoteLockCanonicalClaimShell() string {
 // the legacy gate directory the pre-#222 protocol left behind (remoteLockLegacyGatePath), so
 // such debris can never be opened as the guard.
 //
+// This guard and that legacy directory are independent fences that do not exclude each
+// other, so this version does not support running beside an older one: every remote mutation
+// command started by the old version must settle first, and acquisition refuses while a
+// legacy directory cannot be proven stale rather than proceeding next to it.
+//
 // The guard carries no ownership state: it exists only while some process holds a lock on
 // it, and the kernel drops that lock when the holder exits, so an abandoned guard needs no
 // recovery path. The file must never be removed, and neither acquisition nor release does
@@ -301,9 +314,18 @@ func remoteLockLegacyGatePath(resource any) string {
 //
 // Reclaiming keeps the old protocol's generation-safe shape: rename the directory, re-verify
 // the object that was actually moved (same ownership record, still stale, legacy name still
-// free) and only then remove it; otherwise put it back. The step never fails the acquisition
-// and never deletes anything it cannot prove stale. While debris survives it prints exactly
-// one diagnostic line to stdout, which legacyGateNotice reads and the caller logs once.
+// free) and only then remove it; otherwise put it back. Nothing is deleted unless it is
+// provably stale.
+//
+// When the directory cannot be proven stale the acquisition REFUSES, before the guard is
+// opened and before anything on the host is touched. The new guard and the legacy directory
+// are independent fences: neither excludes the other, so running beside a possibly live old
+// gate would let an old command reclaim the canonical lock this participant holds, and both
+// would believe they own it. Upgrades are quiescent only, and the refusal says so.
+//
+// The staleness bound is the old protocol's own gate bound, not proof that an arbitrary
+// suspended process has died, which is exactly why the only supported answer for an unproven
+// directory is an operator quiescing the host rather than this command guessing.
 func remoteLockLegacyGateSweepShell() string {
 	ttl := remoteLockLegacyGateStaleSeconds
 	return `legacy_path="$flock_path` + remoteLockLegacyGateSuffix + `"; ` +
@@ -321,28 +343,9 @@ func remoteLockLegacyGateSweepShell() string {
 			`case "$ren_ts" in ''|*[!0-9]*) ren_ts="" ;; esac; `+
 			`if [ "$ren_token" = "$gate_token" ] && [ "$ren_ts" = "$gate_ts" ] && [ $((ren_now - ren_mtime)) -ge %d ] && { [ -z "$ren_ts" ] || [ $((ren_now - ren_ts)) -ge %d ]; } && [ ! -e "$legacy_path" ] && [ ! -L "$legacy_path" ]; then rm -rf "$gate_ren"; `+
 			`elif [ ! -e "$legacy_path" ] && [ ! -L "$legacy_path" ]; then mv "$gate_ren" "$legacy_path" 2>/dev/null; fi; fi; fi; `+
-			`if [ -d "$legacy_path" ] && [ ! -L "$legacy_path" ]; then printf '%%slegacy gate directory %%s is not provably stale; continuing on %%s\n' %s "$legacy_path" "$gate_path"; fi; `,
-			ttl, ttl, ttl, ttl, ssh.EscapeShellArg(legacyGateNoticePrefix)) +
+			`if [ -d "$legacy_path" ] && [ ! -L "$legacy_path" ]; then echo "remote lock on $flock_path refused: legacy gate directory $legacy_path cannot be proven stale, so an older panel may still be mutating this host. Let old remote operations finish (or clear that directory once no older panel is running) before this version runs, then retry." >&2; exit 1; fi; `,
+			ttl, ttl, ttl, ttl) +
 		`fi; `
-}
-
-// logLegacyGateNotice reports, exactly once per acquisition, that the command left legacy
-// gate debris in place and continued on the kernel guard.
-func logLegacyGateNotice(resource any, stdout string) {
-	if notice := legacyGateNotice(stdout); notice != "" {
-		slog.Warn("remote lock acquisition left legacy gate debris in place", "resource", resource, "detail", notice)
-	}
-}
-
-// legacyGateNotice returns the diagnostic the acquisition command emitted when it left
-// legacy gate debris in place, with its marker removed, or "" when it emitted none.
-func legacyGateNotice(stdout string) string {
-	for _, line := range strings.Split(stdout, "\n") {
-		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), legacyGateNoticePrefix); ok {
-			return rest
-		}
-	}
-	return ""
 }
 
 // remoteLockAcquireCmd returns the shell that acquires the remote lock for a resource.
@@ -468,11 +471,10 @@ func AcquireRemoteServerLockWithHeartbeat(ctx context.Context, client ssh.SSHCli
 	}
 	token := generateLockToken()
 	cmd := remoteLockAcquireCmd(resource, token)
-	stdout, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	_, errOut, code, err := client.RunSudoCommand(ctx, cmd)
 	if err != nil || code != 0 {
 		return nil, fmt.Errorf("failed to acquire remote server lock on resource %v (exit code %d): %s: %w", resource, code, strings.TrimSpace(errOut), err)
 	}
-	logLegacyGateNotice(resource, stdout)
 
 	if interval <= 0 {
 		interval = defaultRemoteLockHeartbeatInterval

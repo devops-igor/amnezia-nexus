@@ -48,8 +48,13 @@ func TestRemoteLock_CanonicalClaimProtectsSuccessors(t *testing.T) {
 	if strings.Contains(cmdStr, `gate_path=`+ssh.EscapeShellArg(remoteLockLegacyGatePath("test_resource"))) {
 		t.Fatalf("acquisition guard reuses the legacy gate directory path:\n%s", cmdStr)
 	}
-	if !strings.Contains(cmdStr, "legacy_path=") || !strings.Contains(cmdStr, "not provably stale") {
-		t.Fatalf("acquisition command is missing the legacy gate sweep:\n%s", cmdStr)
+	if !strings.Contains(cmdStr, "legacy_path=") || !strings.Contains(cmdStr, "before this version runs") {
+		t.Fatalf("acquisition command is missing the quiesce refusal for legacy gate debris:\n%s", cmdStr)
+	}
+	// The retired mixed-version behaviour must not come back: an unproven legacy directory is
+	// refused, never reported as a notice while acquisition proceeds beside it.
+	if strings.Contains(cmdStr, "legacy-gate-notice") {
+		t.Fatalf("acquisition command still carries the retired proceed-alongside notice:\n%s", cmdStr)
 	}
 
 	// The pre-fix gate directory must be gone: no gate owner record, no gate mkdir, and no
