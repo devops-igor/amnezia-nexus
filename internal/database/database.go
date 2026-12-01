@@ -67,6 +67,7 @@ var (
 		"share_enabled":            true,
 		"share_token":              true,
 		"share_password_hash":      true,
+		"share_protection_pending": true,
 		"created_at":               true,
 		"last_reset_at":            true,
 		"expiration_date":          true,

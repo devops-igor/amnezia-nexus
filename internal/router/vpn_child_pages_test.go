@@ -24,7 +24,7 @@ import (
 
 func TestRouterVPNChildRoutesRedirectIntoTheMergedPage(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	ctx := context.Background()
 	adminUser := &models.User{

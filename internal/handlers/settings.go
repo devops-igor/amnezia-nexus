@@ -333,12 +333,15 @@ func dropAdminOnlyBackupSettings(settings map[string]any, sess *models.SessionDa
 	delete(settings, policy.SettingsKey)
 }
 
-// DownloadBackupHandler exports panel metadata as a credential-free JSON backup.
+// DownloadBackupHandler exports panel metadata as a JSON backup that carries no
+// usable panel credential.
 //
 // The payload contract is versioned by BackupData.FormatVersion: 0/absent is the
-// legacy export that could carry decrypted secrets, 2 omits every panel
-// credential (issue #343). Migration path: a legacy backup restores unchanged on
-// this panel; a version-2 backup must not be restored on a pre-#343 panel, which
+// legacy export that could carry decrypted secrets; 2 omits every panel
+// credential, every share bearer token and every share password verifier
+// (issues #343, #340), keeping only a non-secret indicator that a share was
+// password-protected. Migration path: a legacy backup restores unchanged on this
+// panel; a version-2 backup must not be restored on a pre-#343 panel, which
 // ignores the field and would write the settings map without its secrets.
 func (h *Handlers) DownloadBackupHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -365,26 +368,7 @@ func (h *Handlers) DownloadBackupHandler(w http.ResponseWriter, r *http.Request)
 
 	userMaps := make([]map[string]any, len(users))
 	for i, u := range users {
-		userMaps[i] = map[string]any{
-			"id":                     u.ID,
-			"username":               u.Username,
-			"email":                  u.Email,
-			"telegramId":             u.TelegramID,
-			"description":            u.Description,
-			"role":                   u.Role,
-			"enabled":                u.Enabled,
-			"traffic_limit":          u.TrafficLimit,
-			"traffic_used":           u.TrafficUsed,
-			"traffic_total":          u.TrafficTotal,
-			"traffic_total_rx":       u.TrafficTotalRx,
-			"traffic_total_tx":       u.TrafficTotalTx,
-			"monthly_rx":             u.MonthlyRx,
-			"monthly_tx":             u.MonthlyTx,
-			"traffic_reset_strategy": u.TrafficResetStrategy,
-			"share_enabled":          u.ShareEnabled,
-			"created_at":             u.CreatedAt,
-			"awg_mimicry":            u.AWGMimicry,
-		}
+		userMaps[i] = backupUserMap(u)
 	}
 
 	connMaps := make([]map[string]any, len(conns))
@@ -471,9 +455,10 @@ func (h *Handlers) DownloadBackupHandler(w http.ResponseWriter, r *http.Request)
 		Settings:              settingsMap,
 	}
 
-	// A credential-free export (#343): panel secrets are absent, so this marker
-	// is now a true statement. Connection identifiers are still exported because
-	// they are connection identity, not portal credentials.
+	// A credential-free export (#343): no panel secret, connection authentication
+	// material, share bearer token or share password verifier is present, so this
+	// marker is a true statement. Only the non-secret share protection indicator
+	// travels, so a restore can refuse rather than downgrade a protected link.
 	w.Header().Set("X-Backup-Credentials-Excluded", "true")
 	w.Header().Set("X-Backup-Format-Version", strconv.Itoa(BackupFormatVersion))
 
@@ -487,6 +472,43 @@ func (h *Handlers) DownloadBackupHandler(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Disposition", "attachment; filename=\"amnezia_backup.json\"")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(backupBytes)
+}
+
+// backupUserMap renders one user's exportable fields.
+//
+// share_password_protected is a non-secret indicator: it says only that the
+// share requires a password. The verifier itself never leaves the panel, because
+// this is the credential-free metadata export (#343) and a stored verifier is
+// reusable verification material for every role that may download it. A restore
+// therefore cannot re-establish protection and disables such a share instead,
+// so the owner sets a fresh password (issue #340).
+//
+// A share whose protection is still owed after an earlier restore reports the
+// same indicator. Without that, an export taken between the restore and the
+// fresh password would claim the share was passwordless, and a second restore
+// could enable it without one.
+func backupUserMap(u models.User) map[string]any {
+	return map[string]any{
+		"id":                       u.ID,
+		"username":                 u.Username,
+		"email":                    u.Email,
+		"telegramId":               u.TelegramID,
+		"description":              u.Description,
+		"role":                     u.Role,
+		"enabled":                  u.Enabled,
+		"traffic_limit":            u.TrafficLimit,
+		"traffic_used":             u.TrafficUsed,
+		"traffic_total":            u.TrafficTotal,
+		"traffic_total_rx":         u.TrafficTotalRx,
+		"traffic_total_tx":         u.TrafficTotalTx,
+		"monthly_rx":               u.MonthlyRx,
+		"monthly_tx":               u.MonthlyTx,
+		"traffic_reset_strategy":   u.TrafficResetStrategy,
+		"share_enabled":            u.ShareEnabled,
+		"share_password_protected": (u.SharePasswordHash != nil && *u.SharePasswordHash != "") || u.ShareProtectionPending,
+		"created_at":               u.CreatedAt,
+		"awg_mimicry":              u.AWGMimicry,
+	}
 }
 
 // RestoreBackupHandler imports and merges database records from a JSON backup.
@@ -536,10 +558,11 @@ func (h *Handlers) RestoreBackupHandler(w http.ResponseWriter, r *http.Request) 
 	restored := h.restoreBackupData(ctx, &backup)
 
 	h.audit(r, "settings.backup_restore", map[string]any{
-		"servers":  restored["servers"],
-		"users":    restored["users"],
-		"conns":    restored["conns"],
-		"settings": restored["settings"],
+		"servers":                     restored["servers"],
+		"users":                       restored["users"],
+		"conns":                       restored["conns"],
+		"settings":                    restored["settings"],
+		"shares_disabled_no_password": restored["shares_disabled_no_password"],
 	})
 
 	h.JSON(w, http.StatusOK, map[string]any{
@@ -550,18 +573,27 @@ func (h *Handlers) RestoreBackupHandler(w http.ResponseWriter, r *http.Request) 
 
 // restoreBackupData restores settings, servers, users, and connections from a backup,
 // returning counts of restored records per entity type.
+//
+// shares_disabled_no_password is not a record count: it is how many share links
+// the restore had to write off because the archive cannot carry their password
+// verifier — a share the archive marks protected, or a legacy entry that enables
+// a share and cannot say whether it was protected. The operator learns that a
+// previously distributed link was invalidated and must be reissued with a fresh
+// password instead of discovering it later (issue #340). It names no user and
+// carries no value.
 func (h *Handlers) restoreBackupData(ctx context.Context, backup *models.BackupData) map[string]int {
 	restoredSettings := h.restoreBackupSettings(ctx, backup.Settings)
 	restoredServers, serverIDMap := h.restoreBackupServers(ctx, backup.Servers)
-	restoredUsers := h.restoreBackupUsers(ctx, backup.Users)
+	restoredUsers, disabledNoPassword := h.restoreBackupUsers(ctx, backup.Users)
 	restoredConns := h.restoreBackupConnections(ctx, backup.UserConnections, serverIDMap)
 	h.restoreBackupKnownHosts(ctx, backup.KnownHosts)
 
 	return map[string]int{
-		"servers":  restoredServers,
-		"users":    restoredUsers,
-		"conns":    restoredConns,
-		"settings": restoredSettings,
+		"servers":                     restoredServers,
+		"users":                       restoredUsers,
+		"conns":                       restoredConns,
+		"settings":                    restoredSettings,
+		"shares_disabled_no_password": disabledNoPassword,
 	}
 }
 
@@ -698,17 +730,22 @@ func (h *Handlers) restoreBackupServers(ctx context.Context, servers []map[strin
 	return restored, serverIDMap
 }
 
-func (h *Handlers) restoreBackupUsers(ctx context.Context, users []map[string]any) int {
-	restored := 0
+func (h *Handlers) restoreBackupUsers(ctx context.Context, users []map[string]any) (int, int) {
+	restored, disabledNoPassword := 0, 0
 	for _, uMap := range users {
-		u := h.userFromBackupMap(uMap)
-		if len(u.Username) > 0 {
-			if _, err := h.db.CreateUser(ctx, u); err == nil {
-				restored++
-			}
+		u, disabledNoPasswordEntry := h.userFromBackupMap(uMap)
+		if len(u.Username) == 0 {
+			continue
+		}
+		if _, err := h.db.CreateUser(ctx, u); err != nil {
+			continue
+		}
+		restored++
+		if disabledNoPasswordEntry {
+			disabledNoPassword++
 		}
 	}
-	return restored
+	return restored, disabledNoPassword
 }
 
 func (h *Handlers) restoreBackupConnections(ctx context.Context, connections []map[string]any, serverIDMap map[int64]int64) int {
@@ -758,7 +795,10 @@ func (h *Handlers) restoreBackupKnownHosts(ctx context.Context, knownHosts []map
 }
 
 // userFromBackupMap converts a raw backup user map into a models.User.
-func (h *Handlers) userFromBackupMap(uMap map[string]any) *models.User {
+//
+// The second return value reports that a share link had to be written off
+// because the archive could not carry its password verifier.
+func (h *Handlers) userFromBackupMap(uMap map[string]any) (*models.User, bool) {
 	u := &models.User{
 		ID:                   strVal(uMap["id"]),
 		Username:             strVal(uMap["username"]),
@@ -786,20 +826,102 @@ func (h *Handlers) userFromBackupMap(uMap map[string]any) *models.User {
 	if desc := strVal(uMap["description"]); desc != "" {
 		u.Description = &desc
 	}
-	if shareToken := strVal(uMap["share_token"]); shareToken != "" {
-		u.ShareToken = &shareToken
-	} else if u.ShareEnabled {
-		// A credential-free export carries no share token. Restoring it must not
-		// leave a half-enabled share whose old link still resolves, so the share
-		// is written disabled and the owner re-enables it deliberately.
-		u.ShareEnabled = false
-	}
+	share := restoreBackupShare(u, uMap)
+	u.ShareEnabled = share.enabled
+	u.ShareToken = share.token
+	u.ShareProtectionPending = share.pending
 	if created := strVal(uMap["created_at"]); created != "" {
 		if t, err := time.Parse(time.RFC3339, created); err == nil {
 			u.CreatedAt = t
 		}
 	}
-	return u
+	return u, share.counted
+}
+
+// shareArchiveProtection is what an archive states about one share's password.
+type shareArchiveProtection int
+
+const (
+	// shareProtectionUnknown is the pre-indicator shape: the archive cannot say
+	// whether the share required a password.
+	shareProtectionUnknown shareArchiveProtection = iota
+	// shareProtectionOwed means the archive states the share required a password.
+	shareProtectionOwed
+	// shareProtectionNone means the archive states the share was passwordless.
+	shareProtectionNone
+)
+
+// shareProtectionFromArchive classifies the non-secret indicator. Only a real
+// bool is trusted; anything else is the shape that cannot say.
+func shareProtectionFromArchive(uMap map[string]any) shareArchiveProtection {
+	protected, known := uMap["share_password_protected"].(bool)
+	switch {
+	case !known:
+		return shareProtectionUnknown
+	case protected:
+		return shareProtectionOwed
+	default:
+		return shareProtectionNone
+	}
+}
+
+// backupShareRestore is the restore decision for one archive entry's share.
+//
+// pending means the row must be given a fresh password before it can be enabled
+// again: the archive said the share required one, or could not say, and a
+// credential-free archive never carries the verifier (issue #340 review).
+// counted means the restore took a live share away and the operator must reissue
+// it, so it belongs in the reported total.
+type backupShareRestore struct {
+	enabled bool
+	token   *string
+	pending bool
+	counted bool
+}
+
+// restoreBackupShare decides one archive entry's share state.
+//
+// share_password_protected is the only protection metadata a credential-free
+// archive can carry, and it is non-secret. Its three shapes decide the outcome:
+//
+//   - true: the share required a password and the archive cannot carry the
+//     verifier, so the share is disabled, its token cleared, and protection is
+//     recorded as owed. The owner must supply a fresh password before it can be
+//     enabled again.
+//   - false: the archive states the share was passwordless. An enabled share
+//     that carries no token is still disabled (an ordinary export redacts the
+//     token), and that disablement is counted: the share was live on the panel
+//     that wrote the archive, so its distributed link dies with the restore.
+//   - absent or not a bool: the archive cannot say. A share that was enabled, or
+//     that carries any token material, is treated the same way as the protected
+//     case and its token is retired: an old bearer whose password policy is
+//     unknown must not survive the restore in a form a later enable can reuse.
+func restoreBackupShare(u *models.User, uMap map[string]any) backupShareRestore {
+	token := strVal(uMap["share_token"])
+	wasEnabled := u.ShareEnabled
+	withToken := backupShareRestore{enabled: wasEnabled, token: &token}
+	if token == "" {
+		withToken.token = nil
+	}
+
+	switch shareProtectionFromArchive(uMap) {
+	case shareProtectionNone:
+		if wasEnabled && token == "" {
+			// Passwordless and tokenless: an ordinary export drops the token of a
+			// live share, so restoring it disables a link somebody already has.
+			return backupShareRestore{counted: true}
+		}
+		return withToken
+	case shareProtectionOwed:
+		return backupShareRestore{pending: true, counted: wasEnabled}
+	default:
+		if !wasEnabled && token == "" {
+			return backupShareRestore{}
+		}
+		// Retire the token in every remaining shape: its password policy is
+		// unknown, so no later enable may republish the same bearer.
+		return backupShareRestore{pending: true, counted: wasEnabled}
+	}
 }
 
 // Helper functions for type-safe extraction from backup maps.
