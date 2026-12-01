@@ -165,14 +165,26 @@ func TestDetectPortalHostIP_NonPublicNotCached(t *testing.T) {
 		}
 	}
 
-	svc.publicIPMu.RLock()
-	cached := svc.detectedPublicIP
-	svc.publicIPMu.RUnlock()
-	if cached != "" {
-		t.Fatalf("non-public detection result must NOT be cached, cache holds %q", cached)
+	if cached := svc.CachedPortalHostIPForTest(); cached != "" {
+		t.Fatalf("non-public detection result must NOT be positively cached, cache holds %q", cached)
+	}
+	// Issue #354: the immediate second call is served from the bounded negative
+	// cache, so repeated failed polls do not queue up more detection work.
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("a failed poll inside the negative window must not re-run detection, detector called %d times", n)
+	}
+	if publicIPNegativeCacheTTL <= 0 || publicIPNegativeCacheTTL > 30*time.Second {
+		t.Fatalf("negative cache bound must be positive and short enough to notice a recovered network, got %s", publicIPNegativeCacheTTL)
+	}
+	// The negative cache is bounded, not permanent: once the window ends,
+	// detection is retried instead of pinning the failure (issue #71's original
+	// guarantee, now expressed as a bound rather than "never cached").
+	svc.ExpirePortalHostIPNegativeCacheForTest()
+	if got, _ := svc.detectPortalHostIP(ctx); got != "" {
+		t.Fatalf("post-window call: want detection failure, got %q", got)
 	}
 	if n := calls.Load(); n != 2 {
-		t.Fatalf("second call must retry detection (cache stayed empty), detector called %d times", n)
+		t.Fatalf("detection must be retried after the negative window, detector called %d times", n)
 	}
 }
 
@@ -201,10 +213,7 @@ func TestDetectPortalHostIP_PublicResultCached(t *testing.T) {
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("public result must be cached (no extra network calls), detector called %d times", n)
 	}
-	svc.publicIPMu.RLock()
-	cached := svc.detectedPublicIP
-	svc.publicIPMu.RUnlock()
-	if cached != "203.0.113.7" {
+	if cached := svc.CachedPortalHostIPForTest(); cached != "203.0.113.7" {
 		t.Fatalf("expected validated public IP cached, got %q", cached)
 	}
 }

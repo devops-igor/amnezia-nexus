@@ -30,7 +30,21 @@ func setupTestDB(t *testing.T) *database.DB {
 	t.Cleanup(func() {
 		_ = db.Close()
 	})
+	stubPublicEndpointDetection(t)
 	return db
+}
+
+// stubPublicEndpointDetection installs a deterministic public-IP detector for the
+// rest of the test and restores the previous one on cleanup.
+//
+// A generated client profile is refused when nothing resolves an endpoint
+// (issue #354), so no fixture may depend on this host's egress to render one.
+// Tests that exercise detection itself override this stub afterwards.
+func stubPublicEndpointDetection(t *testing.T) {
+	t.Helper()
+	origDetector := externalIPDetector
+	externalIPDetector = func(context.Context) string { return "203.0.113.9" }
+	t.Cleanup(func() { externalIPDetector = origDetector })
 }
 
 func TestServiceAndBalancerSelection(t *testing.T) {

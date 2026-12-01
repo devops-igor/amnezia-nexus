@@ -226,8 +226,7 @@ type Service struct {
 	retiredBackendDeviceDrops  backendDeviceDropStats
 	restartInvalidatedSessions atomic.Int64
 	freshSessionRegistrations  atomic.Int64
-	publicIPMu                 sync.RWMutex
-	detectedPublicIP           string
+	publicIP                   portalHostDiscovery // portal host detection cache/flight; own mutex (issue #354)
 	// dropLogUntil throttles the backend read loop's queue-full drop log
 	// (log-flood defense; issue #39 produced 7687 lines in 2 h). Shared
 	// across the per-backend read loops: all accesses are atomic, so the
@@ -614,7 +613,7 @@ func (s *Service) GetStatus(ctx context.Context) (*Status, error) {
 	if s.cfg != nil {
 		cfg = &models.VPNConfig{ListenPort: s.cfg.ListenPort, PublicEndpoint: s.cfg.PublicEndpoint}
 	}
-	s.mu.RUnlock()
+	s.mu.RUnlock() // endpoint resolution below must stay unlocked: it can block on external HTTP (issue #354)
 
 	listenPort := 51820
 	if cfg != nil && cfg.ListenPort > 0 {

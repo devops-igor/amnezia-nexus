@@ -19,6 +19,7 @@ func TestPortalKeySurvivesConfigUpdateAndDatabaseReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
+	stubPublicEndpointDetection(t)
 	svc, err := NewVPNService(db, nil)
 	if err != nil {
 		t.Fatal(err)

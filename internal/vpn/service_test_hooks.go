@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg/health"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -293,4 +294,49 @@ func (s *Service) SetPolicySyncerForTest(syncer *policy.Syncer) {
 	policyRuntimeMu.Lock()
 	defer policyRuntimeMu.Unlock()
 	policyRuntimes[s] = &policyRuntime{syncer: syncer}
+}
+
+// SetPortalHostDetectionWaitHookForTest installs a hook that runs when a caller
+// waits on a detection flight, so a test can prove which callers are waiting
+// without sleeps. startsFlight reports whether this caller is the one that
+// admitted the flight (the flight itself now runs on its own goroutine, so the
+// caller that started it is a waiter too). It returns a function that restores
+// the previous hook. Test-only.
+func (s *Service) SetPortalHostDetectionWaitHookForTest(fn func(startsFlight bool)) func() {
+	s.publicIP.mu.Lock()
+	previous := s.publicIP.waitHookForTest
+	s.publicIP.waitHookForTest = fn
+	s.publicIP.mu.Unlock()
+	return func() {
+		s.publicIP.mu.Lock()
+		s.publicIP.waitHookForTest = previous
+		s.publicIP.mu.Unlock()
+	}
+}
+
+// CachedPortalHostIPForTest reports the validated public IP currently cached
+// for portal host detection ("" when nothing validated is cached), so a test
+// can assert that only validated addresses are cached. Test-only.
+func (s *Service) CachedPortalHostIPForTest() string {
+	s.publicIP.mu.Lock()
+	defer s.publicIP.mu.Unlock()
+	return s.publicIP.cached
+}
+
+// ExpirePortalHostIPNegativeCacheForTest ends the current negative-cache
+// window, so a test can prove the next resolve retries detection instead of
+// waiting out publicIPNegativeCacheTTL. Test-only.
+func (s *Service) ExpirePortalHostIPNegativeCacheForTest() {
+	s.publicIP.mu.Lock()
+	s.publicIP.negativeUntil = time.Time{}
+	s.publicIP.mu.Unlock()
+}
+
+// PortalHostDetectionInFlightForTest reports whether a detection flight is
+// currently registered on this service, so a test can prove that a caller which
+// gives up does not leave a flight open. Test-only.
+func (s *Service) PortalHostDetectionInFlightForTest() bool {
+	s.publicIP.mu.Lock()
+	defer s.publicIP.mu.Unlock()
+	return s.publicIP.inflight != nil
 }
