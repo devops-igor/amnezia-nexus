@@ -707,7 +707,7 @@ func TestUsersHandlers(t *testing.T) {
 			t.Errorf("expected share token generated")
 		}
 
-		// Second setup: reuses existing token, clears password
+		// Second setup: reuses the token and keeps the password (blank = keep, removal is explicit).
 		bodyClear, _ := json.Marshal(map[string]any{"enabled": true, "password": ""})
 		reqClear := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/users/%s/share/setup", su.ID), bytes.NewReader(bodyClear))
 		wClear := httptest.NewRecorder()
