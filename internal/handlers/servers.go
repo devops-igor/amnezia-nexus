@@ -755,6 +755,9 @@ func (h *Handlers) InstallProtocolHandler(w http.ResponseWriter, r *http.Request
 		// that outlived the client from a fast, hard failure (issue #680).
 		slog.Error("protocol install failed", "server_id", serverID, "protocol", req.Protocol, "port", req.Port,
 			"duration_ms", time.Since(installStarted).Milliseconds(), "err", err)
+		if h.writeRemoteLockQuiesceError(w, serverID, err) {
+			return
+		}
 		if errors.Is(err, naive.ErrDNSValidation) || strings.Contains(err.Error(), "pre-flight DNS validation failed") {
 			h.JSONError(w, http.StatusBadRequest, "dns_validation_failed", err.Error())
 			return

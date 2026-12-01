@@ -152,6 +152,9 @@ func (h *Handlers) SaveServerConfigHandler(w http.ResponseWriter, r *http.Reques
 			return err
 		})
 		if saveErr != nil {
+			if h.writeRemoteLockQuiesceError(w, server.ID, saveErr) {
+				return
+			}
 			if errors.Is(saveErr, awg.ErrConfigurationRollbackFailed) && h.vpnSvc != nil {
 				quarantineCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				quarantineErr := h.vpnSvc.DisableBackend(quarantineCtx, server.ID)
@@ -177,6 +180,23 @@ func (h *Handlers) SaveServerConfigHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	h.saveRawServerConfig(w, r, client, req)
+}
+
+// remoteLockQuiesceDetail is the fixed, safe instruction returned when a remote lock
+// acquisition is refused because the target host still has an unfinished operation from an
+// older panel version. It names the required action, and being a constant it cannot carry
+// remote command output to an operator.
+const remoteLockQuiesceDetail = "The server still has an unfinished operation from an older panel version. Let those remote operations finish, or clear the leftover lock gate directory on the server once no older panel is running, then try again."
+
+// writeRemoteLockQuiesceError writes the fixed operator response for a quiesce refusal and
+// reports whether it handled the error. Every other failure keeps its existing handling.
+func (h *Handlers) writeRemoteLockQuiesceError(w http.ResponseWriter, serverID int64, err error) bool {
+	if !errors.Is(err, awg.ErrRemoteLockLegacyGateUnproven) {
+		return false
+	}
+	slog.Warn("remote lock quiesce refusal reported to the operator", "server_id", serverID, "error", err)
+	h.JSONError(w, http.StatusConflict, "remote_lock_quiesce_required", remoteLockQuiesceDetail)
+	return true
 }
 
 func (h *Handlers) saveRawServerConfig(
@@ -215,6 +235,9 @@ func (h *Handlers) saveXrayOrNaiveConfig(
 		saveErr = h.naiveMgr.WriteConfiguration(r.Context(), server, req.Config)
 	}
 	if saveErr != nil {
+		if h.writeRemoteLockQuiesceError(w, server.ID, saveErr) {
+			return true
+		}
 		if errors.Is(saveErr, xray.ErrInvalidConfiguration) || errors.Is(saveErr, naive.ErrInvalidConfiguration) {
 			h.JSONError(w, http.StatusBadRequest, "validation_failed", saveErr.Error())
 		} else {

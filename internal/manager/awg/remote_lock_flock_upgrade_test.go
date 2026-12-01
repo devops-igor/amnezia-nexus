@@ -183,8 +183,9 @@ func assertLegacyGateSurvives(t *testing.T, legacyPath, wantRecord string) {
 // that nothing on the host was touched by it.
 func assertQuiesceRefusal(t *testing.T, res, legacyPath, stdout, stderr string, code int) {
 	t.Helper()
-	if code != 1 {
-		t.Fatalf("expected the acquisition to fail closed (exit 1), got exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	if code != remoteLockExitLegacyGateUnproven {
+		t.Fatalf("expected the acquisition to fail closed with the recognisable refusal status %d, got exit=%d stdout=%q stderr=%q",
+			remoteLockExitLegacyGateUnproven, code, stdout, stderr)
 	}
 	for _, want := range []string{
 		"cannot be proven stale",
@@ -366,7 +367,7 @@ func TestRemoteLock_QuiesceRefusalReachesCaller(t *testing.T) {
 	seedLegacyGate(t, legacyPath, "legacy-live-owner", 0, 0)
 
 	code, _, realStderr := runShellStreams(t, bounded(remoteLockAcquireCmd(res, "caller-holder")))
-	if code != 1 || !strings.Contains(realStderr, "before this version runs") {
+	if code != remoteLockExitLegacyGateUnproven || !strings.Contains(realStderr, "before this version runs") {
 		t.Fatalf("expected a quiesce refusal from the real command: exit=%d stderr=%q", code, realStderr)
 	}
 
@@ -386,4 +387,48 @@ func TestRemoteLock_QuiesceRefusalReachesCaller(t *testing.T) {
 			t.Fatalf("caller error does not carry %q: %v", want, err)
 		}
 	}
+}
+
+// TestRemoteLock_LegacyGateRefusalIsRecognisable pins the contract the management handlers
+// map: the quiesce refusal surfaces as ErrRemoteLockLegacyGateUnproven without any remote
+// output in the error, and every other acquisition failure keeps its existing error.
+func TestRemoteLock_LegacyGateRefusalIsRecognisable(t *testing.T) {
+	const remoteDetail = "remote lock on /tmp/amnezia_awg_server_9.lock refused: legacy gate directory " +
+		"/tmp/amnezia_awg_server_9.lock.gate cannot be proven stale, so an older panel may still be mutating this host."
+
+	t.Run("the refusal is recognisable and carries no remote output", func(t *testing.T) {
+		client := newMockAWGSSHClient()
+		client.sudoCmdHandler = func(string) (string, string, int, error) {
+			return "", remoteDetail, remoteLockExitLegacyGateUnproven, nil
+		}
+
+		unlock, err := AcquireRemoteServerLockWithHeartbeat(context.Background(), client, "server_9", time.Hour, time.Second)
+		if unlock != nil {
+			t.Fatal("a refused acquisition returned an unlock function")
+		}
+		if !errors.Is(err, ErrRemoteLockLegacyGateUnproven) {
+			t.Fatalf("refusal is not recognisable: %v", err)
+		}
+		if strings.Contains(err.Error(), "legacy gate directory") || strings.Contains(err.Error(), "/tmp/") {
+			t.Fatalf("refusal error carries remote output: %v", err)
+		}
+	})
+
+	t.Run("an unrelated failure keeps its existing error", func(t *testing.T) {
+		client := newMockAWGSSHClient()
+		client.sudoCmdHandler = func(string) (string, string, int, error) {
+			return "", "timed out waiting for remote lock on /tmp/amnezia_awg_server_9.lock", 1, nil
+		}
+
+		_, err := AcquireRemoteServerLockWithHeartbeat(context.Background(), client, "server_9", time.Hour, time.Second)
+		if err == nil {
+			t.Fatal("expected the acquisition to fail")
+		}
+		if errors.Is(err, ErrRemoteLockLegacyGateUnproven) {
+			t.Fatalf("a timeout was classified as a quiesce refusal: %v", err)
+		}
+		if !strings.Contains(err.Error(), "timed out waiting for remote lock") {
+			t.Fatalf("unrelated failure lost its existing detail: %v", err)
+		}
+	})
 }

@@ -69,6 +69,11 @@ const (
 	// remoteLockAcquireTimeoutSeconds bounds the whole acquisition wait: every retry and
 	// every wait for the acquisition guard together.
 	remoteLockAcquireTimeoutSeconds = 30
+	// remoteLockExitLegacyGateUnproven is the exit status the acquisition command uses when it
+	// refuses because a legacy gate directory on the target host cannot be proven stale. It is
+	// distinct from every other refusal and from a timeout so callers can recognise the
+	// condition without parsing remote output.
+	remoteLockExitLegacyGateUnproven = 3
 	// remoteLockReleaseGuardSeconds bounds how long a release waits for the acquisition
 	// guard before giving up. A release that cannot take the guard leaves the canonical
 	// lock in place rather than removing it while a contender is inside its own critical
@@ -343,8 +348,8 @@ func remoteLockLegacyGateSweepShell() string {
 			`case "$ren_ts" in ''|*[!0-9]*) ren_ts="" ;; esac; `+
 			`if [ "$ren_token" = "$gate_token" ] && [ "$ren_ts" = "$gate_ts" ] && [ $((ren_now - ren_mtime)) -ge %d ] && { [ -z "$ren_ts" ] || [ $((ren_now - ren_ts)) -ge %d ]; } && [ ! -e "$legacy_path" ] && [ ! -L "$legacy_path" ]; then rm -rf "$gate_ren"; `+
 			`elif [ ! -e "$legacy_path" ] && [ ! -L "$legacy_path" ]; then mv "$gate_ren" "$legacy_path" 2>/dev/null; fi; fi; fi; `+
-			`if [ -d "$legacy_path" ] && [ ! -L "$legacy_path" ]; then echo "remote lock on $flock_path refused: legacy gate directory $legacy_path cannot be proven stale, so an older panel may still be mutating this host. Let old remote operations finish (or clear that directory once no older panel is running) before this version runs, then retry." >&2; exit 1; fi; `,
-			ttl, ttl, ttl, ttl) +
+			`if [ -d "$legacy_path" ] && [ ! -L "$legacy_path" ]; then echo "remote lock on $flock_path refused: legacy gate directory $legacy_path cannot be proven stale, so an older panel may still be mutating this host. Let old remote operations finish (or clear that directory once no older panel is running) before this version runs, then retry." >&2; exit %d; fi; `,
+			ttl, ttl, ttl, ttl, remoteLockExitLegacyGateUnproven) +
 		`fi; `
 }
 
@@ -459,6 +464,15 @@ func (m *AWGManager) ResolveLockResource(ctx context.Context, client ssh.SSHClie
 	return m.resolveLockResource(ctx, client, serverID)
 }
 
+// ErrRemoteLockLegacyGateUnproven reports that acquisition was refused because a legacy gate
+// directory left by an older panel on the target host cannot be proven stale.
+//
+// It is the one acquisition failure a management handler maps to a fixed operator
+// instruction: the host must finish or clear its old remote operations before this version
+// runs. The error deliberately carries no remote command output, so a handler cannot leak one
+// by rendering it, and every other acquisition failure keeps its existing handling.
+var ErrRemoteLockLegacyGateUnproven = errors.New("remote lock refused: the target host still has an unfinished operation from an older panel version")
+
 // AcquireRemoteServerLock acquires a remote shell lock for the given resource on the target host.
 func AcquireRemoteServerLock(ctx context.Context, client ssh.SSHClient, resource any) (func(), error) {
 	return AcquireRemoteServerLockWithHeartbeat(ctx, client, resource, defaultRemoteLockHeartbeatInterval, defaultRemoteLockHeartbeatTimeout)
@@ -473,6 +487,13 @@ func AcquireRemoteServerLockWithHeartbeat(ctx context.Context, client ssh.SSHCli
 	cmd := remoteLockAcquireCmd(resource, token)
 	_, errOut, code, err := client.RunSudoCommand(ctx, cmd)
 	if err != nil || code != 0 {
+		if err == nil && code == remoteLockExitLegacyGateUnproven {
+			// Recognisable refusal. The remote detail stays in the log; the error a handler
+			// receives is fixed and safe to render.
+			slog.Warn("remote lock acquisition refused: the target host has an unfinished operation from an older panel version",
+				"resource", resource, "detail", strings.TrimSpace(errOut))
+			return nil, fmt.Errorf("%w (resource %v)", ErrRemoteLockLegacyGateUnproven, resource)
+		}
 		return nil, fmt.Errorf("failed to acquire remote server lock on resource %v (exit code %d): %s: %w", resource, code, strings.TrimSpace(errOut), err)
 	}
 
