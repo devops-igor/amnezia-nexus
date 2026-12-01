@@ -26,9 +26,9 @@ func TestRecentDeploymentsKeepsARecordedAbsenceAcrossAFailedDetailRead(t *testin
  // otherwise have one. The step is carried on the ROW, which is where the list response
  // serves it: that column is what distinguishes an install this panel ran from a
  // provider that ended provisioning, and the retry belongs to the former.
- const recent = i => ({order_id:'ord_recent_' + i, status:'failed', step:'installing_protocol', assigned_ip:'198.51.100.' + (10 + i)});
+ const recent = i => ({order_id:'ord_recent_' + i, status:'failed', step:'installing_protocol', assigned_ip:'198.51.100.' + (10 + i), panel_server:'none', setup_action:'offered'});
  orders = [recent(1), recent(2), recent(3), recent(4), recent(5),
-           {order_id:'ord_gone', status:'failed', step:'installing_protocol', assigned_ip:'198.51.100.9'}];
+           {order_id:'ord_gone', status:'failed', step:'installing_protocol', assigned_ip:'198.51.100.9', panel_server:'none', setup_action:'offered'}];
  // The panel recorded the deletion in the durable record the inventory pass writes,
  // and the list response carries it. Nothing is claimed about the provider here.
  absenceByOrder = {'ord_gone': true};
@@ -115,13 +115,13 @@ func TestTerminatedOrdersReachTheDeletedStage(t *testing.T) {
  // Four rows: the provider's "terminated" answer, the ledger's "terminated" spelling
  // where no provider read was attempted, and the two outcomes that must stay distinct.
  orders = [
-   {order_id:'ord_term_provider', status:'ready', assigned_ip:'198.51.100.21'},
-   {order_id:'ord_term_ledger', status:'terminated', assigned_ip:'198.51.100.22'},
-   {order_id:'ord_cancel', status:'cancelled'},
+   {order_id:'ord_term_provider', status:'ready', assigned_ip:'198.51.100.21', panel_server:'none', setup_action:'offered'},
+   {order_id:'ord_term_ledger', status:'terminated', assigned_ip:'198.51.100.22', panel_server:'none', setup_action:'offered'},
+   {order_id:'ord_cancel', status:'cancelled', panel_server:'none', setup_action:'offered'},
    // The step rides on the row, which is where the list response serves the panel's own
    // install journal. That column is what makes this a recoverable setup failure rather
    // than a provider-final one, which is the distinction the retry control now follows.
-   {order_id:'ord_fail', status:'failed', step:'installing_protocol'}
+   {order_id:'ord_fail', status:'failed', step:'installing_protocol', panel_server:'none', setup_action:'offered'}
  ];
  observationByOrder = {
    'ord_term_provider': {outcome:'confirmed', status:'terminated'},

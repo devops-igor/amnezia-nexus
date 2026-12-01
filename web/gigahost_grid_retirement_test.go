@@ -174,7 +174,7 @@ func TestGridCardLeavesTheSectionWhenTheOrdersRefreshRecordsAbsence(t *testing.T
 	runGigahostOrderStatusCardScenario(t, card, "GIGAHOST_GRID_RETIRE_OK", `
  // The successful orders refresh: the provider's complete, attributed listing omits the
  // order, and the panel records that absence.
- orders = [{order_id:'ord_grid_gone', status:'ready', assigned_ip:'198.51.100.77'}];
+ orders = [{order_id:'ord_grid_gone', status:'ready', assigned_ip:'198.51.100.77', panel_server:'none', setup_action:'offered'}];
  absenceByOrder = {'ord_grid_gone': true};
  deployByOrder = {'ord_grid_gone': {status:'ready', assigned_ip:'198.51.100.77'}};
  observationByOrder = {};
@@ -216,7 +216,7 @@ func TestGridCardKeepsItsActionWhenTheRefreshConfirmsTheDeployment(t *testing.T)
 	})
 
 	runGigahostOrderStatusCardScenario(t, card, "GIGAHOST_GRID_LIVE_OK", `
- orders = [{order_id:'ord_grid_live', status:'ready', assigned_ip:'198.51.100.78'}];
+ orders = [{order_id:'ord_grid_live', status:'ready', assigned_ip:'198.51.100.78', panel_server:'none', setup_action:'offered'}];
  // The provider still lists the deployment: the refresh confirms it and records nothing.
  absenceByOrder = {};
  deployByOrder = {'ord_grid_live': {status:'ready', assigned_ip:'198.51.100.78'}};
@@ -250,11 +250,11 @@ func TestGridCardRetirementOnlyTouchesTheRetiredCard(t *testing.T) {
 
 	runGigahostOrderStatusCardScenario(t, gone+other, "GIGAHOST_GRID_SCOPE_OK", `
  orders = [
-   {order_id:'ord_grid_gone', status:'ready', assigned_ip:'198.51.100.79'},
-   {order_id:'ord_grid_other', status:'deploying', assigned_ip:'198.51.100.80'},
+   {order_id:'ord_grid_gone', status:'ready', assigned_ip:'198.51.100.79', panel_server:'none', setup_action:'offered'},
+   {order_id:'ord_grid_other', status:'deploying', assigned_ip:'198.51.100.80', panel_server:'none', setup_action:'offered'},
    // An order with no deployment card: it registered a panel server, so the grid shows
    // the server card instead. The refresh must not invent markup for it.
-   {order_id:'ord_grid_nocard', status:'ready', assigned_ip:'198.51.100.81'}
+   {order_id:'ord_grid_nocard', status:'ready', assigned_ip:'198.51.100.81', panel_server:'registered', setup_action:'withheld'}
  ];
  absenceByOrder = {'ord_grid_gone': true};
  deployByOrder = {};
@@ -296,7 +296,7 @@ func TestGridCardOfARecordedFailureLeavesTheSectionWithItsRetryInTheHistory(t *t
 	})
 
 	runGigahostOrderStatusCardScenario(t, card, "GIGAHOST_GRID_FAILED_RETRY_OK", `
- orders = [{order_id:'ord_grid_failed', status:'failed', assigned_ip:'198.51.100.91', step:'ssh_verifying'}];
+ orders = [{order_id:'ord_grid_failed', status:'failed', assigned_ip:'198.51.100.91', step:'ssh_verifying', panel_server:'none', setup_action:'offered'}];
  absenceByOrder = {};
  // The VPS is still there - the install is what failed - so the provider confirms it and
  // the row is a recoverable failure rather than a provider-final ending.
@@ -334,7 +334,7 @@ func TestGridCardOfALiveDeploymentIsUntouchedByTheFailureRule(t *testing.T) {
 	})
 
 	runGigahostOrderStatusCardScenario(t, card, "GIGAHOST_GRID_LIVE_AFTER_1024_OK", `
- orders = [{order_id:'ord_grid_still_live', status:'ready', assigned_ip:'198.51.100.92'}];
+ orders = [{order_id:'ord_grid_still_live', status:'ready', assigned_ip:'198.51.100.92', panel_server:'none', setup_action:'offered'}];
  absenceByOrder = {};
  deployByOrder = {'ord_grid_still_live': {status:'ready', assigned_ip:'198.51.100.92'}};
  observationByOrder = {'ord_grid_still_live': {outcome:'confirmed', status:'ready'}};

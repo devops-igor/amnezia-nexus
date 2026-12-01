@@ -3,18 +3,19 @@ package handlers
 // A failed per-order read must not turn a live backend into a deployment awaiting setup.
 //
 // The recovery exemption added for F1024-01 asks whether the Servers section still owns an order
-// that the open page cannot show. Registration lives in the per-order deploy read - the order list
-// deliberately omits the panel server id - so "the read did not answer" and "the order registered
-// nothing" are different facts, and only the second may qualify an order. Reading the first as the
-// second offered Setup Backend (and Approve beside it) for an order whose backend was already
-// carrying traffic; following that action re-enters the deploy path on that live backend, which
-// disables it before reinstalling.
+// that the open page cannot show, and it may only answer that for an order the panel holds no
+// server for. That answer is now stated by the handler (panel_server / setup_action) from the
+// records that own it, not derived here: an earlier version inferred it from the per-order read,
+// so a read that failed - or a successful read whose best-effort ledger mirror had failed - made
+// an order that already carried traffic look like one awaiting setup. Following that action
+// re-enters the deploy path on that live backend, which disables it before reinstalling.
 //
-// This is the paired regression: one list response, one served page, two registered orders whose
-// independent per-order read fails and one genuinely unregistered order whose read answers. The
+// This is the paired regression: one list response, one served page, two registered orders and one
+// genuinely unregistered order, with the two registered orders' per-order reads also failing. The
 // registered orders keep their server cards and offer no setup action - the older one does not
 // appear in the history at all, the newer one appears through the ordinary window with no controls
-// - while the unregistered order keeps the recovery surface F1024-01 requires.
+// - while the unregistered order keeps the recovery surface F1024-01 requires. The failing reads
+// are kept as a negative control: they must change nothing, because neither decision reads them.
 
 import (
 	"context"

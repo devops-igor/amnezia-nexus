@@ -356,9 +356,10 @@ func readRecoveredDeploymentResponses(t *testing.T, h *Handlers) gigahostOrderSt
 // about a fixture grid. It returns the history rows in document order and the grid cards that
 // survived the refresh.
 //
-// failingDetailIDs names orders whose per-order status request must fail in this run. The list
-// response is untouched, which is the state the reported defect is about: the main read
-// answered and the independent detail read did not.
+// failingDetailIDs names orders whose per-order status request must fail in this run, while the
+// list response is untouched. Since registration and the setup action are answered by the list
+// response (panel_server / setup_action), a scenario that also fails those reads proves they
+// cannot change either decision.
 func renderRecoveredDeploymentPage(t *testing.T, pageHTML string, responses gigahostOrderStatusResponses, failingDetailIDs []string) recoveredDeploymentRender {
 	t.Helper()
 	node := gigahostOrderStatusNode(t)

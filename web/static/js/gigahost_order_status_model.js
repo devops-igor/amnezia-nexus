@@ -543,11 +543,7 @@ function gigahostOrderStatusRecordedOnboarding(deploy) {
 /* gigahostOrderStatusModel is the whole classification, and it is pure: the same
  * inputs always produce the same model, so the rendered view can be asserted
  * without a browser. context carries what the page already read:
- *   {deploy, detailOK, setup:{known,intent}, health:{known,backend}, checkedAt}
- *
- * detailOK states that the caller's per-order deploy read answered. It defaults to false
- * because it is EVIDENCE and not a convenience: the model serves registration facts from it
- * (see gigahostOrderStatusRegistrationKnown), and a caller that did not read has not read. */
+ *   {deploy, detailOK, setup:{known,intent}, health:{known,backend}, checkedAt} */
 function gigahostOrderStatusModel(order, context) {
     const ctx = context || {};
     const provider = gigahostOrderStatusProviderFacts(order, ctx.deploy, ctx.observation);
@@ -567,7 +563,7 @@ function gigahostOrderStatusModel(order, context) {
         providerReadFailed: provider.providerReadFailed,
         providerUnknown: provider.providerUnknown,
         providerError: provider.providerError,
-        detailOK: ctx.detailOK === true,
+        detailOK: ctx.detailOK !== false,
         assignedIP: provider.assignedIP,
         addressWhileProvisioning: provider.addressWhileProvisioning,
         step: provider.step,
@@ -614,56 +610,59 @@ function gigahostOrderStatusCardRetires(model) {
     return model.stage === gigahostOrderStatusRetiredStage || model.recoverableFailure === true;
 }
 
-/* gigahostOrderStatusRegistrationKnown reports whether this model may claim anything at all
- * about the panel server an order registered.
+/* gigahostOrderStatusPanelServerSpellings are the answers the orders response carries for one
+ * order. There are exactly three, and only one of them is actionable. */
+const gigahostOrderStatusPanelServerSpellings = ['registered', 'none', 'unknown'];
+
+/* gigahostOrderStatusPanelServer reads the server's answer to the one question this view used to
+ * work out for itself: does a panel server exist for this order?
  *
- * The order list deliberately carries no panel server id: the ledger keeps it for its own
- * identity resolution and the API serves it as `-`, so the per-order deploy read is the only
- * place this view learns which server onboarding registered. `detailOK` is therefore not
- * decoration - it is the difference between "this order registered nothing" and "nobody managed
- * to say". Reading the second as the first re-offers Setup Backend on an order that already
- * carries traffic, and following that action re-enters the deploy path on its live backend,
- * which disables it before reinstalling. A read that did not answer may only ever widen the
- * next read's chance to answer, never an action. */
-function gigahostOrderStatusRegistrationKnown(model) {
-    return !!(model && model.detailOK === true);
+ * It used to derive that here, three times over, and each derivation was wrong in a way that
+ * offered Setup Backend to an order that already had a server: the order list carries no panel
+ * server id, so a missing id read as "unregistered"; then a failed per-order read read as "no
+ * completion"; then a successful per-order read whose best-effort ledger mirror had failed read
+ * the same way again. The page holds none of the records that own the fact - the servers table,
+ * the onboarding journal's ledger mirror, the saved approval's journal - so no arrangement of
+ * what it does hold can be correct. The handler decides it and states it; this reads it.
+ *
+ * A response without the key (an older panel) is 'unknown', which offers nothing rather than
+ * guessing: an unread or unstated record is never evidence of absence, and the action a wrong
+ * 'none' enables re-enters the deploy path on a live backend and disables it.
+ */
+function gigahostOrderStatusPanelServer(order) {
+    const state = String((order || {}).panel_server || '').trim();
+    if (gigahostOrderStatusPanelServerSpellings.indexOf(state) === -1) return 'unknown';
+    return state;
 }
 
-/* gigahostOrderStatusSetupApplies reports whether the setup action applies to this order: the
- * read that carries the registration record answered, and the record does not already show
- * onboarding completed.
- *
- * A completed install is never set up again - the backend it registered is the thing carrying
- * traffic - and a read that failed says nothing about either fact. A registered server whose
- * install never completed keeps the action: that is the state an interrupted onboarding is
- * resumed from, and the server row that represents it has no such control. */
-function gigahostOrderStatusSetupApplies(model, order) {
-    if (!gigahostOrderStatusRegistrationKnown(model)) return false;
-    return (order || {}).nexus_onboarded !== true;
-}
+/* gigahostOrderStatusSetupActionSpellings are the answers the orders response carries for the
+ * setup action. Only 'offered' is actionable. */
+const gigahostOrderStatusSetupActionSpellings = ['offered', 'withheld', 'unknown'];
 
-/* gigahostOrderStatusUnregistered reports POSITIVE evidence that no panel server represents this
- * order: the registration read answered, and its answer names neither a completed install nor a
- * panel server.
+/* gigahostOrderStatusSetupAction reads the server's answer to "may this page offer Setup?".
  *
- * Missing evidence is not absence. An order whose backend nobody could ask about is an unknown,
- * and the unknown direction has to be the harmless one: the row keeps its identity and its stage
- * and offers nothing, and the next refresh - this view reads every 30 seconds - restores the
- * control if the order really is an unregistered deployment. */
-function gigahostOrderStatusUnregistered(model, order) {
-    if (!gigahostOrderStatusSetupApplies(model, order)) return false;
-    return Number((order || {}).nexus_server_id || 0) === 0;
+ * The page cannot answer it for the same reason it cannot answer registration: the question
+ * turns on whether onboarding COMPLETED, which is journalled on the order row and on the saved
+ * job - and a wrong 'offered' re-enters the deploy path on an admitted backend, disabling it
+ * before reinstalling. An order the panel registered but never finished keeps the action,
+ * because resuming is how that install continues; that distinction is the server's to make,
+ * from records this view does not hold.
+ *
+ * A response without the key is 'unknown', which offers nothing. */
+function gigahostOrderStatusSetupAction(order) {
+    const action = String((order || {}).setup_action || '').trim();
+    if (gigahostOrderStatusSetupActionSpellings.indexOf(action) === -1) return 'unknown';
+    return action;
 }
 
 /* gigahostOrderStatusSectionListsDeployment reports whether the Servers section is the
- * surface that manages this order: it lists a deployment card for every live order no panel
- * server represents yet, and that card is where the Setup control lives.
+ * surface that manages this order: it lists a deployment card for every live order the panel
+ * holds no server for, and that card is where the Setup control lives.
  *
  * It mirrors gigahostDeploymentsForServers - the one decision that owns that section - from
  * the same two facts the history row offers its control from: the order has not left the
- * section (`gigahostOrderStatusCardRetires`), and there is positive evidence that no panel
- * server represents it (`gigahostOrderStatusUnregistered`, which requires a read that answered
- * and named none).
+ * section (`gigahostOrderStatusCardRetires`), and the server says the panel holds no server
+ * for it (`gigahostOrderStatusPanelServer`).
  *
  * It exists so the history can ask the question its window actually needs - "is this
  * deployment managed anywhere on the page I am drawing?" - instead of "is this row old?".
@@ -671,7 +670,7 @@ function gigahostOrderStatusUnregistered(model, order) {
 function gigahostOrderStatusSectionListsDeployment(model, order) {
     if (!model || !order) return false;
     if (gigahostOrderStatusCardRetires(model)) return false;
-    return gigahostOrderStatusUnregistered(model, order);
+    return gigahostOrderStatusPanelServer(order) === 'none';
 }
 
 /* gigahostOrderStatusGridCardOrderID classifies one Servers-grid card from the row the

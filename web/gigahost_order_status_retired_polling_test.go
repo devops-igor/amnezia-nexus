@@ -21,7 +21,7 @@ func TestRetiredOrdersIssueNoStatusRequest(t *testing.T) {
    return stages;
  };
 
- const row = (id, extra) => Object.assign({order_id:id, status:'ready'}, extra || {});
+ const row = (id, extra) => Object.assign({order_id:id, status:'ready', panel_server:'none', setup_action:'offered'}, extra || {});
  orders = [
    row('ord_live_ready'),
    row('ord_live_deploying', {status:'deploying'}),

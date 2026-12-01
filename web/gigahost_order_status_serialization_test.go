@@ -112,7 +112,7 @@ let providerOutage = false;
 // step, which is where the list response serves it: that column is what marks a failed row
 // as an install the operator ran rather than a provider-final ending, and these scenarios
 // are about refresh serialization rather than about that classification.
-const sameOrder = () => ({order_id:'same-order', status:'pending', step:'installing_protocol'});
+const sameOrder = () => ({order_id:'same-order', status:'pending', step:'installing_protocol', panel_server:'none', setup_action:'offered'});
 
 function beginRead() {
   started++;

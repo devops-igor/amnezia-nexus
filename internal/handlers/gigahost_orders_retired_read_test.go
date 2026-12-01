@@ -224,15 +224,7 @@ func (f *retiredObservationFixture) assertRetiredPath(t *testing.T, ordersBody s
 
 // assertBothRecordedDeletionsPresent is the rendering claim: both marked orders are listed,
 // read DELETED and offer no control whose only effect would be to contact a gone server.
-//
-// controlsExpected states whether this phase supplied the per-order detail bodies. Those rows
-// are live deployments nobody recorded absent, and registration lives only in that per-order
-// read, so a phase in which every detail request fails must offer them nothing: a failed read
-// is not evidence that an order is unregistered, and Setup offered on that guess re-enters the
-// deploy path on whatever backend the order may already have. The phase that does supply its
-// detail bodies is where the ordinary treatment is asserted, and it is the control that keeps
-// the empty action lists above from being an artifact of a view that never offers anything.
-func (f *retiredObservationFixture) assertBothRecordedDeletionsPresent(t *testing.T, responses gigahostOrderStatusResponses, controlsExpected bool) {
+func (f *retiredObservationFixture) assertBothRecordedDeletionsPresent(t *testing.T, responses gigahostOrderStatusResponses) {
 	t.Helper()
 	rendered := renderDeletedDeployment(t, runGigahostOrderStatusRendererLoads(t, responses, ""))
 	if len(rendered.Rows) != len(f.orderIDs) {
@@ -262,23 +254,13 @@ func (f *retiredObservationFixture) assertBothRecordedDeletionsPresent(t *testin
 	}
 	// The negative direction: the rows nobody recorded absent keep the ordinary treatment,
 	// so the assertions above are about the record rather than about the rows failing.
-	live := rendered.Rows[1 : len(f.orderIDs)-1]
-	for _, row := range live {
+	for _, row := range rendered.Rows[1 : len(f.orderIDs)-1] {
 		if row.Stage == "deleted" {
 			t.Fatalf("an order nobody recorded absent must not borrow the deleted stage: %+v", row)
 		}
 	}
-	if controlsExpected {
-		if len(rendered.Rows[1].Actions) == 0 {
-			t.Fatalf("an unrecorded deployment must keep the controls a deletion removes, got %+v", rendered.Rows[1])
-		}
-		return
-	}
-	for _, row := range live {
-		if len(row.Actions) != 0 {
-			t.Fatalf("a live deployment whose registration could not be read must offer no action "+
-				"(a failed read is not evidence of no registration), got %+v", row)
-		}
+	if len(rendered.Rows[1].Actions) == 0 {
+		t.Fatalf("an unrecorded deployment must keep the controls a deletion removes, got %+v", rendered.Rows[1])
 	}
 }
 
@@ -296,7 +278,7 @@ func TestRetiredOrderObservationKeepsTheRecordedDeletion(t *testing.T) {
 		t.Fatalf("a retired read must still answer the durable absence record for both registered orders, got %v in %s",
 			absent, responses.Orders)
 	}
-	f.assertBothRecordedDeletionsPresent(t, responses, false)
+	f.assertBothRecordedDeletionsPresent(t, responses)
 }
 
 // TestOrderListKeepsRecordedDeletionsAfterANewerRepair is the winning read: the newer
@@ -315,7 +297,7 @@ func TestOrderListKeepsRecordedDeletionsAfterANewerRepair(t *testing.T) {
 	if len(absent) != 2 || !absent[f.headID] || !absent[f.tailID] {
 		t.Fatalf("the settled read must keep both absence marks, got %v in %s", absent, responses.Orders)
 	}
-	f.assertBothRecordedDeletionsPresent(t, responses, false)
+	f.assertBothRecordedDeletionsPresent(t, responses)
 }
 
 // TestRetiredOrderObservationKeepsTheRecordedDeletionWithDetails is the control for the same
@@ -327,7 +309,7 @@ func TestRetiredOrderObservationKeepsTheRecordedDeletionWithDetails(t *testing.T
 
 	responses := f.list(t, true)
 	f.assertRetiredPath(t, responses.Orders)
-	f.assertBothRecordedDeletionsPresent(t, responses, true)
+	f.assertBothRecordedDeletionsPresent(t, responses)
 
 	// The detail bodies are the ones the handler produced after the retirement, so the
 	// merged row really carries the durable fact rather than a fixture-supplied mark.

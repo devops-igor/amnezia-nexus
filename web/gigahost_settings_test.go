@@ -52,7 +52,7 @@ w.API = {get:async url => {
   // The provider observation is what the real list handler returns: the provider's own
   // answer for this order. The deploy DTO alongside it is the onboarding journal, and
   // this fixture deliberately keeps both so the two axes stay distinguishable.
-  if (url === '/api/admin/hosting/gigahost/orders') return {orders:[{order_id:'order-1',status:'ready',assigned_ip:'198.51.100.10'}],
+  if (url === '/api/admin/hosting/gigahost/orders') return {orders:[{order_id:'order-1',status:'ready',assigned_ip:'198.51.100.10',panel_server:failed?'none':'registered',setup_action:failed?'offered':'withheld'}],
     provider_observations:{'order-1': failed ? {outcome:'confirmed',status:'failed'} : {outcome:'confirmed',status:'ready'}}};
   if (url === '/api/admin/hosting/gigahost/setup-intents') return {setup_intents:[]};
   if (url === '/api/vpn/backends') return {backends:[]};
