@@ -346,7 +346,10 @@ func (s *Service) renderClientConfigForConnection(
 		listenPort = cfg.ListenPort
 	}
 
-	endpointStr := s.resolveClientEndpoint(ctx, cfg, listenPort)
+	endpointStr, err := s.resolveClientConfigEndpoint(ctx, cfg, listenPort)
+	if err != nil {
+		return "", "", err
+	}
 	awgParams := awg.AWGParamsFromVPNConfig(cfg)
 	resolveHeaderProtectionKey(ctx, db, cfg, awgParams)
 	cpEnabled, cpVal := resolveContentPadding(ctx, db, cfg)
