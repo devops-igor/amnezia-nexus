@@ -28,8 +28,6 @@
     "cmd/panel/main.go": 1000,
     "cmd/panel/main_test.go": 1000,
     "cmd/qualification-subject/main.go": 1000,
-    "cmd/server/main.go": 1000,
-    "cmd/server/main_test.go": 1000,
     "docs/architecture/css-contracts.md": 1000,
     "docs/architecture/forwarder-dataplane-ownership.md": 1000,
     "docs/architecture/frontend-javascript-contracts.md": 1000,
@@ -741,24 +739,6 @@
       "language": "Go",
       "churn_30d": 4,
       "churn_90d": 4
-    },
-    "cmd/server/main.go": {
-      "lines": 262,
-      "ceiling": 1000,
-      "bytes": 8254,
-      "component": "Go Production (CLI & Entrypoints)",
-      "language": "Go",
-      "churn_30d": 6,
-      "churn_90d": 13
-    },
-    "cmd/server/main_test.go": {
-      "lines": 121,
-      "ceiling": 1000,
-      "bytes": 2989,
-      "component": "Test Suites",
-      "language": "Go",
-      "churn_30d": 2,
-      "churn_90d": 3
     },
     "docs/architecture/css-contracts.md": {
       "lines": 890,

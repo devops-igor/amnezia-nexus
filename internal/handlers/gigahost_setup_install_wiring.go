@@ -16,7 +16,7 @@ package handlers
 // The installer is built from the same *Handlers instance the router serves, so
 // a resumed attempt uses the same provider resolution, protocol registry and VPN
 // service as the request path that approved it. Both are registered with the real
-// application lifecycle in cmd/panel and cmd/server.
+// application lifecycle in cmd/panel.
 
 import (
 	"github.com/devops-igor/amnezia-nexus/internal/service/gigahostsetup"
