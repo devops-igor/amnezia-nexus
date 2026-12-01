@@ -167,8 +167,30 @@ func (p *Pool) SyncFromDB(ctx context.Context) error {
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	backfillFailures := p.indexLoadedTunnelsLocked(ctx, tunnels, enrollmentOwners)
+	p.mu.Unlock()
 
+	// Reported after p.mu is released: a failed backfill must stay visible,
+	// but a log handler is external I/O and does not belong under the pool
+	// lock. Startup still succeeds — see backfillProbeKey for why the
+	// in-memory key is kept.
+	for _, f := range backfillFailures {
+		slog.Warn("failed to persist backfilled probe private key for a legacy tunnel; keeping the in-memory key, EnsureBackendProbeKeys will retry",
+			"tunnel_id", f.tunnelID,
+			"server_id", f.serverID,
+			"error", f.err)
+	}
+
+	return nil
+}
+
+// indexLoadedTunnelsLocked publishes freshly loaded rows into the pool's
+// indexes, restoring the durable enrollment quarantine and backfilling the
+// legacy probe key of each pre-#43 AWG row. It returns the backfills whose
+// persistence failed so the caller can report them after releasing p.mu; it
+// never fails startup for them. The caller must hold p.mu.
+func (p *Pool) indexLoadedTunnelsLocked(ctx context.Context, tunnels []models.BackendTunnel, enrollmentOwners map[int64]int64) []probeKeyBackfillFailure {
+	var backfillFailures []probeKeyBackfillFailure
 	for i := range tunnels {
 		t := tunnels[i]
 		if t.StateVersion <= 0 {
@@ -177,15 +199,15 @@ func (p *Pool) SyncFromDB(ctx context.Context) error {
 		proto := models.NormalizeTunnelProtocol(t.Protocol)
 		if proto == models.ProtocolAWG && t.ProbePrivateKey == "" {
 			// Legacy row from before the dedicated probe key existed
-			// (issue #43): backfill in memory; EnableBackend's peer
-			// registration persists it and provisions the probe peer.
-			if _, sk, err := GenerateCurve25519KeyPair(); err == nil {
-				t.ProbePrivateKey = sk
-				if p.db != nil {
-					_ = p.db.UpdateBackendTunnel(ctx, t.ID, map[string]any{
-						"probe_private_key": sk,
-					})
-				}
+			// (issue #43): backfill in memory; EnsureBackendProbeKeys and
+			// EnableBackend's peer registration persist it and provision
+			// the probe peer.
+			if err := p.backfillProbeKey(ctx, &t); err != nil {
+				backfillFailures = append(backfillFailures, probeKeyBackfillFailure{
+					tunnelID: t.ID,
+					serverID: t.ServerID,
+					err:      err,
+				})
 			}
 		}
 		p.tunnelsByServerID[t.ServerID] = &t
@@ -195,7 +217,47 @@ func (p *Pool) SyncFromDB(ctx context.Context) error {
 			p.setEnrollmentPendingLocked(t.ID)
 		}
 	}
+	return backfillFailures
+}
 
+// probeKeyBackfillFailure records a legacy probe-key backfill whose persistence
+// failed, so SyncFromDB can report it after releasing p.mu.
+type probeKeyBackfillFailure struct {
+	tunnelID int64
+	serverID int64
+	err      error
+}
+
+// backfillProbeKey generates and persists a dedicated probe key (issue #43) for
+// a legacy AWG tunnel row that predates it. The caller must hold p.mu.
+//
+// Persistence is explicitly best effort. The generated key is kept in memory
+// even when the write fails, because the health prober needs a probe identity,
+// so temporary divergence between memory and storage is acceptable and
+// self-repairing: EnsureBackendProbeKeys runs on every start right after
+// SyncFromDB and persists probe_private_key for every enabled AWG tunnel whose
+// probe peer it can register (EnableBackend does the same when the backend is
+// enabled), so the row catches up with memory — a backend unreachable at that
+// moment keeps the in-memory identity and is retried on the next start. Until
+// then the probe keeps working with the in-memory identity, and the next start
+// reports the same failure again instead of silently dropping it.
+//
+// The returned error is never swallowed: SyncFromDB logs it with tunnel and
+// server context and continues startup. A row missing from storage surfaces as
+// UpdateBackendTunnel's "not found" error instead of looking like a successful
+// no-op, mirroring the stricter enable path.
+func (p *Pool) backfillProbeKey(ctx context.Context, t *models.BackendTunnel) error {
+	_, sk, err := p.genKeyPair()
+	if err != nil {
+		return fmt.Errorf("failed to generate probe private key for backend tunnel %d (server %d): %w", t.ID, t.ServerID, err)
+	}
+	t.ProbePrivateKey = sk
+	if p.db == nil {
+		return nil
+	}
+	if err := p.db.UpdateBackendTunnel(ctx, t.ID, map[string]any{"probe_private_key": sk}); err != nil {
+		return fmt.Errorf("failed to persist backfilled probe private key for backend tunnel %d (server %d): %w", t.ID, t.ServerID, err)
+	}
 	return nil
 }
 
