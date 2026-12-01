@@ -497,13 +497,21 @@ function gigahostOrderStatusHealthFor(order) {
 /* readGigahostOrderDeploy reads the deploy status DTO for one order, which carries
  * the step, the last provider diagnostic and the panel server the order registered.
  * A failure is reported as detailOK=false rather than thrown, so one unreadable
- * order does not discard the whole list. */
+ * order does not discard the whole list.
+ *
+ * The response also states the same two decisions the orders list states, read later in the same
+ * refresh: the merge below applies the fresher answer over the list's. Nothing is decided here. */
 async function readGigahostOrderDeploy(orderId, signal) {
     if (!orderId) return {deploy: null, detailOK: false};
     try {
         const res = await API.get('/api/admin/hosting/gigahost/orders/' + encodeURIComponent(orderId) + '/status', {signal: signal, silent: true});
         const deploy = res && (res.deploy || res);
-        return {deploy: deploy || null, detailOK: !!deploy};
+        return {
+            deploy: deploy || null,
+            detailOK: !!deploy,
+            panelServer: String((res && res.panel_server) || ''),
+            setupAction: String((res && res.setup_action) || '')
+        };
     } catch (_) {
         return {deploy: null, detailOK: false};
     }
@@ -563,40 +571,43 @@ function gigahostOrderStatusRow(order, context, classification) {
         return row;
     }
 
-    // Retry belongs to a failure the panel can actually retry: an install it ran and that
-    // failed. Reading the raw status column here offered Retry for an order the provider
-    // ended before any setup work existed, which is an action that cannot succeed - so the
-    // question is asked of the same classification the status cell uses.
-    if (model.recoverableFailure) {
-        const btnRetry = document.createElement('button');
-        btnRetry.type = 'button';
-        btnRetry.className = 'btn btn-secondary gigahost-order-action';
-        btnRetry.style.padding = '2px 8px';
-        btnRetry.style.fontSize = '0.75rem';
-        btnRetry.textContent = _('deploy_retry_btn') || 'Retry';
-        btnRetry.addEventListener('click', () => triggerGigahostSetup(order.order_id));
-        right.appendChild(btnRetry);
-    } else if (gigahostOrderStatusSetupAction(order) === 'offered') {
-        // Setup is offered only when the server says the page may offer it. The page cannot
-        // decide that itself: it turns on whether onboarding finished, which is journalled on
-        // the order row and on the saved job, and a wrong answer here re-offered Setup Backend
-        // and Approve for an order whose backend already carried traffic - the request that
-        // follows re-enters the deploy path on that live backend and disables it.
-        //
-        // The immediate path needs an address to reach right now; the saved path
-        // does not, because the panel keeps working after this browser closes and
-        // discovers the address when the provider assigns it.
-        if (order.assigned_ip) {
-            const btnSetup = document.createElement('button');
-            btnSetup.type = 'button';
-            btnSetup.className = 'btn btn-primary gigahost-order-action';
-            btnSetup.style.padding = '2px 8px';
-            btnSetup.style.fontSize = '0.75rem';
-            btnSetup.textContent = _('deploy_setup_btn') || 'Setup Backend';
-            btnSetup.addEventListener('click', () => triggerGigahostSetup(order.order_id));
-            right.appendChild(btnSetup);
+    // Both branches below dispatch the same admin immediate-setup POST, which disables a backend
+    // before reinstalling it - so neither is offered without the server's permission. Retry is the
+    // failure path to that same POST, not a different action: reading the row's own status here
+    // granted Retry for an order whose saved setup had admitted its backend while its best-effort
+    // ledger mirror still said `failed`, and pressing it withdrew a live backend. The server
+    // distinguishes the legitimate case itself: an unfinished install keeps the action.
+    if (gigahostOrderStatusSetupAction(order) === 'offered') {
+        if (model.recoverableFailure) {
+            // Retry belongs to a failure the panel can actually retry: an install it ran and
+            // that failed. Reading the raw status column here offered Retry for an order the
+            // provider ended before any setup work existed, which is an action that cannot
+            // succeed - so the question is asked of the same classification the status cell
+            // uses.
+            const btnRetry = document.createElement('button');
+            btnRetry.type = 'button';
+            btnRetry.className = 'btn btn-secondary gigahost-order-action';
+            btnRetry.style.padding = '2px 8px';
+            btnRetry.style.fontSize = '0.75rem';
+            btnRetry.textContent = _('deploy_retry_btn') || 'Retry';
+            btnRetry.addEventListener('click', () => triggerGigahostSetup(order.order_id));
+            right.appendChild(btnRetry);
+        } else {
+            // The immediate path needs an address to reach right now; the saved path
+            // does not, because the panel keeps working after this browser closes and
+            // discovers the address when the provider assigns it.
+            if (order.assigned_ip) {
+                const btnSetup = document.createElement('button');
+                btnSetup.type = 'button';
+                btnSetup.className = 'btn btn-primary gigahost-order-action';
+                btnSetup.style.padding = '2px 8px';
+                btnSetup.style.fontSize = '0.75rem';
+                btnSetup.textContent = _('deploy_setup_btn') || 'Setup Backend';
+                btnSetup.addEventListener('click', () => triggerGigahostSetup(order.order_id));
+                right.appendChild(btnSetup);
+            }
+            appendSetupApprovalAction(right, order.order_id);
         }
-        appendSetupApprovalAction(right, order.order_id);
     }
 
     row.appendChild(left);
@@ -608,12 +619,21 @@ function gigahostOrderStatusRow(order, context, classification) {
  * the pre-existing view did: the step, the provider diagnostic and the panel
  * server id feed the status axes, and a failed provider answer makes the row
  * failed. onboarding is recorded separately, so a provider-ready VPS that the
- * panel has not onboarded is not presented as a finished backend. */
-function mergeGigahostOrderDetail(order, deploy, listedAbsence) {
+ * panel has not onboarded is not presented as a finished backend.
+ *
+ * `laterAnswer` is that per-order response's own statement of the two decisions (panel_server,
+ * setup_action). It is applied over the list's copy because it was read later in the same refresh
+ * and a saved setup can finish in between; without it the page renders Setup from the earlier
+ * snapshot. A response that states nothing changes nothing - an absent key is not an answer. */
+function mergeGigahostOrderDetail(order, deploy, listedAbsence, laterAnswer) {
     const merged = Object.assign({}, order);
     // The list's own durable record of absence. Applied on its own, because the deploy
     // read below is a second request that can fail without undoing it.
     if (listedAbsence === true) merged.provider_absent = true;
+    if (laterAnswer) {
+        if (laterAnswer.panelServer) merged.panel_server = laterAnswer.panelServer;
+        if (laterAnswer.setupAction) merged.setup_action = laterAnswer.setupAction;
+    }
     if (deploy) {
         if (deploy.step) merged.step = deploy.step;
         if (deploy.error) merged.last_error = deploy.error;
@@ -766,7 +786,8 @@ async function gigahostOrderStatusReadOnce(signal) {
     const merged = orders.map((order, index) => mergeGigahostOrderDetail(
         order,
         (details[index] || {}).deploy,
-        absence[String((order && order.order_id) || '')]
+        absence[String((order && order.order_id) || '')],
+        details[index] || {}
     ));
     return {
         ok: true,

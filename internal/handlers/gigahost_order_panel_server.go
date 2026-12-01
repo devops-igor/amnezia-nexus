@@ -34,6 +34,7 @@ package handlers
 // explicitly unknown, and the client treats only `none` as actionable.
 
 import (
+	"context"
 	"strings"
 
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -181,6 +182,32 @@ func gigahostServerIDExists(servers []models.Server, serverID int64) bool {
 		}
 	}
 	return false
+}
+
+// gigahostOrderAnswers reads the records that own registration for one order and asks both
+// decisions of them.
+//
+// The orders list states the same two answers once per refresh. This exists so a later read in
+// that same refresh - the per-order status request - can state them again, from records read at
+// that later instant: a saved setup can finish between the list call and this one, and the page
+// applies the later answer over the earlier one. It decides nothing here beyond what the two
+// predicates decide.
+func (h *Handlers) gigahostOrderAnswers(ctx context.Context, orderID string) (panelServer, setupAction string) {
+	if h == nil || h.db == nil || strings.TrimSpace(orderID) == "" {
+		return gigahostPanelServerUnknown, gigahostSetupActionUnknown
+	}
+	order, found, err := h.db.GetGigahostOrder(ctx, orderID)
+	if err != nil || !found || order == nil {
+		return gigahostPanelServerUnknown, gigahostSetupActionUnknown
+	}
+	servers, serversErr := h.db.GetAllServers(ctx)
+	intent, intentFound, intentsErr := h.db.GetGigahostSetupIntent(ctx, orderID)
+	intentsKnown := intentsErr == nil
+	if intentsErr != nil || !intentFound {
+		intent = nil
+	}
+	return gigahostOrderPanelServerState(*order, servers, intent, serversErr == nil, intentsKnown),
+		gigahostOrderSetupAction(*order, intent, intentsKnown)
 }
 
 // gigahostOrderRow is one ledger row as the orders response serves it: the row itself, plus the

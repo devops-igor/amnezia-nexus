@@ -157,8 +157,17 @@ func (h *Handlers) GigahostDeployStatusHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// This read happens after the orders list in the same refresh, so it states the same two
+	// decisions again from records read at this later instant: a saved setup can finish in
+	// between, and the page applies the later answer over the earlier one rather than deciding
+	// anything itself. When onboarding completed here, this is what stops the page rendering
+	// Setup from the list's earlier snapshot. See gigahost_order_panel_server.go.
+	panelServer, setupAction := h.gigahostOrderAnswers(r.Context(), orderID)
+
 	h.JSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
-		"deploy": status,
+		"status":       "ok",
+		"deploy":       status,
+		"panel_server": panelServer,
+		"setup_action": setupAction,
 	})
 }
