@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -13,7 +14,23 @@ import (
 var (
 	// ErrPoolClosed is returned when operations are attempted on a closed pool.
 	ErrPoolClosed = errors.New("ssh client pool is closed")
+
+	// livePools counts the pools whose lifecycle goroutines are running. It is
+	// the process-wide half of the observable closure contract: a closed pool
+	// stops counting the moment its last maintainer exits.
+	livePools atomic.Int32
 )
+
+// LivePoolCount reports how many SSH pools currently have running lifecycle
+// goroutines.
+//
+// A pool that has been closed is not counted, so this is the observable form of
+// the closure contract: a caller that builds exactly one pool and closes it sees
+// the count return to where it started. A constructor that quietly builds a
+// second pool shows up here as a count that never comes back down.
+func LivePoolCount() int {
+	return int(livePools.Load())
+}
 
 // PoolConfig configures the SSHClientPool lifecycle.
 type PoolConfig struct {
@@ -40,8 +57,13 @@ type SSHClientPool struct {
 	cfg    PoolConfig
 	store  HostKeyStore
 	stopCh chan struct{}
-	wg     sync.WaitGroup
-	closed bool
+	// maintainersLeft counts the lifecycle goroutines that have not exited yet,
+	// and maintainersDone is closed by the last one. Close waits on that
+	// signal rather than on a clock, so "the keepalive and sweep loops have
+	// stopped" is an ordered observation instead of a timing assumption.
+	maintainersLeft atomic.Int32
+	maintainersDone chan struct{}
+	closed          bool
 }
 
 // NewSSHClientPool creates a new SSHClientPool and starts background maintainer routines.
@@ -60,17 +82,33 @@ func NewSSHClientPool(cfg PoolConfig, store HostKeyStore) *SSHClientPool {
 	}
 
 	p := &SSHClientPool{
-		conns:  make(map[string]*pooledEntry),
-		cfg:    cfg,
-		store:  store,
-		stopCh: make(chan struct{}),
+		conns:           make(map[string]*pooledEntry),
+		cfg:             cfg,
+		store:           store,
+		stopCh:          make(chan struct{}),
+		maintainersDone: make(chan struct{}),
 	}
 
-	p.wg.Add(2)
-	go p.keepAliveLoop()
-	go p.sweepLoop()
+	p.maintainersLeft.Store(2)
+	livePools.Add(1)
+	go p.runMaintainer(p.keepAliveLoop)
+	go p.runMaintainer(p.sweepLoop)
 
 	return p
+}
+
+// runMaintainer runs one lifecycle loop and records its exit, so the pool can
+// report that both loops have stopped without anyone guessing how long they take.
+func (p *SSHClientPool) runMaintainer(loop func()) {
+	defer p.maintainerExited()
+	loop()
+}
+
+func (p *SSHClientPool) maintainerExited() {
+	if p.maintainersLeft.Add(-1) == 0 {
+		livePools.Add(-1)
+		close(p.maintainersDone)
+	}
 }
 
 // PoolKey generates a deterministic lookup key for a server connection.
@@ -277,27 +315,29 @@ func (p *SSHClientPool) Len() int {
 }
 
 // Close closes all pooled connections and shuts down background workers.
+//
+// It returns only after both lifecycle goroutines have exited, so a caller that
+// closes the pool has no keepalive or sweep pass left running behind it. The
+// call is idempotent: every caller waits for the same stopped signal, and only
+// the first one performs the teardown.
 func (p *SSHClientPool) Close() error {
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil
-	}
-	p.closed = true
-	close(p.stopCh)
-
 	var errs []error
-	for k, entry := range p.conns {
-		if entry.client != nil {
-			if err := entry.client.Close(); err != nil {
-				errs = append(errs, err)
+	if !p.closed {
+		p.closed = true
+		close(p.stopCh)
+		for k, entry := range p.conns {
+			if entry.client != nil {
+				if err := entry.client.Close(); err != nil {
+					errs = append(errs, err)
+				}
 			}
+			delete(p.conns, k)
 		}
-		delete(p.conns, k)
 	}
 	p.mu.Unlock()
 
-	p.wg.Wait()
+	<-p.maintainersDone
 
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -306,7 +346,6 @@ func (p *SSHClientPool) Close() error {
 }
 
 func (p *SSHClientPool) keepAliveLoop() {
-	defer p.wg.Done()
 	ticker := time.NewTicker(p.cfg.KeepAlivePeriod)
 	defer ticker.Stop()
 
@@ -362,7 +401,6 @@ func (p *SSHClientPool) pingAll() {
 }
 
 func (p *SSHClientPool) sweepLoop() {
-	defer p.wg.Done()
 	ticker := time.NewTicker(p.cfg.SweepInterval)
 	defer ticker.Stop()
 

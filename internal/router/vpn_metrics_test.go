@@ -15,7 +15,7 @@ func TestVPNMetricsSignedCookieAuthorization(t *testing.T) {
 	if _, err := db.CreateUser(t.Context(), &models.User{ID: "metrics-user", Username: "metrics-user", Enabled: true, Role: models.RoleUser}); err != nil {
 		t.Fatal(err)
 	}
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 	for _, tc := range []struct {
 		name    string
 		session *models.SessionData

@@ -41,7 +41,7 @@ func clientDiagnosisRoute(method, target string) *http.Request {
 func TestClientDiagnosisRoutesRefuseNonAdminsLikeTheirNeighbours(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	routes := []struct{ method, target string }{
 		{http.MethodGet, "/api/vpn/policy/clients"},
@@ -78,7 +78,7 @@ func TestClientDiagnosisRoutesRefuseNonAdminsLikeTheirNeighbours(t *testing.T) {
 // anonymous caller gets 401, not 403 and not an answer.
 func TestClientDiagnosisRoutesRequireAuthentication(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	for _, route := range []struct{ method, target string }{
 		{http.MethodGet, "/api/vpn/policy/clients"},
@@ -105,7 +105,7 @@ func TestClientDiagnosisRoutesRequireAuthentication(t *testing.T) {
 func TestClientDiagnosisPostRequiresCSRF(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	req := clientDiagnosisRoute(http.MethodPost, "/api/vpn/policy/client-diagnosis")
 	ctx := middleware.WithSession(req.Context(), &models.SessionData{
@@ -127,7 +127,7 @@ func TestClientDiagnosisPostRequiresCSRF(t *testing.T) {
 func TestClientDiagnosisRoutesAreAdminReachable(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	for _, route := range []struct {
 		method string

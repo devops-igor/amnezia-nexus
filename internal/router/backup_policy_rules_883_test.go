@@ -45,7 +45,7 @@ func newPolicyBackupRouter(t *testing.T) (*database.DB, http.Handler) {
 
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	ctx := context.Background()
 	if err := db.SetSetting(ctx, "appearance", models.AppearanceSettings{
