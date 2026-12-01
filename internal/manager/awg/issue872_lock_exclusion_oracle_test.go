@@ -45,8 +45,6 @@ import (
 // asserted in prose.
 
 const (
-	// issue872EventGateWait records one real retry pass while another token held the gate.
-	issue872EventGateWait = "GATEWAIT"
 	// issue872EventLockTry records one real retry pass while another token held the lock.
 	issue872EventLockTry = "LOCKTRY"
 	// issue872EventAcquire records that a token's acquire subprocess reached the point
@@ -78,11 +76,12 @@ const (
 	// issue872PollInterval is the readiness poll interval for journal observations.
 	issue872PollInterval = 5 * time.Millisecond
 
-	// issue872GateRetryAnchor is the tail of the gate-contended branch of the generated
-	// acquire command. It must occur exactly once or the injection is refused.
-	issue872GateRetryAnchor = "sleep 0.05 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1; continue;"
-	// issue872LockRetryAnchor is the tail of the lock-contended branch.
-	issue872LockRetryAnchor = "sleep 0.05 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1; done"
+	// issue872RetryAnchor is the tail of the generated acquire command's retry branch: the
+	// one point a participant reaches after finding the canonical lock held by a live owner.
+	issue872RetryAnchor = "sleep 0.05 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1; continue;"
+	// issue872GuardHeldAnchor is the statement that follows acquisition of the kernel guard,
+	// so a barrier placed after it parks a participant inside its critical section.
+	issue872GuardHeldAnchor = "claimed=0; "
 	// issue872ReleaseBeginAnchor is the release command's removal branch entry.
 	issue872ReleaseBeginAnchor = "; then rm -rf "
 	// issue872ReleaseDoneAnchor is the statement that ends the removal branch.
@@ -162,7 +161,7 @@ func newIssue872Oracle(t *testing.T, resName string) *issue872Oracle {
 		scratch:      scratch,
 		prodLockPath: prodLockPath,
 		lockPath:     lockPath,
-		gatePath:     lockPath + ".gate",
+		gatePath:     lockPath + strings.TrimPrefix(remoteLockGuardPath(resName), prodLockPath),
 		journalPath:  filepath.Join(scratch, "lock.journal"),
 		gatePark:     filepath.Join(scratch, "gate.park"),
 		gateResume:   filepath.Join(scratch, "gate.resume"),
@@ -269,19 +268,12 @@ func issue872JournalRecord(kind, token, journalPath, lockPath string) string {
 func (o *issue872Oracle) instrumentAcquire(t *testing.T, cmd, token, parkPath, resumePath string) string {
 	t.Helper()
 
-	if got := strings.Count(cmd, issue872GateRetryAnchor); got != 1 {
-		t.Fatalf("expected exactly 1 gate-retry anchor in the generated acquire command, found %d", got)
+	if got := strings.Count(cmd, issue872RetryAnchor); got != 1 {
+		t.Fatalf("expected exactly 1 retry anchor in the generated acquire command, found %d", got)
 	}
-	gateTail := strings.TrimSuffix(issue872GateRetryAnchor, "continue;") +
-		issue872JournalRecord(issue872EventGateWait, token, o.journalPath, o.lockPath) + "; continue;"
-	cmd = strings.Replace(cmd, issue872GateRetryAnchor, gateTail, 1)
-
-	if got := strings.Count(cmd, issue872LockRetryAnchor); got != 1 {
-		t.Fatalf("expected exactly 1 lock-retry anchor in the generated acquire command, found %d", got)
-	}
-	lockTail := strings.TrimSuffix(issue872LockRetryAnchor, " done") +
-		issue872JournalRecord(issue872EventLockTry, token, o.journalPath, o.lockPath) + "; done"
-	cmd = strings.Replace(cmd, issue872LockRetryAnchor, lockTail, 1)
+	retryTail := strings.TrimSuffix(issue872RetryAnchor, "continue;") +
+		issue872JournalRecord(issue872EventLockTry, token, o.journalPath, o.lockPath) + "; continue;"
+	cmd = strings.Replace(cmd, issue872RetryAnchor, retryTail, 1)
 
 	// Record the acquisition and park before the shell exits. The lock directory this
 	// subprocess just created now belongs to a live shell that only this test releases,
@@ -315,18 +307,17 @@ func (o *issue872Oracle) instrumentRelease(t *testing.T, cmd, token string) stri
 	return strings.Replace(cmd, issue872ReleaseDoneAnchor, "2>/dev/null; "+lag+done+"; fi", 1)
 }
 
-// injectGateBarrier parks an acquire command inside the gate critical section, right
-// after it writes the gate owner record and before it inspects the stale lock.
-func (o *issue872Oracle) injectGateBarrier(t *testing.T, cmd, token string) string {
+// injectGuardBarrier parks an acquire command inside the guarded region, immediately after
+// it holds the kernel guard and before it examines the canonical lock.
+func (o *issue872Oracle) injectGuardBarrier(t *testing.T, cmd string) string {
 	t.Helper()
 
-	anchor := fmt.Sprintf(`echo %s "$g_acq_ts" > "$gate_path/owner" 2>/dev/null;`, ssh.EscapeShellArg(token))
-	if got := strings.Count(cmd, anchor); got != 1 {
-		t.Fatalf("expected exactly 1 gate owner-write statement in the generated acquire command, found %d:\n%s", got, cmd)
+	if got := strings.Count(cmd, issue872GuardHeldAnchor); got != 1 {
+		t.Fatalf("expected exactly 1 guard-held anchor in the generated acquire command, found %d:\n%s", got, cmd)
 	}
-	park := fmt.Sprintf(` touch %s; while [ ! -f %s ]; do sleep 0.01; done;`,
+	park := fmt.Sprintf(`touch %s; while [ ! -f %s ]; do sleep 0.01; done; `,
 		ssh.EscapeShellArg(o.gatePark), ssh.EscapeShellArg(o.gateResume))
-	return strings.Replace(cmd, anchor, anchor+park, 1)
+	return strings.Replace(cmd, issue872GuardHeldAnchor, issue872GuardHeldAnchor+park, 1)
 }
 
 // addParticipant registers one real lock client. Registration only builds the byte
@@ -340,7 +331,7 @@ func (o *issue872Oracle) addParticipant(t *testing.T, token string, gateBarrier 
 
 	acquireCmd := o.redirectLockRoot(t, remoteLockAcquireCmd(o.resName, token))
 	if gateBarrier {
-		acquireCmd = o.injectGateBarrier(t, acquireCmd, token)
+		acquireCmd = o.injectGuardBarrier(t, acquireCmd)
 	}
 	acquireCmd = o.instrumentAcquire(t, acquireCmd, token, parkPath, resumePath)
 
@@ -573,7 +564,7 @@ func issue872ClassifyJournal(events []issue872JournalEvent) (issue872Classificat
 
 	for i, ev := range events {
 		switch ev.kind {
-		case issue872EventGateWait, issue872EventLockTry:
+		case issue872EventLockTry:
 			continue
 
 		case issue872EventAcquire:
@@ -727,7 +718,7 @@ func (o *issue872Oracle) contentionSummary() string {
 		}
 		counts[ev.token][ev.kind]++
 	}
-	kinds := []string{issue872EventAcquire, issue872EventReleaseBegin, issue872EventReleaseDone, issue872EventLockTry, issue872EventGateWait}
+	kinds := []string{issue872EventAcquire, issue872EventReleaseBegin, issue872EventReleaseDone, issue872EventLockTry}
 	for _, token := range o.tokens {
 		fmt.Fprintf(&b, "  participant %q:", token)
 		for _, kind := range kinds {
@@ -748,8 +739,8 @@ func (o *issue872Oracle) contentionSummary() string {
 
 	for _, probe := range []struct{ label, path string }{
 		{"lock dir", o.lockPath},
-		{"gate dir", o.gatePath},
 		{"lock owner file", filepath.Join(o.lockPath, "owner")},
+		{"guard file", o.gatePath},
 	} {
 		info, statErr := os.Stat(probe.path)
 		switch {
@@ -840,23 +831,6 @@ func (o *issue872Oracle) assertNoConcurrentAcquisition(winnerIdx int, heldBy str
 		o.t.Fatalf("MUTUAL EXCLUSION BROKEN: participant %q completed a real acquisition (owner sampled at that instant: %q) while %q held the exclusive resource\n%s",
 			ev.token, ev.owner, heldBy, o.diagnostics())
 	}
-}
-
-// allRetried reports whether every participant except skipIdx has logged at least
-// want passes of the given kind.
-func (o *issue872Oracle) allRetried(kind string, skipIdx, want int) bool {
-	o.t.Helper()
-
-	counts := o.countByKind(kind)
-	for i, token := range o.tokens {
-		if i == skipIdx || o.completed[i] {
-			continue
-		}
-		if counts[token] < want {
-			return false
-		}
-	}
-	return true
 }
 
 // awaitNextHolder waits for and returns the index of the next participant whose
@@ -1046,13 +1020,16 @@ func issue872IndexOf(tokens []string, token string) int {
 	return -1
 }
 
-// TestRemoteLock_StaleReclaimerPausedInGate_AllContendersWaitOnGate verifies that a
-// stale reclaimer holding the gate fences every contender, and that the three subsequent
-// acquisitions are strictly serialized with no overlap.
+// TestRemoteLock_StaleReclaimerPausedInsideGuard_AllContendersWaitOnGuard verifies that a
+// stale reclaimer holding the acquisition guard fences every contender, and that the three
+// subsequent acquisitions are strictly serialized with no overlap.
 //
 // Every exclusion decision in this test comes from the lock protocol's own journal, and
-// every holder is parked by its own subprocess while the assertions run.
-func TestRemoteLock_StaleReclaimerPausedInGate_AllContendersWaitOnGate(t *testing.T) {
+// every holder is parked by its own subprocess while the assertions run. The fence itself is
+// a kernel lock mask, so a fenced contender makes no pass through the shell at all; the
+// ordering assertion at round 0 is what proves the fence held, because an unfenced contender
+// would necessarily have recorded the first acquisition while the reclaimer was parked.
+func TestRemoteLock_StaleReclaimerPausedInsideGuard_AllContendersWaitOnGuard(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available on this environment")
 	}
@@ -1065,10 +1042,11 @@ func TestRemoteLock_StaleReclaimerPausedInGate_AllContendersWaitOnGate(t *testin
 	staleToken := "stale-owner-multi-101"
 	setupAbandonedStaleLock(t, o.lockPath, staleToken, 120*time.Second)
 
-	// 2. Participant 0 is the stale reclaimer and parks inside the gate critical
-	//    section; participants 1..3 are plain contenders.
+	// 2. Participant 0 is the stale reclaimer and parks inside the guarded region, holding
+	//    the kernel lock and before it examines the canonical lock; participants 1..3 are
+	//    plain contenders.
 	const numContenders = 3
-	reclaimerToken := "reclaimer-holding-gate"
+	reclaimerToken := "reclaimer-holding-guard"
 	o.addParticipant(t, reclaimerToken, true)
 	for i := 0; i < numContenders; i++ {
 		o.addParticipant(t, fmt.Sprintf("multi-contender-%d", i+1), false)
@@ -1077,30 +1055,40 @@ func TestRemoteLock_StaleReclaimerPausedInGate_AllContendersWaitOnGate(t *testin
 
 	o.start(t, 0)
 	waitForBarrierFile(t, o.gatePark, issue872AwaitBound)
-	if _, err := os.Stat(o.gatePath); err != nil {
-		t.Fatalf("gate directory must exist while the reclaimer is inside the critical section: %v", err)
+	if !guardIsHeld(t, o.gatePath) {
+		t.Fatal("the reclaimer is parked without holding the acquisition guard")
 	}
-	assertLockOwnerEquals(t, o.gatePath, reclaimerToken, "gate held by reclaimer")
 
 	for i := 1; i <= numContenders; i++ {
 		o.start(t, i)
 	}
 
-	// 3. Every contender must demonstrably retry against the held gate. This replaces a
-	//    fixed sleep with counted protocol passes, and a broken acquisition is reported
-	//    here as an exclusion violation.
-	o.await("every contender to retry against the held gate", func() bool {
+	// 3. Every contender must have reached its own acquisition subprocess and none may have
+	//    recorded a protocol pass: waiting on a kernel lock produces no shell iteration, so
+	//    the fence is proved by the guard being held together with the empty journal, and
+	//    decisively by the round-0 ordering assertion below.
+	o.await("every contender to start its acquisition subprocess", func() bool {
 		o.assertNoConcurrentAcquisition(-1, reclaimerToken)
-		return o.allRetried(issue872EventGateWait, 0, issue872RequiredAttempts)
+		for i := 1; i <= numContenders; i++ {
+			if o.pids[i].Load() <= 0 {
+				return false
+			}
+		}
+		return true
 	})
+	if counts := o.countByKind(issue872EventLockTry); len(counts) != 0 {
+		t.Fatalf("a contender made a protocol pass while the guard was held: %v\n%s", counts, o.diagnostics())
+	}
 
-	// The gate hold must not have disturbed the stale lock or its owner record.
-	assertLockOwnerEquals(t, o.lockPath, staleToken, "stale lock preserved while contenders wait on gate")
-	assertLockOwnerEquals(t, o.gatePath, reclaimerToken, "gate still held by reclaimer")
+	// The guard hold must not have disturbed the abandoned lock or its owner record.
+	assertLockOwnerEquals(t, o.lockPath, staleToken, "stale lock preserved while contenders wait on the guard")
+	if !guardIsHeld(t, o.gatePath) {
+		t.Fatal("the reclaimer lost the guard while the contenders were waiting")
+	}
 
-	// 4. Release the gate: the reclaimer completes reclamation and becomes the holder.
+	// 4. Release the guard: the reclaimer completes reclamation and becomes the holder.
 	if err := os.WriteFile(o.gateResume, []byte("ok"), 0644); err != nil {
-		t.Fatalf("failed to resume the reclaimer gate barrier: %v", err)
+		t.Fatalf("failed to resume the reclaimer guard barrier: %v", err)
 	}
 
 	// 5. Four serialized rounds: the reclaimer, then each contender in the order the
@@ -1117,7 +1105,12 @@ func TestRemoteLock_StaleReclaimerPausedInGate_AllContendersWaitOnGate(t *testin
 	if _, err := os.Stat(o.lockPath); !os.IsNotExist(err) {
 		t.Fatalf("lock directory still exists after the last release: %v", err)
 	}
-	if _, err := os.Stat(o.gatePath); !os.IsNotExist(err) {
-		t.Fatalf("gate directory still exists after the last release: %v", err)
+	// The guard file must survive: removing it would let a later contender lock a fresh
+	// inode alongside whoever holds the current one.
+	if _, err := os.Stat(o.gatePath); err != nil {
+		t.Fatalf("guard file was removed by acquisition or release: %v", err)
+	}
+	if guardIsHeld(t, o.gatePath) {
+		t.Fatal("guard is still held after the last release")
 	}
 }

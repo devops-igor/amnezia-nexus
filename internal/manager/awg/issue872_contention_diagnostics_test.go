@@ -23,7 +23,7 @@ import (
 // one may be inside the critical section at a time, and the stale-lock and ownership
 // invariants hold exactly as before. What is added is observation only - every worker
 // records when its acquire completed and when its release started and finished, together
-// with the owner record, the lock and gate directories, and a wall-clock comparison
+// with the owner record, the lock directory and the guard file, and a wall-clock comparison
 // against those directories' modification times.
 //
 // The lock root is redirected into this test's own scratch directory, so the diagnostics
@@ -82,14 +82,13 @@ func issue872InodeOf(info os.FileInfo) uint64 {
 
 // issue872LockObservation describes the lock artefacts as one wall-clock sample sees
 // them, including how far the directories' modification times sit behind the wall clock.
-func issue872LockObservation(lockPath string) string {
-	gatePath := lockPath + ".gate"
+func issue872LockObservation(lockPath, guardPath string) string {
 	now := time.Now()
 	parts := []string{fmt.Sprintf("wall=%d", now.Unix())}
 
 	for _, probe := range []struct{ label, path string }{
 		{label: "lock", path: lockPath},
-		{label: "gate", path: gatePath},
+		{label: "guard", path: guardPath},
 	} {
 		info, err := os.Stat(probe.path)
 		switch {
@@ -136,6 +135,8 @@ func TestRemoteLock_ShellScriptContentionAndStaleLockReclamation(t *testing.T) {
 	serverID := int64(8888)
 	prodLockPath := awg.RemoteLockPath(serverID)
 	lockPath := filepath.Join(t.TempDir(), filepath.Base(prodLockPath))
+	// The guard name comes from one definition; only the root is redirected.
+	guardPath := lockPath + strings.TrimPrefix(awg.RemoteLockGuardPath(serverID), prodLockPath)
 
 	ctx := context.Background()
 	audit := &issue872Audit{}
@@ -162,10 +163,10 @@ func TestRemoteLock_ShellScriptContentionAndStaleLockReclamation(t *testing.T) {
 			defer wg.Done()
 			token := fmt.Sprintf("worker-%d-%d", wID, time.Now().UnixNano())
 
-			audit.recordf("worker %d acquire start token=%s %s", wID, token, issue872LockObservation(lockPath))
+			audit.recordf("worker %d acquire start token=%s %s", wID, token, issue872LockObservation(lockPath, guardPath))
 			out, err := exec.CommandContext(ctx, "bash", "-c", acquireCmdFor(token)).CombinedOutput()
 			audit.recordf("worker %d acquire done token=%s err=%v out=%q %s",
-				wID, token, err, strings.TrimSpace(string(out)), issue872LockObservation(lockPath))
+				wID, token, err, strings.TrimSpace(string(out)), issue872LockObservation(lockPath, guardPath))
 			if err != nil {
 				t.Errorf("worker %d failed to acquire lock: %v (out: %s)\ncontention audit trail:\n%s",
 					wID, err, string(out), audit.String())
@@ -185,17 +186,17 @@ func TestRemoteLock_ShellScriptContentionAndStaleLockReclamation(t *testing.T) {
 				}
 			}
 			audit.recordf("worker %d critical-section enter active=%d max=%d %s",
-				wID, curr, maxConcurrent.Load(), issue872LockObservation(lockPath))
+				wID, curr, maxConcurrent.Load(), issue872LockObservation(lockPath, guardPath))
 
 			time.Sleep(50 * time.Millisecond)
 			activeWorkers.Add(-1)
 			audit.recordf("worker %d critical-section exit active=%d %s",
-				wID, activeWorkers.Load(), issue872LockObservation(lockPath))
+				wID, activeWorkers.Load(), issue872LockObservation(lockPath, guardPath))
 
-			audit.recordf("worker %d release start token=%s %s", wID, token, issue872LockObservation(lockPath))
+			audit.recordf("worker %d release start token=%s %s", wID, token, issue872LockObservation(lockPath, guardPath))
 			relOut, relErr := exec.CommandContext(ctx, "bash", "-c", releaseCmdFor(token)).CombinedOutput()
 			audit.recordf("worker %d release done token=%s err=%v out=%q %s",
-				wID, token, relErr, strings.TrimSpace(string(relOut)), issue872LockObservation(lockPath))
+				wID, token, relErr, strings.TrimSpace(string(relOut)), issue872LockObservation(lockPath, guardPath))
 			if relErr != nil {
 				t.Errorf("worker %d failed to release lock: %v (out: %s)\ncontention audit trail:\n%s",
 					wID, relErr, string(relOut), audit.String())
@@ -225,12 +226,12 @@ func TestRemoteLock_ShellScriptContentionAndStaleLockReclamation(t *testing.T) {
 	if err := os.Chtimes(lockPath, pastTime, pastTime); err != nil {
 		t.Fatalf("failed to set past mtime: %v\ncontention audit trail:\n%s", err, audit.String())
 	}
-	audit.recordf("stale lock prepared with 120s-old mtime %s", issue872LockObservation(lockPath))
+	audit.recordf("stale lock prepared with 120s-old mtime %s", issue872LockObservation(lockPath, guardPath))
 
 	newToken := "successor-token"
 	out, err := exec.CommandContext(ctx, "bash", "-c", acquireCmdFor(newToken)).CombinedOutput()
 	audit.recordf("stale reclaimer acquire done token=%s err=%v out=%q %s",
-		newToken, err, strings.TrimSpace(string(out)), issue872LockObservation(lockPath))
+		newToken, err, strings.TrimSpace(string(out)), issue872LockObservation(lockPath, guardPath))
 	if err != nil {
 		t.Fatalf("failed to reclaim stale lock: %v (out: %s)\ncontention audit trail:\n%s", err, string(out), audit.String())
 	}
@@ -246,10 +247,10 @@ func TestRemoteLock_ShellScriptContentionAndStaleLockReclamation(t *testing.T) {
 	}
 
 	// Old stale owner attempts release using old token - MUST NOT delete successor's lock!
-	audit.recordf("stale owner release start token=%s %s", oldOwnerToken, issue872LockObservation(lockPath))
+	audit.recordf("stale owner release start token=%s %s", oldOwnerToken, issue872LockObservation(lockPath, guardPath))
 	relOut, relErr := exec.CommandContext(ctx, "bash", "-c", releaseCmdFor(oldOwnerToken)).CombinedOutput()
 	audit.recordf("stale owner release done token=%s err=%v out=%q %s",
-		oldOwnerToken, relErr, strings.TrimSpace(string(relOut)), issue872LockObservation(lockPath))
+		oldOwnerToken, relErr, strings.TrimSpace(string(relOut)), issue872LockObservation(lockPath, guardPath))
 	if relErr != nil {
 		t.Fatalf("stale release command failed: %v (out: %s)\ncontention audit trail:\n%s", relErr, string(relOut), audit.String())
 	}
@@ -259,10 +260,10 @@ func TestRemoteLock_ShellScriptContentionAndStaleLockReclamation(t *testing.T) {
 	}
 
 	// Successor releases with its valid token: MUST remove lock dir
-	audit.recordf("successor release start token=%s %s", newToken, issue872LockObservation(lockPath))
+	audit.recordf("successor release start token=%s %s", newToken, issue872LockObservation(lockPath, guardPath))
 	succOut, succErr := exec.CommandContext(ctx, "bash", "-c", releaseCmdFor(newToken)).CombinedOutput()
 	audit.recordf("successor release done token=%s err=%v out=%q %s",
-		newToken, succErr, strings.TrimSpace(string(succOut)), issue872LockObservation(lockPath))
+		newToken, succErr, strings.TrimSpace(string(succOut)), issue872LockObservation(lockPath, guardPath))
 	if succErr != nil {
 		t.Fatalf("successor release failed: %v (out: %s)\ncontention audit trail:\n%s", succErr, string(succOut), audit.String())
 	}

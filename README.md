@@ -322,6 +322,13 @@ Install Docker Engine and the Docker Compose plugin using the [official Docker i
 > [!NOTE]
 > Users in the `docker` group effectively have root access to the host. Read the [Docker post-install guide](https://docs.docker.com/engine/install/linux-postinstall/) before adding anyone to that group. You can also run Docker commands with `sudo`.
 
+### 4. Remote management prerequisites
+
+Nexus manages AmneziaWG, NaiveProxy and Xray on the servers you add by running commands on them over SSH. Those servers need:
+
+- **`flock`** from util-linux, which ships with every mainstream Linux distribution. Before changing a target, Nexus takes a kernel file lock for it under `/tmp`, so an operation stopped by a crash or a dropped connection is released by the kernel instead of leaving that target locked.
+- **A quiet handover when you upgrade.** Older versions serialized the same operations with a shell directory gate under `/tmp`, which is a separate mechanism that does not exclude the file lock. Do not run an older panel and this version against the same servers at once: let the remote operations started by the older panel finish before you start this version. If a gate directory left by an interrupted older operation is still present, the panel refuses the operation with an error that says so, rather than running alongside work it cannot account for. Such a directory is reclaimed automatically once it is provably idle (about 15 seconds without activity), or you can remove it yourself once no older panel is running.
+
 ## Configuration
 
 Set these environment variables in your `docker-compose.yaml` when you need to change the defaults.
