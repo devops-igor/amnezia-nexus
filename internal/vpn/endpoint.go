@@ -2,6 +2,7 @@ package vpn
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -44,6 +45,39 @@ const (
 // within seconds. A variable so tests can shorten the window.
 var publicIPNegativeCacheTTL = 5 * time.Second
 
+// portalHostDetectionTimeout is the detector's own budget for one shared
+// detection. It sits above the chain's worst case (~13s: ipServiceAttempts × 2s
+// × 2 endpoints plus backoff), so it only fires for a detector that misbehaves;
+// it exists because detection no longer inherits any caller's deadline.
+const portalHostDetectionTimeout = 20 * time.Second
+
+// ErrNoPublicEndpoint reports that no usable public endpoint exists: nothing is
+// configured, no environment override is set, and public-address detection
+// failed. Status may still render the documented loopback fallback, but a
+// generated client profile must never carry it (issue #354).
+var ErrNoPublicEndpoint = errors.New("no public endpoint available: set vpn.public_endpoint or VPN_PUBLIC_ENDPOINT/PUBLIC_IP; public address detection failed")
+
+// portalHostFlight is one shared detection. Its result belongs to the flight
+// itself: the leader writes ip/source before closing done, so a follower reads
+// exactly the result of the flight it joined, never a value published by a
+// different flight (issue #354).
+type portalHostFlight struct {
+	done   chan struct{}
+	ip     string
+	source string
+}
+
+// portalHostEntry is the outcome of entering the discovery state, decided in one
+// critical section: an already-known result, or the flight this caller leads or
+// joined.
+type portalHostEntry struct {
+	ip      string
+	source  string
+	decided bool
+	leader  bool
+	flight  *portalHostFlight
+}
+
 // portalHostDiscovery is the Service's portal host detection state.
 //
 // It is guarded by its own mutex and never by Service.mu: endpoint resolution
@@ -52,11 +86,9 @@ var publicIPNegativeCacheTTL = 5 * time.Second
 // (issue #354).
 type portalHostDiscovery struct {
 	mu            sync.Mutex
-	cached        string        // validated global-unicast result (positive cache)
-	negativeUntil time.Time     // failures are suppressed until this deadline
-	inflight      chan struct{} // closed when the running detection publishes
-	lastIP        string        // result of the last completed detection
-	lastSource    string        // source label of that result
+	cached        string            // validated global-unicast result (positive cache)
+	negativeUntil time.Time         // failures are suppressed until this deadline
+	inflight      *portalHostFlight // the flight currently running, or nil
 	// waitHookForTest runs when a caller joins an in-flight detection, so a
 	// test can prove the join deterministically. Production leaves it nil.
 	waitHookForTest func()
@@ -236,17 +268,25 @@ func formatEndpoint(val string, defaultPort int) string {
 }
 
 func resolveClientEndpointInternal(ctx context.Context, s *Service, cfg *models.VPNConfig, listenPort int) string {
+	endpoint, _ := resolveClientEndpointWithSource(ctx, s, cfg, listenPort)
+	return endpoint
+}
+
+// resolveClientEndpointWithSource applies the documented endpoint precedence —
+// configured, environment, detected, fallback — and reports which stage answered
+// so a consumer can refuse the loopback placeholder (issue #354).
+func resolveClientEndpointWithSource(ctx context.Context, s *Service, cfg *models.VPNConfig, listenPort int) (string, string) {
 	// 1. Configured cfg.PublicEndpoint
 	if cfg != nil && strings.TrimSpace(cfg.PublicEndpoint) != "" {
 		logEndpointSource(endpointSourceConfigured, cfg.PublicEndpoint)
-		return formatEndpoint(cfg.PublicEndpoint, listenPort)
+		return formatEndpoint(cfg.PublicEndpoint, listenPort), endpointSourceConfigured
 	}
 
 	// 2. Environment variables: VPN_PUBLIC_ENDPOINT, PUBLIC_ENDPOINT, PUBLIC_IP
 	for _, envKey := range []string{"VPN_PUBLIC_ENDPOINT", "PUBLIC_ENDPOINT", "PUBLIC_IP"} {
 		if envVal := strings.TrimSpace(os.Getenv(envKey)); envVal != "" {
 			logEndpointSource(endpointSourceEnv, envVal)
-			return formatEndpoint(envVal, listenPort)
+			return formatEndpoint(envVal, listenPort), endpointSourceEnv
 		}
 	}
 
@@ -261,7 +301,19 @@ func resolveClientEndpointInternal(ctx context.Context, s *Service, cfg *models.
 		hostIP = "127.0.0.1"
 	}
 	logEndpointSource(source, hostIP)
-	return net.JoinHostPort(hostIP, strconv.Itoa(listenPort))
+	return net.JoinHostPort(hostIP, strconv.Itoa(listenPort)), source
+}
+
+// resolveClientConfigEndpoint resolves the endpoint a generated client profile
+// may carry. The loopback placeholder is a status-only fallback: a profile that
+// says 127.0.0.1 makes the client dial its own machine, so a failed detection is
+// reported instead of rendered (issue #354).
+func (s *Service) resolveClientConfigEndpoint(ctx context.Context, cfg *models.VPNConfig, listenPort int) (string, error) {
+	endpoint, source := resolveClientEndpointWithSource(ctx, s, cfg, listenPort)
+	if source == endpointSourceFallback {
+		return "", ErrNoPublicEndpoint
+	}
+	return endpoint, nil
 }
 
 // lastEndpointSource/lastEndpointValue back the issue #71 observability
@@ -299,53 +351,52 @@ func logEndpointSource(source, value string) {
 // in-flight detection, so repeated status polls cannot each launch the
 // expensive chain. It touches only discovery state, never Service.mu, so
 // external detection cannot delay ingress admission.
+//
+// The caller's context bounds nothing but this caller's own wait: detection
+// itself runs under a context the detector owns (see runPortalHostFlight), so a
+// request that ends mid-detection cannot fail the result for anyone else.
 func (s *Service) detectPortalHostIP(ctx context.Context) (string, string) {
 	if s == nil {
 		return detectPortalHostIPFallback(ctx)
 	}
-	if ip, ok := s.cachedPortalHostIP(); ok {
-		return ip, endpointSourceIPService
+	entry := s.enterPortalHostDiscovery()
+	switch {
+	case entry.decided:
+		return entry.ip, entry.source
+	case entry.leader:
+		return s.runPortalHostFlight(entry.flight)
+	default:
+		return s.awaitPortalHostFlight(ctx, entry.flight)
 	}
-	flight, leader := s.beginPortalHostDetection()
-	if leader {
-		return s.runPortalHostDetection(ctx, flight)
-	}
-	if flight == nil {
-		// Inside the negative-cache window: report the same failure a fresh
-		// detection would, without launching one.
-		return "", endpointSourceFallback
-	}
-	return s.awaitPortalHostDetection(ctx, flight)
 }
 
-// cachedPortalHostIP reports the validated positive cache.
-func (s *Service) cachedPortalHostIP() (string, bool) {
+// enterPortalHostDiscovery decides how this caller participates in detection.
+//
+// The positive cache, the negative window and flight admission are evaluated in
+// ONE critical section. A caller that arrives while another flight publishes
+// therefore sees either the filled cache or that flight, never a stale "empty"
+// that would admit a second detection for an already-answered question.
+func (s *Service) enterPortalHostDiscovery() portalHostEntry {
 	s.publicIP.mu.Lock()
 	defer s.publicIP.mu.Unlock()
-	return s.publicIP.cached, s.publicIP.cached != ""
-}
-
-// beginPortalHostDetection decides how this caller participates: as the leader
-// that runs detection (non-nil flight, leader=true), as a follower on the
-// leader's flight (leader=false), or not at all inside the negative-cache
-// window (nil flight, leader=false).
-func (s *Service) beginPortalHostDetection() (flight chan struct{}, leader bool) {
-	s.publicIP.mu.Lock()
-	defer s.publicIP.mu.Unlock()
-	if s.publicIP.inflight != nil {
-		return s.publicIP.inflight, false
+	if ip := s.publicIP.cached; ip != "" {
+		return portalHostEntry{ip: ip, source: endpointSourceIPService, decided: true}
 	}
-	if !s.publicIP.negativeUntil.IsZero() && time.Now().Before(s.publicIP.negativeUntil) {
-		return nil, false
+	if time.Now().Before(s.publicIP.negativeUntil) {
+		return portalHostEntry{ip: "", source: endpointSourceFallback, decided: true}
 	}
-	flight = make(chan struct{})
+	if flight := s.publicIP.inflight; flight != nil {
+		return portalHostEntry{flight: flight}
+	}
+	flight := &portalHostFlight{done: make(chan struct{})}
 	s.publicIP.inflight = flight
-	return flight, true
+	return portalHostEntry{flight: flight, leader: true}
 }
 
-// awaitPortalHostDetection waits for the in-flight detection and reports its
-// published result, so concurrent callers share one external detection.
-func (s *Service) awaitPortalHostDetection(ctx context.Context, flight <-chan struct{}) (string, string) {
+// awaitPortalHostFlight waits for the flight this caller joined and reports that
+// flight's own result. The caller's cancellation ends only its own wait: it
+// publishes nothing and leaves the flight to its leader.
+func (s *Service) awaitPortalHostFlight(ctx context.Context, flight *portalHostFlight) (string, string) {
 	s.publicIP.mu.Lock()
 	hook := s.publicIP.waitHookForTest
 	s.publicIP.mu.Unlock()
@@ -353,42 +404,48 @@ func (s *Service) awaitPortalHostDetection(ctx context.Context, flight <-chan st
 		hook()
 	}
 	select {
-	case <-flight:
+	case <-flight.done:
+		return flight.ip, flight.source
 	case <-ctx.Done():
 		return "", endpointSourceFallback
 	}
-	s.publicIP.mu.Lock()
-	defer s.publicIP.mu.Unlock()
-	return s.publicIP.lastIP, s.publicIP.lastSource
 }
 
-// runPortalHostDetection performs the leader's detection and publishes its
-// result to any followers. A validated public address becomes the positive
-// cache; a genuine failure starts the bounded negative-cache window. The
-// publish runs even if detection panics, so a recovered request cannot leave
-// the discovery state permanently in flight and park every later poll.
-func (s *Service) runPortalHostDetection(ctx context.Context, flight chan struct{}) (string, string) {
+// runPortalHostFlight performs the leader's detection under a context the
+// detector owns, then publishes to the callers that joined this flight.
+//
+// The result is shared, so it must not inherit any single request's deadline or
+// cancellation: an administrator closing the status page used to cancel the
+// shared detection and hand its failure to an unrelated configuration request
+// (issue #354). Publication is deferred so a panic still closes the flight.
+func (s *Service) runPortalHostFlight(flight *portalHostFlight) (string, string) {
 	detected, source := "", endpointSourceFallback
-	defer func() { s.publishPortalHostDetection(flight, detected, source, ctx) }()
+	defer func() { s.finishPortalHostFlight(flight, detected, source) }()
 
+	ctx, cancel := context.WithTimeout(context.Background(), portalHostDetectionTimeout)
+	defer cancel()
 	detected, source = detectPortalHostIPFallback(ctx)
 	return detected, source
 }
 
-// publishPortalHostDetection records the leader's result and closes the flight.
-// A caller that went away does not start the negative window, so its cancellation
-// cannot penalize the next request.
-func (s *Service) publishPortalHostDetection(flight chan struct{}, detected, source string, ctx context.Context) {
+// finishPortalHostFlight publishes a flight's own result to the callers that
+// joined it, records the caches and closes the flight. A validated public
+// address becomes the positive cache; any other result starts the bounded
+// negative window and is reported as the documented fallback.
+func (s *Service) finishPortalHostFlight(flight *portalHostFlight, detected, source string) {
 	s.publicIP.mu.Lock()
 	if isPublicIP(net.ParseIP(detected)) {
 		s.publicIP.cached = detected
 		s.publicIP.negativeUntil = time.Time{}
-	} else if ctx.Err() == nil {
+	} else {
+		detected, source = "", endpointSourceFallback
 		s.publicIP.negativeUntil = time.Now().Add(publicIPNegativeCacheTTL)
 	}
-	s.publicIP.lastIP, s.publicIP.lastSource = detected, source
-	s.publicIP.inflight = nil
-	close(flight)
+	flight.ip, flight.source = detected, source
+	if s.publicIP.inflight == flight {
+		s.publicIP.inflight = nil
+	}
+	close(flight.done)
 	s.publicIP.mu.Unlock()
 }
 

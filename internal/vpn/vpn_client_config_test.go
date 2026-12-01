@@ -2,6 +2,7 @@ package vpn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"reflect"
@@ -127,7 +128,7 @@ func TestGenerateClientConfig_PublicEndpoint(t *testing.T) {
 	}
 }
 
-func TestGenerateClientConfig_AutoDetectFallbackAndCaching(t *testing.T) {
+func TestGenerateClientConfig_FailedDetectionNeverRendersLoopback(t *testing.T) {
 	db := setupTestDB(t)
 	ctx := context.Background()
 
@@ -141,10 +142,9 @@ func TestGenerateClientConfig_AutoDetectFallbackAndCaching(t *testing.T) {
 	t.Setenv("PUBLIC_ENDPOINT", "")
 	t.Setenv("PUBLIC_IP", "")
 
-	// Mock external detector to fail and force the UDP-dial fallback onto a
-	// private (container-local) address: per issue #71 the fallback must
-	// reject non-public results and land on 127.0.0.1 instead of caching
-	// the private IP for the process lifetime.
+	// Detection fails and the UDP-dial fallback sees the container-local
+	// address: per issue #71 neither may be trusted, and per issue #354 a
+	// profile must not be rendered from the resulting loopback placeholder.
 	origDetector := externalIPDetector
 	origDial := outboundDial
 	defer func() {
@@ -163,15 +163,36 @@ func TestGenerateClientConfig_AutoDetectFallbackAndCaching(t *testing.T) {
 	cfg.ListenPort = 51820
 	_ = svc.UpdateConfig(ctx, cfg)
 
-	cfgStr, _, err := svc.GenerateClientConfig(ctx, uID)
-	if err != nil {
-		t.Fatalf("GenerateClientConfig failed: %v", err)
+	cfgStr, filename, err := svc.GenerateClientConfig(ctx, uID)
+	if !errors.Is(err, ErrNoPublicEndpoint) {
+		t.Fatalf("config generation must refuse an unresolved endpoint, got filename=%q err=%v config=%q", filename, err, cfgStr)
 	}
-	// Issue #71: the private UDP-dial result must be rejected, so the
-	// endpoint falls back to the loopback default instead of the
-	// container-local address.
-	if !strings.Contains(cfgStr, "127.0.0.1:51820") {
-		t.Errorf("expected fallback endpoint 127.0.0.1:51820, got: %s", cfgStr)
+	if cfgStr != "" || filename != "" {
+		t.Fatalf("no profile may be produced without a usable endpoint, got filename=%q config=%q", filename, cfgStr)
+	}
+
+	// Control: the documented loopback fallback still exists for status, which
+	// reports rather than distributes it.
+	status, statusErr := svc.GetStatus(ctx)
+	if statusErr != nil {
+		t.Fatalf("GetStatus failed: %v", statusErr)
+	}
+	if status.PublicEndpoint != "127.0.0.1:51820" {
+		t.Fatalf("status must keep the documented fallback, got %q", status.PublicEndpoint)
+	}
+
+	// Control: a real environment endpoint still renders a profile, and that
+	// profile never carries the loopback placeholder.
+	t.Setenv("PUBLIC_IP", "198.51.100.9")
+	cfgStr, _, err = svc.GenerateClientConfig(ctx, uID)
+	if err != nil {
+		t.Fatalf("a real environment endpoint must still render a profile: %v", err)
+	}
+	if !strings.Contains(cfgStr, "198.51.100.9:51820") {
+		t.Fatalf("expected the environment endpoint in the profile, got: %s", cfgStr)
+	}
+	if strings.Contains(cfgStr, "127.0.0.1") {
+		t.Fatalf("a generated profile must never contain the loopback placeholder: %s", cfgStr)
 	}
 
 	// Verify the non-public result is NOT in the positive cache on svc (issue

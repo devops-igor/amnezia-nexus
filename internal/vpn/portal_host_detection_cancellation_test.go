@@ -1,0 +1,266 @@
+package vpn
+
+// Issue #354 review finding: the shared public-address detection is shared state,
+// so it must not inherit any single caller's cancellation, and its admission step
+// must be atomic with the cache lookup. These tests pin the three consequences:
+// a cancelled leader still answers the callers that joined it, two racing callers
+// start exactly one detection, and a caller that gives up leaves no flight open.
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// cancelledLeaderFixture wires a Service whose injected detector blocks until
+// released, so a test can cancel a caller in the middle of a shared detection.
+type cancelledLeaderFixture struct {
+	svc         *Service
+	entered     chan struct{}
+	release     chan struct{}
+	releaseOnce *sync.Once
+	detections  *atomic.Int32
+}
+
+func newCancelledLeaderFixture(t *testing.T, detected string) *cancelledLeaderFixture {
+	t.Helper()
+	svc, err := NewVPNService(setupTestDB(t), nil)
+	if err != nil {
+		t.Fatalf("NewVPNService failed: %v", err)
+	}
+	f := &cancelledLeaderFixture{
+		svc:         svc,
+		entered:     make(chan struct{}),
+		release:     make(chan struct{}),
+		releaseOnce: &sync.Once{},
+		detections:  &atomic.Int32{},
+	}
+	var enteredOnce sync.Once
+	t.Cleanup(f.releaseDetection)
+
+	origDetector := externalIPDetector
+	origDial := outboundDial
+	t.Cleanup(func() {
+		externalIPDetector = origDetector
+		outboundDial = origDial
+	})
+	externalIPDetector = func(context.Context) string {
+		f.detections.Add(1)
+		enteredOnce.Do(func() { close(f.entered) })
+		<-f.release
+		return detected
+	}
+	outboundDial = func(string, string, time.Duration) (net.Conn, error) {
+		return nil, errors.New("no route")
+	}
+	return f
+}
+
+// waitEntered blocks until the injected detector is running.
+func (f *cancelledLeaderFixture) waitEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-f.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no portal host detection was started")
+	}
+}
+
+// releaseDetection lets the blocked detector finish.
+func (f *cancelledLeaderFixture) releaseDetection() {
+	f.releaseOnce.Do(func() { close(f.release) })
+}
+
+// joinFlight starts a second caller and waits until it has joined the in-flight
+// detection, so the join is proven rather than assumed.
+func (f *cancelledLeaderFixture) joinFlight(t *testing.T, ctx context.Context) <-chan string {
+	t.Helper()
+	parked := make(chan struct{})
+	var parkedOnce sync.Once
+	restore := f.svc.SetPortalHostDetectionWaitHookForTest(func() {
+		parkedOnce.Do(func() { close(parked) })
+	})
+	t.Cleanup(restore)
+
+	result := make(chan string, 1)
+	go func() {
+		ip, _ := f.svc.detectPortalHostIP(ctx)
+		result <- ip
+	}()
+	select {
+	case <-parked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the concurrent caller did not join the in-flight detection")
+	}
+	return result
+}
+
+// Issue #354 review: a leader whose request ends must not cancel the shared
+// detection. The follower — here an unrelated configuration request — still gets
+// the detected address, and the failure is never published on its behalf.
+func TestDetectPortalHostIP_CancelledLeaderStillAnswersFollower(t *testing.T) {
+	f := newCancelledLeaderFixture(t, "203.0.113.7")
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	leaderResult := make(chan string, 1)
+	go func() {
+		ip, _ := f.svc.detectPortalHostIP(leaderCtx)
+		leaderResult <- ip
+	}()
+	f.waitEntered(t)
+
+	followerResult := f.joinFlight(t, context.Background())
+
+	// The administrator closes the status page while detection is still running.
+	cancelLeader()
+	f.releaseDetection()
+
+	select {
+	case got := <-followerResult:
+		if got != "203.0.113.7" {
+			t.Fatalf("follower of a cancelled leader must still receive the detected address, got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("follower never received a result")
+	}
+	select {
+	case got := <-leaderResult:
+		if got != "203.0.113.7" {
+			t.Fatalf("the cancelled leader's own detection must still complete, got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader never returned")
+	}
+
+	if cached := f.svc.CachedPortalHostIPForTest(); cached != "203.0.113.7" {
+		t.Fatalf("a cancelled caller must not suppress the detected address, cache = %q", cached)
+	}
+	if f.svc.PortalHostDetectionInFlightForTest() {
+		t.Fatal("a cancelled leader left a flight open")
+	}
+	if n := f.detections.Load(); n != 1 {
+		t.Fatalf("one shared detection expected, got %d", n)
+	}
+}
+
+// Issue #354 review: the cache lookup and the flight admission are one critical
+// section, so callers racing on an unanswered question start exactly one
+// detection, and a later wave on the filled cache starts none.
+func TestDetectPortalHostIP_RacingCallersStartOneDetection(t *testing.T) {
+	f := newCancelledLeaderFixture(t, "203.0.113.7")
+
+	const racers = 2
+	// The hook proves that at least one racer joined the leader's flight.
+	parked := make(chan struct{})
+	var parkedOnce sync.Once
+	restore := f.svc.SetPortalHostDetectionWaitHookForTest(func() {
+		parkedOnce.Do(func() { close(parked) })
+	})
+	defer restore()
+
+	start := make(chan struct{})
+	results := make([]string, racers)
+	var wg sync.WaitGroup
+	wg.Add(racers)
+	for i := 0; i < racers; i++ {
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i], _ = f.svc.detectPortalHostIP(context.Background())
+		}(i)
+	}
+	close(start)
+
+	f.waitEntered(t)
+	select {
+	case <-parked:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the %d racing callers did not share one flight (%d detections started)", racers, f.detections.Load())
+	}
+	f.releaseDetection()
+	wg.Wait()
+
+	if n := f.detections.Load(); n != 1 {
+		t.Fatalf("%d racing callers must start exactly 1 detection, got %d", racers, n)
+	}
+	for i, got := range results {
+		if got != "203.0.113.7" {
+			t.Fatalf("racer %d got %q, want the detected address", i, got)
+		}
+	}
+
+	// The cache now answers the question: a later wave must start no detection
+	// at all, which is what makes a stale "empty" read around admission
+	// impossible to turn into a second flight.
+	var later sync.WaitGroup
+	later.Add(8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			defer later.Done()
+			if got, _ := f.svc.detectPortalHostIP(context.Background()); got != "203.0.113.7" {
+				t.Errorf("cache hit returned %q, want the detected address", got)
+			}
+		}()
+	}
+	later.Wait()
+	if n := f.detections.Load(); n != 1 {
+		t.Fatalf("a populated cache must not start another detection, got %d detections", n)
+	}
+}
+
+// Issue #354 review: a caller that gives up publishes nothing and leaves the
+// flight to its leader; once the leader finishes, no flight remains registered.
+func TestDetectPortalHostIP_CancelledFollowerLeavesNoOpenFlight(t *testing.T) {
+	f := newCancelledLeaderFixture(t, "203.0.113.7")
+
+	leaderResult := make(chan string, 1)
+	go func() {
+		ip, _ := f.svc.detectPortalHostIP(context.Background())
+		leaderResult <- ip
+	}()
+	f.waitEntered(t)
+
+	followerCtx, cancelFollower := context.WithCancel(context.Background())
+	followerResult := f.joinFlight(t, followerCtx)
+
+	// The follower's own request ends while the leader is still detecting.
+	cancelFollower()
+	select {
+	case got := <-followerResult:
+		if got != "" {
+			t.Fatalf("a cancelled caller must not receive a fabricated result, got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled caller did not stop waiting")
+	}
+	// The flight still belongs to the leader: the cancelled caller neither
+	// closed it nor pretended to have its result.
+	if !f.svc.PortalHostDetectionInFlightForTest() {
+		t.Fatal("cancelling a follower closed the leader's flight")
+	}
+
+	f.releaseDetection()
+	select {
+	case got := <-leaderResult:
+		if got != "203.0.113.7" {
+			t.Fatalf("leader got %q, want the detected address", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader never finished")
+	}
+
+	if f.svc.PortalHostDetectionInFlightForTest() {
+		t.Fatal("a completed detection left a flight open")
+	}
+	if cached := f.svc.CachedPortalHostIPForTest(); cached != "203.0.113.7" {
+		t.Fatalf("the leader's result must reach the positive cache, got %q", cached)
+	}
+	if n := f.detections.Load(); n != 1 {
+		t.Fatalf("one detection expected, got %d", n)
+	}
+}

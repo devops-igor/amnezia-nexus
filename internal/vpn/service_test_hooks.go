@@ -329,3 +329,12 @@ func (s *Service) ExpirePortalHostIPNegativeCacheForTest() {
 	s.publicIP.negativeUntil = time.Time{}
 	s.publicIP.mu.Unlock()
 }
+
+// PortalHostDetectionInFlightForTest reports whether a detection flight is
+// currently registered on this service, so a test can prove that a caller which
+// gives up does not leave a flight open. Test-only.
+func (s *Service) PortalHostDetectionInFlightForTest() bool {
+	s.publicIP.mu.Lock()
+	defer s.publicIP.mu.Unlock()
+	return s.publicIP.inflight != nil
+}
