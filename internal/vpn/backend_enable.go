@@ -92,6 +92,9 @@ func (s *Service) EnableBackend(ctx context.Context, serverID int64) error {
 //
 //nolint:gocyclo // transactional enable, protocol dispatch, and identity validation are centralized.
 func (s *Service) EnableBackendWithConfig(ctx context.Context, serverID int64, opts ...tunnel.BackendTunnelOptions) error {
+	if err := s.setupAttemptAdmitsMutation(ctx); err != nil {
+		return err
+	}
 	s.mu.RLock()
 	if s.isServerDeletedLocked(serverID) {
 		s.mu.RUnlock()

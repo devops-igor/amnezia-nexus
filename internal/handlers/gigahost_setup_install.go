@@ -74,6 +74,16 @@ func (r *SetupInstallRunner) RunInstall(
 	}
 	attemptCtx, cancel := context.WithTimeout(ctx, installStepTimeout)
 	defer cancel()
+	// The installer's entitlement travels to the backend writes it commits: its claim -
+	// the installing state at the generation it claimed - is what the store checks before
+	// it replaces, enables, admits or withdraws a backend, so an attempt whose claim is
+	// gone is refused by the mutation rather than by a read taken before its own work.
+	attemptCtx = models.WithSetupAttemptScope(attemptCtx, models.SetupAttemptScope{
+		OrderID:    intent.OrderID,
+		Generation: journal.Generation(),
+		HasJob:     true,
+		Saved:      true,
+	})
 
 	// A takeover of an automatic job whose admission already committed only records it;
 	// see gigahost_setup_install_recovery.go. It runs before the precheck because the
@@ -98,13 +108,38 @@ func (r *SetupInstallRunner) RunInstall(
 	plan := newInstallPlan(intent, inFlight, done)
 	server, err := r.h.installServer(attemptCtx, req, plan, journal)
 	if err != nil {
-		if errors.Is(err, gigahostsetup.ErrInstallNotOwned) {
-			return nil
-		}
-		journal.Pause(attemptCtx, plan.currentStep(), err)
+		r.stopInstallAttempt(attemptCtx, plan, journal, err)
 		return nil
 	}
-	return r.h.finishInstall(attemptCtx, req, server, plan, journal)
+	return r.finishInstallAttempt(attemptCtx, req, server, plan, journal)
+}
+
+// stopInstallAttempt records the diagnosis of a failed install step, unless this attempt
+// may no longer write the row at all: the journal refuses a lost claim, and a backend write
+// refused because the order belongs to another attempt has nothing to pause.
+func (r *SetupInstallRunner) stopInstallAttempt(
+	ctx context.Context, plan installPlan, journal *gigahostsetup.InstallJournal, err error,
+) {
+	if errors.Is(err, gigahostsetup.ErrInstallNotOwned) || setupAttemptRefusal(err) != nil {
+		return
+	}
+	journal.Pause(ctx, plan.currentStep(), err)
+}
+
+// finishInstallAttempt runs the admission half of the attempt. A refusal from a backend
+// write is the end of this attempt's entitlement, not a failure to report: the work
+// belongs to the attempt that owns the order now.
+func (r *SetupInstallRunner) finishInstallAttempt(
+	ctx context.Context, req GigahostDeployRequest, server *models.Server,
+	plan installPlan, journal *gigahostsetup.InstallJournal,
+) error {
+	if err := r.h.finishInstall(ctx, req, server, plan, journal); err != nil {
+		if setupAttemptRefusal(err) != nil {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // installPause is a precheck decision that stops the attempt with a diagnosis.

@@ -194,8 +194,23 @@ type gigahostOrderQueryer interface {
 // reason - it holds no order at all - which is the reading this package's own list read
 // already applies to that table. Every other failure is returned.
 func gigahostOrderEndedFrom(ctx context.Context, q gigahostOrderQueryer, orderID string) (bool, error) {
+	order, found, err := gigahostOrderFrom(ctx, q, orderID)
+	if err != nil || !found {
+		return false, err
+	}
+	return order.Retired(), nil
+}
+
+// gigahostOrderFrom reads one canonical ledger row through q, which may be the pool or a
+// transaction the caller is about to commit through.
+//
+// The row reader exists so the ending question and the setup-ownership question - which
+// are asked in the same critical sections - read the same columns with the same
+// missing-row and missing-table handling, instead of carrying two copies that could
+// disagree about the same order.
+func gigahostOrderFrom(ctx context.Context, q gigahostOrderQueryer, orderID string) (*models.GigahostOrder, bool, error) {
 	if q == nil || strings.TrimSpace(orderID) == "" {
-		return false, nil
+		return nil, false, nil
 	}
 	row := q.QueryRowContext(ctx,
 		`SELECT `+gigahostOrderSelectColumns+`
@@ -203,9 +218,9 @@ func gigahostOrderEndedFrom(ctx context.Context, q gigahostOrderQueryer, orderID
 	order, err := scanGigahostOrder(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || containsFold(err.Error(), "no such table") {
-			return false, nil
+			return nil, false, nil
 		}
-		return false, fmt.Errorf("failed to read whether order %q has ended: %w", orderID, err)
+		return nil, false, fmt.Errorf("failed to read order %q: %w", orderID, err)
 	}
-	return order.Retired(), nil
+	return order, true, nil
 }

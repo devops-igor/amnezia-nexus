@@ -20,8 +20,10 @@ const (
 	DeployStatusSSHVerifying       = "ssh_verifying"
 	DeployStatusInstallingProtocol = "installing_protocol"
 	DeployStatusEnablingBackend    = "enabling_backend"
-	DeployStatusReady              = "ready"
-	DeployStatusFailed             = "failed"
+	// The completion step is the model's constant because the store's backend-mutation
+	// gate reads the same word to refuse a superseded setup attempt.
+	DeployStatusReady  = models.GigahostDeployStepReady
+	DeployStatusFailed = "failed"
 )
 
 // ErrDuplicateServerID is returned when attempting to register an already-registered provider server ID.
@@ -657,7 +659,13 @@ func (h *Handlers) installAndEnableDeploy(
 	}
 	// 4. Protocol Installation
 	if nexusServerID > 0 && h.vpnSvc != nil {
-		_ = h.vpnSvc.DisableBackend(ctx, nexusServerID)
+		// The disable also passes the store's ownership decision: an attempt that has
+		// been superseded must not administratively disable what the winner admitted.
+		if disableErr := h.vpnSvc.DisableBackend(ctx, nexusServerID); disableErr != nil {
+			if refusal := setupAttemptRefusal(disableErr); refusal != nil {
+				return nil, refusal
+			}
+		}
 	}
 	if stopped, stopErr := h.reportDeployProgress(ctx, req.OrderID, DeployStatusInstallingProtocol, DeployStatusInstallingProtocol,
 		providerServerID, nexusServerID, assignedIP); stopped != nil {
@@ -681,6 +689,11 @@ func (h *Handlers) installAndEnableDeploy(
 		if errors.Is(err, ErrOrderEnded) {
 			return h.refuseRetiredOrderBeforeEffect(ctx, req,
 				providerServerID, nexusServerID, assignedIP, DeployStatusInstallingProtocol)
+		}
+		// The installed-metadata write refuses a superseded attempt inside its own
+		// commit: this attempt no longer owns the record it would rewrite.
+		if refusal := setupAttemptRefusal(err); refusal != nil {
+			return nil, refusal
 		}
 		return h.failDeployStatus(ctx, req.OrderID, DeployStatusInstallingProtocol, fmt.Errorf("protocol %s installation failed: %w", protocol, err), providerServerID, nexusServerID, assignedIP, protocol, "")
 	}
@@ -707,6 +720,13 @@ func (h *Handlers) installAndEnableDeploy(
 		return nil, ownErr
 	}
 	if err := h.enableDeployBackend(ctx, server, protocol); err != nil {
+		// The enable path's own writes - enrollment, administrative state, promotion -
+		// refuse this attempt as soon as the order no longer admits it, so the answer is
+		// the endpoint's supersession refusal and NOT a failure journal: nothing was
+		// attempted against the backend the winner holds.
+		if refusal := setupAttemptRefusal(err); refusal != nil {
+			return nil, refusal
+		}
 		if errors.Is(err, tunnel.ErrProviderAbsent) {
 			return nil, err
 		}

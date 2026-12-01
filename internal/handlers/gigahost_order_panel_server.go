@@ -103,22 +103,13 @@ func gigahostOrderOnboardingComplete(
 	intent *models.GigahostSetupIntent,
 	intentsKnown bool,
 ) (complete bool, known bool) {
-	if strings.EqualFold(strings.TrimSpace(order.Step), DeployStatusReady) {
+	// The three facts that answer this are decided once, in the model both this response
+	// and the store's backend-mutation gate consult, so the page and the mutation cannot
+	// disagree about what "already set up" means.
+	if models.GigahostOnboardingCompleted(order.Step, intent) {
 		return true, true
 	}
-	if !intentsKnown {
-		return false, false
-	}
-	if intent == nil {
-		return false, true
-	}
-	if strings.EqualFold(strings.TrimSpace(intent.State), models.SetupStateReady) {
-		return true, true
-	}
-	if strings.EqualFold(strings.TrimSpace(intent.InstallPhaseDone), models.SetupPhaseEnabled) {
-		return true, true
-	}
-	return false, true
+	return false, intentsKnown
 }
 
 // gigahostOrderPanelServerState answers, for one order, whether a panel server exists for it.

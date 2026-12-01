@@ -187,21 +187,21 @@ func (h *Handlers) resolveInstalledProxyParamsForProto(ctx context.Context, srv 
 	}
 
 	// 1. If explicit credentials already exist in server metadata, reuse them.
-	for _, key := range []string{"params", "protocol_params"} {
-		if pVal, ok := pInfo[key]; ok && pVal != nil {
-			if b, err := json.Marshal(pVal); err == nil && len(bytes.TrimSpace(b)) > 2 && string(bytes.TrimSpace(b)) != "null" {
-				if normProto == models.ProtocolVLESS {
-					b = vpn.SyncVLESSParamsEngineProfile(b, srv)
-				}
-				return b, "", nil, nil
-			}
-		}
+	if stored, ok := storedProxyParams(pInfo, normProto, srv); ok {
+		return stored, "", nil, nil
 	}
 
 	// 2. Try protocol manager if available and configured
 	protoMgr, err := h.GetProtocolManager(normProto)
 	if err != nil || protoMgr == nil {
 		return nil, "", nil, fmt.Errorf("protocol manager for %s not available: %w", normProto, err)
+	}
+	// The client provisioned below is the enrollment's own credential, and creating it is
+	// remote work. An attempt that no longer owns its order may not create one: the store's
+	// ownership decision is asked here, immediately before the manager call, and again by
+	// the enrollment write that would have used the result.
+	if err := h.refuseSupersededProxyProvisioning(ctx); err != nil {
+		return nil, "", nil, err
 	}
 	clientParams := map[string]any{"name": fmt.Sprintf("vpn-backend-%d", srv.ID)}
 	if normProto == models.ProtocolVLESS {

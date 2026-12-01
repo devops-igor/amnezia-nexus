@@ -30,6 +30,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
 // ErrOrderAlreadySetUp reports that the order's onboarding already completed, so the immediate
@@ -87,7 +89,20 @@ func (h *Handlers) captureDeployOwnership(ctx context.Context, orderID string) (
 			own.generation = intent.InstallGeneration
 		}
 	}
-	return withDeployOwnership(ctx, own), nil
+	// The identity also travels to every backend write this attempt commits, so the
+	// mutation itself can refuse an attempt that has been superseded, instead of each
+	// effect trusting a read its caller took before its own network work began.
+	return models.WithSetupAttemptScope(withDeployOwnership(ctx, own), own.scope()), nil
+}
+
+// scope is the durable form of this attempt's identity, which the store decides on at
+// each backend write.
+func (o deployOwnership) scope() models.SetupAttemptScope {
+	return models.SetupAttemptScope{
+		OrderID:    o.orderID,
+		Generation: o.generation,
+		HasJob:     o.hasJob,
+	}
 }
 
 // requireDeployOwnership returns the refusal to report when this attempt may no longer write or
@@ -185,12 +200,11 @@ func (h *Handlers) gigahostOrderOnboardingCompleted(ctx context.Context, orderID
 	if !found || order == nil {
 		return false, nil
 	}
-	intent, intentFound, intentsErr := h.db.GetGigahostSetupIntent(ctx, orderID)
-	if intentsErr != nil {
+	if intent, intentFound, intentsErr := h.db.GetGigahostSetupIntent(ctx, orderID); intentsErr != nil {
 		return false, fmt.Errorf("failed to read whether order %s is already set up: %w", orderID, intentsErr)
+	} else if !intentFound {
+		return models.GigahostOnboardingCompleted(order.Step, nil), nil
+	} else {
+		return models.GigahostOnboardingCompleted(order.Step, intent), nil
 	}
-	if !intentFound {
-		intent = nil
-	}
-	return gigahostOrderSetupAction(*order, intent, true) == gigahostSetupActionWithheld, nil
 }

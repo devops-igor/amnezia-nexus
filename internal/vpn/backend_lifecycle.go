@@ -23,6 +23,13 @@ var ErrStaleCandidate = errors.New("vpn: candidate credentials mismatch current 
 
 // DisableBackend disables a backend server and initiates connection draining.
 func (s *Service) DisableBackend(ctx context.Context, serverID int64) error {
+	// A setup attempt's disable is an order-scoped backend mutation: the store decides at
+	// the row write below whether this attempt still owns the order, and the same decision
+	// is asked here first so a refused attempt does not move the administrative-epoch
+	// counter that guards an enable the owner may have in flight.
+	if err := s.setupAttemptAdmitsMutation(ctx); err != nil {
+		return err
+	}
 	// The draining sessions are migrated, so this path chooses destinations: the
 	// provider-absence marks are read before the lock (no I/O inside it) and a backend
 	// the provider has deleted is never a target.

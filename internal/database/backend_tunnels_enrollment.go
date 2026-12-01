@@ -60,6 +60,12 @@ func (d *DB) CreateBackendTunnelWithEnrollment(ctx context.Context, t *models.Ba
 	defer func() {
 		_ = tx.Rollback()
 	}()
+	// The enrollment is the write that replaces whatever owns the server slot. A setup
+	// attempt that lost the order may not create it, and the question is asked here, in
+	// the transaction that would commit the row, rather than by its caller beforehand.
+	if err := d.setupAttemptAdmitsBackendWriteLocked(ctx, tx); err != nil {
+		return 0, err
+	}
 	res, err := tx.ExecContext(ctx, insertBackendTunnelSQL, args...)
 	if err != nil {
 		return 0, fmt.Errorf("failed to insert backend tunnel: %w", err)
@@ -244,6 +250,12 @@ func (d *DB) commitEnrollmentReset(ctx context.Context, id int64, query string, 
 	defer func() {
 		_ = tx.Rollback()
 	}()
+	// A re-enrollment replaces the identity of whatever owns the slot. A setup attempt
+	// that lost the order must be refused by this write, not by a read its caller took
+	// before the network work that followed it.
+	if err := d.setupAttemptAdmitsBackendWriteLocked(ctx, tx); err != nil {
+		return false, err
+	}
 	result, err := tx.ExecContext(ctx, query, values...)
 	if err != nil {
 		return false, fmt.Errorf("failed to reset backend tunnel enrollment: %w", err)

@@ -334,6 +334,12 @@ func (d *DB) updateServerProtocols(ctx context.Context, id int64, protocols map[
 	defer d.writeMu.Unlock()
 
 	if strings.TrimSpace(orderID) != "" {
+		// The metadata this writes describes the server the order's installation
+		// produced. A setup attempt that lost the order may not rewrite it, so the
+		// ownership question is asked under the same mutex as the write.
+		if err := d.setupAttemptAdmitsBackendWriteLocked(ctx, d.sqlDB); err != nil {
+			return err
+		}
 		ended, err := gigahostOrderEndedFrom(ctx, d.sqlDB, orderID)
 		if err != nil {
 			return err
