@@ -1,6 +1,7 @@
 package awg
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -352,5 +353,37 @@ func TestRemoteLock_LegacyGateStalenessBound(t *testing.T) {
 			}
 			releaseLockAssertSuccess(t, t.Context(), res, "staleness-holder")
 		})
+	}
+}
+
+// TestRemoteLock_QuiesceRefusalReachesCaller proves the operator-facing half of the
+// contract: the refusal text the command actually emits is what a caller's error carries, so
+// the person who started the operation is told to let old remote work settle. The production
+// text is captured from the real command rather than restated here.
+func TestRemoteLock_QuiesceRefusalReachesCaller(t *testing.T) {
+	res, _ := scratchLock(t)
+	legacyPath := remoteLockLegacyGatePath(res)
+	seedLegacyGate(t, legacyPath, "legacy-live-owner", 0, 0)
+
+	code, _, realStderr := runShellStreams(t, bounded(remoteLockAcquireCmd(res, "caller-holder")))
+	if code != 1 || !strings.Contains(realStderr, "before this version runs") {
+		t.Fatalf("expected a quiesce refusal from the real command: exit=%d stderr=%q", code, realStderr)
+	}
+
+	client := newMockAWGSSHClient()
+	client.sudoCmdHandler = func(string) (string, string, int, error) {
+		return "", realStderr, 1, nil
+	}
+	unlock, err := AcquireRemoteServerLockWithHeartbeat(context.Background(), client, "server_9102", time.Hour, time.Second)
+	if unlock != nil {
+		unlock()
+	}
+	if err == nil {
+		t.Fatal("acquisition over unproven legacy debris returned no error")
+	}
+	for _, want := range []string{"before this version runs", legacyPath, "cannot be proven stale"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("caller error does not carry %q: %v", want, err)
+		}
 	}
 }
