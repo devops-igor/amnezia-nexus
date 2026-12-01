@@ -41,6 +41,116 @@ var ErrOrderAlreadySetUp = errors.New("order already set up")
 // "already set up, refresh" from every other conflict on the route.
 const orderAlreadySetUpCode = "order_already_set_up"
 
+// ErrSetupSuperseded reports that another attempt has taken this order's setup since this attempt
+// read it. Nothing may be written or changed by the attempt that lost it: the work is being done,
+// or has been done, elsewhere.
+var ErrSetupSuperseded = errors.New("another setup attempt owns this order")
+
+// setupSupersededCode is the closed-set code this refusal answers with.
+const setupSupersededCode = "setup_superseded"
+
+// deployOwnership is the durable owning-attempt identity this attempt observed when it took the
+// order.
+//
+// It is the setup job's install generation - the fencing token the saved installer already writes
+// on every claim - plus whether a job existed at all. A saved attempt that claims this order during
+// the immediate attempt's long work advances it, and that advance is exactly the instant the
+// immediate attempt stopped owning the order's setup. Comparing it is a compare against the record
+// the other attempt writes, not a second opinion about the order's state.
+type deployOwnership struct {
+	orderID    string
+	hasJob     bool
+	generation int64
+}
+
+type deployOwnershipContextKey struct{}
+
+// withDeployOwnership carries the token to every effect this attempt performs.
+func withDeployOwnership(ctx context.Context, own deployOwnership) context.Context {
+	return context.WithValue(ctx, deployOwnershipContextKey{}, own)
+}
+
+// captureDeployOwnership records the owning-attempt identity this attempt takes, and returns the
+// context that carries it to the effects below.
+//
+// It runs once, under the per-order lock, immediately after the preamble: that is the instant this
+// attempt takes the order, so it is the value every later comparison is against.
+func (h *Handlers) captureDeployOwnership(ctx context.Context, orderID string) (context.Context, error) {
+	own := deployOwnership{orderID: orderID}
+	if h != nil && h.db != nil {
+		intent, found, err := h.db.GetGigahostSetupIntent(ctx, orderID)
+		if err != nil {
+			return ctx, fmt.Errorf("failed to read the setup job for order %s: %w", orderID, err)
+		}
+		if found && intent != nil {
+			own.hasJob = true
+			own.generation = intent.InstallGeneration
+		}
+	}
+	return withDeployOwnership(ctx, own), nil
+}
+
+// requireDeployOwnership returns the refusal to report when this attempt may no longer write or
+// change anything for its order, and nil while it still owns it.
+//
+// Two durable facts decide it, both read at the moment of the effect: the order's onboarding may
+// have completed, which transfers the backend to the attempt that finished it, and another attempt
+// may have claimed the setup job since this one took it. The completed order answers first because
+// it is the fact that actually happened.
+//
+// A read that cannot answer is an error rather than consent. It is asked before every destructive
+// step and before every journal write of a failure, because a check taken once cannot speak for the
+// work this attempt does after it.
+func (h *Handlers) requireDeployOwnership(ctx context.Context, orderID string) error {
+	if completed := h.refuseAdmittedOnboarding(ctx, orderID); completed != nil {
+		return completed
+	}
+	own, ok := deployOwnershipFrom(ctx)
+	if !ok {
+		return nil
+	}
+	superseded, err := h.setupJobClaimedElsewhere(ctx, own)
+	if err != nil {
+		return err
+	}
+	if superseded {
+		return fmt.Errorf("%w: order %s is being set up by another attempt; refresh the page to see it",
+			ErrSetupSuperseded, orderID)
+	}
+	return nil
+}
+
+// setupJobClaimedElsewhere reports whether another attempt has claimed this order's setup job since
+// this attempt took it.
+//
+// The claim is the generation bump the saved installer performs when it starts, so an attempt whose
+// token no longer matches is one whose order is being set up by somebody else.
+func (h *Handlers) setupJobClaimedElsewhere(ctx context.Context, own deployOwnership) (bool, error) {
+	if h == nil || h.db == nil {
+		return false, nil
+	}
+	intent, found, err := h.db.GetGigahostSetupIntent(ctx, own.orderID)
+	if err != nil {
+		return false, fmt.Errorf("failed to read the setup job for order %s: %w", own.orderID, err)
+	}
+	if found != own.hasJob {
+		return true, nil
+	}
+	if intent == nil {
+		return false, nil
+	}
+	return intent.InstallGeneration != own.generation, nil
+}
+
+// deployOwnershipFrom reads the token this attempt captured.
+func deployOwnershipFrom(ctx context.Context) (deployOwnership, bool) {
+	if ctx == nil {
+		return deployOwnership{}, false
+	}
+	own, ok := ctx.Value(deployOwnershipContextKey{}).(deployOwnership)
+	return own, ok
+}
+
 // refuseAdmittedOnboarding returns the refusal to report when this order's onboarding already
 // completed, and nil when the attempt may proceed.
 //

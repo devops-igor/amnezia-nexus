@@ -94,6 +94,16 @@ func (h *Handlers) writeGigahostDeployFailure(w http.ResponseWriter, status *Gig
 		})
 		return
 	}
+	if errors.Is(err, ErrSetupSuperseded) {
+		// The work belongs to another attempt now. Nothing was attempted by this one - it stopped
+		// at the first effect it no longer owned - so this is a refusal, not a fault.
+		h.JSON(w, http.StatusConflict, map[string]any{
+			"status": DeployStatusFailed,
+			"code":   setupSupersededCode,
+			"error":  err.Error(),
+		})
+		return
+	}
 	if errors.Is(err, tunnel.ErrProviderAbsent) {
 		h.serverNotMeasured(w)
 		return
