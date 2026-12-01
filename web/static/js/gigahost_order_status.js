@@ -776,19 +776,66 @@ async function gigahostOrderStatusReadOnce(signal) {
 /* GIGAHOST_ORDER_STATUS_RECENT_LIMIT is how many orders the recent list shows by
  * default. The cap is pre-existing and unchanged: a row the Servers section refuses is
  * rendered beyond it, because the history is then the only surface that names the order or
- * offers the control its state allows. That set is `gigahostOrderStatusCardRetires` - a
- * recorded deletion, and a failure with the panel's own journal behind it - so the rule
- * that hides a row from the grid and the rule that keeps it visible here are one decision,
- * never two lists that could drift into leaving a retry unreachable. */
+ * offers the control its state allows - and so is a row the section still owns but cannot
+ * show, which is the state a Retry leaves behind. That set is
+ * `gigahostOrderStatusRowStaysReachable`, which reads the same predicate that hides a row
+ * from the grid (`gigahostOrderStatusCardRetires`) rather than a second list that could
+ * drift into leaving a control unreachable.
+ *
+ * Every other order keeps the ordinary window: the cap is the five newest ids, not a count a
+ * neighbouring row may inflate.
+ */
 const GIGAHOST_ORDER_STATUS_RECENT_LIMIT = 5;
 
-/* gigahostOrderStatusRenderList renders the recent list: the default five, plus every
- * older row the Servers section refuses, and keeps any stale notice above them so a stale
- * label survives a rerender of the same rows.
+/* gigahostOrderStatusDeploymentCardOnPage reports whether the Servers section still holds the
+ * deployment card for this order.
  *
- * One classification per order decides both what the row says and whether it is
- * rendered, so the surface and its affordances cannot disagree about the same order - and
- * the predicate that decides the overflow row is the same one that removes the grid card. */
+ * The grid is rendered once, from the database, when the page is served, and a successful
+ * refresh only ever removes a card. So this answers the one thing the render below cannot
+ * read from the response: whether the page an administrator is looking at offers a control
+ * for the order at all.
+ *
+ * A page this cannot inspect is reported as holding no card. That direction is deliberate:
+ * an unreachable control strands a provisioning, billable deployment, while one extra
+ * history row costs a line.
+ */
+function gigahostOrderStatusDeploymentCardOnPage(orderId) {
+    if (!orderId) return false;
+    if (typeof document === 'undefined' || !document.getElementById) return false;
+    return document.getElementById('deployment-' + orderId) !== null;
+}
+
+/* gigahostOrderStatusRowStaysReachable reports whether a row older than the default five is
+ * still rendered, and it names the whole rule.
+ *
+ * Two states need the window widened, and neither of them is "this row is old":
+ *
+ *   - the Servers section refuses the order (`gigahostOrderStatusCardRetires`), so this list
+ *     is the only surface that names it and offers the Retry its state allows;
+ *   - the section still owns the order, but this page holds no card for it. That is exactly
+ *     what Retry does to a deployment the section had refused: the response turns the order
+ *     nonterminal again - deploying, then provider-ready, still with no panel server - so it
+ *     stops being an exempt failure, while the grid, rendered once and removal-only, has no
+ *     card to show and never creates one. Without this, the only remaining control disappears
+ *     from the page the administrator is looking at and a live VPS nobody has onboarded
+ *     keeps no Setup surface until a full reload.
+ *
+ * Everything else keeps the ordinary cutoff: an older live deployment whose card is on the
+ * page is managed there, and an order that registered a panel server is a server card.
+ */
+function gigahostOrderStatusRowStaysReachable(model, order) {
+    if (gigahostOrderStatusCardRetires(model)) return true;
+    if (!gigahostOrderStatusSectionListsDeployment(model, order)) return false;
+    return !gigahostOrderStatusDeploymentCardOnPage(model && model.orderId);
+}
+
+/* gigahostOrderStatusRenderList renders the recent list: the default five, plus every older
+ * row that must stay reachable, and keeps any stale notice above them so a stale label
+ * survives a rerender of the same rows.
+ *
+ * One classification per order decides both what the row says and whether it is rendered, so
+ * the surface and its affordances cannot disagree about the same order - and the predicate
+ * that decides the overflow row is the same one that removes the grid card. */
 function gigahostOrderStatusRenderList(container, merged, details, setupIndex, observations, checkedAt) {
     const list = document.createElement('div');
     list.style.display = 'flex';
@@ -798,10 +845,10 @@ function gigahostOrderStatusRenderList(container, merged, details, setupIndex, o
         gigahostOrderStatusContext(order, details[index], setupIndex, checkedAt, observations));
     const models = merged.map((order, index) => gigahostOrderStatusModel(order, contexts[index]));
     merged.forEach((order, index) => {
-        // Beyond the default five, only a row the Servers section refuses is rendered: the
-        // grid is not another place to read it, so dropping it here would lose the record
-        // and the one control its state offers.
-        if (index >= GIGAHOST_ORDER_STATUS_RECENT_LIMIT && !gigahostOrderStatusCardRetires(models[index])) return;
+        // Beyond the default five, only a row that must stay reachable is rendered: dropping
+        // it would lose the record and the one control its state offers.
+        if (index >= GIGAHOST_ORDER_STATUS_RECENT_LIMIT &&
+            !gigahostOrderStatusRowStaysReachable(models[index], order)) return;
         list.appendChild(gigahostOrderStatusRow(order, contexts[index], models[index]));
     });
     const stale = container.querySelector('#recentOrdersStale');

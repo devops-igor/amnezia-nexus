@@ -610,6 +610,27 @@ function gigahostOrderStatusCardRetires(model) {
     return model.stage === gigahostOrderStatusRetiredStage || model.recoverableFailure === true;
 }
 
+/* gigahostOrderStatusSectionListsDeployment reports whether the Servers section is the
+ * surface that manages this order: it lists a deployment card for every live order no panel
+ * server represents yet, and that card is where the Setup control lives.
+ *
+ * It mirrors gigahostDeploymentsForServers - the one decision that owns that section - from
+ * the same two facts the history row offers its control from: the order has not left the
+ * section (`gigahostOrderStatusCardRetires`), and the panel server registration that would
+ * make it a server card instead is absent. `nexus_onboarded` is that second fact on this
+ * side; the deploy read sets it from the journal's registered server, and a page that could
+ * not read the journal keeps the ordinary treatment rather than inventing a finished
+ * install.
+ *
+ * It exists so the history can ask the question its window actually needs - "is this
+ * deployment managed anywhere on the page I am drawing?" - instead of "is this row old?".
+ */
+function gigahostOrderStatusSectionListsDeployment(model, order) {
+    if (!model || !order) return false;
+    if (gigahostOrderStatusCardRetires(model)) return false;
+    return order.nexus_onboarded !== true;
+}
+
 /* gigahostOrderStatusGridCardOrderID classifies one Servers-grid card from the row the
  * successful orders refresh already returned.
  *
