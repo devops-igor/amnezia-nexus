@@ -543,7 +543,11 @@ function gigahostOrderStatusRecordedOnboarding(deploy) {
 /* gigahostOrderStatusModel is the whole classification, and it is pure: the same
  * inputs always produce the same model, so the rendered view can be asserted
  * without a browser. context carries what the page already read:
- *   {deploy, detailOK, setup:{known,intent}, health:{known,backend}, checkedAt} */
+ *   {deploy, detailOK, setup:{known,intent}, health:{known,backend}, checkedAt}
+ *
+ * detailOK states that the caller's per-order deploy read answered. It defaults to false
+ * because it is EVIDENCE and not a convenience: the model serves registration facts from it
+ * (see gigahostOrderStatusRegistrationKnown), and a caller that did not read has not read. */
 function gigahostOrderStatusModel(order, context) {
     const ctx = context || {};
     const provider = gigahostOrderStatusProviderFacts(order, ctx.deploy, ctx.observation);
@@ -563,7 +567,7 @@ function gigahostOrderStatusModel(order, context) {
         providerReadFailed: provider.providerReadFailed,
         providerUnknown: provider.providerUnknown,
         providerError: provider.providerError,
-        detailOK: ctx.detailOK !== false,
+        detailOK: ctx.detailOK === true,
         assignedIP: provider.assignedIP,
         addressWhileProvisioning: provider.addressWhileProvisioning,
         step: provider.step,
@@ -610,17 +614,56 @@ function gigahostOrderStatusCardRetires(model) {
     return model.stage === gigahostOrderStatusRetiredStage || model.recoverableFailure === true;
 }
 
+/* gigahostOrderStatusRegistrationKnown reports whether this model may claim anything at all
+ * about the panel server an order registered.
+ *
+ * The order list deliberately carries no panel server id: the ledger keeps it for its own
+ * identity resolution and the API serves it as `-`, so the per-order deploy read is the only
+ * place this view learns which server onboarding registered. `detailOK` is therefore not
+ * decoration - it is the difference between "this order registered nothing" and "nobody managed
+ * to say". Reading the second as the first re-offers Setup Backend on an order that already
+ * carries traffic, and following that action re-enters the deploy path on its live backend,
+ * which disables it before reinstalling. A read that did not answer may only ever widen the
+ * next read's chance to answer, never an action. */
+function gigahostOrderStatusRegistrationKnown(model) {
+    return !!(model && model.detailOK === true);
+}
+
+/* gigahostOrderStatusSetupApplies reports whether the setup action applies to this order: the
+ * read that carries the registration record answered, and the record does not already show
+ * onboarding completed.
+ *
+ * A completed install is never set up again - the backend it registered is the thing carrying
+ * traffic - and a read that failed says nothing about either fact. A registered server whose
+ * install never completed keeps the action: that is the state an interrupted onboarding is
+ * resumed from, and the server row that represents it has no such control. */
+function gigahostOrderStatusSetupApplies(model, order) {
+    if (!gigahostOrderStatusRegistrationKnown(model)) return false;
+    return (order || {}).nexus_onboarded !== true;
+}
+
+/* gigahostOrderStatusUnregistered reports POSITIVE evidence that no panel server represents this
+ * order: the registration read answered, and its answer names neither a completed install nor a
+ * panel server.
+ *
+ * Missing evidence is not absence. An order whose backend nobody could ask about is an unknown,
+ * and the unknown direction has to be the harmless one: the row keeps its identity and its stage
+ * and offers nothing, and the next refresh - this view reads every 30 seconds - restores the
+ * control if the order really is an unregistered deployment. */
+function gigahostOrderStatusUnregistered(model, order) {
+    if (!gigahostOrderStatusSetupApplies(model, order)) return false;
+    return Number((order || {}).nexus_server_id || 0) === 0;
+}
+
 /* gigahostOrderStatusSectionListsDeployment reports whether the Servers section is the
  * surface that manages this order: it lists a deployment card for every live order no panel
  * server represents yet, and that card is where the Setup control lives.
  *
  * It mirrors gigahostDeploymentsForServers - the one decision that owns that section - from
  * the same two facts the history row offers its control from: the order has not left the
- * section (`gigahostOrderStatusCardRetires`), and the panel server registration that would
- * make it a server card instead is absent. `nexus_onboarded` is that second fact on this
- * side; the deploy read sets it from the journal's registered server, and a page that could
- * not read the journal keeps the ordinary treatment rather than inventing a finished
- * install.
+ * section (`gigahostOrderStatusCardRetires`), and there is positive evidence that no panel
+ * server represents it (`gigahostOrderStatusUnregistered`, which requires a read that answered
+ * and named none).
  *
  * It exists so the history can ask the question its window actually needs - "is this
  * deployment managed anywhere on the page I am drawing?" - instead of "is this row old?".
@@ -628,7 +671,7 @@ function gigahostOrderStatusCardRetires(model) {
 function gigahostOrderStatusSectionListsDeployment(model, order) {
     if (!model || !order) return false;
     if (gigahostOrderStatusCardRetires(model)) return false;
-    return order.nexus_onboarded !== true;
+    return gigahostOrderStatusUnregistered(model, order);
 }
 
 /* gigahostOrderStatusGridCardOrderID classifies one Servers-grid card from the row the

@@ -576,7 +576,15 @@ function gigahostOrderStatusRow(order, context, classification) {
         btnRetry.textContent = _('deploy_retry_btn') || 'Retry';
         btnRetry.addEventListener('click', () => triggerGigahostSetup(order.order_id));
         right.appendChild(btnRetry);
-    } else if (!order.nexus_onboarded) {
+    } else if (gigahostOrderStatusSetupApplies(model, order)) {
+        // The setup action needs the read that carries the registration record, so that a
+        // failed per-order read cannot turn an order this panel already onboarded into one
+        // awaiting setup. Without that, one transient failure re-offered Setup Backend - and
+        // Approve beside it - for an order whose backend was already carrying traffic; the
+        // request that follows re-enters the deploy path on that live backend and disables it
+        // before reinstalling. The row still names the order and its stage meanwhile, and the
+        // next thirty-second read restores the control if onboarding really is unfinished.
+        //
         // The immediate path needs an address to reach right now; the saved path
         // does not, because the panel keeps working after this browser closes and
         // discovers the address when the provider assigns it.
@@ -812,16 +820,18 @@ function gigahostOrderStatusDeploymentCardOnPage(orderId) {
  *
  *   - the Servers section refuses the order (`gigahostOrderStatusCardRetires`), so this list
  *     is the only surface that names it and offers the Retry its state allows;
- *   - the section still owns the order, but this page holds no card for it. That is exactly
- *     what Retry does to a deployment the section had refused: the response turns the order
- *     nonterminal again - deploying, then provider-ready, still with no panel server - so it
- *     stops being an exempt failure, while the grid, rendered once and removal-only, has no
- *     card to show and never creates one. Without this, the only remaining control disappears
- *     from the page the administrator is looking at and a live VPS nobody has onboarded
- *     keeps no Setup surface until a full reload.
+ *   - the section still owns the order - positive evidence that no panel server represents it -
+ *     and this page holds no card for it. That is exactly what Retry does to a deployment the
+ *     section had refused: the response turns the order nonterminal again - deploying, then
+ *     provider-ready, still with no panel server - so it stops being an exempt failure, while
+ *     the grid, rendered once and removal-only, has no card to show and never creates one.
+ *     Without this, the only remaining control disappears from the page the administrator is
+ *     looking at and a live VPS nobody has onboarded keeps no Setup surface until a full reload.
  *
- * Everything else keeps the ordinary cutoff: an older live deployment whose card is on the
- * page is managed there, and an order that registered a panel server is a server card.
+ * Everything else keeps the ordinary cutoff: an older live deployment whose card is on the page
+ * is managed there, an order that registered a panel server is a server card, and an order whose
+ * registration nobody could read is neither - a failed read is not evidence of absence, and it
+ * must not make this list manufacture an action the section would not have offered.
  */
 function gigahostOrderStatusRowStaysReachable(model, order) {
     if (gigahostOrderStatusCardRetires(model)) return true;

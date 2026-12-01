@@ -188,7 +188,7 @@ func TestGigahostRetriedDeploymentKeepsItsSetupOnTheOpenPage(t *testing.T) {
 		}
 	}
 
-	render := renderRecoveredDeploymentPage(t, page, readRecoveredDeploymentResponses(t, h))
+	render := renderRecoveredDeploymentPage(t, page, readRecoveredDeploymentResponses(t, h), nil)
 	subjectRow, ok := render.rows[recoveredDeploymentSubject]
 	if !ok {
 		t.Fatalf("the failed deployment must keep its record, and its Retry, in the history; rendered rows: %v", render.rowIDs)
@@ -233,7 +233,7 @@ func TestGigahostRetriedDeploymentKeepsItsSetupOnTheOpenPage(t *testing.T) {
 		t.Fatalf("a nonterminal, unregistered deployment must be in the Servers section's population")
 	}
 
-	render = renderRecoveredDeploymentPage(t, page, readRecoveredDeploymentResponses(t, h))
+	render = renderRecoveredDeploymentPage(t, page, readRecoveredDeploymentResponses(t, h), nil)
 	subjectRow, ok = render.rows[recoveredDeploymentSubject]
 	if !ok {
 		t.Fatalf("after Retry the deployment left every surface on the open page: no card (the grid is "+
@@ -277,7 +277,7 @@ func TestGigahostRetriedDeploymentKeepsItsSetupOnTheOpenPage(t *testing.T) {
 	}
 	assertNoPanelServer(t, h, "the ready VPS is still unregistered")
 
-	render = renderRecoveredDeploymentPage(t, page, responses)
+	render = renderRecoveredDeploymentPage(t, page, responses, nil)
 	subjectRow, ok = render.rows[recoveredDeploymentSubject]
 	if !ok {
 		t.Fatalf("a ready, unregistered deployment was dropped from the open page again; rendered rows: %v", render.rowIDs)
@@ -355,7 +355,11 @@ func readRecoveredDeploymentResponses(t *testing.T, h *Handlers) gigahostOrderSt
 // while the order was hidden, so "no card for this order" is a fact about the product and not
 // about a fixture grid. It returns the history rows in document order and the grid cards that
 // survived the refresh.
-func renderRecoveredDeploymentPage(t *testing.T, pageHTML string, responses gigahostOrderStatusResponses) recoveredDeploymentRender {
+//
+// failingDetailIDs names orders whose per-order status request must fail in this run. The list
+// response is untouched, which is the state the reported defect is about: the main read
+// answered and the independent detail read did not.
+func renderRecoveredDeploymentPage(t *testing.T, pageHTML string, responses gigahostOrderStatusResponses, failingDetailIDs []string) recoveredDeploymentRender {
 	t.Helper()
 	node := gigahostOrderStatusNode(t)
 	modelModule, statusModule, err := readShippedOrderStatusModules()
@@ -383,9 +387,14 @@ func renderRecoveredDeploymentPage(t *testing.T, pageHTML string, responses giga
 	encodedStatus, _ := json.Marshal(string(statusModule))
 	encodedDetail, _ := json.Marshal(string(detailModule))
 	encodedIntents, _ := json.Marshal(string(intentsModule))
+	if failingDetailIDs == nil {
+		failingDetailIDs = []string{}
+	}
+	encodedFailingDetail, _ := json.Marshal(failingDetailIDs)
 
 	script := gigahostOrderStatusJSDOMBootstrap + fmt.Sprintf(`
 const pageHTML = %s, ordersBody = %s, intentsBody = %s, detailsBody = %s, locale = %s;
+const failingDetail = new Set(%s);
 const dom = new JSDOM(pageHTML, {runScripts:'outside-only'});
 const w = dom.window;
 w._ = (key, ...args) => {
@@ -405,6 +414,8 @@ w.API = {
     const m = String(url).match(/\/orders\/(.+)\/status$/);
     if (m) {
       const id = decodeURIComponent(m[1]);
+      // A failed per-order read: the panel could not be asked about this order.
+      if (failingDetail.has(id)) throw new Error('controlled per-order read failure');
       if (Object.prototype.hasOwnProperty.call(detailsBody, id)) return JSON.parse(detailsBody[id]);
       // A retired order is never asked about; answering empty keeps the fixture honest.
       return {status:'ok', deploy: {}};
@@ -441,6 +452,7 @@ w.eval(%s + '\n//# sourceURL=gigahost_order_status.js');
   dom.window.close();
 })().catch(err => { console.error(err); process.exit(1); });
 `, string(encodedPage), string(encodedOrders), string(encodedIntentsResponse), string(encodedDetails), string(locale),
+		string(encodedFailingDetail),
 		string(encodedIntents), string(encodedModel), string(encodedDetail), string(encodedStatus))
 
 	cmd := exec.Command(node)
