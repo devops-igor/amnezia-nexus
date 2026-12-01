@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -25,7 +26,7 @@ import (
 // counters, so a refusal can be shown to cause no remote write and a quiesced retry can be
 // shown to perform exactly one.
 //
-// The previous behaviour of this path - a generic apply_failed response - is the finding these
+// The previous behavior of this path - a generic apply_failed response - is the finding these
 // tests close: an operator could not tell a quiescence refusal from an invalid configuration.
 
 // localLockRunner executes the generated lock commands of one test inside its own lock root
@@ -91,7 +92,7 @@ func (l *localLockRunner) attach(client *testMockSSHClient) {
 	}
 }
 
-// isLockCommand recognises the acquisition, heartbeat and release commands of the remote lock.
+// isLockCommand recognizes the acquisition, heartbeat and release commands of the remote lock.
 func isLockCommand(cmd string) bool {
 	return strings.Contains(cmd, "amnezia_awg_") &&
 		(strings.Contains(cmd, "flock_path=") || strings.Contains(cmd, "cur_owner="))
@@ -226,5 +227,139 @@ func TestSaveServerConfigHandlerUnrelatedFailureKeepsGenericResponse(t *testing.
 	assertServerConfigResponse(t, w, http.StatusInternalServerError, "apply_failed")
 	if detail := responseDetail(t, w); detail != "Failed to apply config" {
 		t.Fatalf("unrelated failure detail = %q, want the existing generic message", detail)
+	}
+}
+
+// TestRemoteLockQuiesceMappings pins all four mappings the same way: the quiesce refusal
+// becomes the fixed operator instruction, and every unrelated failure keeps the response it
+// already had. It covers the install sibling, whose full fixture is heavier than the mapping.
+func TestRemoteLockQuiesceMappings(t *testing.T) {
+	quiesce := fmt.Errorf("acquire remote lock on server 7: %w", awg.ErrRemoteLockLegacyGateUnproven)
+	invalidXray := fmt.Errorf("%w: bad json", xray.ErrInvalidConfiguration)
+	generic := errors.New("simulated apply failure")
+	dns := fmt.Errorf("%w: simulated", naive.ErrDNSValidation)
+
+	cases := []struct {
+		name       string
+		apply      func(h *Handlers, w *httptest.ResponseRecorder, err error) bool
+		err        error
+		wantStatus int
+		wantCode   string
+		wantDetail string
+	}{
+		{
+			name: "xray/naive save: quiesce refusal",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeXrayOrNaiveSaveError(w, 7, err)
+				return true
+			},
+			err:        quiesce,
+			wantStatus: http.StatusConflict,
+			wantCode:   "remote_lock_quiesce_required",
+			wantDetail: remoteLockQuiesceDetail,
+		},
+		{
+			name: "xray/naive save: invalid configuration",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeXrayOrNaiveSaveError(w, 7, err)
+				return true
+			},
+			err:        invalidXray,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "validation_failed",
+			wantDetail: invalidXray.Error(),
+		},
+		{
+			name: "xray/naive save: unrelated failure",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeXrayOrNaiveSaveError(w, 7, err)
+				return true
+			},
+			err:        generic,
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "apply_failed",
+			wantDetail: "Failed to apply config",
+		},
+		{
+			name: "awg save: quiesce refusal",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeAWGSaveError(w, context.Background(), &models.Server{ID: 7}, err)
+				return true
+			},
+			err:        quiesce,
+			wantStatus: http.StatusConflict,
+			wantCode:   "remote_lock_quiesce_required",
+			wantDetail: remoteLockQuiesceDetail,
+		},
+		{
+			name: "awg save: unrelated failure",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeAWGSaveError(w, context.Background(), &models.Server{ID: 7}, err)
+				return true
+			},
+			err:        generic,
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "save_failed",
+			wantDetail: "Failed to apply AWG configuration",
+		},
+		{
+			name: "install: quiesce refusal",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeInstallError(w, 7, err)
+				return true
+			},
+			err:        quiesce,
+			wantStatus: http.StatusConflict,
+			wantCode:   "remote_lock_quiesce_required",
+			wantDetail: remoteLockQuiesceDetail,
+		},
+		{
+			name: "install: dns validation",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeInstallError(w, 7, err)
+				return true
+			},
+			err:        dns,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "dns_validation_failed",
+			wantDetail: dns.Error(),
+		},
+		{
+			name: "install: unrelated failure",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeInstallError(w, 7, err)
+				return true
+			},
+			err:        generic,
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "install_failed",
+			wantDetail: "Failed to install protocol",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			tc.apply(&Handlers{}, w, tc.err)
+			assertServerConfigResponse(t, w, tc.wantStatus, tc.wantCode)
+			if detail := responseDetail(t, w); detail != tc.wantDetail {
+				t.Fatalf("detail = %q, want %q", detail, tc.wantDetail)
+			}
+			if strings.Contains(responseDetail(t, w), "/tmp/") {
+				t.Fatalf("detail leaks a remote path: %q", responseDetail(t, w))
+			}
+		})
+	}
+}
+
+// TestRemoteLockQuiesceErrorIsNarrow proves the recognisable refusal is the only thing the
+// mapping claims, so an unrelated error is never turned into the quiesce instruction.
+func TestRemoteLockQuiesceErrorIsNarrow(t *testing.T) {
+	w := httptest.NewRecorder()
+	if (&Handlers{}).writeRemoteLockQuiesceError(w, 7, errors.New("simulated failure")) {
+		t.Fatal("an unrelated error was mapped to the quiesce instruction")
+	}
+	if w.Body.Len() != 0 {
+		t.Fatalf("an unrelated error produced a response: %s", w.Body.String())
 	}
 }

@@ -71,7 +71,7 @@ const (
 	remoteLockAcquireTimeoutSeconds = 30
 	// remoteLockExitLegacyGateUnproven is the exit status the acquisition command uses when it
 	// refuses because a legacy gate directory on the target host cannot be proven stale. It is
-	// distinct from every other refusal and from a timeout so callers can recognise the
+	// distinct from every other refusal and from a timeout so callers can recognize the
 	// condition without parsing remote output.
 	remoteLockExitLegacyGateUnproven = 3
 	// remoteLockReleaseGuardSeconds bounds how long a release waits for the acquisition
@@ -464,6 +464,19 @@ func (m *AWGManager) ResolveLockResource(ctx context.Context, client ssh.SSHClie
 	return m.resolveLockResource(ctx, client, serverID)
 }
 
+// remoteLockAcquireError turns a failed acquisition into the error a caller receives: the
+// recognizable quiesce refusal when the command used its dedicated status, otherwise the
+// existing detailed failure. The remote detail is logged in both cases and only ever reaches
+// an operator through a handler's fixed message.
+func remoteLockAcquireError(resource any, errOut string, code int, transportErr error) error {
+	if transportErr == nil && code == remoteLockExitLegacyGateUnproven {
+		slog.Warn("remote lock acquisition refused: the target host has an unfinished operation from an older panel version",
+			"resource", resource, "detail", strings.TrimSpace(errOut))
+		return fmt.Errorf("%w (resource %v)", ErrRemoteLockLegacyGateUnproven, resource)
+	}
+	return fmt.Errorf("failed to acquire remote server lock on resource %v (exit code %d): %s: %w", resource, code, strings.TrimSpace(errOut), transportErr)
+}
+
 // ErrRemoteLockLegacyGateUnproven reports that acquisition was refused because a legacy gate
 // directory left by an older panel on the target host cannot be proven stale.
 //
@@ -487,14 +500,7 @@ func AcquireRemoteServerLockWithHeartbeat(ctx context.Context, client ssh.SSHCli
 	cmd := remoteLockAcquireCmd(resource, token)
 	_, errOut, code, err := client.RunSudoCommand(ctx, cmd)
 	if err != nil || code != 0 {
-		if err == nil && code == remoteLockExitLegacyGateUnproven {
-			// Recognisable refusal. The remote detail stays in the log; the error a handler
-			// receives is fixed and safe to render.
-			slog.Warn("remote lock acquisition refused: the target host has an unfinished operation from an older panel version",
-				"resource", resource, "detail", strings.TrimSpace(errOut))
-			return nil, fmt.Errorf("%w (resource %v)", ErrRemoteLockLegacyGateUnproven, resource)
-		}
-		return nil, fmt.Errorf("failed to acquire remote server lock on resource %v (exit code %d): %s: %w", resource, code, strings.TrimSpace(errOut), err)
+		return nil, remoteLockAcquireError(resource, errOut, code, err)
 	}
 
 	if interval <= 0 {

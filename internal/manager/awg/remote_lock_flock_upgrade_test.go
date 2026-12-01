@@ -184,7 +184,7 @@ func assertLegacyGateSurvives(t *testing.T, legacyPath, wantRecord string) {
 func assertQuiesceRefusal(t *testing.T, res, legacyPath, stdout, stderr string, code int) {
 	t.Helper()
 	if code != remoteLockExitLegacyGateUnproven {
-		t.Fatalf("expected the acquisition to fail closed with the recognisable refusal status %d, got exit=%d stdout=%q stderr=%q",
+		t.Fatalf("expected the acquisition to fail closed with the recognizable refusal status %d, got exit=%d stdout=%q stderr=%q",
 			remoteLockExitLegacyGateUnproven, code, stdout, stderr)
 	}
 	for _, want := range []string{
@@ -389,10 +389,10 @@ func TestRemoteLock_QuiesceRefusalReachesCaller(t *testing.T) {
 	}
 }
 
-// TestRemoteLock_LegacyGateRefusalIsRecognisable pins the contract the management handlers
+// TestRemoteLock_LegacyGateRefusalIsRecognizable pins the contract the management handlers
 // map: the quiesce refusal surfaces as ErrRemoteLockLegacyGateUnproven without any remote
 // output in the error, and every other acquisition failure keeps its existing error.
-func TestRemoteLock_LegacyGateRefusalIsRecognisable(t *testing.T) {
+func TestRemoteLock_LegacyGateRefusalIsRecognizable(t *testing.T) {
 	const remoteDetail = "remote lock on /tmp/amnezia_awg_server_9.lock refused: legacy gate directory " +
 		"/tmp/amnezia_awg_server_9.lock.gate cannot be proven stale, so an older panel may still be mutating this host."
 
