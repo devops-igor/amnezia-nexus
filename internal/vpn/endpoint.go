@@ -3,6 +3,7 @@ package vpn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -89,9 +90,11 @@ type portalHostDiscovery struct {
 	cached        string            // validated global-unicast result (positive cache)
 	negativeUntil time.Time         // failures are suppressed until this deadline
 	inflight      *portalHostFlight // the flight currently running, or nil
-	// waitHookForTest runs when a caller joins an in-flight detection, so a
-	// test can prove the join deterministically. Production leaves it nil.
-	waitHookForTest func()
+	// waitHookForTest runs when a caller waits on a flight, so a test can prove
+	// the join deterministically; startsFlight marks the caller that admitted it
+	// (that caller is a waiter too, since the flight runs on its own goroutine).
+	// Production leaves it nil.
+	waitHookForTest func(startsFlight bool)
 }
 
 // Endpoint sources for observability (issue #71 requirement 4).
@@ -352,22 +355,26 @@ func logEndpointSource(source, value string) {
 // expensive chain. It touches only discovery state, never Service.mu, so
 // external detection cannot delay ingress admission.
 //
-// The caller's context bounds nothing but this caller's own wait: detection
-// itself runs under a context the detector owns (see runPortalHostFlight), so a
-// request that ends mid-detection cannot fail the result for anyone else.
+// The caller's context bounds only this caller's own wait. The detection runs in
+// its own goroutine under a context the detector owns (see runPortalHostFlight),
+// so a request that ends mid-detection neither fails the result for anyone else
+// nor stays trapped waiting for work it can no longer use.
 func (s *Service) detectPortalHostIP(ctx context.Context) (string, string) {
 	if s == nil {
 		return detectPortalHostIPFallback(ctx)
 	}
 	entry := s.enterPortalHostDiscovery()
-	switch {
-	case entry.decided:
+	if entry.decided {
 		return entry.ip, entry.source
-	case entry.leader:
-		return s.runPortalHostFlight(entry.flight)
-	default:
-		return s.awaitPortalHostFlight(ctx, entry.flight)
 	}
+	if entry.leader {
+		// The flight belongs to its own goroutine, never to the request that
+		// happened to start it (issue #354 review finding #354-R2-01).
+		go s.runPortalHostFlight(entry.flight)
+	}
+	// Every caller waits on the flight with its own request context: the leader
+	// included, so ending any request's context ends only that request's wait.
+	return s.awaitPortalHostFlight(ctx, entry.flight, entry.leader)
 }
 
 // enterPortalHostDiscovery decides how this caller participates in detection.
@@ -395,13 +402,14 @@ func (s *Service) enterPortalHostDiscovery() portalHostEntry {
 
 // awaitPortalHostFlight waits for the flight this caller joined and reports that
 // flight's own result. The caller's cancellation ends only its own wait: it
-// publishes nothing and leaves the flight to its leader.
-func (s *Service) awaitPortalHostFlight(ctx context.Context, flight *portalHostFlight) (string, string) {
+// publishes nothing and leaves the flight running for the callers still waiting,
+// including when the caller is the one that started it.
+func (s *Service) awaitPortalHostFlight(ctx context.Context, flight *portalHostFlight, startsFlight bool) (string, string) {
 	s.publicIP.mu.Lock()
 	hook := s.publicIP.waitHookForTest
 	s.publicIP.mu.Unlock()
 	if hook != nil {
-		hook()
+		hook(startsFlight)
 	}
 	select {
 	case <-flight.done:
@@ -411,21 +419,33 @@ func (s *Service) awaitPortalHostFlight(ctx context.Context, flight *portalHostF
 	}
 }
 
-// runPortalHostFlight performs the leader's detection under a context the
-// detector owns, then publishes to the callers that joined this flight.
+// runPortalHostFlight performs one detection on its own goroutine under a
+// context the detector owns, then publishes to the callers that joined it.
+//
+// The flight owns the result: it publishes exactly once, and a caller that has
+// already given up is never a reason to skip publication.
 //
 // The result is shared, so it must not inherit any single request's deadline or
 // cancellation: an administrator closing the status page used to cancel the
 // shared detection and hand its failure to an unrelated configuration request
-// (issue #354). Publication is deferred so a panic still closes the flight.
-func (s *Service) runPortalHostFlight(flight *portalHostFlight) (string, string) {
+// (issue #354). Publication is deferred, so the flight is closed even when
+// detection panics — and because this runs outside any request goroutine, a
+// panic is recovered here rather than crashing the process that owns the HTTP
+// server; the recovered panic is published as the documented failure.
+func (s *Service) runPortalHostFlight(flight *portalHostFlight) {
 	detected, source := "", endpointSourceFallback
-	defer func() { s.finishPortalHostFlight(flight, detected, source) }()
+	defer func() {
+		if r := recover(); r != nil {
+			// #nosec G706 -- the panic value is sanitized before it reaches the log.
+			log.Printf("[vpn] portal host detection panic: %s", sanitizeLogValue(fmt.Sprint(r)))
+			detected, source = "", endpointSourceFallback
+		}
+		s.finishPortalHostFlight(flight, detected, source)
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), portalHostDetectionTimeout)
 	defer cancel()
 	detected, source = detectPortalHostIPFallback(ctx)
-	return detected, source
 }
 
 // finishPortalHostFlight publishes a flight's own result to the callers that

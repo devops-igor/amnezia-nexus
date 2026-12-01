@@ -297,10 +297,12 @@ func (s *Service) SetPolicySyncerForTest(syncer *policy.Syncer) {
 }
 
 // SetPortalHostDetectionWaitHookForTest installs a hook that runs when a caller
-// joins an in-flight portal host detection, so a test can prove concurrent
-// resolves share one detection without sleeps. It returns a function that
-// restores the previous hook. Test-only.
-func (s *Service) SetPortalHostDetectionWaitHookForTest(fn func()) func() {
+// waits on a detection flight, so a test can prove which callers are waiting
+// without sleeps. startsFlight reports whether this caller is the one that
+// admitted the flight (the flight itself now runs on its own goroutine, so the
+// caller that started it is a waiter too). It returns a function that restores
+// the previous hook. Test-only.
+func (s *Service) SetPortalHostDetectionWaitHookForTest(fn func(startsFlight bool)) func() {
 	s.publicIP.mu.Lock()
 	previous := s.publicIP.waitHookForTest
 	s.publicIP.waitHookForTest = fn

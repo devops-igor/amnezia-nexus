@@ -94,7 +94,10 @@ func (f *cancelledLeaderFixture) joinFlight(t *testing.T, ctx context.Context) <
 	t.Helper()
 	parked := make(chan struct{})
 	var parkedOnce sync.Once
-	restore := f.svc.SetPortalHostDetectionWaitHookForTest(func() {
+	restore := f.svc.SetPortalHostDetectionWaitHookForTest(func(startsFlight bool) {
+		if startsFlight {
+			return // the caller that admitted the flight is a waiter too, not a joiner
+		}
 		parkedOnce.Do(func() { close(parked) })
 	})
 	t.Cleanup(restore)
@@ -112,18 +115,32 @@ func (f *cancelledLeaderFixture) joinFlight(t *testing.T, ctx context.Context) <
 	return result
 }
 
-// Issue #354 review: a leader whose request ends must not cancel the shared
-// detection. The follower — here an unrelated configuration request — still gets
-// the detected address, and the failure is never published on its behalf.
-func TestDetectPortalHostIP_CancelledLeaderStillAnswersFollower(t *testing.T) {
+// promptCallerReturn bounds how long a cancelled caller may take to stop waiting.
+// The injected detector is blocked indefinitely and the flight's own budget is
+// 20 s, so returning inside this bound proves the wait ended by cancellation and
+// not by the detection completing.
+const promptCallerReturn = 2 * time.Second
+
+// Issue #354 review finding #354-R2-01: the caller that starts a detection is a
+// waiter too. Cancelling its request must end that wait promptly and must not
+// abort the flight, so a follower — here an unrelated configuration request —
+// still receives the detected address.
+func TestDetectPortalHostIP_CancelledLeaderReturnsPromptlyAndFollowerStillAnswered(t *testing.T) {
 	f := newCancelledLeaderFixture(t, "203.0.113.7")
+
+	type leaderOutcome struct {
+		ip     string
+		source string
+		took   time.Duration
+	}
 
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	defer cancelLeader()
-	leaderResult := make(chan string, 1)
+	leaderResult := make(chan leaderOutcome, 1)
 	go func() {
-		ip, _ := f.svc.detectPortalHostIP(leaderCtx)
-		leaderResult <- ip
+		began := time.Now()
+		ip, source := f.svc.detectPortalHostIP(leaderCtx)
+		leaderResult <- leaderOutcome{ip: ip, source: source, took: time.Since(began)}
 	}()
 	f.waitEntered(t)
 
@@ -131,6 +148,23 @@ func TestDetectPortalHostIP_CancelledLeaderStillAnswersFollower(t *testing.T) {
 
 	// The administrator closes the status page while detection is still running.
 	cancelLeader()
+
+	select {
+	case got := <-leaderResult:
+		if got.ip != "" || got.source != endpointSourceFallback {
+			t.Fatalf("a cancelled caller must not fabricate a result, got ip=%q source=%q", got.ip, got.source)
+		}
+		if got.took > promptCallerReturn {
+			t.Fatalf("a cancelled caller waited %s for work it can no longer use (bound %s)", got.took, promptCallerReturn)
+		}
+	case <-time.After(promptCallerReturn):
+		t.Fatal("cancelling the leader did not end its wait: it is trapped in the detection it started")
+	}
+	// The flight the cancelled caller started is still running for the follower.
+	if !f.svc.PortalHostDetectionInFlightForTest() {
+		t.Fatal("cancelling the leader aborted its flight")
+	}
+
 	f.releaseDetection()
 
 	select {
@@ -149,20 +183,12 @@ func TestDetectPortalHostIP_CancelledLeaderStillAnswersFollower(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("follower never received a result")
 	}
-	select {
-	case got := <-leaderResult:
-		if got != "203.0.113.7" {
-			t.Fatalf("the cancelled leader's own detection must still complete, got %q", got)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("leader never returned")
-	}
 
 	if cached := f.svc.CachedPortalHostIPForTest(); cached != "203.0.113.7" {
 		t.Fatalf("a cancelled caller must not suppress the detected address, cache = %q", cached)
 	}
 	if f.svc.PortalHostDetectionInFlightForTest() {
-		t.Fatal("a cancelled leader left a flight open")
+		t.Fatal("a completed flight is still registered")
 	}
 	if n := f.detections.Load(); n != 1 {
 		t.Fatalf("one shared detection expected, got %d", n)

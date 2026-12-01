@@ -109,7 +109,10 @@ func TestDetectPortalHostIP_ConcurrentFailuresShareOneDetection(t *testing.T) {
 
 	allParked := make(chan struct{})
 	var parked atomic.Int32
-	defer svc.SetPortalHostDetectionWaitHookForTest(func() {
+	defer svc.SetPortalHostDetectionWaitHookForTest(func(startsFlight bool) {
+		if startsFlight {
+			return // the caller that admitted the flight is a waiter too, not a joiner
+		}
 		if parked.Add(1) == callers-1 {
 			close(allParked)
 		}
@@ -207,9 +210,10 @@ func TestDetectPortalHostIP_PositiveResultClearsNegativeWindow(t *testing.T) {
 	}
 }
 
-// A panic inside detection must still publish the failure and close the flight.
-// Otherwise a recovered request leaves the flight open forever and every later
-// status poll parks on a result nobody will produce.
+// A panic inside detection must be recovered by the flight's own goroutine, still
+// publish the failure and close the flight. Otherwise the process dies, or a
+// released flight leaves every later status poll parked on a result nobody will
+// produce.
 func TestDetectPortalHostIP_PanickingDetectorReleasesFollower(t *testing.T) {
 	svc, err := NewVPNService(setupTestDB(t), nil)
 	if err != nil {
@@ -240,12 +244,17 @@ func TestDetectPortalHostIP_PanickingDetectorReleasesFollower(t *testing.T) {
 
 	parked := make(chan struct{})
 	var parkedOnce sync.Once
-	defer svc.SetPortalHostDetectionWaitHookForTest(func() { parkedOnce.Do(func() { close(parked) }) })()
+	defer svc.SetPortalHostDetectionWaitHookForTest(func(startsFlight bool) {
+		if startsFlight {
+			return // the caller that admitted the flight is a waiter too, not a joiner
+		}
+		parkedOnce.Do(func() { close(parked) })
+	})()
 
 	leaderDone := make(chan struct{})
 	go func() {
 		defer func() {
-			_ = recover() // the leader's request panics; this test carries on
+			_ = recover() // safety net: the flight recovers the panic, not this caller
 			close(leaderDone)
 		}()
 		_, _ = svc.detectPortalHostIP(context.Background())
