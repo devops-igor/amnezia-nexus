@@ -108,7 +108,7 @@ func (d *DB) loadUsers(ctx context.Context) ([]map[string]any, error) {
 		traffic_limit, traffic_used, traffic_total, traffic_total_rx, traffic_total_tx,
 		monthly_rx, monthly_tx, monthly_reset_at, traffic_reset_strategy,
 		share_enabled, share_token, share_password_hash,
-		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version
+		created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version, share_protection_pending
 		FROM users ORDER BY created_at`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load users: %w", err)
@@ -142,6 +142,7 @@ func (d *DB) loadUsers(ctx context.Context) ([]map[string]any, error) {
 			"share_enabled":            u.ShareEnabled,
 			"share_token":              u.ShareToken,
 			"share_password_hash":      u.SharePasswordHash,
+			"share_protection_pending": u.ShareProtectionPending,
 			"created_at":               formatTime(u.CreatedAt),
 			"last_reset_at":            u.LastResetAt,
 			"expiration_date":          formatTimePtr(u.ExpirationDate),
@@ -509,13 +510,18 @@ func (d *DB) saveUsers(ctx context.Context, tx *sql.Tx, users []map[string]any) 
 			sessionVersion = 1
 		}
 
+		sharePendingInt := 0
+		if pending, ok := u["share_protection_pending"].(bool); ok && pending {
+			sharePendingInt = 1
+		}
+
 		query := `INSERT INTO users (
 			id, username, email, telegramId, description, password_hash, role, enabled,
 			traffic_limit, traffic_used, traffic_total, traffic_total_rx, traffic_total_tx,
 			monthly_rx, monthly_tx, monthly_reset_at, traffic_reset_strategy,
 			share_enabled, share_token, share_password_hash,
-			created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			created_at, last_reset_at, expiration_date, expires_at, awg_mimicry, password_change_required, limits, session_version, share_protection_pending
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 		_, err := tx.ExecContext(ctx, query,
 			id, username, nullString(email), nullString(telID), nullString(desc),
@@ -524,7 +530,7 @@ func (d *DB) saveUsers(ctx context.Context, tx *sql.Tx, users []map[string]any) 
 			strategy, shareEnabledInt, nullString(shareToken), nullString(sharePass),
 			createdAtStr, lastResetStr, nullString(expDateStr),
 			nullString(expiresAtStr), mimicry, pwdChangeInt, limitsJSON,
-			sessionVersion,
+			sessionVersion, sharePendingInt,
 		)
 		if err != nil {
 			return fmt.Errorf("failed to restore user: %w", err)

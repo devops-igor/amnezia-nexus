@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS users (
     share_enabled INTEGER DEFAULT 0,
     share_token TEXT,
     share_password_hash TEXT,
+    share_protection_pending INTEGER NOT NULL DEFAULT 0,
     remnawave_uuid TEXT,
     created_at TEXT,
     last_reset_at TEXT,
