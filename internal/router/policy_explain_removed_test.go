@@ -13,7 +13,7 @@ import (
 func TestPolicyExplainEndpointIsRemoved(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
 	seedPolicySessions(t, db)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	body, err := json.Marshal(map[string]string{"domain": "www.example"})
 	if err != nil {

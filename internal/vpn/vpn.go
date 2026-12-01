@@ -189,10 +189,17 @@ type Service struct {
 	accountant       *forwarder.TrafficAccountant
 	running          bool
 	startedAt        time.Time // baseline timestamp for cumulative metrics; guarded by mu
-	portalPubKey     string
-	portalPrivKey    string
-	awgProvider      AWGStatusProvider
-	ingressEngine    *IngressEngine
+	// failoverRegistrySealed fences this Service's pending-failover bookkeeping
+	// for a shutdown lifetime. Stop stores it under the pending-failover
+	// registry mutex in the same critical section that deletes this service's
+	// debts, and record checks it under that mutex, so a health-disable callback
+	// admitted before cancellation cannot re-create the key after the delete.
+	// Start clears it for a restarted lifetime.
+	failoverRegistrySealed atomic.Bool
+	portalPubKey           string
+	portalPrivKey          string
+	awgProvider            AWGStatusProvider
+	ingressEngine          *IngressEngine
 	// inventoryOverride is the accepted operator override for the committed
 	// Russian allocation inventory, or nil when the shipped set alone answers.
 	// It is the record's own value, not a classification result: activation and
@@ -241,6 +248,7 @@ type Service struct {
 	preAdoptHookForTest                    func(peerKey, sessionID string)
 	preIngressRouteRegistrationHookForTest func()
 	preRevokeCloseHookForTest              func(peerKey, sessionID string)
+	preDisconnectCloseHookForTest          func(peerKey, sessionID string)
 	postCommitRevokeHookForTest            func(kind database.PeerRevokeKind, userID string, clientID string)
 	updateBackendServerHostPreLockHook     func()
 	updateBackendServerHostErr             error

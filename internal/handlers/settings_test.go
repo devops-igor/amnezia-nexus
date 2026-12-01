@@ -758,6 +758,12 @@ func TestRestoreBackupHandler_RejectsNewerFormat(t *testing.T) {
 // TestRestoreBackupUsers_TokenlessShareIsDisabled covers the consequence of
 // removing share tokens from the export: an enabled share without a token must
 // be restored disabled, never half-enabled (issue #343).
+//
+// A token-bearing entry with no password metadata is the shape every archive
+// written before the export carried the share verifier has. It cannot prove the
+// share was protected, so the token is revoked rather than reviving a link that
+// may have demanded a password (issue #340); the reported count is covered by
+// TestRestoreLegacyShareWithoutPasswordIsDisabled.
 func TestRestoreBackupUsers_TokenlessShareIsDisabled(t *testing.T) {
 	h, db, _ := setupTestHandlers(t)
 	ctx := context.Background()
@@ -793,9 +799,11 @@ func TestRestoreBackupUsers_TokenlessShareIsDisabled(t *testing.T) {
 	if err != nil || legacy == nil {
 		t.Fatalf("legacy user not restored: %v", err)
 	}
-	if !legacy.ShareEnabled || legacy.ShareToken == nil || *legacy.ShareToken != "legacy-token" {
-		t.Errorf("legacy token-bearing share must be preserved, got enabled=%v token=%v",
-			legacy.ShareEnabled, legacy.ShareToken)
+	if legacy.ShareEnabled {
+		t.Error("a legacy token-bearing share without password metadata must be restored disabled")
+	}
+	if legacy.ShareToken != nil && *legacy.ShareToken != "" {
+		t.Error("its token must be cleared so the previously distributed link cannot be revived")
 	}
 }
 

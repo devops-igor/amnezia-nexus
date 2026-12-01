@@ -2,7 +2,6 @@
  "note": "Measured on main 7ba3f34 (post #707), CI run 43636840916 shard logs. Seconds are go test wall time per package.",
  "weights": {
   "cmd/panel": 26.8,
-  "cmd/server": 1.7,
   "internal/captcha": 1.7,
   "internal/config": 4.4,
   "internal/database": 284.2,

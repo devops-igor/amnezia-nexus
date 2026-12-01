@@ -12,8 +12,8 @@ package handlers
 //   - one tracker, so a second approval cannot double the provider reads or race
 //     another pass's progress writes on the same row.
 //
-// The tracker is started by the real application lifecycle (cmd/panel and
-// cmd/server register it with the supervisor at startup), never by a request and
+// The tracker is started by the real application lifecycle (cmd/panel
+// registers it with the supervisor at startup), never by a request and
 // never only by a test.
 
 import (

@@ -67,6 +67,7 @@ var (
 		"share_enabled":            true,
 		"share_token":              true,
 		"share_password_hash":      true,
+		"share_protection_pending": true,
 		"created_at":               true,
 		"last_reset_at":            true,
 		"expiration_date":          true,
@@ -129,7 +130,7 @@ type DB struct {
 // SQLite lock-wait policy for opening and initializing the database.
 //
 // These values define a production startup budget, not a test bound: cmd/panel
-// and cmd/server both open the database through Open, which runs InitSchema
+// opens the database through Open, which runs InitSchema
 // before serving. A fresh connection can block on a lock held by another process
 // (a second instance, a checkpoint, or WAL index recovery), so the budget is
 // expressed in multiples of the busy timeout rather than as an unrelated
@@ -254,7 +255,7 @@ func OpenReadOnly(dbPath string) (*DB, error) {
 
 // Open opens a connection to the SQLite database with WAL mode, busy timeout, and foreign keys enabled.
 //
-// Open is the production startup path (cmd/panel, cmd/server) as well as the
+// Open is the production startup path (cmd/panel) as well as the
 // path every test uses, so schema initialization here runs with
 // defaultSchemaInitPolicy. openWithPolicy exposes the same sequence with an
 // explicit lock-wait budget for tests.

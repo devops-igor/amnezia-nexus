@@ -13,7 +13,7 @@ import (
 
 func TestRouterVPNCompanionStaticAssetsServing(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 
 	staticSubFS, err := web.GetStaticSubFS()
 	if err != nil {

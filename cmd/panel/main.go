@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -270,6 +271,19 @@ func run(ctx context.Context) error {
 		IdleTimeout:     5 * time.Minute,
 		KeepAlivePeriod: 30 * time.Second,
 	}, db)
+	// The pool's keepalive and idle-sweep loops live as long as the process, so
+	// the close is registered the moment the pool exists. An error return below
+	// this line - including one that never reaches the HTTP server - still pairs
+	// the start with the stop. The teardown closes the pool as its last step as
+	// well when the consumers settled; when one did not, it abandons the pool and
+	// this deferred close becomes a no-op, because closing a transport under a
+	// remote install is worse than leaking it until exit.
+	ownedPool := newOwnedDependency(sshPool)
+	defer func() {
+		if closeErr := ownedPool.Close(); closeErr != nil {
+			slog.Warn("SSH client pool close error", "err", closeErr)
+		}
+	}()
 
 	awgMgr := awg.NewAWGManager(sshPool)
 	if db != nil {
@@ -318,6 +332,14 @@ func run(ctx context.Context) error {
 	reconciler.SetVPNService(vpnSvc)
 	userOps.SetVPNService(vpnSvc)
 
+	// Long-running services get a context this process owns, so the teardown can
+	// cancel them on any exit path. A signal cancels the parent; an HTTP or
+	// supervisor failure does not, and without this cancellation the VPN's
+	// periodic loops and a supervisor worker that starts between Stop and its
+	// own registration would keep running after they were told to stop.
+	backgroundCtx, cancelBackground := context.WithCancel(ctx)
+	defer cancelBackground()
+
 	// 8b. Start persisted policy routing (#678) before the data plane accepts
 	// traffic.
 	//
@@ -329,7 +351,10 @@ func run(ctx context.Context) error {
 		slog.Error("Policy routing startup check failed; the panel continues with policy routing disabled", "err", err)
 	}
 
-	vpnStarted, poolSynced, err := startVPNDataPlane(ctx, vpnSvc, cfg)
+	// The start result is deliberately not retained: the teardown stops the VPN
+	// service unconditionally, because policy routing can be active even when
+	// the ingress data plane never started.
+	_, poolSynced, err := startVPNDataPlane(backgroundCtx, vpnSvc, cfg)
 	if err != nil {
 		return err
 	}
@@ -384,10 +409,11 @@ func run(ctx context.Context) error {
 	sup.RegisterService(notifications.NewUpdateObserver(db, notificationSvc, hSet.UpstreamService(), notifications.UpdateObserverOptions{}))
 	registerGigahostSetupWorkers(sup, hSet)
 
-	supErrCh := make(chan error, 1)
-	go func() {
-		supErrCh <- sup.Start(ctx)
-	}()
+	// The router's handler set is wrapped so the teardown can tell an admitted
+	// request from an idle server. net/http stops accepting new connections
+	// during shutdown but returns at its deadline with handlers still running,
+	// and those handlers keep using the pool and the VPN service.
+	requestDrain := newHandlerTracker()
 
 	// 10. Initialize HTTP Router and Server
 	r := router.NewRouterWithOptions(router.Options{
@@ -395,48 +421,264 @@ func run(ctx context.Context) error {
 		DB:       db,
 		Handlers: hSet,
 	})
-	srv := router.NewServer(cfg, r, db)
+	srv := router.NewServer(cfg, requestDrain.Wrap(r), db)
+
+	// 11. Serve until the context is canceled or one of the two loops fails,
+	// then run the one ordered teardown every exit path shares. The teardown
+	// never replaces the error that brought the process here.
+	slog.Info("Listening for HTTP connections", "host", cfg.Host, "port", cfg.Port)
+	return servePanel(backgroundCtx, panelRuntime{
+		server:           srv,
+		supervisor:       sup,
+		vpn:              vpnSvc,
+		pool:             ownedPool,
+		handlers:         requestDrain,
+		cancelBackground: cancelBackground,
+	})
+}
+
+// Allowances for the teardown steps. They bound how long the panel waits for a
+// consumer to settle; they never authorize releasing a dependency that consumer
+// is still using. Release is gated on settlement instead: when a bound expires
+// the SSH pool and the VPN service stay open for process exit, which is strictly
+// cheaper than cutting a remote install in half.
+const (
+	// httpDrainAllowance is how long net/http gets to stop admitting and let the
+	// handlers it already admitted finish on their own.
+	httpDrainAllowance = 15 * time.Second
+	// handlerSettlementAllowance bounds the wait after the admitted requests were
+	// canceled, while their remote work unwinds against the still-open pool.
+	handlerSettlementAllowance = 15 * time.Second
+	// supervisorStopAllowance bounds the supervised workers' own stop hooks.
+	supervisorStopAllowance = 15 * time.Second
+	// supervisorJoinAllowance bounds the wait for the worker group to finish.
+	supervisorJoinAllowance = 15 * time.Second
+)
+
+// shutdownAllowances bounds each teardown step. The zero value selects the
+// production allowances; a test shortens a step to prove its bound without
+// waiting for it.
+type shutdownAllowances struct {
+	HTTPDrain         time.Duration
+	HandlerSettlement time.Duration
+	SupervisorStop    time.Duration
+	SupervisorJoin    time.Duration
+}
+
+func (a shutdownAllowances) withDefaults() shutdownAllowances {
+	if a.HTTPDrain <= 0 {
+		a.HTTPDrain = httpDrainAllowance
+	}
+	if a.HandlerSettlement <= 0 {
+		a.HandlerSettlement = handlerSettlementAllowance
+	}
+	if a.SupervisorStop <= 0 {
+		a.SupervisorStop = supervisorStopAllowance
+	}
+	if a.SupervisorJoin <= 0 {
+		a.SupervisorJoin = supervisorJoinAllowance
+	}
+	return a
+}
+
+// httpServer is the part of the HTTP server the exit path drives.
+type httpServer interface {
+	Start() error
+	Shutdown(context.Context) error
+}
+
+// backgroundSupervisor is the part of the supervised worker group the exit path
+// drives.
+type backgroundSupervisor interface {
+	Start(context.Context) error
+	Stop(context.Context) error
+}
+
+// vpnStopper stops the VPN data plane and releases the policy data path it owns.
+type vpnStopper interface {
+	Stop() error
+}
+
+// panelRuntime holds the loops that keep the panel alive and the resources its
+// teardown releases.
+type panelRuntime struct {
+	server     httpServer
+	supervisor backgroundSupervisor
+	vpn        vpnStopper
+	// pool is released only after the consumers settled; Abandon leaves it open
+	// for process exit when they did not.
+	pool dependency
+	// handlers counts the requests the HTTP server admitted, so the teardown can
+	// wait for them before releasing what they use.
+	handlers *handlerTracker
+	// cancelBackground cancels the context the long-running services were
+	// started with.
+	cancelBackground func()
+	// allowances bounds each teardown step; the zero value means production.
+	allowances shutdownAllowances
+}
+
+// servePanel runs the HTTP server and the supervisor, blocks until the context is
+// canceled or one of them fails, and then runs the ordered teardown.
+//
+// The teardown is the same whatever brought the process here, and it never
+// replaces the reason: the termination error is returned unchanged once every
+// resource has been released.
+func servePanel(ctx context.Context, rt panelRuntime) error {
+	// supDone closes only after Start returns, which happens after the
+	// supervisor's worker group has finished. That return is the join the
+	// teardown waits for: Supervisor.Stop cancels and fires hooks but does not
+	// wait for the workers themselves.
+	supDone := make(chan struct{})
+	supErrCh := make(chan error, 1)
+	go func() {
+		defer close(supDone)
+		// Every result reaches the panel, nil included: a supervisor whose worker
+		// loops have all finished, for example after exhausting their restart
+		// limits, is a panel without background services, and that has to end the
+		// same way a failure does instead of being dropped here.
+		supErrCh <- rt.supervisor.Start(ctx)
+	}()
 
 	serverErrCh := make(chan error, 1)
 	go func() {
-		slog.Info("Listening for HTTP connections", "host", cfg.Host, "port", cfg.Port)
-		if err := srv.Start(); err != nil {
+		if err := rt.server.Start(); err != nil {
 			serverErrCh <- err
 		}
 	}()
 
-	// 10. Block until termination signal or server error
+	runErr := waitForTermination(ctx, serverErrCh, supErrCh)
+	rt.teardown(supDone)
+	return runErr
+}
+
+// waitForTermination blocks until the panel has to stop and says why.
+//
+// A supervisor that returns is always a reason to stop: nil after its worker loops
+// finished, context.Canceled because the supervisor canceled itself, or a real
+// error. Only the first case can also be the stop we asked for, and that is told
+// apart by the panel's own context rather than by dropping the result: a stop we
+// initiated must not be reported as an unexpected failure, but it must still run
+// the ordered teardown.
+func waitForTermination(ctx context.Context, serverErrCh, supErrCh <-chan error) error {
 	select {
 	case <-ctx.Done():
 		slog.Info("Shutdown signal received, draining active connections...")
+		return nil
 	case err := <-serverErrCh:
 		return fmt.Errorf("HTTP server error: %w", err)
 	case err := <-supErrCh:
-		if err != nil && err != context.Canceled {
-			return fmt.Errorf("background supervisor error: %w", err)
+		if err == nil || errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil {
+				slog.Info("Background supervisor stopped for the requested shutdown, draining active connections...")
+			} else {
+				slog.Warn("Background supervisor stopped on its own; the panel has no background services left and is shutting down")
+			}
+			return nil
 		}
+		return fmt.Errorf("background supervisor error: %w", err)
+	}
+}
+
+// teardown stops the panel's consumers in order and releases the dependencies
+// they share only after they settled.
+//
+// Settlement means the admitted work finished, rolled back, or handed its effect
+// off durably; the supervisor's workers returned. Release is gated on that, not
+// on an allowance: when a bound expires the SSH pool and the VPN service stay
+// open, one line says what is still running and what was left open, and process
+// exit reclaims the sockets. Closing them under a live install is what the
+// allowances must never authorize, and no larger allowance would fix that.
+func (rt panelRuntime) teardown(supDone <-chan struct{}) {
+	allowances := rt.allowances.withDefaults()
+
+	var unsettled []string
+	if !rt.settleHTTP(allowances) {
+		unsettled = append(unsettled, fmt.Sprintf("%d admitted HTTP handler(s)", rt.handlers.InFlight()))
 	}
 
-	// 11. Graceful shutdown
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer shutdownCancel()
-
-	if vpnStarted {
-		if stopErr := vpnSvc.Stop(); stopErr != nil {
-			slog.Warn("VPN service stop error", "err", stopErr)
-		}
+	// Cancel the parent of the background loops before signaling the
+	// supervisor. A worker that is admitted between Stop and the group's own
+	// registration still observes cancellation, so the join can end.
+	if rt.cancelBackground != nil {
+		rt.cancelBackground()
 	}
 
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("HTTP server shutdown encountered error", "err", err)
+	if !rt.settleSupervisor(allowances, supDone) {
+		unsettled = append(unsettled, "supervised worker(s)")
 	}
 
-	if err := sup.Stop(shutdownCtx); err != nil {
-		slog.Warn("Supervisor stop encountered error", "err", err)
+	if len(unsettled) > 0 {
+		// The one decision this teardown makes on expiry: keep both dependencies
+		// open and let process exit reclaim them.
+		rt.pool.Abandon()
+		slog.Error("Panel shutdown did not settle every consumer within its allowance; leaving the SSH pool and the VPN service open for process exit",
+			"unsettled", strings.Join(unsettled, ", "),
+			"http_drain_allowance", allowances.HTTPDrain,
+			"handler_settlement_allowance", allowances.HandlerSettlement,
+			"supervisor_join_allowance", allowances.SupervisorJoin,
+		)
+		return
+	}
+
+	// Everything settled: release the consumers' dependencies in the order they
+	// were used. The VPN service is stopped unconditionally, so its policy data
+	// path and the WAN device it owns are released even when the ingress data
+	// plane never started; Stop is idempotent.
+	if err := rt.vpn.Stop(); err != nil {
+		slog.Warn("VPN service stop error", "err", err)
+	}
+
+	if err := rt.pool.Close(); err != nil {
+		slog.Warn("SSH client pool close error", "err", err)
 	}
 
 	slog.Info("Amnezia Web Panel stopped cleanly")
-	return nil
+}
+
+// settleHTTP stops HTTP admission and waits for the requests it already admitted
+// to settle. It reports whether every admitted handler finished.
+//
+// It deliberately does not cancel them. An admitted install that has already
+// verified its replacement still has to write the durable record of that result;
+// canceling the request would kill the finalization and leave the node running on
+// the new port while the panel kept the old one. Slowing the exit is the cheaper
+// failure, and when the allowance expires the caller keeps the dependencies open
+// instead of releasing them under the handler.
+//
+// net/http stops accepting connections before it starts polling, so an expired
+// allowance here means admitted work is still running, not that new work may
+// still arrive.
+func (rt panelRuntime) settleHTTP(allowances shutdownAllowances) bool {
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), allowances.HTTPDrain)
+	_ = rt.server.Shutdown(shutdownCtx)
+	cancelShutdown()
+
+	settleCtx, cancelSettle := context.WithTimeout(context.Background(), allowances.HandlerSettlement)
+	defer cancelSettle()
+	return rt.handlers.Wait(settleCtx)
+}
+
+// settleSupervisor signals the supervised workers and joins the real worker
+// group. It reports whether the group finished within the allowance.
+//
+// Stop alone only cancels and fires hooks; the worker goroutines return through
+// Start, which is what supDone reports. The join is the settlement.
+func (rt panelRuntime) settleSupervisor(allowances shutdownAllowances, supDone <-chan struct{}) bool {
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), allowances.SupervisorStop)
+	if err := rt.supervisor.Stop(stopCtx); err != nil {
+		slog.Warn("Supervisor stop encountered error", "err", err)
+	}
+	cancelStop()
+
+	joinCtx, cancelJoin := context.WithTimeout(context.Background(), allowances.SupervisorJoin)
+	defer cancelJoin()
+	select {
+	case <-supDone:
+		return true
+	case <-joinCtx.Done():
+		return false
+	}
 }
 
 // registerGigahostSetupWorkers registers the two workers that carry one approved

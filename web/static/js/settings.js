@@ -41,8 +41,19 @@
         try {
             const data = await API.post('/api/settings/backup/restore', formData);
             if (data.status === 'success') {
-                UI.toast(_('restore_success'), 'success');
-                setTimeout(() => window.location.reload(), 2000);
+                // A backup cannot carry share passwords, so a restore writes off
+                // every link it could not prove passwordless. The operator has to
+                // know how many and what to do: telling them "restore successful"
+                // alone leaves protected links silently dead (issue #340).
+                const disabledShares = (data.restored && data.restored.shares_disabled_no_password) || 0;
+                if (disabledShares > 0) {
+                    UI.toast(_('restore_shares_disabled').replace('{count}', String(disabledShares)), 'warning', 6000);
+                    // Give the operator time to read the count before the reload.
+                    setTimeout(() => window.location.reload(), 6000);
+                } else {
+                    UI.toast(_('restore_success'), 'success');
+                    setTimeout(() => window.location.reload(), 2000);
+                }
             } else {
                 UI.toast(data.error || _('invalid_backup_file'), 'error');
             }

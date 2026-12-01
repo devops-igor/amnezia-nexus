@@ -13,7 +13,7 @@ import (
 
 func TestRouter_VPNDeleteBackendRoute(t *testing.T) {
 	db, cfg := setupTestRouterDB(t)
-	r := NewRouter(cfg, db, nil)
+	r := newTestRouter(t, cfg, db, nil)
 	ctx := context.Background()
 
 	// Seed regular user for non-admin check

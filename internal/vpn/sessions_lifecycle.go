@@ -36,6 +36,47 @@ func (s *Service) SetReconcilePreCommitHook(fn func()) {
 	s.reconcilePreCommitHook = fn
 }
 
+// closeAndRetireSession closes sess and performs the routing-only teardown
+// that belongs to whoever closed it: forwarder route retirement, sticky
+// affinity clearing (user affinity only when clearUserAffinity is set) and
+// the backend pool decrement.
+//
+// The pool gauge is per-tunnel, not per-session, so it must move exactly once
+// per session (issue #601). CloseSession reporting session.ErrSessionNotFound
+// means another owner already removed the session — the idle reaper through
+// CheckTimeouts, or a teardown that took s.mu first — and that owner already
+// performed (or is performing) the route retirement, affinity clearing and
+// decrement. Retiring anything here would decrement a still-live peer's count
+// on the same backend, so a not-found result tears nothing down and is not an
+// error: the caller keeps its own responsibilities (IPAM release, remaining
+// sessions) but must not repeat this teardown.
+//
+// Any other CloseSession error leaves the session live and still owning its
+// route, affinity and pool count, so it is returned unretired for the caller
+// to report; this helper never retries or guesses.
+func (s *Service) closeAndRetireSession(ctx context.Context, sess *models.VPNSession, reason string, clearUserAffinity bool) (forwarder.Retirement, error) {
+	if err := s.sessionMgr.CloseSession(ctx, sess.ID, reason); err != nil {
+		if errors.Is(err, session.ErrSessionNotFound) {
+			return forwarder.Retirement{}, nil
+		}
+		return forwarder.Retirement{}, fmt.Errorf("close %s session %s: %w", reason, sess.ID, err)
+	}
+	var retirement forwarder.Retirement
+	if s.forwarder != nil {
+		retirement = s.forwarder.BeginUnregisterSession(sess.PeerPublicKey, sess.ID)
+	}
+	if s.stickyMgr != nil {
+		if clearUserAffinity {
+			s.stickyMgr.ClearAffinity(sess.UserID)
+		}
+		s.stickyMgr.ClearPeerAffinity(sess.PeerPublicKey)
+	}
+	if s.pool != nil {
+		s.pool.DecrementConnections(sess.BackendTunnelID)
+	}
+	return retirement, nil
+}
+
 // DisconnectUser disconnects all active VPN sessions for a user.
 func (s *Service) DisconnectUser(ctx context.Context, userID string) error {
 	var retirements []forwarder.Retirement
@@ -52,22 +93,22 @@ func (s *Service) DisconnectUser(ctx context.Context, userID string) error {
 	}
 
 	sessions := s.sessionMgr.GetSessionsByUserID(userID)
+	var errs []error
 	for _, sess := range sessions {
-		_ = s.sessionMgr.CloseSession(ctx, sess.ID, "disconnected")
-		if s.forwarder != nil {
-			retirements = append(retirements, s.forwarder.BeginUnregisterSession(sess.PeerPublicKey, sess.ID))
+		if s.preDisconnectCloseHookForTest != nil {
+			s.preDisconnectCloseHookForTest(sess.PeerPublicKey, sess.ID)
 		}
-		if s.stickyMgr != nil {
-			s.stickyMgr.ClearAffinity(userID)
-			s.stickyMgr.ClearPeerAffinity(sess.PeerPublicKey)
+		retirement, err := s.closeAndRetireSession(ctx, sess, "disconnected", true)
+		if err != nil {
+			// This session is still live and still owns its route, affinity
+			// and count; the user's remaining sessions are disconnected anyway.
+			errs = append(errs, err)
+			continue
 		}
-		// The counter feeds least-connections and capacity filtering; without
-		// the decrement it becomes a lifetime cumulative count and backends
-		// eventually look permanently full.
-		s.pool.DecrementConnections(sess.BackendTunnelID)
+		retirements = append(retirements, retirement)
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // reapSession tears down an idle-timed-out session routing-only:
@@ -189,19 +230,12 @@ func (s *Service) DisconnectSession(ctx context.Context, sessionID string) error
 		return session.ErrSessionNotFound
 	}
 
-	_ = s.sessionMgr.CloseSession(ctx, sessionID, "disconnected")
-	if s.forwarder != nil {
-		retirement = s.forwarder.BeginUnregisterSession(sess.PeerPublicKey, sess.ID)
+	if s.preDisconnectCloseHookForTest != nil {
+		s.preDisconnectCloseHookForTest(sess.PeerPublicKey, sess.ID)
 	}
-	if s.stickyMgr != nil {
-		s.stickyMgr.ClearAffinity(sess.UserID)
-		s.stickyMgr.ClearPeerAffinity(sess.PeerPublicKey)
-	}
-	if s.pool != nil {
-		s.pool.DecrementConnections(sess.BackendTunnelID)
-	}
+	retirement, err := s.closeAndRetireSession(ctx, sess, "disconnected", true)
 
-	return nil
+	return err
 }
 
 // RevokeUpstreamPeerSession performs immediate routing-only teardown for an
@@ -233,24 +267,11 @@ func (s *Service) RevokeUpstreamPeerSession(ctx context.Context, peerKey string)
 	if s.preRevokeCloseHookForTest != nil {
 		s.preRevokeCloseHookForTest(sess.PeerPublicKey, sess.ID)
 	}
-	if err := s.sessionMgr.CloseSession(ctx, sess.ID, "revoked"); err != nil {
-		if errors.Is(err, session.ErrSessionNotFound) {
-			// The session was already evicted (e.g. by CheckTimeouts); the idle reaper owns teardown.
-			return nil
-		}
-		return fmt.Errorf("close revoked session %s: %w", sess.ID, err)
+	retirement, err := s.closeAndRetireSession(ctx, sess, "revoked", true)
+	if err != nil {
+		return err
 	}
 	reapedSess = sess
-	if s.forwarder != nil {
-		retirement = s.forwarder.BeginUnregisterSession(sess.PeerPublicKey, sess.ID)
-	}
-	if s.stickyMgr != nil {
-		s.stickyMgr.ClearAffinity(sess.UserID)
-		s.stickyMgr.ClearPeerAffinity(sess.PeerPublicKey)
-	}
-	if s.pool != nil {
-		s.pool.DecrementConnections(sess.BackendTunnelID)
-	}
 	return nil
 }
 
@@ -260,6 +281,16 @@ func (s *Service) SetPreRevokeCloseHookForTest(fn func(peerKey, sessionID string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.preRevokeCloseHookForTest = fn
+}
+
+// SetPreDisconnectCloseHookForTest sets a test hook called under s.mu in
+// DisconnectUser, DisconnectSession and ReleaseClient after the session lookup
+// and before CloseSession, so a test can deterministically evict the session
+// between those two steps (issue #601).
+func (s *Service) SetPreDisconnectCloseHookForTest(fn func(peerKey, sessionID string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.preDisconnectCloseHookForTest = fn
 }
 
 // SetPreAdoptHookForTest sets a test hook called under s.mu in ensureBackendSessionForIngress
@@ -281,6 +312,7 @@ func (s *Service) SetPreIngressRouteRegistrationHookForTest(fn func()) {
 // ReleaseClient releases IPAM allocations and disconnects any active sessions for the client.
 func (s *Service) ReleaseClient(ctx context.Context, clientPub string) error {
 	var retirement forwarder.Retirement
+	var closeErr error
 	s.mu.Lock()
 	defer func() {
 		s.mu.Unlock()
@@ -289,24 +321,21 @@ func (s *Service) ReleaseClient(ctx context.Context, clientPub string) error {
 
 	if s.sessionMgr != nil && clientPub != "" {
 		if sess, ok := s.sessionMgr.GetSession(clientPub); ok {
-			_ = s.sessionMgr.CloseSession(ctx, sess.ID, "client_deleted")
-			if s.forwarder != nil {
-				retirement = s.forwarder.BeginUnregisterSession(sess.PeerPublicKey, sess.ID)
+			if s.preDisconnectCloseHookForTest != nil {
+				s.preDisconnectCloseHookForTest(sess.PeerPublicKey, sess.ID)
 			}
-			if s.stickyMgr != nil {
-				s.stickyMgr.ClearPeerAffinity(sess.PeerPublicKey)
-			}
-			if s.pool != nil {
-				s.pool.DecrementConnections(sess.BackendTunnelID)
-			}
+			retirement, closeErr = s.closeAndRetireSession(ctx, sess, "client_deleted", false)
 		}
 	}
 
+	// The client's address is released whether or not its session was still
+	// live: an idle-reaped session closed by another owner must not keep the
+	// allocation reserved after its client connection is being removed.
 	if s.ipam != nil && clientPub != "" {
 		_ = s.ipam.Release(clientPub)
 	}
 
-	return nil
+	return closeErr
 }
 
 // SetSessionReaperHookForTest sets a test hook invoked by SweepTimedOutSessions for each reaped session.
