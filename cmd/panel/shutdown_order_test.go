@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -76,6 +78,9 @@ func (s *fakeHTTPServer) Shutdown(context.Context) error {
 type fakeSupervisor struct {
 	log      *teardownLog
 	startErr error
+	// nilStart makes Start return nil immediately, which is what the supervisor
+	// looks like when its worker loops finish on their own.
+	nilStart bool
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -101,6 +106,9 @@ func (s *fakeSupervisor) Start(ctx context.Context) error {
 
 	if s.startErr != nil {
 		return s.startErr
+	}
+	if s.nilStart {
+		return nil
 	}
 	<-s.stopCh
 	return nil
@@ -348,6 +356,46 @@ func TestServePanelManagementOnlyExitReleasesVPNPolicyState(t *testing.T) {
 	}
 	if got := log.order(); got != "http,supervisor,vpn,pool" {
 		t.Fatalf("teardown order was %q, want %q (VPN released before the pool)", got, "http,supervisor,vpn,pool")
+	}
+}
+
+// TestServePanelShutsDownWhenTheSupervisorStopsWithoutAnError is the regression for
+// a supervisor that finishes its worker loops and returns nil — what exhausted
+// restart limits look like. The panel used to ignore that result and keep serving
+// HTTP with no background services. A nil termination has to run the same ordered
+// teardown, and it is reported as unexpected rather than as a stop we asked for.
+func TestServePanelShutsDownWhenTheSupervisorStopsWithoutAnError(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	log := &teardownLog{}
+	rt, _ := newTestRuntime(log)
+	sup := newFakeSupervisor(log)
+	sup.nilStart = true // the worker loops finished; Start returns nil
+	rt.supervisor = sup
+
+	done := make(chan error, 1)
+	go func() { done <- servePanel(context.Background(), rt) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("servePanel returned %v, want nil for a supervisor that stopped without an error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("servePanel kept serving after the supervisor returned nil; the termination was dropped")
+	}
+
+	if got, want := log.order(), "http,supervisor,vpn,pool"; got != want {
+		t.Fatalf("teardown order was %q, want %q", got, want)
+	}
+	if !strings.Contains(logs.String(), "Background supervisor stopped on its own") {
+		t.Fatalf("the unexpected supervisor stop was not reported; log: %s", logs.String())
+	}
+	if strings.Contains(logs.String(), "background supervisor error") {
+		t.Fatalf("a nil termination was reported as a supervisor error; log: %s", logs.String())
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -532,9 +533,11 @@ func servePanel(ctx context.Context, rt panelRuntime) error {
 	supErrCh := make(chan error, 1)
 	go func() {
 		defer close(supDone)
-		if err := rt.supervisor.Start(ctx); err != nil && err != context.Canceled {
-			supErrCh <- err
-		}
+		// Every result reaches the panel, nil included: a supervisor whose worker
+		// loops have all finished, for example after exhausting their restart
+		// limits, is a panel without background services, and that has to end the
+		// same way a failure does instead of being dropped here.
+		supErrCh <- rt.supervisor.Start(ctx)
 	}()
 
 	serverErrCh := make(chan error, 1)
@@ -549,9 +552,14 @@ func servePanel(ctx context.Context, rt panelRuntime) error {
 	return runErr
 }
 
-// waitForTermination blocks until the panel has to stop and says why. A
-// canceled context, a supervisor that returned cleanly, and a supervisor
-// canceled by that context are all an ordinary shutdown.
+// waitForTermination blocks until the panel has to stop and says why.
+//
+// A supervisor that returns is always a reason to stop: nil after its worker loops
+// finished, context.Canceled because the supervisor canceled itself, or a real
+// error. Only the first case can also be the stop we asked for, and that is told
+// apart by the panel's own context rather than by dropping the result: a stop we
+// initiated must not be reported as an unexpected failure, but it must still run
+// the ordered teardown.
 func waitForTermination(ctx context.Context, serverErrCh, supErrCh <-chan error) error {
 	select {
 	case <-ctx.Done():
@@ -560,10 +568,15 @@ func waitForTermination(ctx context.Context, serverErrCh, supErrCh <-chan error)
 	case err := <-serverErrCh:
 		return fmt.Errorf("HTTP server error: %w", err)
 	case err := <-supErrCh:
-		if err != nil && err != context.Canceled {
-			return fmt.Errorf("background supervisor error: %w", err)
+		if err == nil || errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil {
+				slog.Info("Background supervisor stopped for the requested shutdown, draining active connections...")
+			} else {
+				slog.Warn("Background supervisor stopped on its own; the panel has no background services left and is shutting down")
+			}
+			return nil
 		}
-		return nil
+		return fmt.Errorf("background supervisor error: %w", err)
 	}
 }
 
