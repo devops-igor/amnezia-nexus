@@ -427,40 +427,72 @@ def _shim(directory: Path, name: str, body: str) -> None:
     script.chmod(0o755)
 
 
+def _fixture_installer_body(sandbox: Path, record: Path) -> str:
+    """The fixture installer: record every call, copy only into the sandbox.
+
+    The shipped step trusts its destination arguments, so the fixture has to
+    fail closed here: a destination outside the disposable sandbox is refused
+    before ``cp`` runs, which keeps the offline test off the host.
+    """
+    return (
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(record))}\n'
+        'case "$4" in\n'
+        f'  {shlex.quote(str(sandbox))}/*) cp "$3" "$4" ;;\n'
+        '  *) echo "refusing out-of-fixture install destination: $4" >&2; exit 91 ;;\n'
+        "esac\n"
+    )
+
+
 def _run_toolchain_step(
-    tmp_path: Path, *, awg_works: bool, loader_present: bool
+    tmp_path: Path,
+    *,
+    awg_works: bool,
+    loader_present: bool,
+    arch: str = "x86_64",
 ) -> tuple[subprocess.CompletedProcess[str], list[str], Path, Path]:
-    """Run the shipped step with disposable commands, paths and installations."""
+    """Run the shipped step with disposable commands, paths and installations.
+
+    ``arch`` is answered by a ``uname`` shim, so both supported architecture
+    branches are exercised deterministically on any host, and both resolve
+    their loader inside ``tmp_path``.
+    """
     shim = tmp_path / "shim"
     shim.mkdir()
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
     payload_path = tmp_path / "payload"
     payload_path.write_bytes(_ELF_HEADER + b"\x00" * 8)
     record = tmp_path / "installs"
     record.write_text("", encoding="utf-8")
-    loader = tmp_path / "sandbox" / "ld-musl-x86_64.so.1"
-    loader.parent.mkdir()
+    loaders = {
+        "aarch64": sandbox / "ld-musl-aarch64.so.1",
+        "x86_64": sandbox / "ld-musl-x86_64.so.1",
+    }
+    loader = loaders["aarch64" if arch in {"aarch64", "arm64"} else "x86_64"]
     if loader_present:
         loader.write_bytes(b"existing loader")
-    cli = tmp_path / "sandbox" / "awg"
+    cli = sandbox / "awg"
 
     _shim(shim, "sudo", 'exec "$@"\n')
+    _shim(shim, "uname", f"echo {shlex.quote(arch)}\n")
     _shim(shim, "docker", f"cat {shlex.quote(str(payload_path))}\n")
-    _shim(
-        shim,
-        "install",
-        f'printf "%s\\n" "$*" >> {shlex.quote(str(record))}\ncp "$3" "$4"\n',
-    )
+    _shim(shim, "install", _fixture_installer_body(sandbox, record))
     _shim(shim, "go", 'echo "go version go1.26.11 linux/amd64"\n')
     _shim(shim, "amneziawg-go", 'echo "amneziawg-go test"\n')
     _shim(shim, "awg", "exit 0\n" if awg_works else "exit 1\n")
 
     # Only the resolution table and the CLI destination are redirected into the
-    # sandbox. Every decision, guard and message stays exactly as shipped.
+    # sandbox; the architecture answer comes from the ``uname`` shim. Every
+    # decision, guard and message stays exactly as shipped.
     script = _toolchain_script()
     for original, disposable in (
         (
+            "aarch64|arm64) MUSL_LOADER=/lib/ld-musl-aarch64.so.1 ;;",
+            f"aarch64|arm64) MUSL_LOADER={shlex.quote(str(loaders['aarch64']))} ;;",
+        ),
+        (
             "x86_64|amd64)  MUSL_LOADER=/lib/ld-musl-x86_64.so.1 ;;",
-            f"x86_64|amd64)  MUSL_LOADER={shlex.quote(str(loader))} ;;",
+            f"x86_64|amd64)  MUSL_LOADER={shlex.quote(str(loaders['x86_64']))} ;;",
         ),
         (
             'sudo install -m 755 "$EXTRACT_DIR/awg" /usr/local/bin/awg',
@@ -544,6 +576,56 @@ def test_an_existing_loader_is_kept_when_the_cli_is_broken(tmp_path: Path) -> No
     assert loader.read_bytes() == b"existing loader"
     assert "Installed musl loader" not in result.stdout
     assert "Installed awg CLI" in result.stdout
+
+
+@pytest.mark.parametrize("arch", ["aarch64", "arm64"])
+def test_a_simulated_arm64_broken_awg_stays_inside_the_fixture(tmp_path: Path, arch: str) -> None:
+    """The ARM64 branch is deterministic and installs both binaries into the sandbox."""
+    payload = _ELF_HEADER + b"\x00" * 8
+    result, installs, loader, cli = _run_toolchain_step(
+        tmp_path, awg_works=False, loader_present=False, arch=arch
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert len(_extracted_lines(result)) == 2, result.stdout
+    assert loader.name == "ld-musl-aarch64.so.1"
+    assert len(installs) == 2, installs
+    assert [line.split()[-1] for line in installs] == [str(loader), str(cli)]
+    assert loader.read_bytes() == payload
+    assert cli.read_bytes() == payload
+    assert "Installed musl loader" in result.stdout
+    assert "Installed awg CLI" in result.stdout
+
+
+def test_the_fixture_installer_refuses_a_destination_outside_the_sandbox(
+    tmp_path: Path,
+) -> None:
+    """The installer fails closed before ``cp`` when a destination leaves the sandbox."""
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    record = tmp_path / "installs"
+    record.write_text("", encoding="utf-8")
+    _shim(shim, "sudo", 'exec "$@"\n')
+    _shim(shim, "install", _fixture_installer_body(sandbox, record))
+    source = tmp_path / "payload"
+    source.write_bytes(_ELF_HEADER + b"\x00" * 8)
+    outside = tmp_path / "outside"
+    destination = outside / "ld-musl-aarch64.so.1"
+
+    result = subprocess.run(
+        [str(shim / "sudo"), str(shim / "install"), "-m", "755", str(source), str(destination)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 91, (result.returncode, result.stderr)
+    assert "refusing out-of-fixture install destination" in result.stderr
+    assert not destination.exists()
+    assert not outside.exists(), "the refused destination must not be created"
+    assert str(destination) in record.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
