@@ -286,6 +286,7 @@ jobs:
         env:
           QUALIFICATION_IMAGE: ${{ steps.qual-image.outputs.image }}
         run: |
+          set -euo pipefail
           mkdir -p bin
           # Build and install amneziawg-go userspace daemon if not already available
           if ! command -v amneziawg-go >/dev/null 2>&1; then
@@ -294,24 +295,47 @@ jobs:
             sudo install -m 755 bin/amneziawg-go /usr/local/bin/amneziawg-go
           fi
           # Ensure functional awg CLI tool is available
-          if ! awg --version >/dev/null 2>&1; then
-            echo "Installing functional awg CLI tool and musl runtime..."
-            # The image is musl-built, so the CLI needs the loader for the
-            # runner's architecture. Resolve it rather than assuming aarch64.
-            case "$(uname -m)" in
-              aarch64|arm64) MUSL_LOADER=/lib/ld-musl-aarch64.so.1 ;;
-              x86_64|amd64)  MUSL_LOADER=/lib/ld-musl-x86_64.so.1 ;;
-              *) echo "Unsupported architecture for the awg CLI tool: $(uname -m)" >&2; exit 1 ;;
-            esac
-            if [ ! -f "$MUSL_LOADER" ]; then
-              sudo docker run --rm --entrypoint cat "$QUALIFICATION_IMAGE" "$MUSL_LOADER" | sudo tee "$MUSL_LOADER" >/dev/null
-              sudo chmod 755 "$MUSL_LOADER"
+          # The image is musl-built, so the CLI needs the loader for the
+          # runner's architecture. Resolve it rather than assuming aarch64.
+          case "$(uname -m)" in
+            aarch64|arm64) MUSL_LOADER=/lib/ld-musl-aarch64.so.1 ;;
+            x86_64|amd64)  MUSL_LOADER=/lib/ld-musl-x86_64.so.1 ;;
+            *) echo "Unsupported architecture for the awg CLI tool: $(uname -m)" >&2; exit 1 ;;
+          esac
+          # Both binaries are extracted from the pinned image into a disposable
+          # directory on every run, and installed only where a working copy is
+          # absent. The extraction used to sit inside those "only if missing"
+          # branches, so a green run could not show whether the binaries came
+          # from this image or were already on the runner (issue #1003).
+          EXTRACT_DIR="$(mktemp -d)"
+          trap 'rm -rf "$EXTRACT_DIR"' EXIT
+          extract_from_image() {  # <path inside the image> <local destination>
+            if ! sudo docker run --rm --entrypoint cat "$QUALIFICATION_IMAGE" "$1" >"$2"; then
+              echo "Error: could not extract $1 from ${QUALIFICATION_IMAGE}" >&2
+              exit 1
             fi
-            sudo docker run --rm --entrypoint cat "$QUALIFICATION_IMAGE" /usr/local/bin/awg | sudo tee /usr/local/bin/awg >/dev/null
-            sudo chmod 755 /usr/local/bin/awg
+            if [ ! -s "$2" ]; then
+              echo "Error: ${QUALIFICATION_IMAGE} yielded no bytes for $1" >&2
+              exit 1
+            fi
+            if [ "$(head -c 4 "$2" | od -An -t x1 | tr -d ' \n')" != "7f454c46" ]; then
+              echo "Error: $1 extracted from ${QUALIFICATION_IMAGE} is not an ELF binary" >&2
+              exit 1
+            fi
+            echo "Extracted $1 from ${QUALIFICATION_IMAGE}: $(wc -c <"$2") bytes, sha256 $(sha256sum "$2" | awk '{print $1}')"
+          }
+          extract_from_image "$MUSL_LOADER" "$EXTRACT_DIR/$(basename "$MUSL_LOADER")"
+          extract_from_image /usr/local/bin/awg "$EXTRACT_DIR/awg"
+          if [ ! -f "$MUSL_LOADER" ]; then
+            sudo install -m 755 "$EXTRACT_DIR/$(basename "$MUSL_LOADER")" "$MUSL_LOADER"
+            echo "Installed musl loader $MUSL_LOADER from ${QUALIFICATION_IMAGE}"
+          fi
+          if ! awg --version >/dev/null 2>&1; then
+            sudo install -m 755 "$EXTRACT_DIR/awg" /usr/local/bin/awg
+            echo "Installed awg CLI /usr/local/bin/awg from ${QUALIFICATION_IMAGE}"
           fi
           echo "Toolchain status:"
-          command -v go && go version
+          command -v go && go version || true
           command -v amneziawg-go && amneziawg-go --version 2>&1 | head -n 2 || true
           command -v awg && awg --version || true
 

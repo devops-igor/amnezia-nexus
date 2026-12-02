@@ -14,10 +14,12 @@ executes, both offline and without ``gh`` or network access.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -291,6 +293,62 @@ def test_the_monitor_step_fails_instead_of_defaulting_when_a_pin_is_absent(
 
 # -- the qualification workflow -------------------------------------------------
 
+_TOOLCHAIN_STEP = "- name: Ensure Qualification Toolchain\n"
+_EXTRACTOR = "extract_from_image() {"
+_ELF_HEADER = b"\x7fELF\x02\x01\x01\x00"
+
+
+def _toolchain_script() -> str:
+    """The ``run`` block of the step that installs the qualification binaries."""
+    text = QUALIFICATION_WORKFLOW.read_text(encoding="utf-8")
+    block = text[text.index(_TOOLCHAIN_STEP) :]
+    marker = "\n        run: |\n"
+    body = block[block.index(marker) + len(marker) :]
+    lines: list[str] = []
+    for line in body.splitlines():
+        if not line.strip():
+            lines.append("")
+        elif line.startswith(" " * 10):
+            lines.append(line[10:])
+        else:
+            break
+    return "\n".join(lines).rstrip()
+
+
+def _extractor_source() -> str:
+    """The extraction helper exactly as the step defines it."""
+    script = _toolchain_script()
+    start = script.index(_EXTRACTOR)
+    end = script.index("\n}\n", start) + 3
+    return script[start:end]
+
+
+def _run_extractor(tmp_path: Path, docker_body: str) -> subprocess.CompletedProcess[str]:
+    """Run the shipped extraction helper against a scripted ``docker`` CLI."""
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    for name, body in (("sudo", 'exec "$@"\n'), ("docker", docker_body)):
+        shim_script = shim / name
+        shim_script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        shim_script.chmod(0o755)
+    destination = tmp_path / "awg"
+    runner = tmp_path / "runner.sh"
+    runner.write_text(
+        "set -uo pipefail\n"
+        "QUALIFICATION_IMAGE='example.invalid/qualification:test'\n"
+        f"{_extractor_source()}\n"
+        f"extract_from_image /usr/local/bin/awg {shlex.quote(str(destination))}\n"
+        "echo REACHED-INSTALL\n",
+        encoding="utf-8",
+    )
+    return subprocess.run(
+        ["bash", str(runner)],
+        env={"PATH": f"{shim}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
 
 def test_the_qualification_job_uses_the_emitted_shared_image() -> None:
     """The two extractions must consume the definition, not carry a copy of it."""
@@ -305,12 +363,79 @@ def test_the_qualification_job_uses_the_emitted_shared_image() -> None:
     # ...and the extraction step consumes that output rather than its own copy.
     assert "QUALIFICATION_IMAGE: ${{ steps.qual-image.outputs.image }}" in text
 
-    # Both extractions, the musl loader and the awg CLI, take the same value.
-    extractions = [line for line in text.splitlines() if "--entrypoint cat" in line]
-    assert len(extractions) == 2, extractions
-    for line in extractions:
-        assert '"$QUALIFICATION_IMAGE"' in line, line
+    # Both binaries, the musl loader and the awg CLI, are extracted through the
+    # one helper, which is the only place the image is named.
+    script = _toolchain_script()
+    assert script.count("extract_from_image ") == 2, script
+    assert 'extract_from_image "$MUSL_LOADER"' in script
+    assert "extract_from_image /usr/local/bin/awg" in script
+    reads = [line for line in text.splitlines() if "--entrypoint cat" in line]
+    assert len(reads) == 1, reads
+    assert '"$QUALIFICATION_IMAGE"' in reads[0]
     assert _literal_image_references(text) == []
+
+
+def test_both_extractions_run_before_any_install_decision() -> None:
+    """Extraction is the evidence, so it cannot sit behind "already installed"."""
+    script = _toolchain_script()
+
+    loader_call = script.index('extract_from_image "$MUSL_LOADER"')
+    awg_call = script.index("extract_from_image /usr/local/bin/awg")
+    loader_install = script.index('if [ ! -f "$MUSL_LOADER" ]; then')
+    awg_install = script.index("if ! awg --version")
+
+    # A runner that already has both binaries must still show both extractions:
+    # otherwise a green run cannot tell reuse from extraction.
+    assert loader_call < loader_install, "the loader extraction must not be conditional"
+    assert awg_call < awg_install, "the awg extraction must not be conditional"
+
+    # The installs stay conditional, and never replace a working loader.
+    for guard in (loader_install, awg_install):
+        block = script[guard : script.index("\nfi\n", guard)]
+        assert block.count("sudo install -m 755") == 1, block
+    assert script.count("Installed ") == 2
+    assert "Extracted $1 from ${QUALIFICATION_IMAGE}" in script
+
+
+@pytest.mark.parametrize(
+    ("behaviour", "expected_stderr"),
+    [
+        ("elf", None),
+        ("empty", "yielded no bytes"),
+        ("fail", "could not extract"),
+        ("text", "is not an ELF binary"),
+    ],
+)
+def test_the_extraction_signal_only_follows_verified_bytes(
+    tmp_path: Path, behaviour: str, expected_stderr: str | None
+) -> None:
+    """The success line means "these bytes came out", not "this command was run"."""
+    payload = _ELF_HEADER + b"\x00" * 8
+    payload_path = tmp_path / "payload"
+    payload_path.write_bytes(payload)
+    docker_bodies = {
+        "elf": f"cat {shlex.quote(str(payload_path))}\n",
+        "empty": "exit 0\n",
+        "fail": 'echo "Error response from daemon: no such image" >&2\nexit 1\n',
+        "text": 'printf "404: Not Found"\n',
+    }
+
+    result = _run_extractor(tmp_path, docker_bodies[behaviour])
+
+    if expected_stderr is None:
+        assert result.returncode == 0, result.stderr
+        assert (
+            "Extracted /usr/local/bin/awg from example.invalid/qualification:test: "
+            f"{len(payload)} bytes, sha256 {hashlib.sha256(payload).hexdigest()}"
+        ) in result.stdout
+        assert (tmp_path / "awg").read_bytes() == payload
+        assert "REACHED-INSTALL" in result.stdout
+        return
+
+    assert result.returncode != 0
+    assert "Extracted" not in result.stdout, "a failed extraction must not report success"
+    assert "REACHED-INSTALL" not in result.stdout, "the step must stop before installing"
+    assert expected_stderr in result.stderr
 
 
 def test_a_reintroduced_literal_image_tag_fails_the_guard() -> None:
