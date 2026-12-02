@@ -17,9 +17,12 @@ package database
 // backend the winner admitted.
 //
 // The writers that ask it are the backend row's create and re-enrollment, the
-// administrative enable/disable, the promotion commit and the installed-protocol
-// metadata. Generic callers - a health pass, an administrator's VPN operation, an
-// administrative revocation - carry no attempt identity and keep their behavior.
+// administrative enable/disable, the promotion commit, the installed-protocol metadata and
+// the deployment journal. The journal is the one writer whose own refusal must not be read
+// as permission to continue narrating, so its commit answers the question with
+// setupAttemptAdmitsJournalWriteLocked below. Generic callers - a health pass, an
+// administrator's VPN operation, an administrative revocation, the provider status
+// refresh - carry no attempt identity and keep their behavior.
 
 import (
 	"context"
@@ -63,61 +66,142 @@ func (d *DB) SetupAttemptAdmitsBackendMutation(ctx context.Context) error {
 // the state that statement is applied to, and the read never waits on the connection the
 // transaction already holds.
 func (d *DB) setupAttemptAdmitsBackendWriteLocked(ctx context.Context, q gigahostOrderQueryer) error {
-	scope, ok := models.SetupAttemptScopeFrom(ctx)
-	if !ok || d == nil || d.sqlDB == nil {
-		return nil
-	}
-	orderID := strings.TrimSpace(scope.OrderID)
-	if orderID == "" {
-		return nil
-	}
-	step, intent, intentFound, err := setupAdmissionStateLocked(ctx, q, orderID)
-	if err != nil {
+	scope, orderID, facts, asked, err := d.setupAttemptStateLocked(ctx, q)
+	if !asked {
 		return err
 	}
-	return setupAttemptKindAdmits(scope, step, intent, intentFound)
+	// The order's ending outranks everything: an ended order owes nothing to any attempt.
+	if facts.order != nil && facts.order.Retired() {
+		return fmt.Errorf("%w: order %s", ErrOrderEnded, orderID)
+	}
+	// A completed onboarding is the other terminal fact, and it is decided by the one
+	// model predicate the orders response also uses, so the page and the mutation cannot
+	// disagree about what "already set up" means.
+	if models.GigahostOnboardingCompleted(facts.step, facts.intent) {
+		return fmt.Errorf("%w: order %s", ErrSetupAlreadyAdmitted, orderID)
+	}
+	return setupAttemptKindAdmits(scope, facts.intent, facts.intentFound)
 }
 
-// setupAdmissionStateLocked reads the two durable facts the decision is about: the order
-// ledger's own step and the setup job's state, admission phase and generation.
+// setupAttemptAdmitsJournalWriteLocked is the same ownership decision, asked by the commit
+// that writes the deployment journal.
 //
-// The order's ending outranks everything: an ended order owes nothing to any attempt, so
-// it is refused here. A completed onboarding is the other terminal fact, and it is decided
-// by the one model predicate the orders response also uses, so the page and the mutation
-// cannot disagree about what "already set up" means.
-func setupAdmissionStateLocked(
+// The journal narrates a deployment: the step, status, diagnosis and identity it records
+// are the panel's own account of the attempt that wrote them. A report from an attempt
+// that has lost the order would therefore not merely add a line - it would replace the
+// winner's record, and every later reader (including the fences that protect the backend)
+// would truthfully observe the step the losing attempt had reached.
+//
+// Two answers differ from the backend question, both because of what this writer is:
+//
+//   - The ending is read from the two facts the panel recorded for itself, not from the
+//     derived provider-final failure reading. That reading is "a failure with no
+//     onboarding journal behind it", and this writer is the thing that supplies the
+//     journal: asking it here would refuse the first honest failure report of a
+//     deployment, because the row it is about to make journal-backed currently reads as
+//     derived-final.
+//   - The attempt that RECORDED the completion may still write the entry that records it.
+//     The supervised installer admits its job and then mirrors that admission onto the
+//     ledger; by then the onboarding is complete, so the backend question correctly
+//     refuses it any further backend mutation, but the ready row it writes IS the
+//     completion and belongs to it. A later or superseded attempt has a different
+//     generation and gets no such answer.
+func (d *DB) setupAttemptAdmitsJournalWriteLocked(ctx context.Context, q gigahostOrderQueryer) error {
+	scope, orderID, facts, asked, err := d.setupAttemptStateLocked(ctx, q)
+	if !asked {
+		return err
+	}
+	if facts.order != nil && gigahostOrderEndingRecorded(facts.order) {
+		return fmt.Errorf("%w: order %s", ErrOrderEnded, orderID)
+	}
+	if models.GigahostOnboardingCompleted(facts.step, facts.intent) {
+		if recordsOwnCompletion(scope, facts.intent, facts.intentFound) {
+			return nil
+		}
+		return fmt.Errorf("%w: order %s", ErrSetupAlreadyAdmitted, orderID)
+	}
+	return setupAttemptKindAdmits(scope, facts.intent, facts.intentFound)
+}
+
+// setupAttemptStateLocked resolves the attempt the context carries and reads the durable
+// facts the ownership questions are about.
+//
+// asked=false means this call is not acting for an order's setup at all - a generic caller,
+// or a store that holds no order - which both decisions answer by admitting the write. A
+// read failure is returned with asked=false, so every caller treats "could not ask" as the
+// refusal it is rather than as consent.
+func (d *DB) setupAttemptStateLocked(
+	ctx context.Context, q gigahostOrderQueryer,
+) (scope models.SetupAttemptScope, orderID string, facts setupAttemptFacts, asked bool, err error) {
+	scope, scoped := models.SetupAttemptScopeFrom(ctx)
+	if !scoped || d == nil || d.sqlDB == nil {
+		return scope, "", facts, false, nil
+	}
+	orderID = strings.TrimSpace(scope.OrderID)
+	if orderID == "" {
+		return scope, "", facts, false, nil
+	}
+	facts, err = setupAttemptFactsLocked(ctx, q, orderID)
+	if err != nil {
+		return scope, orderID, setupAttemptFacts{}, false, err
+	}
+	return scope, orderID, facts, true, nil
+}
+
+// recordsOwnCompletion reports whether this attempt is the saved claim whose own admission
+// recorded the completion the journal entry states.
+//
+// The claim is the job's install generation, which every claim advances, so exactly one
+// attempt can answer yes for a given completion. An administrator's request never does,
+// even when it captured the same generation: it did not perform the work the row records.
+func recordsOwnCompletion(
+	scope models.SetupAttemptScope, intent *models.GigahostSetupIntent, intentFound bool,
+) bool {
+	return scope.Saved && intentFound && intent != nil && intent.InstallGeneration == scope.Generation
+}
+
+// setupAttemptFacts are the durable state the ownership questions are asked about: the
+// order ledger's own step and life, and the setup job's state, admission phase and
+// generation.
+type setupAttemptFacts struct {
+	order       *models.GigahostOrder
+	step        string
+	intent      *models.GigahostSetupIntent
+	intentFound bool
+}
+
+// setupAttemptFactsLocked reads those facts through q, which is either the pool or the
+// transaction the caller is about to commit.
+func setupAttemptFactsLocked(
 	ctx context.Context, q gigahostOrderQueryer, orderID string,
-) (step string, intent *models.GigahostSetupIntent, intentFound bool, err error) {
+) (setupAttemptFacts, error) {
+	var facts setupAttemptFacts
 	order, found, err := gigahostOrderFrom(ctx, q, orderID)
 	if err != nil {
-		return "", nil, false, err
+		return facts, err
 	}
 	if found && order != nil {
-		if order.Retired() {
-			return "", nil, false, fmt.Errorf("%w: order %s", ErrOrderEnded, orderID)
-		}
-		step = order.Step
+		facts.order = order
+		facts.step = order.Step
 	}
 	state, phaseDone, generation, intentFound, err := setupOwnershipFrom(ctx, q, orderID)
 	if err != nil {
-		return "", nil, false, err
+		return setupAttemptFacts{}, err
 	}
 	if intentFound {
-		intent = &models.GigahostSetupIntent{
+		facts.intent = &models.GigahostSetupIntent{
 			State:             state,
 			InstallPhaseDone:  phaseDone,
 			InstallGeneration: generation,
 		}
+		facts.intentFound = true
 	}
-	if models.GigahostOnboardingCompleted(step, intent) {
-		return "", nil, false, fmt.Errorf("%w: order %s", ErrSetupAlreadyAdmitted, orderID)
-	}
-	return step, intent, intentFound, nil
+	return facts, nil
 }
 
 // setupAttemptKindAdmits applies the entitlement of the attempt's own kind.
 func setupAttemptKindAdmits(
-	scope models.SetupAttemptScope, step string, intent *models.GigahostSetupIntent, intentFound bool,
+	scope models.SetupAttemptScope, intent *models.GigahostSetupIntent, intentFound bool,
 ) error {
 	if scope.Saved {
 		return savedAttemptAdmits(scope, intent, intentFound)

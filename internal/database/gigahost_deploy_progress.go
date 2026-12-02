@@ -1,7 +1,7 @@
 package database
 
-// Progress reporting for one deployment, and the one rule that keeps it from replacing
-// the panel's recorded ending.
+// Progress reporting for one deployment, and the rules that keep it from replacing a record
+// it did not write.
 //
 // A deployment reports its progress as it moves through verification, registration,
 // installation, enablement and readiness. That report is uninteresting while the order is
@@ -59,7 +59,7 @@ type GigahostDeployProgress struct {
 }
 
 // RecordGigahostDeployProgress writes one deployment progress report, unless the order it
-// reports on has already ended.
+// reports on has already ended or the attempt that is reporting no longer owns its setup.
 //
 // It returns ErrOrderEnded - and writes nothing at all - when the row holds an existence
 // observation or a recorded ending status and this report would replace that status. The
@@ -71,6 +71,15 @@ type GigahostDeployProgress struct {
 // journalled beside an ending (a step, a server identity, a diagnosis) without the ending
 // itself being rewritten. A row the ledger does not hold is inserted as before: absence of a
 // record is not an observation, and a first-time deployment may legitimately have none.
+//
+// The commit then asks the same ownership question every order-scoped backend write asks
+// (setupAttemptAdmitsJournalWriteLocked): an attempt whose order another attempt has taken,
+// or whose onboarding another attempt has completed, writes nothing - no new entry, no
+// replacement of the winner's entry and no step advance. Without that question the journal
+// was the one sink of the deployment that a superseded attempt could still rewrite, and the
+// row it overwrote was the winner's completed record. A context that carries no attempt
+// identity (the provider status refresh, the retirement reconciliation) is not acting for
+// an order's setup and keeps its behavior.
 func (d *DB) RecordGigahostDeployProgress(ctx context.Context, progress GigahostDeployProgress) error {
 	if d == nil || d.sqlDB == nil {
 		return nil
@@ -89,6 +98,12 @@ func (d *DB) RecordGigahostDeployProgress(ctx context.Context, progress Gigahost
 	}
 	if !gigahostProgressPreservesEnding(recorded, progress.Status) {
 		return fmt.Errorf("%w: order %s", ErrOrderEnded, orderID)
+	}
+	// The write itself asks the ownership question, in this same critical section, so the
+	// answer and the statement it guards are one decision. It runs before the insert as
+	// well: a first entry for an order another attempt holds is exactly the same loss.
+	if err := d.setupAttemptAdmitsJournalWriteLocked(ctx, d.sqlDB); err != nil {
+		return err
 	}
 	if found {
 		return d.updateGigahostDeployProgressLocked(ctx, orderID, progress)

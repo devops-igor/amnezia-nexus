@@ -243,7 +243,15 @@ func (h *Handlers) failDeployStatus(
 	diagErr := err.Error()
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	_ = h.updateDeployOrderStatus(persistCtx, orderID, DeployStatusFailed, step, diagErr, providerServerID, nexusServerID, assignedIP)
+	if writeErr := h.updateDeployOrderStatus(persistCtx, orderID, DeployStatusFailed, step, diagErr, providerServerID, nexusServerID, assignedIP); writeErr != nil {
+		// The journal's own commit asks whether this attempt still owns the order's setup.
+		// When it refuses, nothing was written and the answer outranks the failure this
+		// attempt was reporting: the work is somebody else's now, so the endpoint must say
+		// that rather than describe a diagnosis for an attempt that may not write at all.
+		if refusal := setupAttemptRefusal(writeErr); refusal != nil {
+			return nil, refusal
+		}
+	}
 	// Deliberately NO server-keyed backend disable here.
 	//
 	// Every admission-bearing step already withdraws the backend generation it
@@ -502,15 +510,17 @@ func (h *Handlers) enableDeployBackend(
 }
 
 // reportDeployProgress commits one progress report and answers the endpoint when the commit
-// was refused because the order has ended.
+// was refused because the order has ended or because this attempt no longer owns its setup.
 //
 // The report itself is the store's decision (database.RecordGigahostDeployProgress): it is
-// written unless it would replace an ending the panel recorded, and that ending survives
-// whether or not this caller reads the answer. Escalating it here is what keeps the response
-// honest - the deployment reports the step it reached, so continuing to the next effect and
-// answering success would describe work the panel has already recorded as finished. The
-// refusal reuses failDeployStatus so the ledger's own failed report is attempted and refused
-// by the same rule, and the endpoint answers the 409/order_ended a late request gets.
+// written unless it would replace an ending the panel recorded or the entry of an attempt
+// that owns the order instead, and that refusal survives whether or not this caller reads
+// the answer. Escalating it here is what keeps the response honest - the deployment reports
+// the step it reached, so continuing to the next effect and answering success would describe
+// work that another attempt performed. An ending refusal reuses failDeployStatus so the
+// ledger's own failed report is attempted and refused by the same rule and the endpoint
+// answers the 409/order_ended a late request gets; an ownership refusal is answered as the
+// superseded/already-set-up refusal it is, because the work belongs to somebody else.
 //
 // A write that failed for any other reason keeps the pre-existing treatment: progress is a
 // narration of the deployment, and the effect boundaries below ask the retirement question
@@ -520,7 +530,13 @@ func (h *Handlers) reportDeployProgress(
 	providerServerID, nexusServerID int64, assignedIP string,
 ) (*GigahostDeployStatus, error) {
 	err := h.updateDeployOrderStatus(ctx, orderID, status, step, "", providerServerID, nexusServerID, assignedIP)
-	if err == nil || !errors.Is(err, ErrOrderEnded) {
+	if err == nil {
+		return nil, nil
+	}
+	if refusal := setupAttemptRefusal(err); refusal != nil {
+		return nil, refusal
+	}
+	if !errors.Is(err, ErrOrderEnded) {
 		return nil, nil
 	}
 	return h.failDeployStatus(ctx, orderID, retiredOrderReportStep,
