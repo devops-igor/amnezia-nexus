@@ -358,8 +358,8 @@ w.confirm = () => false;
 // The two rows, exactly as the list handler serves them: the retired one carries the
 // panel's durable absence mark and the live one does not.
 const orders = [
-  {order_id:'ord_wire_omitted', status:'ready', assigned_ip:'198.51.100.90'},
-  {order_id:'ord_wire_listed', status:'ready', assigned_ip:'198.51.100.91'}
+  {order_id:'ord_wire_omitted', status:'ready', assigned_ip:'198.51.100.90', panel_server:'none', setup_action:'offered'},
+  {order_id:'ord_wire_listed', status:'ready', assigned_ip:'198.51.100.91', panel_server:'none', setup_action:'offered'}
 ];
 const absenceByOrder = {'ord_wire_omitted': true};
 const observationByOrder = {

@@ -587,6 +587,92 @@ function gigahostOrderStatusModel(order, context) {
  * second label. */
 const gigahostOrderStatusRetiredStage = 'deleted';
 
+/* gigahostOrderStatusCardRetires reports whether a card for this deployment must leave the
+ * Servers section altogether, and it names the whole rule.
+ *
+ * The section lists deployments that can be worked with as servers, and two states are not
+ * that: a finished order, which has no panel server and no control, and a recorded failure,
+ * which has no working address and whose Retry the deployment history offers from this same
+ * model. They arrive through different predicates - a journal-backed failure is deliberately
+ * not retired, because the operator's install may still be retried - so a check for the
+ * retired stage alone left a failed deployment a card in a section about servers that can
+ * carry traffic. That was the reported defect.
+ *
+ * It reads the classification, never the raw status column, so the failure question is the
+ * one this module already answers: `recoverableFailure` is a recorded failure with the
+ * panel's own journal behind it. A provider-final failure has no journal, and the stage
+ * covers it for the same reason it covers a deletion.
+ *
+ * `recoverableFailure` is what the history row's Retry control reads, so the control that
+ * leaves this section is exactly the one the history offers. */
+function gigahostOrderStatusCardRetires(model) {
+    if (!model) return false;
+    return model.stage === gigahostOrderStatusRetiredStage || model.recoverableFailure === true;
+}
+
+/* gigahostOrderStatusPanelServerSpellings are the answers the orders response carries for one
+ * order. There are exactly three, and only one of them is actionable. */
+const gigahostOrderStatusPanelServerSpellings = ['registered', 'none', 'unknown'];
+
+/* gigahostOrderStatusPanelServer reads the server's answer to the one question this view used to
+ * work out for itself: does a panel server exist for this order?
+ *
+ * It used to derive that here, three times over, and each derivation was wrong in a way that
+ * offered Setup Backend to an order that already had a server: the order list carries no panel
+ * server id, so a missing id read as "unregistered"; then a failed per-order read read as "no
+ * completion"; then a successful per-order read whose best-effort ledger mirror had failed read
+ * the same way again. The page holds none of the records that own the fact - the servers table,
+ * the onboarding journal's ledger mirror, the saved approval's journal - so no arrangement of
+ * what it does hold can be correct. The handler decides it and states it; this reads it.
+ *
+ * A response without the key (an older panel) is 'unknown', which offers nothing rather than
+ * guessing: an unread or unstated record is never evidence of absence, and the action a wrong
+ * 'none' enables re-enters the deploy path on a live backend and disables it.
+ */
+function gigahostOrderStatusPanelServer(order) {
+    const state = String((order || {}).panel_server || '').trim();
+    if (gigahostOrderStatusPanelServerSpellings.indexOf(state) === -1) return 'unknown';
+    return state;
+}
+
+/* gigahostOrderStatusSetupActionSpellings are the answers the orders response carries for the
+ * setup action. Only 'offered' is actionable. */
+const gigahostOrderStatusSetupActionSpellings = ['offered', 'withheld', 'unknown'];
+
+/* gigahostOrderStatusSetupAction reads the server's answer to "may this page offer Setup?".
+ *
+ * The page cannot answer it for the same reason it cannot answer registration: the question
+ * turns on whether onboarding COMPLETED, which is journalled on the order row and on the saved
+ * job - and a wrong 'offered' re-enters the deploy path on an admitted backend, disabling it
+ * before reinstalling. An order the panel registered but never finished keeps the action,
+ * because resuming is how that install continues; that distinction is the server's to make,
+ * from records this view does not hold.
+ *
+ * A response without the key is 'unknown', which offers nothing. */
+function gigahostOrderStatusSetupAction(order) {
+    const action = String((order || {}).setup_action || '').trim();
+    if (gigahostOrderStatusSetupActionSpellings.indexOf(action) === -1) return 'unknown';
+    return action;
+}
+
+/* gigahostOrderStatusSectionListsDeployment reports whether the Servers section is the
+ * surface that manages this order: it lists a deployment card for every live order the panel
+ * holds no server for, and that card is where the Setup control lives.
+ *
+ * It mirrors gigahostDeploymentsForServers - the one decision that owns that section - from
+ * the same two facts the history row offers its control from: the order has not left the
+ * section (`gigahostOrderStatusCardRetires`), and the server says the panel holds no server
+ * for it (`gigahostOrderStatusPanelServer`).
+ *
+ * It exists so the history can ask the question its window actually needs - "is this
+ * deployment managed anywhere on the page I am drawing?" - instead of "is this row old?".
+ */
+function gigahostOrderStatusSectionListsDeployment(model, order) {
+    if (!model || !order) return false;
+    if (gigahostOrderStatusCardRetires(model)) return false;
+    return gigahostOrderStatusPanelServer(order) === 'none';
+}
+
 /* gigahostOrderStatusGridCardOrderID classifies one Servers-grid card from the row the
  * successful orders refresh already returned.
  *
@@ -595,15 +681,15 @@ const gigahostOrderStatusRetiredStage = 'deleted';
  * classification Recent Deployments performs - one order, one model, one stage - so the
  * two surfaces cannot disagree about a deployment that exists on both.
  *
- * It returns the order id when this refresh presents the order as finished, and null
- * otherwise: an order the model still calls live keeps the state the page rendered,
- * because a read that says "still running" is not a reason to change the grid.
+ * It returns the order id when this refresh presents the order as one this section does not
+ * list, and null otherwise: an order the model still calls live keeps the state the page
+ * rendered, because a read that says "still running" is not a reason to change the grid.
  */
 function gigahostOrderStatusGridCardOrderID(order, detail, setupIndex, observations, checkedAt) {
     if (!order) return null;
     const context = gigahostOrderStatusContext(order, detail, setupIndex, checkedAt, observations);
     const model = gigahostOrderStatusModel(order, context);
-    if (model.stage !== gigahostOrderStatusRetiredStage) return null;
+    if (!gigahostOrderStatusCardRetires(model)) return null;
     return String(order.order_id || '');
 }
 

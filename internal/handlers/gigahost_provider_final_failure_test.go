@@ -214,11 +214,16 @@ func TestProviderFinalFailureIsEndedOnEverySurface(t *testing.T) {
 
 // TestRecoverableSetupFailureKeepsItsRetry is the paired control. The same status column -
 // `failed` - with the panel's own onboarding journal behind it is an install the operator
-// ran and may retry, so it must keep both its own stage and its Retry action.
+// ran and may retry, so it must keep its Retry action.
 //
-// The fixture is chosen to make the difference visible: without this control, a
-// correction that simply treated every `failed` row as ended would also pass the test
-// above.
+// The control is about the ACTION, not about a row on this section's grid. A recorded
+// failure is not a deployment the Servers section lists (#1024), because a section about
+// servers that can carry traffic has nothing to offer a failed install but a control the
+// history also carries. What must not disappear with the card is the retry, so the retry is
+// asserted where the record now lives: Recent Deployments, from the same classification.
+//
+// The fixture is chosen to make the difference visible: without this control, a correction
+// that simply dropped every `failed` row everywhere would also pass the test above.
 func TestRecoverableSetupFailureKeepsItsRetry(t *testing.T) {
 	h, db, _ := setupTestHandlers(t)
 	ctx := context.Background()
@@ -245,12 +250,10 @@ func TestRecoverableSetupFailureKeepsItsRetry(t *testing.T) {
 		},
 	})
 
-	card := deploymentCard(t, renderServersPage(t, h), orderID)
-	if !badgeWithState(card, "badge-danger", "failed", "Failed") {
-		t.Fatalf("a journal-backed failure keeps its own state, got card: %s", card)
-	}
-	if !strings.Contains(card, "triggerGigahostSetup('"+orderID+"')") {
-		t.Fatalf("a recoverable setup failure must still offer Retry, got card: %s", card)
+	// The Servers section does not list a recorded failure: no panel server, no working
+	// address, and the one control it could show is the history's Retry.
+	if body := renderServersPage(t, h); strings.Contains(body, `id="deployment-`+orderID+`"`) {
+		t.Fatalf("a recorded failure must not be a card in the Servers section")
 	}
 
 	read := gigahostOrderStatusRead(t, h, orderID)

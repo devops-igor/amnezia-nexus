@@ -401,7 +401,7 @@ func TestPausedSavedSetupSuppressesContactActionsWhenItsServerIsGone(t *testing.
 	}
 	unmarkedJobs := runGigahostSetupIntentsRendererLoads(t, unmarked.Intents)
 	if !slices.Contains(unmarkedJobs.Buttons, "setup_intents_resume") {
-		t.Fatalf("the control must offer Resume for a paused job, got %v", unmarkedJobs.Buttons)
+		t.Fatalf("the saved job must offer Resume while its server is still listed, got %v", unmarkedJobs.Buttons)
 	}
 
 	// The provider's own inventory now confirms the registered server is gone.

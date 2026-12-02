@@ -83,6 +83,27 @@ func (h *Handlers) writeGigahostDeployFailure(w http.ResponseWriter, status *Gig
 		})
 		return
 	}
+	if errors.Is(err, ErrOrderAlreadySetUp) {
+		// A stale offer: the control the administrator pressed predates the installer finishing.
+		// Nothing was attempted - no provider read, no journal step, no disable - so this is a
+		// refusal carrying the answer they need, not an upstream fault.
+		h.JSON(w, http.StatusConflict, map[string]any{
+			"status": DeployStatusFailed,
+			"code":   orderAlreadySetUpCode,
+			"error":  err.Error(),
+		})
+		return
+	}
+	if errors.Is(err, ErrSetupSuperseded) {
+		// The work belongs to another attempt now. Nothing was attempted by this one - it stopped
+		// at the first effect it no longer owned - so this is a refusal, not a fault.
+		h.JSON(w, http.StatusConflict, map[string]any{
+			"status": DeployStatusFailed,
+			"code":   setupSupersededCode,
+			"error":  err.Error(),
+		})
+		return
+	}
 	if errors.Is(err, tunnel.ErrProviderAbsent) {
 		h.serverNotMeasured(w)
 		return
@@ -157,8 +178,17 @@ func (h *Handlers) GigahostDeployStatusHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// This read happens after the orders list in the same refresh, so it states the same two
+	// decisions again from records read at this later instant: a saved setup can finish in
+	// between, and the page applies the later answer over the earlier one rather than deciding
+	// anything itself. When onboarding completed here, this is what stops the page rendering
+	// Setup from the list's earlier snapshot. See gigahost_order_panel_server.go.
+	panelServer, setupAction := h.gigahostOrderAnswers(r.Context(), orderID)
+
 	h.JSON(w, http.StatusOK, map[string]any{
-		"status": "ok",
-		"deploy": status,
+		"status":       "ok",
+		"deploy":       status,
+		"panel_server": panelServer,
+		"setup_action": setupAction,
 	})
 }

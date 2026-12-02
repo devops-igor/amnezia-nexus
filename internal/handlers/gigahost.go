@@ -931,6 +931,12 @@ func isTerminalStatus(status string) bool {
 // is served here so a row's deleted presentation does not depend on the per-order
 // deploy read succeeding: an order the panel has recorded as gone keeps its ending
 // even when that second request fails.
+//
+// Finally, every row states whether the panel holds a server for that order
+// (panel_server). Registration is decided here from the records that own it - the servers
+// table, the onboarding journal's ledger mirror and the saved approval's journal - so no
+// consumer has to infer it from a payload that does not reliably carry it. See
+// gigahost_order_panel_server.go.
 func (h *Handlers) GigahostOrdersHandler(w http.ResponseWriter, r *http.Request) {
 	sess := middleware.GetSession(r.Context())
 	if sess == nil || sess.Role != models.RoleAdmin {
@@ -947,7 +953,13 @@ func (h *Handlers) GigahostOrdersHandler(w http.ResponseWriter, r *http.Request)
 	// the order registered a panel server, so it is part of attributing the inventory
 	// answer below. A failed read is not fatal to the page: the association stays
 	// unknown for those rows, and an unknown association never justifies absence.
-	panelServers, _ := h.db.GetAllServers(r.Context())
+	// It is also the record that owns whether a server exists for an order, which is why
+	// its failure is reported per row below rather than silently absorbed.
+	panelServers, serversErr := h.db.GetAllServers(r.Context())
+	// A saved approval journals the panel server its job registered. The ledger mirror is
+	// written best-effort and can fail after the install was durably admitted, so this read is
+	// what makes that state registrable at all.
+	intents, intentsErr := h.ListGigahostSetupIntents(r.Context())
 
 	observations := h.gigahostListObservations(r.Context(), r, orders, panelServers)
 	absence := h.gigahostOrderAbsenceMarks(r.Context(), orders)
@@ -956,10 +968,15 @@ func (h *Handlers) GigahostOrdersHandler(w http.ResponseWriter, r *http.Request)
 	// previous response, and a consumer that reads it can say the limit out loud
 	// instead of presenting an unjudged order as a confirmed live one.
 	ownership := gigahostOrderOwnershipMarks(orders)
+	// Whether a panel server exists for each order, decided here from the records that own the
+	// fact. The page reads this instead of inferring it from what its own reads happen to carry -
+	// see gigahost_order_panel_server.go. Built after the observation pass, so a row the pass
+	// just refreshed is classified from what was recorded.
+	rows := gigahostOrderRowsWithPanelServer(orders, panelServers, intents, serversErr == nil, intentsErr == nil)
 
 	h.JSONOK(w, map[string]any{
-		"orders":                  orders,
-		"count":                   len(orders),
+		"orders":                  rows,
+		"count":                   len(rows),
 		"provider_observations":   observations,
 		"provider_absent_orders":  absence,
 		"provider_unknown_owners": ownership,

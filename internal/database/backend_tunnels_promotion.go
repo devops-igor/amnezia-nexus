@@ -99,6 +99,12 @@ func (d *DB) PromoteTunnelAndClearEnrollment(
 		_ = tx.Rollback()
 	}()
 
+	// Admission is the effect that makes a backend selectable. A setup attempt that no
+	// longer owns the order may not admit the generation it started, so the ownership
+	// decision is taken in this transaction, immediately before the promotion commits.
+	if err := d.setupAttemptAdmitsBackendWriteLocked(ctx, tx); err != nil {
+		return false, err
+	}
 	swapped, err := promoteAndRelease(ctx, tx, id, expectedStatus, expectedReason, expectedVersion, newStatus, newReason, latencyMS, serverID)
 	if err != nil || !swapped {
 		return false, err

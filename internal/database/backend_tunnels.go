@@ -386,6 +386,13 @@ func (d *DB) UpdateBackendTunnelEnabled(ctx context.Context, id int64, enabled b
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 
+	// Administrative state is an order-scoped backend mutation when a setup attempt
+	// carries its identity here: a stale attempt must not disable (or re-enable) the
+	// backend that the attempt which finished the order admitted.
+	if err := d.setupAttemptAdmitsBackendWriteLocked(ctx, d.sqlDB); err != nil {
+		return err
+	}
+
 	query := `UPDATE backend_tunnels SET enabled = ?, disable_reason = ?, state_version = state_version + 1 WHERE id = ?`
 	_, err := d.sqlDB.ExecContext(ctx, query, enabled, disableReason, id)
 	if err != nil {

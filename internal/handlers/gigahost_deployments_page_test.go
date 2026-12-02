@@ -371,8 +371,9 @@ func TestGigahostDeploymentsForServers(t *testing.T) {
 		{OrderID: "ord_by_address", Status: "ready", AssignedIP: "198.51.100.2"},
 		{OrderID: "ord_cancelled", Status: "cancelled"},
 		// Two failure rows, because the status column alone cannot tell them apart: a
-		// provider that ended before any install is over, while an install the panel ran and
-		// failed keeps the retry its state allows.
+		// provider that ended before any install, and an install the panel ran and failed.
+		// Neither is a deployment this section lists, but only the second keeps its Retry -
+		// in the deployment history, which is asserted beside the cap that renders it.
 		{OrderID: "ord_failed", Status: "failed"},
 		{OrderID: "ord_setup_failed", Status: "failed", Step: "installing_protocol"},
 		{OrderID: "ord_recorded_absent", Status: "ready", ProviderAbsentAt: absentAt},
@@ -392,22 +393,22 @@ func TestGigahostDeploymentsForServers(t *testing.T) {
 	// Every ended order is absent from this section: a cancelled one, one the provider's
 	// inventory no longer lists, and one that failed before any panel setup ran. Their
 	// records live in Recent Deployments, which keeps the whole ledger.
-	want := []string{"ord_unregistered", "ord_setup_failed", "ord_blank_state"}
+	//
+	// A recorded failure is absent too, journal or not. The journal-backed one is the state
+	// #1024 reported: no panel server, an address that no longer answers, and a Retry this
+	// section was the only place to reach. The history now offers that same Retry, so the
+	// section refuses the card.
+	want := []string{"ord_unregistered", "ord_blank_state"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("selection mismatch: got %v, want %v", got, want)
 	}
-	for _, ended := range []string{"ord_cancelled", "ord_recorded_absent", "ord_failed"} {
+	for _, ended := range []string{"ord_cancelled", "ord_recorded_absent", "ord_failed", "ord_setup_failed"} {
 		if _, listed := stages[ended]; listed {
-			t.Fatalf("%s has ended and must not be listed in the Servers section: %v", ended, got)
+			t.Fatalf("%s must not be listed in the Servers section: %v", ended, got)
 		}
 	}
 	if rows[0].Name != "Gigahost-ord_unregistered" {
 		t.Fatalf("unexpected card name %q", rows[0].Name)
-	}
-	// The paired case: the same status column with the panel's own install journal behind it
-	// is execution the operator ran, so it stays listed with its own state and its retry.
-	if stages["ord_setup_failed"] != gigahostDeploymentStageFailed {
-		t.Fatalf("a journal-backed failure keeps its own state, got %q", stages["ord_setup_failed"])
 	}
 	// An empty recorded status is not a state: it is shown as unknown, never as blank.
 	if stages["ord_blank_state"] != gigahostDeploymentStageUnknown {
@@ -433,9 +434,6 @@ func TestGigahostDeploymentsForServers(t *testing.T) {
 	actions := make(map[string]string, len(rows))
 	for _, row := range rows {
 		actions[row.OrderID] = row.Action
-	}
-	if actions["ord_setup_failed"] != gigahostDeploymentActionRetry {
-		t.Fatalf("a journal-backed failure offers the retry its state allows, got %q", actions["ord_setup_failed"])
 	}
 	if actions["ord_unregistered"] != gigahostDeploymentActionSetup {
 		t.Fatalf("an awaiting deployment offers setup, got %q", actions["ord_unregistered"])

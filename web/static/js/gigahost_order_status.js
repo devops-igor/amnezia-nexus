@@ -497,13 +497,21 @@ function gigahostOrderStatusHealthFor(order) {
 /* readGigahostOrderDeploy reads the deploy status DTO for one order, which carries
  * the step, the last provider diagnostic and the panel server the order registered.
  * A failure is reported as detailOK=false rather than thrown, so one unreadable
- * order does not discard the whole list. */
+ * order does not discard the whole list.
+ *
+ * The response also states the same two decisions the orders list states, read later in the same
+ * refresh: the merge below applies the fresher answer over the list's. Nothing is decided here. */
 async function readGigahostOrderDeploy(orderId, signal) {
     if (!orderId) return {deploy: null, detailOK: false};
     try {
         const res = await API.get('/api/admin/hosting/gigahost/orders/' + encodeURIComponent(orderId) + '/status', {signal: signal, silent: true});
         const deploy = res && (res.deploy || res);
-        return {deploy: deploy || null, detailOK: !!deploy};
+        return {
+            deploy: deploy || null,
+            detailOK: !!deploy,
+            panelServer: String((res && res.panel_server) || ''),
+            setupAction: String((res && res.setup_action) || '')
+        };
     } catch (_) {
         return {deploy: null, detailOK: false};
     }
@@ -563,34 +571,43 @@ function gigahostOrderStatusRow(order, context, classification) {
         return row;
     }
 
-    // Retry belongs to a failure the panel can actually retry: an install it ran and that
-    // failed. Reading the raw status column here offered Retry for an order the provider
-    // ended before any setup work existed, which is an action that cannot succeed - so the
-    // question is asked of the same classification the status cell uses.
-    if (model.recoverableFailure) {
-        const btnRetry = document.createElement('button');
-        btnRetry.type = 'button';
-        btnRetry.className = 'btn btn-secondary gigahost-order-action';
-        btnRetry.style.padding = '2px 8px';
-        btnRetry.style.fontSize = '0.75rem';
-        btnRetry.textContent = _('deploy_retry_btn') || 'Retry';
-        btnRetry.addEventListener('click', () => triggerGigahostSetup(order.order_id));
-        right.appendChild(btnRetry);
-    } else if (!order.nexus_onboarded) {
-        // The immediate path needs an address to reach right now; the saved path
-        // does not, because the panel keeps working after this browser closes and
-        // discovers the address when the provider assigns it.
-        if (order.assigned_ip) {
-            const btnSetup = document.createElement('button');
-            btnSetup.type = 'button';
-            btnSetup.className = 'btn btn-primary gigahost-order-action';
-            btnSetup.style.padding = '2px 8px';
-            btnSetup.style.fontSize = '0.75rem';
-            btnSetup.textContent = _('deploy_setup_btn') || 'Setup Backend';
-            btnSetup.addEventListener('click', () => triggerGigahostSetup(order.order_id));
-            right.appendChild(btnSetup);
+    // Both branches below dispatch the same admin immediate-setup POST, which disables a backend
+    // before reinstalling it - so neither is offered without the server's permission. Retry is the
+    // failure path to that same POST, not a different action: reading the row's own status here
+    // granted Retry for an order whose saved setup had admitted its backend while its best-effort
+    // ledger mirror still said `failed`, and pressing it withdrew a live backend. The server
+    // distinguishes the legitimate case itself: an unfinished install keeps the action.
+    if (gigahostOrderStatusSetupAction(order) === 'offered') {
+        if (model.recoverableFailure) {
+            // Retry belongs to a failure the panel can actually retry: an install it ran and
+            // that failed. Reading the raw status column here offered Retry for an order the
+            // provider ended before any setup work existed, which is an action that cannot
+            // succeed - so the question is asked of the same classification the status cell
+            // uses.
+            const btnRetry = document.createElement('button');
+            btnRetry.type = 'button';
+            btnRetry.className = 'btn btn-secondary gigahost-order-action';
+            btnRetry.style.padding = '2px 8px';
+            btnRetry.style.fontSize = '0.75rem';
+            btnRetry.textContent = _('deploy_retry_btn') || 'Retry';
+            btnRetry.addEventListener('click', () => triggerGigahostSetup(order.order_id));
+            right.appendChild(btnRetry);
+        } else {
+            // The immediate path needs an address to reach right now; the saved path
+            // does not, because the panel keeps working after this browser closes and
+            // discovers the address when the provider assigns it.
+            if (order.assigned_ip) {
+                const btnSetup = document.createElement('button');
+                btnSetup.type = 'button';
+                btnSetup.className = 'btn btn-primary gigahost-order-action';
+                btnSetup.style.padding = '2px 8px';
+                btnSetup.style.fontSize = '0.75rem';
+                btnSetup.textContent = _('deploy_setup_btn') || 'Setup Backend';
+                btnSetup.addEventListener('click', () => triggerGigahostSetup(order.order_id));
+                right.appendChild(btnSetup);
+            }
+            appendSetupApprovalAction(right, order.order_id);
         }
-        appendSetupApprovalAction(right, order.order_id);
     }
 
     row.appendChild(left);
@@ -602,12 +619,21 @@ function gigahostOrderStatusRow(order, context, classification) {
  * the pre-existing view did: the step, the provider diagnostic and the panel
  * server id feed the status axes, and a failed provider answer makes the row
  * failed. onboarding is recorded separately, so a provider-ready VPS that the
- * panel has not onboarded is not presented as a finished backend. */
-function mergeGigahostOrderDetail(order, deploy, listedAbsence) {
+ * panel has not onboarded is not presented as a finished backend.
+ *
+ * `laterAnswer` is that per-order response's own statement of the two decisions (panel_server,
+ * setup_action). It is applied over the list's copy because it was read later in the same refresh
+ * and a saved setup can finish in between; without it the page renders Setup from the earlier
+ * snapshot. A response that states nothing changes nothing - an absent key is not an answer. */
+function mergeGigahostOrderDetail(order, deploy, listedAbsence, laterAnswer) {
     const merged = Object.assign({}, order);
     // The list's own durable record of absence. Applied on its own, because the deploy
     // read below is a second request that can fail without undoing it.
     if (listedAbsence === true) merged.provider_absent = true;
+    if (laterAnswer) {
+        if (laterAnswer.panelServer) merged.panel_server = laterAnswer.panelServer;
+        if (laterAnswer.setupAction) merged.setup_action = laterAnswer.setupAction;
+    }
     if (deploy) {
         if (deploy.step) merged.step = deploy.step;
         if (deploy.error) merged.last_error = deploy.error;
@@ -760,7 +786,8 @@ async function gigahostOrderStatusReadOnce(signal) {
     const merged = orders.map((order, index) => mergeGigahostOrderDetail(
         order,
         (details[index] || {}).deploy,
-        absence[String((order && order.order_id) || '')]
+        absence[String((order && order.order_id) || '')],
+        details[index] || {}
     ));
     return {
         ok: true,
@@ -774,17 +801,70 @@ async function gigahostOrderStatusReadOnce(signal) {
 }
 
 /* GIGAHOST_ORDER_STATUS_RECENT_LIMIT is how many orders the recent list shows by
- * default. The cap is pre-existing and unchanged: only a row the view classifies as
- * deleted is rendered beyond it, because such a row is hidden from the Servers grid by
- * design and would otherwise have no surface that names its order at all. */
+ * default. The cap is pre-existing and unchanged: a row the Servers section refuses is
+ * rendered beyond it, because the history is then the only surface that names the order or
+ * offers the control its state allows - and so is a row the section still owns but cannot
+ * show, which is the state a Retry leaves behind. That set is
+ * `gigahostOrderStatusRowStaysReachable`, which reads the same predicate that hides a row
+ * from the grid (`gigahostOrderStatusCardRetires`) rather than a second list that could
+ * drift into leaving a control unreachable.
+ *
+ * Every other order keeps the ordinary window: the cap is the five newest ids, not a count a
+ * neighbouring row may inflate.
+ */
 const GIGAHOST_ORDER_STATUS_RECENT_LIMIT = 5;
 
-/* gigahostOrderStatusRenderList renders the recent list: the default five, plus every
- * older row that reads as deleted, and keeps any stale notice above them so a stale
- * label survives a rerender of the same rows.
+/* gigahostOrderStatusDeploymentCardOnPage reports whether the Servers section still holds the
+ * deployment card for this order.
  *
- * One classification per order decides both what the row says and whether it is
- * rendered, so the surface and its affordances cannot disagree about the same order. */
+ * The grid is rendered once, from the database, when the page is served, and a successful
+ * refresh only ever removes a card. So this answers the one thing the render below cannot
+ * read from the response: whether the page an administrator is looking at offers a control
+ * for the order at all.
+ *
+ * A page this cannot inspect is reported as holding no card. That direction is deliberate:
+ * an unreachable control strands a provisioning, billable deployment, while one extra
+ * history row costs a line.
+ */
+function gigahostOrderStatusDeploymentCardOnPage(orderId) {
+    if (!orderId) return false;
+    if (typeof document === 'undefined' || !document.getElementById) return false;
+    return document.getElementById('deployment-' + orderId) !== null;
+}
+
+/* gigahostOrderStatusRowStaysReachable reports whether a row older than the default five is
+ * still rendered, and it names the whole rule.
+ *
+ * Two states need the window widened, and neither of them is "this row is old":
+ *
+ *   - the Servers section refuses the order (`gigahostOrderStatusCardRetires`), so this list
+ *     is the only surface that names it and offers the Retry its state allows;
+ *   - the section still owns the order - the server reports that the panel holds no server for
+ *     it - and this page holds no card for it. That is exactly what Retry does to a deployment
+ *     the section had refused: the response turns the order nonterminal again - deploying, then
+ *     provider-ready, still with no panel server - so it stops being an exempt failure, while
+ *     the grid, rendered once and removal-only, has no card to show and never creates one.
+ *     Without this, the only remaining control disappears from the page the administrator is
+ *     looking at and a live VPS nobody has onboarded keeps no Setup surface until a full reload.
+ *
+ * Everything else keeps the ordinary cutoff: an older live deployment whose card is on the page
+ * is managed there, an order the panel holds a server for is a server card, and an order whose
+ * registration the server could not decide is neither - it is reported as unknown, and this list
+ * must not manufacture an action the section would not have offered.
+ */
+function gigahostOrderStatusRowStaysReachable(model, order) {
+    if (gigahostOrderStatusCardRetires(model)) return true;
+    if (!gigahostOrderStatusSectionListsDeployment(model, order)) return false;
+    return !gigahostOrderStatusDeploymentCardOnPage(model && model.orderId);
+}
+
+/* gigahostOrderStatusRenderList renders the recent list: the default five, plus every older
+ * row that must stay reachable, and keeps any stale notice above them so a stale label
+ * survives a rerender of the same rows.
+ *
+ * One classification per order decides both what the row says and whether it is rendered, so
+ * the surface and its affordances cannot disagree about the same order - and the predicate
+ * that decides the overflow row is the same one that removes the grid card. */
 function gigahostOrderStatusRenderList(container, merged, details, setupIndex, observations, checkedAt) {
     const list = document.createElement('div');
     list.style.display = 'flex';
@@ -794,7 +874,10 @@ function gigahostOrderStatusRenderList(container, merged, details, setupIndex, o
         gigahostOrderStatusContext(order, details[index], setupIndex, checkedAt, observations));
     const models = merged.map((order, index) => gigahostOrderStatusModel(order, contexts[index]));
     merged.forEach((order, index) => {
-        if (index >= GIGAHOST_ORDER_STATUS_RECENT_LIMIT && models[index].stage !== 'deleted') return;
+        // Beyond the default five, only a row that must stay reachable is rendered: dropping
+        // it would lose the record and the one control its state offers.
+        if (index >= GIGAHOST_ORDER_STATUS_RECENT_LIMIT &&
+            !gigahostOrderStatusRowStaysReachable(models[index], order)) return;
         list.appendChild(gigahostOrderStatusRow(order, contexts[index], models[index]));
     });
     const stale = container.querySelector('#recentOrdersStale');

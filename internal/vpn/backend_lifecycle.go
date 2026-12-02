@@ -23,6 +23,13 @@ var ErrStaleCandidate = errors.New("vpn: candidate credentials mismatch current 
 
 // DisableBackend disables a backend server and initiates connection draining.
 func (s *Service) DisableBackend(ctx context.Context, serverID int64) error {
+	// A setup attempt's disable is an order-scoped backend mutation: the store decides at
+	// the row write below whether this attempt still owns the order, and the same decision
+	// is asked here first so a refused attempt does not move the administrative-epoch
+	// counter that guards an enable the owner may have in flight.
+	if err := s.setupAttemptAdmitsMutation(ctx); err != nil {
+		return err
+	}
 	// The draining sessions are migrated, so this path chooses destinations: the
 	// provider-absence marks are read before the lock (no I/O inside it) and a backend
 	// the provider has deleted is never a target.
@@ -92,14 +99,22 @@ func (s *Service) disableBackendLocked(ctx context.Context, serverID int64, prov
 		return err
 	}
 
+	// The administrative-epoch counter is a runtime effect of a disable that COMMITS:
+	// it invalidates an enable already in flight, so moving it for an attempt the store
+	// refuses would abort the enablement of the attempt that owns the order while
+	// nothing was disabled. The store's own decision therefore comes first, taken inside
+	// the pool call by the same write that persists the disable, and only an admitted
+	// disable - including one whose durable state already matched, which the pool answers
+	// only for an entitled caller - moves the counter afterwards. Both stay inside this
+	// s.mu critical section, so an enable's commit check cannot see the durable write
+	// without the bump.
+	if err := s.pool.SetTunnelEnabled(ctx, serverID, false, models.DisableReasonAdmin); err != nil {
+		return fmt.Errorf("failed to persist administrative backend disable: %w", err)
+	}
 	if s.adminDisableEpoch == nil {
 		s.adminDisableEpoch = make(map[int64]uint64)
 	}
 	s.adminDisableEpoch[serverID]++
-
-	if err := s.pool.SetTunnelEnabled(ctx, serverID, false, models.DisableReasonAdmin); err != nil {
-		return fmt.Errorf("failed to persist administrative backend disable: %w", err)
-	}
 
 	if s.prober != nil {
 		s.prober.MarkAdminDisabled(serverID)

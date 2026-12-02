@@ -87,7 +87,7 @@ var dialSites = []dialSite{
 	{"internal/vpn/service_test_hooks.go", "ProbeTunnel", viaBoundaryProbe, "test seam delegating to the guarded prober"},
 	{"internal/vpn/service_test_hooks.go", "health.ProbeAWGEndpointRange", viaBoundaryProbe, "test seam default sender"},
 	{"internal/vpn/vpn.go", "health.ProbeAWGEndpointRange", viaNotAServer, "default function value on the service prober, not a dial; every invocation goes through probeEndpoint"},
-	{"internal/handlers/gigahost_deploy.go", "ProbeTunnel", viaBoundaryProbe, "deploy verification through the guarded prober; a refusal fails the deploy instead of reporting health"},
+	{"internal/handlers/gigahost_deploy_qualification.go", "ProbeTunnel", viaBoundaryProbe, "deploy verification through the guarded prober; a refusal fails the deploy instead of reporting health"},
 	{"internal/service/orchestrator/orchestrator.go", "health.ProbeAWGEndpointRange", viaNotAServer, "default function value on the orchestrator, not a dial; the loops that invoke it skip an absent row first"},
 	{"internal/service/orchestrator/reachability.go", "health.PerformAWGHandshake", viaRefusesItself, "direct handshake inside the orchestrator probe, after the absent-row skip"},
 	{"internal/service/orchestrator/reachability.go", "net.Dialer", viaRefusesItself, "TCP fallback of the orchestrator probe, after the absent-row skip"},

@@ -56,3 +56,19 @@ func (s *Service) adoptCommittedEnrollmentAttempt(ctx context.Context, live *mod
 func isDeployEnablement(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(tunnel.DeployEnrollmentKey) != nil
 }
+
+// setupAttemptAdmitsMutation asks the store whether the setup attempt this call is made
+// under still owns its order. It is the same decision the backend writes take at their own
+// commit; a service that changes runtime state before that commit asks it first, so the
+// refusal leaves nothing else changed.
+//
+// EnableBackendWithConfig and DisableBackend ask it at their entry, before the pool
+// registers anything, before any protocol handshake and before the administrative-epoch
+// counter moves. Those entry asks are the cheap refusal that keeps a superseded attempt
+// from doing collateral work; the asks inside the backend writes are the guarantee.
+func (s *Service) setupAttemptAdmitsMutation(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.SetupAttemptAdmitsBackendMutation(ctx)
+}

@@ -79,8 +79,8 @@ function responseFor(phaseName) {
   };
   return {
     orders: [
-      {order_id:'audit-b', status:'ready', assigned_ip:'198.51.100.77'},
-      {order_id:'audit-a', status:'ready', assigned_ip:'198.51.100.77'}
+      {order_id:'audit-b', status:'ready', assigned_ip:'198.51.100.77', panel_server:'none', setup_action:'offered'},
+      {order_id:'audit-a', status:'ready', assigned_ip:'198.51.100.77', panel_server:'none', setup_action:'offered'}
     ],
     provider_observations: { 'audit-a': obs('audit-a'), 'audit-b': obs('audit-b') }
   };
@@ -190,9 +190,9 @@ func TestGigahostOrderStatusNeverConfirmedShowsNotChecked(t *testing.T) {
    return async (url) => {
      if (url === '/api/admin/hosting/gigahost/orders') {
        return {orders: [
-         {order_id:'audit-a', status:'ready'},
-         {order_id:'audit-b', status:'ready'},
-         {order_id:'audit-c', status:'ready'}
+         {order_id:'audit-a', status:'ready', panel_server:'none', setup_action:'offered'},
+         {order_id:'audit-b', status:'ready', panel_server:'none', setup_action:'offered'},
+         {order_id:'audit-c', status:'ready', panel_server:'none', setup_action:'offered'}
        ], provider_observations: {
          'audit-a': {outcome:'unavailable', error:'never confirmed at all'},
          'audit-b': {outcome:'unconfirmed'},
@@ -241,8 +241,8 @@ func TestGigahostOrderStatusFreshnessSurvivesReorder(t *testing.T) {
    return async (url) => {
      if (url === '/api/admin/hosting/gigahost/orders') {
        return {orders: [
-         {order_id:'audit-a', status:'ready'},
-         {order_id:'audit-b', status:'ready'}
+         {order_id:'audit-a', status:'ready', panel_server:'none', setup_action:'offered'},
+         {order_id:'audit-b', status:'ready', panel_server:'none', setup_action:'offered'}
        ], provider_observations: {
          'audit-a': {outcome:'unavailable', error:'controlled provider timeout for audit-a'},
          'audit-b': {outcome:'confirmed', status:'ready'}

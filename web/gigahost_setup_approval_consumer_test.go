@@ -134,7 +134,7 @@ w.eval(%s);
 (async()=>{
  // 1. An order with an address offers both paths, and the saved one is labelled
  //    as the durable choice rather than the immediate setup.
- orders = [{order_id:'ord-101', status:'deploying', assigned_ip:'198.51.100.10'}];
+ orders = [{order_id:'ord-101', status:'deploying', assigned_ip:'198.51.100.10', panel_server:'none', setup_action:'offered'}];
  await w.loadRecentOrders();
  assert.deepEqual(rowButtons(), ['deploy_setup_btn','setup_intents_approve'],
    'a deployable order must offer the immediate and the saved path, got ' + JSON.stringify(rowButtons()));
@@ -242,7 +242,7 @@ w.eval(%s);
  //     still offers the saved action, and only that. This is the state the saved
  //     path exists for: the administrator approves now and closes the browser while
  //     provisioning continues.
- orders = [{order_id:'ord-noip', status:'pending'}];
+ orders = [{order_id:'ord-noip', status:'pending', panel_server:'none', setup_action:'offered'}];
  await w.loadRecentOrders();
  assert.deepEqual(rowButtons(), ['setup_intents_approve'],
    'a pending order with no address must offer the saved action and no immediate setup, got ' + JSON.stringify(rowButtons()));
@@ -276,7 +276,7 @@ w.eval(%s);
  // 14. NEGATIVE: a ledger placeholder id has no confirmed provider order behind it,
  //     so it offers no saved action even though the endpoint would refuse it too.
  approveResponse = {status:'ok', created:true, setup:{order_id:'ord-101', protocol:'awg', state:'pending'}};
- orders = [{order_id:'intent_1700000000000', status:'pending'}];
+ orders = [{order_id:'intent_1700000000000', status:'pending', panel_server:'none', setup_action:'offered'}];
  await w.loadRecentOrders();
  assert.deepEqual(rowButtons(), [], 'a placeholder order must offer no setup action, got ' + JSON.stringify(rowButtons()));
 

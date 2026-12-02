@@ -174,7 +174,7 @@ func TestGridCardLeavesTheSectionWhenTheOrdersRefreshRecordsAbsence(t *testing.T
 	runGigahostOrderStatusCardScenario(t, card, "GIGAHOST_GRID_RETIRE_OK", `
  // The successful orders refresh: the provider's complete, attributed listing omits the
  // order, and the panel records that absence.
- orders = [{order_id:'ord_grid_gone', status:'ready', assigned_ip:'198.51.100.77'}];
+ orders = [{order_id:'ord_grid_gone', status:'ready', assigned_ip:'198.51.100.77', panel_server:'none', setup_action:'offered'}];
  absenceByOrder = {'ord_grid_gone': true};
  deployByOrder = {'ord_grid_gone': {status:'ready', assigned_ip:'198.51.100.77'}};
  observationByOrder = {};
@@ -216,7 +216,7 @@ func TestGridCardKeepsItsActionWhenTheRefreshConfirmsTheDeployment(t *testing.T)
 	})
 
 	runGigahostOrderStatusCardScenario(t, card, "GIGAHOST_GRID_LIVE_OK", `
- orders = [{order_id:'ord_grid_live', status:'ready', assigned_ip:'198.51.100.78'}];
+ orders = [{order_id:'ord_grid_live', status:'ready', assigned_ip:'198.51.100.78', panel_server:'none', setup_action:'offered'}];
  // The provider still lists the deployment: the refresh confirms it and records nothing.
  absenceByOrder = {};
  deployByOrder = {'ord_grid_live': {status:'ready', assigned_ip:'198.51.100.78'}};
@@ -250,11 +250,11 @@ func TestGridCardRetirementOnlyTouchesTheRetiredCard(t *testing.T) {
 
 	runGigahostOrderStatusCardScenario(t, gone+other, "GIGAHOST_GRID_SCOPE_OK", `
  orders = [
-   {order_id:'ord_grid_gone', status:'ready', assigned_ip:'198.51.100.79'},
-   {order_id:'ord_grid_other', status:'deploying', assigned_ip:'198.51.100.80'},
+   {order_id:'ord_grid_gone', status:'ready', assigned_ip:'198.51.100.79', panel_server:'none', setup_action:'offered'},
+   {order_id:'ord_grid_other', status:'deploying', assigned_ip:'198.51.100.80', panel_server:'none', setup_action:'offered'},
    // An order with no deployment card: it registered a panel server, so the grid shows
    // the server card instead. The refresh must not invent markup for it.
-   {order_id:'ord_grid_nocard', status:'ready', assigned_ip:'198.51.100.81'}
+   {order_id:'ord_grid_nocard', status:'ready', assigned_ip:'198.51.100.81', panel_server:'registered', setup_action:'withheld'}
  ];
  absenceByOrder = {'ord_grid_gone': true};
  deployByOrder = {};
@@ -275,6 +275,83 @@ func TestGridCardRetirementOnlyTouchesTheRetiredCard(t *testing.T) {
  assert.equal(document.querySelector('#deployment-ord_grid_other').outerHTML, before,
    'an unrelated card must be byte-identical after the refresh');
 `)
+}
+
+// TestGridCardOfARecordedFailureLeavesTheSectionWithItsRetryInTheHistory is the #1024
+// client half, run over the card the SHIPPED template emits.
+//
+// A recorded failure is refused by gigahostDeploymentsForServers, so a card for one can
+// only be on the page when the page was served from a row that has since failed - which is
+// what a refresh observes. The card is built from a live order and then refreshed against
+// the failure, because a page served today never renders this card in the first place; the
+// point is that the client applies the same rule the server does, not a narrower one that
+// only knows about deletions.
+//
+// The retry is asserted where it must arrive: the history row, which is the surface the
+// operator can still act from.
+func TestGridCardOfARecordedFailureLeavesTheSectionWithItsRetryInTheHistory(t *testing.T) {
+	card := gigahostGridCardMarkup(t, models.GigahostOrder{
+		OrderID: "ord_grid_failed", Status: "ready", AssignedIP: "198.51.100.91",
+		PlanID: 1, RegionID: 1,
+	})
+
+	runGigahostOrderStatusCardScenario(t, card, "GIGAHOST_GRID_FAILED_RETRY_OK", `
+ orders = [{order_id:'ord_grid_failed', status:'failed', assigned_ip:'198.51.100.91', step:'ssh_verifying', panel_server:'none', setup_action:'offered'}];
+ absenceByOrder = {};
+ // The VPS is still there - the install is what failed - so the provider confirms it and
+ // the row is a recoverable failure rather than a provider-final ending.
+ deployByOrder = {'ord_grid_failed': {status:'ready', step:'ssh_verifying', assigned_ip:'198.51.100.91'}};
+ observationByOrder = {'ord_grid_failed': {outcome:'confirmed', status:'ready'}};
+ intents = []; backends = [];
+
+ await w.loadRecentOrders();
+
+ // The card left the section: a section about servers that can carry traffic has no place
+ // for an install that failed, and the control it offered is not the only one any more.
+ assert.equal(document.querySelector('#deployment-ord_grid_failed'), null,
+   'a recorded failure must leave the Servers section, journal or not');
+ assert.equal(document.querySelector('#gigahost-card-actions-ord_grid_failed'), null,
+   'the action block must leave with the card');
+
+ // The retry arrived where the record still renders.
+ const history = document.querySelector('#recentOrdersContainer .gigahost-order-row');
+ assert.ok(history, 'the history must still list the failed deployment');
+ const actions = Array.from(history.querySelectorAll('button:not(.gigahost-order-status-toggle)'))
+   .map(b => b.textContent.trim());
+ assert.ok(actions.indexOf('deploy_retry_btn') !== -1,
+   'the failed deployment must keep its Retry in the history, got ' + JSON.stringify(actions));
+`)
+
+}
+
+// TestGridCardOfALiveDeploymentIsUntouchedByTheFailureRule is the paired control: the same
+// card, the same refresh, a confirmed live order. Nothing about it may change, or the
+// assertion above would be about a script that removes every card it sees.
+func TestGridCardOfALiveDeploymentIsUntouchedByTheFailureRule(t *testing.T) {
+	card := gigahostGridCardMarkup(t, models.GigahostOrder{
+		OrderID: "ord_grid_still_live", Status: "ready", AssignedIP: "198.51.100.92",
+		PlanID: 1, RegionID: 1,
+	})
+
+	runGigahostOrderStatusCardScenario(t, card, "GIGAHOST_GRID_LIVE_AFTER_1024_OK", `
+ orders = [{order_id:'ord_grid_still_live', status:'ready', assigned_ip:'198.51.100.92', panel_server:'none', setup_action:'offered'}];
+ absenceByOrder = {};
+ deployByOrder = {'ord_grid_still_live': {status:'ready', assigned_ip:'198.51.100.92'}};
+ observationByOrder = {'ord_grid_still_live': {outcome:'confirmed', status:'ready'}};
+ intents = []; backends = [];
+
+ const before = document.querySelector('#deployment-ord_grid_still_live').outerHTML;
+
+ await w.loadRecentOrders();
+
+ assert.equal(document.querySelector('#deployment-ord_grid_still_live').outerHTML, before,
+   'a live deployment must be byte-identical after the refresh');
+ assert.equal(
+   document.querySelector('#gigahost-card-actions-ord_grid_still_live')
+     .getAttribute('data-deployment-actions'), 'setup',
+   'a live deployment keeps the setup control the page rendered');
+`)
+
 }
 
 // runGigahostOrderStatusCardScenario runs one scenario over a page whose initial content

@@ -523,8 +523,26 @@ func (p *Pool) SetTunnelStatusWithReason(ctx context.Context, serverID int64, st
 	return nil
 }
 
+// orderScopedNoOpAdmitsChange asks the ownership decision for a request that changes no
+// administrative state. The caller of SetTunnelEnabled treats the call's success as the
+// disable (or enable) it reports, so the decision cannot be skipped just because there is
+// nothing to persist; asking it here keeps that branch a single statement. It takes the
+// database write mutex under p.mu, the same order the persisting branch already uses.
+func (p *Pool) orderScopedNoOpAdmitsChange(ctx context.Context) error {
+	if p.db == nil {
+		return nil
+	}
+	return p.db.SetupAttemptAdmitsBackendMutation(ctx)
+}
+
 // SetTunnelEnabled updates administrative intent without changing runtime health.
 // Persistence succeeds before the in-memory state is changed.
+//
+// A request whose administrative state already matches is still an order-scoped
+// decision, not a free pass: the caller records the disable (or the enable) on the
+// strength of this call answering nil, so a superseded attempt's no-op is refused by
+// the same decision the write would have taken. An entitled caller's no-op stays a
+// no-op and persists nothing.
 func (p *Pool) SetTunnelEnabled(ctx context.Context, serverID int64, enabled bool, disableReason string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -533,13 +551,13 @@ func (p *Pool) SetTunnelEnabled(ctx context.Context, serverID int64, enabled boo
 	if !ok {
 		return ErrTunnelNotFound
 	}
-	if tunnel.Enabled == enabled && tunnel.DisableReason == disableReason {
-		return nil
-	}
 	if p.setTunnelEnabledHook != nil {
 		if err := p.setTunnelEnabledHook(ctx, serverID, enabled, disableReason); err != nil {
 			return err
 		}
+	}
+	if tunnel.Enabled == enabled && tunnel.DisableReason == disableReason {
+		return p.orderScopedNoOpAdmitsChange(ctx)
 	}
 
 	effectiveReason := disableReason
@@ -875,8 +893,9 @@ func (p *Pool) SetSetTunnelEndpointHookForTest(fn func(ctx context.Context, tunn
 	p.setTunnelEndpointHook = fn
 }
 
-// SetSetTunnelEnabledHookForTest sets a hook invoked before SetTunnelEnabled
-// persists a real state transition.
+// SetSetTunnelEnabledHookForTest sets a hook invoked before SetTunnelEnabled decides
+// anything, including a call whose requested state already holds. It can therefore
+// model ownership changing while the call is in progress.
 func (p *Pool) SetSetTunnelEnabledHookForTest(fn func(ctx context.Context, serverID int64, enabled bool, disableReason string) error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

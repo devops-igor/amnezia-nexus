@@ -152,7 +152,7 @@ func TestGigahostOrderStatusModelDistinguishesReadiness(t *testing.T) {
  //    The provider answer is what the server observed in this response; the deploy
  //    DTO is the onboarding journal and carries no step here, because onboarding
  //    never ran for this order.
- orders = [{order_id:'ord-ip', status:'ready', assigned_ip:'198.51.100.7'}];
+ orders = [{order_id:'ord-ip', status:'ready', assigned_ip:'198.51.100.7', panel_server:'none', setup_action:'offered'}];
  observationByOrder = { 'ord-ip': {outcome:'confirmed', status:'deploying'} };
  deployByOrder = { 'ord-ip': {} };
  intents = []; backends = [];
@@ -166,7 +166,7 @@ func TestGigahostOrderStatusModelDistinguishesReadiness(t *testing.T) {
 
  // 2. The three axes are reported separately when they disagree: the provider is
  //    ready, no setup approval exists, and the server is not a backend.
- orders = [{order_id:'ord-split', status:'ready'}];
+ orders = [{order_id:'ord-split', status:'ready', panel_server:'none', setup_action:'offered'}];
  observationByOrder = { 'ord-split': {outcome:'confirmed', status:'ready'} };
  deployByOrder = { 'ord-split': {} };
  intents = []; backends = [];
@@ -186,7 +186,7 @@ func TestGigahostOrderStatusModelDistinguishesReadiness(t *testing.T) {
 
  // 4. Verified backend health is read from the panel's own backend record, and the
  //    order's panel server id is what joins the two.
- orders = [{order_id:'ord-healthy', status:'ready'}];
+ orders = [{order_id:'ord-healthy', status:'ready', panel_server:'registered', setup_action:'withheld'}];
  observationByOrder = { 'ord-healthy': {outcome:'confirmed', status:'ready'} };
  deployByOrder = { 'ord-healthy': {status:'ready', step:'ready', server_id:9} };
  intents = [{order_id:'ord-healthy', state:'ready', step:'enabled'}];
@@ -205,7 +205,7 @@ func TestGigahostOrderStatusModelDistinguishesReadiness(t *testing.T) {
  assert.match(flat(panel()), /gigahost_status_next_action_check_health/);
 
  // 6. A provider-ready VPS the panel has not onboarded keeps the setup path.
- orders = [{order_id:'ord-onboard', status:'ready', assigned_ip:'198.51.100.11'}];
+ orders = [{order_id:'ord-onboard', status:'ready', assigned_ip:'198.51.100.11', panel_server:'none', setup_action:'offered'}];
  observationByOrder = { 'ord-onboard': {outcome:'confirmed', status:'ready'} };
  deployByOrder = { 'ord-onboard': {} };
  intents = []; backends = [];
@@ -219,7 +219,7 @@ func TestGigahostOrderStatusModelDistinguishesReadiness(t *testing.T) {
  // The step rides on the row: the list response serves the panel's own install
  // journal there, and that column is what marks this as a failure the operator ran
  // and may retry rather than a provider-final ending.
- orders = [{order_id:'ord-fail', status:'failed', step:'installing_protocol'}];
+ orders = [{order_id:'ord-fail', status:'failed', step:'installing_protocol', panel_server:'none', setup_action:'offered'}];
  observationByOrder = { 'ord-fail': {outcome:'confirmed', status:'failed'} };
  deployByOrder = { 'ord-fail': {status:'failed', step:'installing_protocol', error:'provider refused'} };
  intents = []; backends = [];
@@ -230,7 +230,7 @@ func TestGigahostOrderStatusModelDistinguishesReadiness(t *testing.T) {
  assert.deepEqual(rowActions(), ['deploy_retry_btn']);
  assert.match(flat(panel()), /provider refused/);
 
- orders = [{order_id:'intent_1700000000000', status:'deploying', assigned_ip:'198.51.100.12'}];
+ orders = [{order_id:'intent_1700000000000', status:'deploying', assigned_ip:'198.51.100.12', panel_server:'none', setup_action:'offered'}];
  observationByOrder = { 'intent_1700000000000': {outcome:'not_checked'} };
  deployByOrder = {};
  await w.loadRecentOrders();
@@ -243,7 +243,7 @@ func TestGigahostOrderStatusModelDistinguishesReadiness(t *testing.T) {
  //    it reports nothing to do, the stepper does not claim it ever deployed, and no
  //    status request is issued for it at all. It is not presented as a deployment that
  //    still awaits an operator, which is what made a cancelled order read like one.
- orders = [{order_id:'ord-cancel', status:'cancelled'}];
+ orders = [{order_id:'ord-cancel', status:'cancelled', panel_server:'none', setup_action:'offered'}];
  observationByOrder = { 'ord-cancel': {outcome:'confirmed', status:'cancelled'} };
  deployByOrder = { 'ord-cancel': {} };
  const beforeCancel = calls.length;
@@ -268,8 +268,8 @@ func TestGigahostOrderStatusDistinguishesQueuedFromDeploying(t *testing.T) {
 
  // Both orders are provider-confirmed; only the confirmed status differs.
  orders = [
-   {order_id:'ord-queued', status:'pending'},
-   {order_id:'ord-working', status:'deploying'}
+   {order_id:'ord-queued', status:'pending', panel_server:'none', setup_action:'offered'},
+   {order_id:'ord-working', status:'deploying', panel_server:'none', setup_action:'offered'}
  ];
  observationByOrder = {
    'ord-queued': {outcome:'confirmed', status:'pending'},
@@ -303,7 +303,7 @@ func TestGigahostOrderStatusDistinguishesQueuedFromDeploying(t *testing.T) {
  // The same stage comes from the ledger's own queued spellings when the provider was
  // not read in this response, so the answer does not depend on which vocabulary spoke.
  for (const ledgerStatus of ['pending_payment','waiting']) {
-   orders = [{order_id:'ord-ledger', status:ledgerStatus}];
+   orders = [{order_id:'ord-ledger', status:ledgerStatus, panel_server:'none', setup_action:'offered'}];
    observationByOrder = {};
    deployByOrder = { 'ord-ledger': {} };
    await w.loadRecentOrders();
@@ -321,9 +321,9 @@ func TestGigahostOrderStatusExposesTheCurrentStepToAssistiveTechnology(t *testin
 	runGigahostOrderStatusScenario(t, "GIGAHOST_STATUS_A11Y_OK", `
 
  orders = [
-   {order_id:'ord-q', status:'pending'},
-   {order_id:'ord-w', status:'deploying'},
-   {order_id:'ord-r', status:'ready', assigned_ip:'198.51.100.50'}
+   {order_id:'ord-q', status:'pending', panel_server:'none', setup_action:'offered'},
+   {order_id:'ord-w', status:'deploying', panel_server:'none', setup_action:'offered'},
+   {order_id:'ord-r', status:'ready', assigned_ip:'198.51.100.50', panel_server:'none', setup_action:'offered'}
  ];
  observationByOrder = {
    'ord-q': {outcome:'confirmed', status:'pending'},
@@ -379,7 +379,7 @@ func TestGigahostOrderStatusExposesTheCurrentStepToAssistiveTechnology(t *testin
 func TestGigahostOrderStatusDetailsAreReadOnlyAndKeyboardAccessible(t *testing.T) {
 	runGigahostOrderStatusScenario(t, "GIGAHOST_STATUS_KEYBOARD_OK", `
 
- orders = [{order_id:'ord-kbd', status:'deploying', assigned_ip:'198.51.100.20'}];
+ orders = [{order_id:'ord-kbd', status:'deploying', assigned_ip:'198.51.100.20', panel_server:'none', setup_action:'offered'}];
  deployByOrder = { 'ord-kbd': {status:'deploying', step:'ssh_verifying'} };
  intents = []; backends = [];
  await w.loadRecentOrders();
@@ -574,7 +574,7 @@ func TestGigahostOrderStatusRefreshFailureKeepsLastKnownData(t *testing.T) {
  //    known data and marks it stale instead of blanking it or presenting it as
  //    current. This order was never onboarded, so its status column is a provider
  //    answer; onboarding never wrote a step here.
- orders = [{order_id:'ord-stale', status:'deploying', assigned_ip:'198.51.100.30'}];
+ orders = [{order_id:'ord-stale', status:'deploying', assigned_ip:'198.51.100.30', panel_server:'none', setup_action:'offered'}];
  observationByOrder = { 'ord-stale': {outcome:'confirmed', status:'deploying'} };
  deployByOrder = { 'ord-stale': {} };
  intents = []; backends = [];
@@ -624,7 +624,7 @@ func TestGigahostOrderStatusRefreshFailureKeepsLastKnownData(t *testing.T) {
 
  // 5b. With no journal evidence at all, an unreadable approval list is unknown rather
  //     than "not started": nothing was read, so nothing may be claimed.
- orders = [{order_id:'ord-nolist', status:'deploying'}];
+ orders = [{order_id:'ord-nolist', status:'deploying', panel_server:'none', setup_action:'offered'}];
  observationByOrder = { 'ord-nolist': {outcome:'confirmed', status:'deploying'} };
  deployByOrder = { 'ord-nolist': {} };
  failIntents = true; failBackends = true;
@@ -698,14 +698,14 @@ func TestGigahostOrderStatusPreservesLegitimateActions(t *testing.T) {
  // 1. The saved approval is still offered for an order with no address, which is
  //    the state that path exists for, and it is still offered alongside the
  //    immediate setup once an address exists.
- orders = [{order_id:'ord-noip', status:'pending'}];
+ orders = [{order_id:'ord-noip', status:'pending', panel_server:'none', setup_action:'offered'}];
  deployByOrder = { 'ord-noip': {status:'pending'} };
  intents = []; backends = [];
  await w.loadRecentOrders();
  assert.deepEqual(rowActions(), ['setup_intents_approve'],
    'a pre-address order must still offer the saved approval, got ' + JSON.stringify(rowActions()));
 
- orders = [{order_id:'ord-withip', status:'pending', assigned_ip:'198.51.100.40'}];
+ orders = [{order_id:'ord-withip', status:'pending', assigned_ip:'198.51.100.40', panel_server:'none', setup_action:'offered'}];
  deployByOrder = { 'ord-withip': {status:'pending', assigned_ip:'198.51.100.40'} };
  await w.loadRecentOrders();
  assert.deepEqual(rowActions(), ['deploy_setup_btn', 'setup_intents_approve'],
@@ -722,7 +722,7 @@ func TestGigahostOrderStatusPreservesLegitimateActions(t *testing.T) {
 
  // 3. A ledger placeholder still offers no setup action: there is no confirmed
  //    provider order behind it.
- orders = [{order_id:'unknown_1700000000000', status:'pending'}];
+ orders = [{order_id:'unknown_1700000000000', status:'pending', panel_server:'none', setup_action:'offered'}];
  deployByOrder = {};
  await w.loadRecentOrders();
  assert.deepEqual(rowActions(), [], 'a placeholder order must offer no setup action');
@@ -730,7 +730,7 @@ func TestGigahostOrderStatusPreservesLegitimateActions(t *testing.T) {
  // 4. A status interaction and an action interaction stay distinct: opening the
  //    details does not fire the setup path, and clicking setup does not open the
  //    details.
- orders = [{order_id:'ord-both', status:'ready', assigned_ip:'198.51.100.41'}];
+ orders = [{order_id:'ord-both', status:'ready', assigned_ip:'198.51.100.41', panel_server:'none', setup_action:'offered'}];
  deployByOrder = { 'ord-both': {status:'ready', step:'ready', server_id:0, assigned_ip:'198.51.100.41'} };
  await w.loadRecentOrders();
  const actionsBefore = actions.length;

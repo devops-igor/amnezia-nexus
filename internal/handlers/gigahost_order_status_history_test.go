@@ -85,16 +85,33 @@ func TestMarkedDeploymentBeyondTheRecentFiveStaysIdentifiable(t *testing.T) {
 		return read
 	}
 
-	// Control: while nothing is recorded against the server, the default five render and
-	// the older order is outside them - the cap the change must not remove.
+	// Control: while nothing is recorded against the server, the five newer rows render -
+	// the cap is the five newest ids, not a count that a refused row may inflate with an
+	// unrelated older one. The marked order appears too, because it is a recorded failure
+	// this delivery's rule keeps reachable, but it is NOT in the first five, which is what
+	// makes the phase below a statement about the recorded deletion rather than about the
+	// row's age.
 	before := renderDeletedDeployment(t, runGigahostOrderStatusRendererLoads(t, readAll(), markedOrderID))
-	if len(before.Rows) != 5 {
+	firstFive := before.Rows
+	if len(firstFive) > 5 {
+		firstFive = firstFive[:5]
+	}
+	if len(firstFive) != 5 {
 		t.Fatalf("the default recent list must render five rows, got %d: %+v", len(before.Rows), before.Rows)
 	}
-	for _, row := range before.Rows {
+	for _, row := range firstFive {
 		if row.OrderID == markedOrderID {
 			t.Fatalf("the control must have the older order outside the default five, got %+v", before.Rows)
 		}
+	}
+	// The tail row is the marked order's retryable failure, so the red assertion below -
+	// that it reads deleted and offers nothing - is measured against a row that DOES carry
+	// a control in this phase.
+	if tail := before.Rows[len(before.Rows)-1]; tail.OrderID != markedOrderID {
+		t.Fatalf("the rendered tail must be the older order, got %+v", before.Rows)
+	}
+	if marked := before.Rows[len(before.Rows)-1]; len(marked.Actions) == 0 {
+		t.Fatalf("the control must show the older row's retry, or its removal below proves nothing: %+v", marked)
 	}
 
 	// The provider's own inventory confirms the older deployment's server is gone.

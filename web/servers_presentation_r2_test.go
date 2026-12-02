@@ -174,19 +174,19 @@ func TestRetiredOrderPanelDoesNotClaimAnUnobservedProviderFact(t *testing.T) {
 
  const CASES = {
    cancelled: {
-     order: {order_id:'ord_cancelled', status:'cancelled', assigned_ip:'198.51.100.9'},
+     order: {order_id:'ord_cancelled', status:'cancelled', assigned_ip:'198.51.100.9', panel_server:'none', setup_action:'offered'},
      observation: {outcome:'not_checked'},
      deploy: {status:'cancelled', step:'installing_protocol'},
      absence: false
    },
    omitted: {
-     order: {order_id:'ord_omitted', status:'ready', assigned_ip:'198.51.100.8'},
+     order: {order_id:'ord_omitted', status:'ready', assigned_ip:'198.51.100.8', panel_server:'registered', setup_action:'withheld'},
      observation: {outcome:'not_checked'},
      deploy: {status:'ready', step:'ready', server_id:12},
      absence: true
    },
    recorded_deleted: {
-     order: {order_id:'ord_deleted', status:'deleted', assigned_ip:'198.51.100.7'},
+     order: {order_id:'ord_deleted', status:'deleted', assigned_ip:'198.51.100.7', panel_server:'none', setup_action:'offered'},
      observation: {outcome:'not_checked'},
      deploy: null,
      absence: false
@@ -259,7 +259,7 @@ func TestRetiredOrderPanelDoesNotClaimAnUnobservedProviderFact(t *testing.T) {
  // confirmed provider answer in the response keeps its provider label.
  const confirmed = await render('omitted');
  if (confirmed.text.indexOf('Provider') === -1) {
-   orders = [{order_id:'ord_confirmed', status:'ready', assigned_ip:'198.51.100.6'}];
+   orders = [{order_id:'ord_confirmed', status:'ready', assigned_ip:'198.51.100.6', panel_server:'none', setup_action:'offered'}];
    observationByOrder = {ord_confirmed: {outcome:'confirmed', status:'ready'}};
    absenceByOrder = {}; deployByOrder = {ord_confirmed: {status:'ready', step:'ready', server_id:3}};
    intents = []; backends = []; container().innerHTML = '';

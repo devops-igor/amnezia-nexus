@@ -195,76 +195,91 @@ func renderedRowFor(t *testing.T, rendered deletedDeploymentRender, orderID stri
 
 // TestRendererRecognisesOnboardingWithoutTheProviderSpelling is F995-06's renderer half.
 //
-// The backend now records the panel's own word for a running server, so no new row can carry
-// the provider's `active` spelling in its status column. A row persisted by the previous
-// build still can, and the question this test asks is the one that mattered: does the view
-// decide "this backend is installed" from the provider's word or from the panel's own
-// journal? The bodies below are therefore authored - they are the state the previous build
-// left in the ledger, which this build's handlers can no longer produce.
+// The provider calls a running VPS `active`; the panel's own journal is what says whether IT
+// finished installing a backend. The two orders below carry the same provider word and the same
+// registered server, and differ only in that journal: one completed, one that never did. The
+// affordances follow the journal. Since this round the page decides none of it - the handler
+// reads those records and states both answers - so what this pins is that a completed install
+// stops offering setup while an unfinished one keeps it, on identical provider answers.
 func TestRendererRecognisesOnboardingWithoutTheProviderSpelling(t *testing.T) {
 	h, _, _ := setupTestHandlers(t)
 	const (
-		orderID          = "ord_995_legacy_active"
-		providerServerID = int64(6204)
-		address          = "198.51.100.204"
+		completedOrderID     = "ord_995_legacy_active"
+		unfinishedOrderID    = "ord_995_legacy_unfinished"
+		completedProviderID  = int64(6204)
+		unfinishedProviderID = int64(6205)
+		completedAddress     = "198.51.100.204"
+		unfinishedAddress    = "198.51.100.205"
 	)
-	nexusServerID := completeOnboarding(t, h, orderID, address, providerServerID)
+	completeOnboarding(t, h, completedOrderID, completedAddress, completedProviderID)
 
+	// The registered server of an install that never finished: the server row exists, and the
+	// order journal carries no completed step.
+	createPresentationServer(t, h, models.Server{
+		Name: "Gigahost-" + unfinishedOrderID, Host: unfinishedAddress,
+		Protocols: map[string]any{"provider": "gigahost", "provider_server_id": unfinishedProviderID},
+	})
+	now := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+	if err := h.saveGigahostOrder(context.Background(), &GigahostOrderRecord{
+		OrderID: unfinishedOrderID, Status: DeployStatusReady, AssignedIP: unfinishedAddress,
+		ServerID: unfinishedProviderID, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed the unfinished install: %v", err)
+	}
+
+	// The provider spells both the same way: its inventory calls the running VPS `active`, and its
+	// detail names the provider server it is running.
 	h.SetGigahostClient(&mockGigahostClient{
 		getServersFn: func(context.Context) ([]gigahost.ServerInfo, error) {
 			return []gigahost.ServerInfo{
-				{ID: providerServerID, OrderID: orderID, IPv4: address, Status: "active"},
+				{ID: completedProviderID, OrderID: completedOrderID, IPv4: completedAddress, Status: "active"},
+				{ID: unfinishedProviderID, OrderID: unfinishedOrderID, IPv4: unfinishedAddress, Status: "active"},
 			}, nil
 		},
-		getDeployStatusFn: func(context.Context, string) (*gigahost.DeployStatusResponse, error) {
-			return &gigahost.DeployStatusResponse{
-				OrderID: orderID, Status: gigahost.StatusReady,
-				ServerID: providerServerID, AssignedIP: address,
-			}, nil
+		getDeployStatusFn: func(_ context.Context, orderID string) (*gigahost.DeployStatusResponse, error) {
+			switch orderID {
+			case completedOrderID:
+				return &gigahost.DeployStatusResponse{
+					OrderID: orderID, Status: gigahost.StatusReady,
+					ServerID: completedProviderID, AssignedIP: completedAddress,
+				}, nil
+			case unfinishedOrderID:
+				return &gigahost.DeployStatusResponse{
+					OrderID: orderID, Status: gigahost.StatusReady,
+					ServerID: unfinishedProviderID, AssignedIP: unfinishedAddress,
+				}, nil
+			}
+			return nil, fmt.Errorf("unexpected deploy detail read for %q", orderID)
 		},
 	})
-	read := readOrderStatusList(t, h, orderID)
 
-	// The completed journal, presented the way the previous build left it: the provider's
-	// spelling in the status column, the panel's registered server and completed step beside
-	// it.
-	body := func(step string) string {
-		encoded, err := json.Marshal(map[string]any{"deploy": map[string]any{
-			"order_id":    orderID,
-			"status":      "active",
-			"step":        step,
-			"server_id":   nexusServerID,
-			"assigned_ip": address,
-		}})
-		if err != nil {
-			t.Fatalf("build the legacy deploy body: %v", err)
-		}
-		return string(encoded)
-	}
+	read := readOrderStatusList(t, h, completedOrderID, unfinishedOrderID)
+	rendered := renderDeletedDeployment(t, runGigahostOrderStatusRendererLoads(t, read, ""))
 
-	legacy := read
-	legacy.Details = map[string]string{orderID: body(DeployStatusReady)}
-	row := renderedRowFor(t, renderDeletedDeployment(t, runGigahostOrderStatusRendererLoads(t, legacy, orderID)), orderID)
-	if row.Stage != "ready" {
-		t.Fatalf("a running backend must render ready whatever the provider calls it, got %q", row.Stage)
-	}
-	for _, action := range []string{"deploy_setup_btn", "setup_intents_approve"} {
-		if slices.Contains(row.Actions, action) {
-			t.Fatalf("the renderer still decides onboarding from the provider's word: it offers %q, "+
-				"got %v", action, row.Actions)
+	// Both rows read ready: the provider says the VPS is running, and neither row may claim
+	// otherwise.
+	for _, id := range []string{completedOrderID, unfinishedOrderID} {
+		if row := renderedRowFor(t, rendered, id); row.Stage != "ready" {
+			t.Fatalf("%s is running at the provider and must render ready, got %q", id, row.Stage)
 		}
 	}
 
-	// The control: the same provider word and the same registered server, but no completed
-	// step in the journal. That is an install the panel never finished, so it must keep
-	// offering both setup actions.
-	paused := read
-	paused.Details = map[string]string{orderID: body("")}
-	control := renderedRowFor(t, renderDeletedDeployment(t, runGigahostOrderStatusRendererLoads(t, paused, orderID)), orderID)
+	// The completed install offers nothing: the panel installed its backend, and the setup action
+	// would disable it before reinstalling.
+	completed := renderedRowFor(t, rendered, completedOrderID)
 	for _, action := range []string{"deploy_setup_btn", "setup_intents_approve"} {
-		if !slices.Contains(control.Actions, action) {
-			t.Fatalf("an install with no completed step must still offer %q, got %v",
-				action, control.Actions)
+		if slices.Contains(completed.Actions, action) {
+			t.Fatalf("a completed install must not offer %q, got %v", action, completed.Actions)
+		}
+	}
+
+	// The unfinished one keeps both: resuming is how that install continues, and its server row
+	// offers no such control.
+	unfinished := renderedRowFor(t, rendered, unfinishedOrderID)
+	for _, action := range []string{"deploy_setup_btn", "setup_intents_approve"} {
+		if !slices.Contains(unfinished.Actions, action) {
+			t.Fatalf("an install whose journal never completed must still offer %q, got %v",
+				action, unfinished.Actions)
 		}
 	}
 }
