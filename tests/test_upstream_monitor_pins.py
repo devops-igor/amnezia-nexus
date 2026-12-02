@@ -427,17 +427,27 @@ def _shim(directory: Path, name: str, body: str) -> None:
     script.chmod(0o755)
 
 
-def _fixture_installer_body(sandbox: Path, record: Path) -> str:
-    """The fixture installer: record every call, copy only into the sandbox.
+def _fixture_installer_body(sandbox: Path, record: Path, targets: tuple[Path, ...]) -> str:
+    """The fixture installer: record every call, copy only the named targets.
 
     The shipped step trusts its destination arguments, so the fixture has to
-    fail closed here: a destination outside the disposable sandbox is refused
-    before ``cp`` runs, which keeps the offline test off the host.
+    fail closed here. It accepts only the exact destinations this test intends
+    to install and refuses a link or directory sitting on one, so neither a
+    changed step nor a pre-planted path can write outside the disposable
+    sandbox.
     """
+    for target in targets:
+        assert target.parent == sandbox, f"fixture target must be a direct sandbox entry: {target}"
+    accepted = "|".join(shlex.quote(str(target)) for target in targets)
     return (
         f'printf "%s\\n" "$*" >> {shlex.quote(str(record))}\n'
         'case "$4" in\n'
-        f'  {shlex.quote(str(sandbox))}/*) cp "$3" "$4" ;;\n'
+        f"  {accepted})\n"
+        '    if [ -L "$4" ] || [ -d "$4" ]; then\n'
+        '      echo "refusing non-regular install destination: $4" >&2\n'
+        "      exit 92\n"
+        "    fi\n"
+        '    cp "$3" "$4" ;;\n'
         '  *) echo "refusing out-of-fixture install destination: $4" >&2; exit 91 ;;\n'
         "esac\n"
     )
@@ -476,7 +486,7 @@ def _run_toolchain_step(
     _shim(shim, "sudo", 'exec "$@"\n')
     _shim(shim, "uname", f"echo {shlex.quote(arch)}\n")
     _shim(shim, "docker", f"cat {shlex.quote(str(payload_path))}\n")
-    _shim(shim, "install", _fixture_installer_body(sandbox, record))
+    _shim(shim, "install", _fixture_installer_body(sandbox, record, (loader, cli)))
     _shim(shim, "go", 'echo "go version go1.26.11 linux/amd64"\n')
     _shim(shim, "amneziawg-go", 'echo "amneziawg-go test"\n')
     _shim(shim, "awg", "exit 0\n" if awg_works else "exit 1\n")
@@ -608,7 +618,13 @@ def test_the_fixture_installer_refuses_a_destination_outside_the_sandbox(
     record = tmp_path / "installs"
     record.write_text("", encoding="utf-8")
     _shim(shim, "sudo", 'exec "$@"\n')
-    _shim(shim, "install", _fixture_installer_body(sandbox, record))
+    _shim(
+        shim,
+        "install",
+        _fixture_installer_body(
+            sandbox, record, (sandbox / "ld-musl-aarch64.so.1", sandbox / "awg")
+        ),
+    )
     source = tmp_path / "payload"
     source.write_bytes(_ELF_HEADER + b"\x00" * 8)
     outside = tmp_path / "outside"
@@ -626,6 +642,77 @@ def test_the_fixture_installer_refuses_a_destination_outside_the_sandbox(
     assert not destination.exists()
     assert not outside.exists(), "the refused destination must not be created"
     assert str(destination) in record.read_text(encoding="utf-8")
+
+
+def test_the_fixture_installer_refuses_an_unexpected_name_inside_the_sandbox(
+    tmp_path: Path,
+) -> None:
+    """A sandbox destination is refused too, unless the test named it exactly."""
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    record = tmp_path / "installs"
+    record.write_text("", encoding="utf-8")
+    _shim(shim, "sudo", 'exec "$@"\n')
+    _shim(
+        shim,
+        "install",
+        _fixture_installer_body(
+            sandbox, record, (sandbox / "ld-musl-x86_64.so.1", sandbox / "awg")
+        ),
+    )
+    source = tmp_path / "payload"
+    source.write_bytes(_ELF_HEADER + b"\x00" * 8)
+    destination = sandbox / "unexpected-name"
+
+    result = subprocess.run(
+        [str(shim / "sudo"), str(shim / "install"), "-m", "755", str(source), str(destination)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 91, (result.returncode, result.stderr)
+    assert "refusing out-of-fixture install destination" in result.stderr
+    assert not destination.exists()
+    assert list(sandbox.iterdir()) == [], "a refused install must create nothing"
+
+
+@pytest.mark.parametrize("shape", ["symlink", "directory"])
+def test_the_fixture_installer_refuses_a_non_regular_target(tmp_path: Path, shape: str) -> None:
+    """A link writes through to its target and a directory redirects ``cp``."""
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    record = tmp_path / "installs"
+    record.write_text("", encoding="utf-8")
+    cli = sandbox / "awg"
+    _shim(shim, "sudo", 'exec "$@"\n')
+    _shim(shim, "install", _fixture_installer_body(sandbox, record, (cli,)))
+    source = tmp_path / "payload"
+    source.write_bytes(_ELF_HEADER + b"\x00" * 8)
+    escaped = tmp_path / "escaped"
+    if shape == "symlink":
+        escaped.write_bytes(b"original")
+        cli.symlink_to(escaped)
+    else:
+        cli.mkdir()
+
+    result = subprocess.run(
+        [str(shim / "sudo"), str(shim / "install"), "-m", "755", str(source), str(cli)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 92, (result.returncode, result.stderr)
+    assert "refusing non-regular install destination" in result.stderr
+    if shape == "symlink":
+        assert escaped.read_bytes() == b"original"
+    else:
+        assert list(cli.iterdir()) == []
 
 
 @pytest.mark.parametrize(
