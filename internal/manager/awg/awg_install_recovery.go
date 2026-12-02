@@ -120,11 +120,15 @@ func installedAWGMetadata(conf string) (string, *AWGParams, error) {
 // Preserve disk and live runtime independently; never sync/restart a running
 // interface to "repair" divergence, since that could silently remove live peers.
 //
-// The two AWG 3.x header-protection options need one narrow equivalence: a
-// configuration with header protection disabled omits them, while the pinned
-// userspace engine reports both from UAPI unconditionally, so `awg showconf`
-// prints an explicit "off" for each. Omitted and explicit off describe the same
-// effective state. Anything else, including "on" against "off", still differs.
+// Two representations need a narrow equivalence here. The two AWG 3.x
+// header-protection options: a configuration with header protection disabled
+// omits them, while the pinned userspace engine reports both from UAPI
+// unconditionally, so `awg showconf` prints an explicit "off" for each, and
+// omitted and explicit off describe the same effective state. The listen port:
+// it is a number, and the engine renders the effective value with %u, so the
+// saved spelling with leading zeros and the unpadded readback are the same
+// port. Anything else, including "on" against "off" or a different port
+// number, still differs.
 func (m *AWGManager) verifyInstalledAWGRuntime(ctx context.Context, client ssh.SSHClient, name, saved string) error {
 	cmd := fmt.Sprintf("docker exec %s awg showconf awg0", ssh.EscapeShellArg(name))
 	live, _, code, err := client.RunSudoCommand(ctx, cmd)
@@ -141,6 +145,12 @@ func (m *AWGManager) verifyInstalledAWGRuntime(ctx context.Context, client ssh.S
 	}
 	normalizeAWGRuntimeDisabledFlags(diskSections)
 	normalizeAWGRuntimeDisabledFlags(liveSections)
+	if err := normalizeAWGRuntimeListenPort(diskSections); err != nil {
+		return err
+	}
+	if err := normalizeAWGRuntimeListenPort(liveSections); err != nil {
+		return err
+	}
 	if !reflect.DeepEqual(diskSections, liveSections) {
 		return errors.New("saved and live AWG configuration differ")
 	}
@@ -162,6 +172,29 @@ func normalizeAWGRuntimeDisabledFlags(sections map[string]map[string]string) {
 			delete(iface, key)
 		}
 	}
+}
+
+// normalizeAWGRuntimeListenPort folds a listen port's configured spelling into
+// the decimal form the pinned userspace engine prints. The port is a number:
+// a saved spelling with leading zeros describes the same port as the engine's
+// unpadded "%u" readback. Only this numeric identity is folded, every other
+// directive is still compared verbatim by the caller, and a present value that
+// is not a valid port is refused rather than treated as equivalent.
+func normalizeAWGRuntimeListenPort(sections map[string]map[string]string) error {
+	iface := sections["[interface]"]
+	if iface == nil {
+		return nil
+	}
+	raw, ok := iface["listenport"]
+	if !ok {
+		return nil
+	}
+	port, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || port == 0 {
+		return errors.New("invalid AWG listen port in the observed configuration")
+	}
+	iface["listenport"] = strconv.FormatUint(port, 10)
+	return nil
 }
 
 // Compare stable wg/awg fields only: awg-quick-only directives aren't returned
