@@ -517,8 +517,27 @@ func mathLogicFuncMap() template.FuncMap {
 // query derived from that asset's bytes (web.AssetURL).
 func assetFuncMap() template.FuncMap {
 	return template.FuncMap{
-		"asset_url": web.AssetURL,
+		"asset_url": templateAssetURL,
 	}
+}
+
+// templateAssetURL returns the URL a template emits for one asset: the path with
+// the digest of that asset's bytes as its query. A stylesheet or script edited
+// without a release bump therefore moves its own URL, and a browser that cached
+// the predecessor copy refetches it.
+//
+// A path this build cannot read is returned unversioned instead of failing the
+// page: a render that 500s over one stale asset reference takes the whole panel
+// down, and the unversioned URL is exactly what the page emitted before this
+// helper existed. The delivery guard reports such a reference, so the degradation
+// is caught where it is introduced rather than being invisible at runtime.
+func templateAssetURL(path string) string {
+	url, err := web.AssetURL(path)
+	if err != nil {
+		log.Printf("[WARN] asset_url %q: %v", path, err)
+		return path
+	}
+	return url
 }
 
 // baseFuncMap merges all grouped FuncMap helpers.

@@ -100,25 +100,36 @@ var DeliveredAssets = []string{
 // AssetURL returns the URL a template emits for one asset of this build: the
 // path with a query derived from the bytes embedded for it. A path this build
 // does not ship is an error, so a missing asset fails the render instead of
-// being served under a version that means nothing.
+// being served under a version that means nothing. The digest is computed once
+// per path and reused (see cachedAssetVersion).
 //
 // This is the only place a content-derived query is spelled. A template names an
 // asset by path and asks for its URL, so no asset can carry a hand-typed version
 // that outlives its bytes.
 func AssetURL(path string) (string, error) {
-	return AssetURLFor(StaticFS, path)
+	return assetURL(path, cachedAssetVersion)
 }
 
-// AssetURLFor is the same computation against another root. The build binds
-// AssetURL; a test binds the same function to a copy of the assets so it can
-// change one file's bytes and read the URL that results, rather than restating
-// the derivation and proving a second implementation agrees with itself.
+// AssetURLFor is the same computation against another root, with no cache. The
+// build binds AssetURL; a test binds the same function to a copy of the assets so
+// it can change one file's bytes and read the URL that results, rather than
+// restating the derivation and proving a second implementation agrees with
+// itself.
 func AssetURLFor(root fs.FS, path string) (string, error) {
+	return assetURL(path, func(name string) (string, error) {
+		return AssetVersion(root, name)
+	})
+}
+
+// assetURL is the one spelling of the URL shape: path, then the version the
+// caller's lookup derives for the asset the path names. Both entry points above
+// differ only in where that version comes from.
+func assetURL(path string, versionOf func(string) (string, error)) (string, error) {
 	name, ok := strings.CutPrefix(path, "/")
 	if !ok || !strings.HasPrefix(name, "static/") {
 		return "", fmt.Errorf("asset URL for %q: only /static assets carry a content identity", path)
 	}
-	version, err := AssetVersion(root, name)
+	version, err := versionOf(name)
 	if err != nil {
 		return "", err
 	}

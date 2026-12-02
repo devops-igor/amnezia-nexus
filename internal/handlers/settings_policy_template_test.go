@@ -29,6 +29,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/middleware"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/forwarder"
@@ -280,10 +281,10 @@ func TestSettingsTemplatePolicyRoutingSection(t *testing.T) {
 		if !strings.Contains(src, "?v=") {
 			t.Errorf("admin settings page loads %q with no cache identity; a cached script can omit new fields", src)
 		}
-		if want := controller + "?v=" + deliveredAssetDigest(t, controller); src != want {
+		if want := controller + "?v=" + shippedAssetDigest(t, controller); src != want {
 			t.Errorf("admin settings page loads %q, want %q so the identity follows the delivered bytes", src, want)
 		}
-		if src == versionedAssetURL(controller) {
+		if src == controller+"?v="+config.AppVersion {
 			t.Errorf("admin settings page loads %q, which is the release-version URL the predecessor also "+
 				"served; a returning browser keeps the incompatible controller", src)
 		}

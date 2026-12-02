@@ -1,13 +1,13 @@
 package handlers
 
-// Cache identity for the assets this delivery changed.
+// Cache identity for the assets this build ships.
 //
 // /static is served with Cache-Control: public, max-age=86400, so a browser
 // keeps an asset whose URL does not change. The release version moves only when
 // a release moves it; an asset edited inside one release therefore keeps the URL
 // its predecessor served, and a returning browser runs the previous bytes
-// against the new markup. A delivery routes such an asset through asset_url,
-// whose query is the digest of that asset's own bytes.
+// against the new markup. Every asset a shell links is therefore routed through
+// asset_url, whose query is the digest of that asset's own bytes.
 //
 // These checks read the RENDERED output of the shipped shells, because that is
 // what the browser receives. A scan of the template text cannot tell which
@@ -20,9 +20,10 @@ package handlers
 //
 //   - an enumeration renders every shell the production engine can execute, as
 //     an anonymous visitor and as an administrator, and requires every reference
-//     to an asset this delivery changed to carry the digest of the bytes this
-//     build ships; a bare reference to anything else fails unless it is a named
-//     asset this delivery did not touch;
+//     to a shipped asset — stylesheet, script or favicon — to carry the digest of
+//     the bytes this build ships. There is no exemption: a bare reference is
+//     reported for every asset, because a bare URL is the URL the predecessor was
+//     served under and the one a returning browser keeps for its freshness window;
 //   - a byte-change check renders base.html twice with one asset's bytes
 //     different and requires that asset's URL to move while other delivered
 //     URLs stay put, so the query is shown to be an identity rather than a
@@ -49,41 +50,6 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/web"
 )
-
-// untouchedBareShellAssets are the /static scripts a shipped shell requests with
-// no cache identity at all, and that this delivery did not change. They are
-// listed so the enumeration above can tell "served bare because untouched" from
-// "served bare because the delivery forgot it": an asset whose bytes this
-// delivery changed may not appear here, and a newly introduced bare reference
-// has to be reviewed and named here before the enumeration accepts it.
-//
-// An asset that moves to asset_url leaves this list. An asset that appears here
-// without review is exactly what the enumeration exists to stop.
-var untouchedBareShellAssets = []string{
-	"/static/js/captcha.js",
-	"/static/js/qrcode.min.js",
-	"/static/js/telemetry.js",
-}
-
-// preExistingContentIdentifiedShellAssets are /static scripts a shipped shell
-// already requests under their own content address although this delivery did
-// not change them: their identity was adopted by a delivery that is already on
-// main. They are named because the enumeration cannot tell "registered by this
-// delivery" from "registered by an earlier one" — the URL it reads is the same
-// digest form either way, and history is not available to a test.
-//
-// The entry exists so the reverse rule below stays strict rather than being
-// turned off: every other undeclared asset a shell asks for under its own
-// digest is still reported, which is the state a withdrawn registration leaves
-// behind. It is not a permission to serve these paths bare or at the release
-// version; only the reverse rule consults it. Each entry must be observed under
-// its digest in a real render, and an asset that joins web.DeliveredAssets has
-// to be removed here, because the two lists give opposite answers.
-var preExistingContentIdentifiedShellAssets = []string{
-	// The routing page's diagnosis controller: asset_url was adopted for it by
-	// the delivery that moved the policy surface onto that page.
-	"/static/js/policy_client_diag.js",
-}
 
 // shellRenderContexts are the sessions every shell is rendered with. A block
 // gated on a role could hold the only reference to an asset, so rendering only
@@ -167,68 +133,51 @@ func renderEveryShippedShell(t *testing.T) map[string]map[string]string {
 }
 
 // contentAddressed reports whether url requests path under the digest of the
-// bytes this build ships for it — the one identity form only asset_url emits. A
-// path this build does not embed cannot be content-addressed, so the comparison
-// is simply false rather than an error: an asset_url argument naming nothing is
-// a different defect.
+// bytes this build ships for it — the one identity form only asset_url emits. The
+// version is read as a QUERY PARAMETER (assetVersionParam), so a URL that carries
+// the digest beside another parameter is read the way a browser reads it rather
+// than compared as text; the same reading is used by assetByteFindings, so the two
+// render rules cannot disagree about one reference.
+//
+// A path this build does not embed cannot be content-addressed, so the comparison
+// is simply false rather than an error: an asset_url argument naming nothing is a
+// different defect.
 func contentAddressed(url, path string) bool {
 	digest, err := shippedAssetDigestOf(path)
 	if err != nil {
 		return false
 	}
-	return url == path+"?v="+digest
+	version, ok := assetVersionParam(url)
+	return ok && version == digest
 }
 
-// shellAssetFindings reports every script or stylesheet reference in one rendered
-// shell that breaks the delivery contract: a changed asset requested at anything
-// other than the digest of its bytes, a reference to an undeclared asset that is
-// requested at that asset's own digest, or a bare reference to an asset no one
-// has declared untouched. The enumeration and its control both judge a render
-// with this one rule, so the control proves the rule rather than a second copy of
-// it.
+// shellAssetFindings reports every asset reference in one rendered shell that
+// breaks the cache-identity contract. Every asset a shell links — stylesheet,
+// script or favicon — must be requested under the digest of its own bytes, and
+// there is no exemption list: a bare reference reports the same defect as a wrong
+// one, because its URL is the one the predecessor was served under and a browser
+// inside the freshness window keeps loading the predecessor bytes from it.
+//
+// The enumeration and its controls both judge a render with this one rule, so the
+// controls prove the rule rather than a second copy of it.
 func shellAssetFindings(t *testing.T, shell, markup string) []string {
 	t.Helper()
 	links := collectShellLinks(t, markup)
 	var findings []string
-	for _, url := range append(append([]string{}, links.stylesheets...), links.scripts...) {
+	for _, url := range links.all() {
 		path, _, hasQuery := strings.Cut(url, "?")
-		if slices.Contains(web.DeliveredAssets, path) {
-			want := path + "?v=" + shippedAssetDigest(t, path)
-			if !hasQuery || url != want {
-				findings = append(findings, shell+": this delivery changed the bytes of "+path+
-					", but the shell requests it at "+quoteURL(url)+"; it must be requested at "+
-					quoteURL(want)+", because the URL the predecessor served is what a browser "+
-					"inside the one-day freshness window still holds the old bytes under")
-			}
+		if contentAddressed(url, path) {
 			continue
 		}
-		if hasQuery {
-			// An unchanged asset keeps whatever identity it already carries —
-			// except the one identity only asset_url emits. A reference whose
-			// query is the digest of that asset's own bytes says the asset's
-			// bytes moved with a delivery, so the asset belongs in
-			// web.DeliveredAssets; if it is not there, the registration was
-			// withdrawn (or never made) while the shell still asks for it under
-			// its content address, and every other check in this file reads the
-			// list rather than the URL and would accept it silently. The paths
-			// whose identity an earlier delivery registered are the one thing
-			// this build cannot attribute, so they are named instead.
-			if contentAddressed(url, path) && !slices.Contains(preExistingContentIdentifiedShellAssets, path) {
-				findings = append(findings, shell+": "+path+" is requested under the digest of its "+
-					"own bytes, but web.DeliveredAssets does not name it; a shell asks for that "+
-					"form only for an asset this delivery changed, so either the asset belongs "+
-					"in web.DeliveredAssets and must be enumerated, or the reference has to go "+
-					"back to its predecessor form")
-			}
+		want := path + "?v=" + shippedAssetDigest(t, path)
+		if !hasQuery {
+			findings = append(findings, shell+": "+path+" is requested with no cache identity ("+
+				quoteURL(url)+"); request it through asset_url so its URL follows its bytes")
 			continue
 		}
-		if slices.Contains(untouchedBareShellAssets, path) {
-			continue
-		}
-		findings = append(findings, shell+": "+path+" is requested with no cache identity, and it is "+
-			"not a declared-untouched asset; either this delivery changed it, in which case it "+
-			"belongs in web.DeliveredAssets and must be requested through asset_url, or it is "+
-			"predecessor content that has to be named in untouchedBareShellAssets")
+		findings = append(findings, shell+": "+path+" is requested at "+quoteURL(url)+", want "+
+			quoteURL(want)+"; a version that is not the digest of the asset's bytes does not move when "+
+			"the file changes, so a browser inside the one-day freshness window keeps the old bytes")
 	}
 	return findings
 }
@@ -238,54 +187,22 @@ func quoteURL(url string) string {
 	return `"` + strings.ReplaceAll(url, `"`, `\"`) + `"`
 }
 
-// requireDisjointAssetLists stops one asset from being both changed and
-// untouched, or from carrying two different answers about its identity. The three
-// lists answer different questions; an entry in more than one would be exempted
-// by whichever branch the findings rule happened to read first.
-func requireDisjointAssetLists(t *testing.T) {
-	t.Helper()
-	for _, path := range untouchedBareShellAssets {
-		if slices.Contains(web.DeliveredAssets, path) {
-			t.Fatalf("%s is listed both as untouched and as changed by this delivery; one of the two "+
-				"lists is wrong and the enumeration would answer from whichever it reads first", path)
-		}
-	}
-	for _, path := range preExistingContentIdentifiedShellAssets {
-		if slices.Contains(web.DeliveredAssets, path) {
-			t.Fatalf("%s is listed both as changed by this delivery and as carrying an earlier "+
-				"delivery's content identity; one of the two lists is wrong, and the reverse rule "+
-				"would read whichever it consults first", path)
-		}
-		if slices.Contains(untouchedBareShellAssets, path) {
-			t.Fatalf("%s is listed both as untouched-and-bare and as content-identified by an "+
-				"earlier delivery; the two entries contradict each other", path)
-		}
-	}
-}
-
 // shellAssetEvidence is what one pass over every rendered shell observed, so the
 // assertions below read evidence rather than repeat the walk.
 type shellAssetEvidence struct {
 	// referenced maps each delivered asset to the shells that request it.
 	referenced map[string][]string
-	// observedBare is the set of /static paths some shell requests with no query.
-	observedBare map[string]bool
-	// observedContentAddressed is the set of /static paths some shell requests
-	// under the digest of their own bytes.
-	observedContentAddressed map[string]bool
 	// checked counts the asset references examined.
 	checked int
 }
 
 // collectShellAssetEvidence reads every reference in every rendered shell once,
 // records which shells load each delivered asset, and reports each reference
-// that breaks the delivery rule through the one rule function.
+// that breaks the cache-identity rule through the one rule function.
 func collectShellAssetEvidence(t *testing.T, rendered map[string]map[string]string) shellAssetEvidence {
 	t.Helper()
 	ev := shellAssetEvidence{
-		referenced:               map[string][]string{},
-		observedBare:             map[string]bool{},
-		observedContentAddressed: map[string]bool{},
+		referenced: map[string][]string{},
 	}
 	for shell, contexts := range rendered {
 		if len(contexts) != len(shellRenderContexts) {
@@ -293,14 +210,9 @@ func collectShellAssetEvidence(t *testing.T, rendered map[string]map[string]stri
 		}
 		for ctxName, markup := range contexts {
 			links := collectShellLinks(t, markup)
-			ev.checked += len(links.stylesheets) + len(links.scripts)
-			for _, url := range append(append([]string{}, links.stylesheets...), links.scripts...) {
-				path, _, hasQuery := strings.Cut(url, "?")
-				if !hasQuery {
-					ev.observedBare[path] = true
-				} else if contentAddressed(url, path) {
-					ev.observedContentAddressed[path] = true
-				}
+			ev.checked += len(links.all())
+			for _, url := range links.all() {
+				path, _, _ := strings.Cut(url, "?")
 				if slices.Contains(web.DeliveredAssets, path) && !slices.Contains(ev.referenced[path], shell) {
 					ev.referenced[path] = append(ev.referenced[path], shell)
 				}
@@ -313,19 +225,21 @@ func collectShellAssetEvidence(t *testing.T, rendered map[string]map[string]stri
 	return ev
 }
 
-// templateAssetRef is one /static script or stylesheet reference a shipped
-// template source names.
+// templateAssetRef is one /static reference a shipped template source names.
 type templateAssetRef struct {
 	// template is the template file that names it.
 	template string
 	// path is the asset path without a query.
 	path string
+	// identity is the form the template declared for this reference, read by the
+	// same classifier the settings surface uses.
+	identity assetIdentity
 }
 
-// templateAssetReferences returns every /static script and stylesheet reference
-// in every shipped template, in either identity form. It goes through the tag
-// classification the settings surface already uses, so the two scanners cannot
-// disagree about what a tag names.
+// templateAssetReferences returns every /static reference in every shipped
+// template, in any identity form: the src of a script, the href of a stylesheet
+// and the href of the favicon. It goes through the tag classification the settings
+// surface already uses, so the two scanners cannot disagree about what a tag names.
 func templateAssetReferences(t *testing.T) []templateAssetRef {
 	t.Helper()
 	templatesFS, err := web.GetTemplatesSubFS()
@@ -346,7 +260,7 @@ func templateAssetReferences(t *testing.T) []templateAssetRef {
 			if !ok {
 				continue
 			}
-			refs = append(refs, templateAssetRef{template: p, path: ref.path})
+			refs = append(refs, templateAssetRef{template: p, path: ref.path, identity: ref.identity})
 		}
 		return nil
 	})
@@ -354,7 +268,7 @@ func templateAssetReferences(t *testing.T) []templateAssetRef {
 		t.Fatalf("walk templates: %v", walkErr)
 	}
 	if len(refs) == 0 {
-		t.Fatal("no template names a /static script or stylesheet, so this coverage check examined nothing")
+		t.Fatal("no template names a /static asset, so this coverage check examined nothing")
 	}
 	return refs
 }
@@ -373,10 +287,11 @@ func executableTemplateNames() map[string]bool {
 	return names
 }
 
-// tagAssetValueOf returns the src or stylesheet href a tag carries, which is what
-// classifyAssetRef compares when the tag is not a content-derived action. Only a
-// script or a stylesheet link is an asset for this purpose: a favicon is not a
-// cached code path, and accepting it would force an unrelated asset into the rule.
+// tagAssetValueOf returns the src or asset href a tag carries, which is what
+// classifyAssetRef compares when the tag is not a content-derived action. A
+// script, a stylesheet link and the favicon link are assets for this purpose: all
+// three are served from /static under the same one-day lifetime, so all three
+// carry a URL a browser keeps.
 func tagAssetValueOf(tag string) string {
 	if strings.HasPrefix(tag, "<script") {
 		if m := scriptSrcAttr.FindStringSubmatch(tag); m != nil {
@@ -386,7 +301,11 @@ func tagAssetValueOf(tag string) string {
 	}
 	rel := linkRelAttr.FindStringSubmatch(tag)
 	href := linkHrefAttr.FindStringSubmatch(tag)
-	if rel == nil || href == nil || !stylesheetRelRe.MatchString(strings.ToLower(rel[1])) {
+	if rel == nil || href == nil {
+		return ""
+	}
+	relValue := strings.ToLower(rel[1])
+	if !stylesheetRelRe.MatchString(relValue) && relValue != "icon" {
 		return ""
 	}
 	return href[1]
@@ -395,11 +314,18 @@ func tagAssetValueOf(tag string) string {
 // TestEveryShellAssetReferenceIsExecutedAndRendered is the coverage proof for the
 // enumeration above, and it is reference-level rather than path-level: a check
 // that only asks "is this asset rendered somewhere" passes while a SECOND
-// reference to the same asset sits in a template nothing executes. Both facts
-// have to hold for each reference:
+// reference to the same asset sits in a template nothing executes, and a check
+// that only reads the rendered URL passes while the template source still spells a
+// bare form for a branch that render did not take. Three facts have to hold for
+// each reference:
 //
 //   - the template that names it is one the engine parsed, so the reference is
 //     not dead text in a file no shell loads;
+//   - the reference goes through asset_url, so no shipped template names a
+//     /static path in a form whose URL does not follow the asset's bytes. This is
+//     the source-level half of the rule: the render below can only judge the
+//     branches one context takes, and there is no reviewed bare form to fall back
+//     on, since the exemption list is gone;
 //   - the reference is reached by a real render, so its identity form is the one
 //     the enumeration above actually read.
 func TestEveryShellAssetReferenceIsExecutedAndRendered(t *testing.T) {
@@ -413,7 +339,7 @@ func TestEveryShellAssetReferenceIsExecutedAndRendered(t *testing.T) {
 	for _, contexts := range renderEveryShippedShell(t) {
 		for _, markup := range contexts {
 			links := collectShellLinks(t, markup)
-			for _, url := range append(append([]string{}, links.stylesheets...), links.scripts...) {
+			for _, url := range links.all() {
 				path, _, _ := strings.Cut(url, "?")
 				rendered[path] = true
 			}
@@ -430,6 +356,11 @@ func TestEveryShellAssetReferenceIsExecutedAndRendered(t *testing.T) {
 				"is executed by nothing and the enumeration cannot see it", ref.template, ref.path)
 			continue
 		}
+		if ref.identity != identityAssetBytes {
+			t.Errorf("%s names %s with identity %s; every shipped reference has to go through "+
+				"asset_url, because a bare or release-versioned URL does not move when the asset's "+
+				"bytes do", ref.template, ref.path, ref.identity)
+		}
 		if !rendered[ref.path] {
 			t.Errorf("%s names %s, but no rendered shell requests it; the reference is not reached by "+
 				"any render this enumeration performs, so its identity form is unchecked", ref.template, ref.path)
@@ -441,34 +372,15 @@ func TestEveryShellAssetReferenceIsExecutedAndRendered(t *testing.T) {
 // enumeration: every shell the production engine executes, in every rendered
 // context, requests each asset this delivery changed at the digest of its bytes.
 func TestEveryShippedShellRequestsDeliveredAssetsUnderTheirBytes(t *testing.T) {
-	requireDisjointAssetLists(t)
 	ev := collectShellAssetEvidence(t, renderEveryShippedShell(t))
 
 	if ev.checked == 0 {
-		t.Fatal("no shell referenced a /static script or stylesheet, so the enumeration examined nothing")
+		t.Fatal("no shell referenced a /static asset, so the enumeration examined nothing")
 	}
 
-	// The untouched list is an allowlist, so an entry no shell actually emits is a
-	// standing permission for a bare reference nobody reviewed: rename a file and
-	// the old name could reappear, served bare, and be accepted without comment.
-	// Every entry has to be observed bare in a real render.
-	for _, path := range untouchedBareShellAssets {
-		if !ev.observedBare[path] {
-			t.Errorf("%s is declared untouched but no rendered shell requests it without a cache "+
-				"identity; the entry grants a standing exemption to a reference that no longer exists", path)
-		}
-	}
-
-	// The pre-existing identity list names paths whose digest form this delivery
-	// cannot take credit for. An entry no shell requests under its digest any more
-	// would exempt nothing and would outlive the reference it was reviewed for.
-	for _, path := range preExistingContentIdentifiedShellAssets {
-		if !ev.observedContentAddressed[path] {
-			t.Errorf("%s is declared as carrying an earlier delivery's content identity, but no "+
-				"rendered shell requests it under the digest of its bytes; the entry no longer "+
-				"describes a shipped reference", path)
-		}
-	}
+	// The pre-existing identity list is gone with the rule it served: every asset a
+	// shell links is identified by its own bytes now, so a digest form no longer
+	// says anything about which delivery changed the file.
 
 	// A delivered asset no shell references would carry an identity nothing
 	// checks, and the list would look complete while describing a file nobody
@@ -521,7 +433,7 @@ func urlForAsset(t *testing.T, markup, path string) string {
 	t.Helper()
 	links := collectShellLinks(t, markup)
 	found := ""
-	for _, url := range append(append([]string{}, links.stylesheets...), links.scripts...) {
+	for _, url := range links.all() {
 		base, _, _ := strings.Cut(url, "?")
 		if base != path {
 			continue
@@ -549,6 +461,43 @@ func deliveredStaticCopy(t *testing.T, paths ...string) fstest.MapFS {
 	return root
 }
 
+// templateAssetPaths returns every /static path the given shipped template files
+// resolve through asset_url, in document order and without duplicates. A root
+// built from this list cannot be missing an asset the shell asks for, so a shell
+// that starts linking one more asset fails on the missing file instead of
+// rendering against a root nobody remembered to update.
+func templateAssetPaths(t *testing.T, files ...string) []string {
+	t.Helper()
+	templatesFS, err := web.GetTemplatesSubFS()
+	if err != nil {
+		t.Fatalf("GetTemplatesSubFS: %v", err)
+	}
+	var paths []string
+	for _, name := range files {
+		body, err := fs.ReadFile(templatesFS, name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		for _, m := range assetURLAction.FindAllStringSubmatch(string(body), -1) {
+			if !slices.Contains(paths, m[1]) {
+				paths = append(paths, m[1])
+			}
+		}
+	}
+	if len(paths) == 0 {
+		t.Fatalf("no template in %v names an asset through asset_url, so a fixture root built "+
+			"from it would exercise nothing", files)
+	}
+	return paths
+}
+
+// deliveredStaticCopyFor is deliveredStaticCopy over every asset the given
+// template files ask for.
+func deliveredStaticCopyFor(t *testing.T, files ...string) fstest.MapFS {
+	t.Helper()
+	return deliveredStaticCopy(t, templateAssetPaths(t, files...)...)
+}
+
 // TestDeliveredAssetURLMovesWithTheBytes is the identity regression on a real
 // shell render: base.html is rendered twice with the table engine's bytes
 // changed in between, and its URL must move while the other delivered URL the
@@ -558,10 +507,9 @@ func TestDeliveredAssetURLMovesWithTheBytes(t *testing.T) {
 	const changed = "/static/js/tables.js"
 	const other = "/static/css/vpn.css"
 
-	// Include every shell asset resolved through asset_url, even when its URL
-	// is not one of the two this byte-mutation check follows.
-	root := deliveredStaticCopy(t, changed, other, "/static/css/settings.css",
-		"/static/css/layout.css", "/static/css/components.css", "/static/js/ui.js")
+	// Every asset base.html resolves through asset_url, read from the shipped
+	// template, so the root cannot be missing one this check does not follow.
+	root := deliveredStaticCopyFor(t, "base.html")
 	before := renderBaseShellWithIdentityRoot(t, root)
 	beforeURL := urlForAsset(t, before, changed)
 	if beforeURL == "" {
@@ -654,22 +602,19 @@ func TestShellAssetEnumerationRejectsABareOrReleaseVersionedDeliveredAsset(t *te
 	}
 }
 
-// TestShellAssetEnumerationRejectsAnUndeclaredAssetAtItsOwnDigest is the control
-// for the reverse direction of the rule, and it works on a real render: it moves
-// one asset this delivery did not change onto its own content address, which is
-// the reference state a withdrawn registration leaves behind. Every other check in
-// this file reads web.DeliveredAssets rather than the URL, so without this control
-// the reverse rule could be green because it never looks at a reference whose
-// asset the list has lost.
+// TestShellAssetEnumerationRejectsAVersionQueryOnAnyAsset is the control for the
+// rule's strongest direction, and it works on a real render: a version query that is
+// not the asset's own digest is reported for an asset no delivery ever changed, not
+// only for the assets web.DeliveredAssets names. Without this control the rule could
+// be green because it only ever looks at delivered assets.
 //
-// The negative half matters as much: the same reference at the release version is
-// still accepted, so the rule rejects the content address of an undeclared asset
-// rather than every query, and an unchanged asset keeps the identity it carries.
-func TestShellAssetEnumerationRejectsAnUndeclaredAssetAtItsOwnDigest(t *testing.T) {
-	// A declared-untouched bare asset, so the unmutated render is accepted and
-	// the rejection below is the reverse rule firing on the digest form. It must
-	// never be named in web.DeliveredAssets; a delivery that registers it has to
-	// move this constant to another bare asset, and the guard below says so.
+// The other half matters as much: the same reference under the digest of its own
+// bytes is accepted, so the rule accepts a content address for any asset rather
+// than rejecting every query.
+func TestShellAssetEnumerationRejectsAVersionQueryOnAnyAsset(t *testing.T) {
+	// An asset of the shared layout that this delivery did not change. It must never
+	// be named in web.DeliveredAssets; a delivery that registers it has to move this
+	// constant to another asset, and the guard below says so.
 	const undeclared = "/static/js/telemetry.js"
 
 	rendered := renderEveryShippedShell(t)["base.html"]["admin"]
@@ -677,52 +622,149 @@ func TestShellAssetEnumerationRejectsAnUndeclaredAssetAtItsOwnDigest(t *testing.
 		t.Fatal("base.html was not rendered, so this control has nothing to mutate")
 	}
 	if slices.Contains(web.DeliveredAssets, undeclared) {
-		t.Fatalf("%s is listed as changed by this delivery, so it cannot stand in for an "+
-			"undeclared asset", undeclared)
+		t.Fatalf("%s is listed as changed by a delivery, so it cannot stand in for an "+
+			"asset no delivery changed", undeclared)
 	}
-	bare := urlForAsset(t, rendered, undeclared)
-	if bare != undeclared {
-		t.Fatalf("base.html requests %s at %q, so it is not the bare reference this control "+
-			"rewrites", undeclared, bare)
+	identified := urlForAsset(t, rendered, undeclared)
+	if want := undeclared + "?v=" + shippedAssetDigest(t, undeclared); identified != want {
+		t.Fatalf("base.html requests %s at %q, want %q; this control rewrites the content "+
+			"address it reads", undeclared, identified, want)
 	}
 
 	// Positive control: the unmutated render is accepted, so a rejection below is
 	// attributable to the mutation rather than to the rule failing always.
 	if findings := shellAssetFindings(t, "base.html", rendered); len(findings) != 0 {
-		t.Fatalf("the shipped render is reported as broken, so the control below would prove "+
+		t.Fatalf("the shipped render is reported as broken, so the controls below would prove "+
 			"nothing: %v", findings)
 	}
 
+	// A digest that is well formed but belongs to another asset: the rule reads the
+	// value, so a plausible-looking wrong identity is reported too.
+	otherDigest := shippedAssetDigest(t, "/static/css/tokens.css")
 	digestRef := `src="` + undeclared + "?v=" + shippedAssetDigest(t, undeclared) + `"`
-	mutated := strings.Replace(rendered, `src="`+bare+`"`, digestRef, 1)
-	if mutated == rendered {
-		t.Fatalf("could not move %s onto its own content address; the control would pass without "+
-			"exercising the rule", undeclared)
-	}
-	findings := shellAssetFindings(t, "base.html", mutated)
-	if len(findings) == 0 {
-		t.Fatalf("an undeclared asset requested under the digest of its own bytes was accepted; " +
-			"withdrawing a registration from web.DeliveredAssets would go unnoticed")
-	}
-	if !strings.Contains(strings.Join(findings, "\n"), undeclared) {
-		t.Fatalf("the finding does not name %s: %v", undeclared, findings)
+	releaseRef := `src="` + undeclared + "?v=" + config.AppVersion + `"`
+	otherAssetRef := `src="` + undeclared + "?v=" + otherDigest + `"`
+	if releaseRef == digestRef || otherAssetRef == digestRef || otherAssetRef == releaseRef {
+		t.Fatalf("%s's digest, the release version and another asset's digest coincide, so this "+
+			"control cannot tell them apart", undeclared)
 	}
 
-	// Negative control: the identity an unchanged asset legitimately keeps is not
-	// what the reverse rule rejects.
-	releaseRef := `src="` + undeclared + "?v=" + config.AppVersion + `"`
-	if releaseRef == digestRef {
-		t.Fatalf("%s at the release version is also its digest form, so this negative control "+
-			"cannot tell the two rules apart", undeclared)
+	rejected := map[string]string{
+		"the release version":        releaseRef,
+		"another asset's digest":     otherAssetRef,
+		"an empty version parameter": `src="` + undeclared + `?v="`,
 	}
-	atRelease := strings.Replace(rendered, `src="`+bare+`"`, releaseRef, 1)
-	if atRelease == rendered {
-		t.Fatal("could not rewrite the reference to the release version; the control would prove " +
-			"nothing")
+	for name, replacement := range rejected {
+		mutated := strings.Replace(rendered, digestRef, replacement, 1)
+		if mutated == rendered {
+			t.Fatalf("could not rewrite the reference to %s; the control would prove nothing", name)
+		}
+		findings := shellAssetFindings(t, "base.html", mutated)
+		if len(findings) == 0 {
+			t.Fatalf("%s requested under %s was accepted; the rule only reports the "+
+				"assets a delivery happens to have registered", undeclared, name)
+		}
+		if !strings.Contains(strings.Join(findings, "\n"), undeclared) {
+			t.Fatalf("the finding for %s does not name %s: %v", name, undeclared, findings)
+		}
 	}
-	if findings := shellAssetFindings(t, "base.html", atRelease); len(findings) != 0 {
-		t.Fatalf("an unchanged asset at the release version was reported, so the reverse rule "+
-			"rejects every query rather than the content address of an undeclared asset: %v", findings)
+
+	// The content address stays accepted, and it is read as a query parameter: the
+	// digest beside another parameter identifies the asset just as the digest alone
+	// does, while a query that carries no version at all is still reported. This is
+	// the same reading assetByteFindings uses, so the two render rules agree.
+	beside := strings.Replace(rendered,
+		digestRef, `src="`+undeclared+"?theme=dark&v="+shippedAssetDigest(t, undeclared)+`"`, 1)
+	if beside == rendered {
+		t.Fatalf("could not move %s beside another parameter; the control would prove nothing", undeclared)
+	}
+	if findings := shellAssetFindings(t, "base.html", beside); len(findings) != 0 {
+		t.Fatalf("%s at the digest of its own bytes, beside another parameter, was reported; the "+
+			"rule rejects a content address rather than the predecessor forms: %v", undeclared, findings)
+	}
+
+	noVersion := strings.Replace(rendered, digestRef, `src="`+undeclared+`?theme=dark"`, 1)
+	if noVersion == rendered {
+		t.Fatalf("could not strip the version from %s; the control would prove nothing", undeclared)
+	}
+	if findings := shellAssetFindings(t, "base.html", noVersion); len(findings) == 0 {
+		t.Fatalf("%s with a query that carries no version was accepted; a query is not an identity",
+			undeclared)
+	}
+}
+
+// TestLoginAndLayoutRequestTheirScriptsAndFaviconUnderTheirBytes is the delivery
+// check for the references this guard used to accept bare, on the renders that
+// actually ship them: the login page's CAPTCHA controller and the layout's QR
+// generator, telemetry module and favicon.
+//
+// Both directions are asserted per asset, because the digest assertion alone
+// cannot show the guard would notice the reference going back to the form it was
+// rejected for:
+//
+//   - the real render requests the asset at the digest of the bytes this build
+//     ships, so the shipped URL contract is what the browser receives;
+//   - rewriting that one reference to the bare path in the same render is reported
+//     by the enumeration rule, so the exemption cannot quietly return.
+func TestLoginAndLayoutRequestTheirScriptsAndFaviconUnderTheirBytes(t *testing.T) {
+	shells := []struct {
+		name   string
+		render func(t *testing.T) string
+		assets []string
+	}{
+		{
+			name:   "login.html",
+			render: renderLoginPage,
+			assets: []string{"/static/js/captcha.js", "/static/favicon.svg"},
+		},
+		{
+			// The layout is rendered through the page handler an administrator uses,
+			// so the head the browser receives is the one under test.
+			name:   "base.html (layout, via /settings)",
+			render: func(t *testing.T) string { return renderSettingsPage(t, models.RoleAdmin) },
+			assets: []string{"/static/js/qrcode.min.js", "/static/js/telemetry.js", "/static/favicon.svg"},
+		},
+	}
+
+	for _, shell := range shells {
+		t.Run(shell.name, func(t *testing.T) {
+			body := shell.render(t)
+			if strings.Contains(body, "{{") || strings.Contains(body, "<no value>") {
+				t.Fatal("the rendered shell leaks a template action or an empty value")
+			}
+
+			// Positive control: every reference the shipped render makes is accepted.
+			if findings := shellAssetFindings(t, shell.name, body); len(findings) != 0 {
+				t.Fatalf("the shipped render is reported as broken, so the controls below would "+
+					"prove nothing: %v", findings)
+			}
+
+			for _, path := range shell.assets {
+				want := path + "?v=" + shippedAssetDigest(t, path)
+				identified := urlForAsset(t, body, path)
+				if identified != want {
+					t.Errorf("%s requests %s at %q, want %q (the digest of the shipped bytes); a "+
+						"bare or release-versioned URL here leaves a returning browser running the "+
+						"predecessor copy", shell.name, path, identified, want)
+					continue
+				}
+
+				bare := strings.Replace(body, `"`+identified+`"`, `"`+path+`"`, 1)
+				if bare == body {
+					t.Errorf("could not rewrite %s to its bare form; the control would prove nothing", path)
+					continue
+				}
+				findings := shellAssetFindings(t, shell.name, bare)
+				if len(findings) == 0 {
+					t.Errorf("%s requesting %s bare was accepted; the guard cannot fail on the "+
+						"defect it exists to catch", shell.name, path)
+					continue
+				}
+				if !strings.Contains(strings.Join(findings, "\n"), path) {
+					t.Errorf("the finding for the bare %s does not name it: %v", path, findings)
+				}
+			}
+		})
 	}
 }
 
@@ -759,6 +801,17 @@ func TestRegeneratedStylesheetBundleHasNoShellReader(t *testing.T) {
 	}
 }
 
+// serverShellTemplateFiles are the files the production engine parses for the
+// server page: the layout, the layout partials and the page itself. The fixture
+// render and the fixture root both read this list, so the two cannot disagree
+// about which templates are exercised.
+func serverShellTemplateFiles() []string {
+	files := make([]string, 0, len(web.LayoutPartials)+2)
+	files = append(files, "base.html")
+	files = append(files, web.LayoutPartials...)
+	return append(files, "server.html")
+}
+
 // renderServerShellWithIdentityRoot renders the shipped server page with
 // asset_url bound to root, so a check can vary the controller's bytes and read
 // the URL the same template logic emits. It parses the set the production engine
@@ -770,10 +823,7 @@ func renderServerShellWithIdentityRoot(t *testing.T, root fs.FS) string {
 	if err != nil {
 		t.Fatalf("GetTemplatesSubFS: %v", err)
 	}
-	files := make([]string, 0, len(web.LayoutPartials)+2)
-	files = append(files, "base.html")
-	files = append(files, web.LayoutPartials...)
-	files = append(files, "server.html")
+	files := serverShellTemplateFiles()
 
 	funcs := baseFuncMap()
 	funcs["asset_url"] = func(path string) (string, error) {
@@ -832,9 +882,7 @@ func TestServerPageControllerURLMovesWithTheBytes(t *testing.T) {
 	// The page inherits the shell's links, so the root has to hold every asset
 	// base.html and server.html ask for through the identity. Only the
 	// controller's URL is followed here.
-	root := deliveredStaticCopy(t, controller, other, "/static/css/settings.css",
-		"/static/js/tables.js", "/static/js/server_telemetry.js", "/static/css/layout.css",
-		"/static/css/components.css", "/static/js/ui.js")
+	root := deliveredStaticCopyFor(t, serverShellTemplateFiles()...)
 	before := renderServerShellWithIdentityRoot(t, root)
 	beforeURL := urlForAsset(t, before, controller)
 	if beforeURL == "" {

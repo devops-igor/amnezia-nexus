@@ -661,8 +661,11 @@ func TestRenderedVPNTemplateRejectPreBootstrapMutants(t *testing.T) {
 	})
 
 	t.Run("CoreScriptOrderSwapped", func(t *testing.T) {
-		s1 := `<script src="/static/js/qrcode.min.js"></script>`
-		s2 := `<script src="/static/js/api.js?v=` + vpnTestAppVersion + `"></script>`
+		// Both tags are read from the render: the shipped URLs carry the digest of
+		// each script's bytes, so a literal bare tag matches nothing the page emits
+		// and the mutation would silently swap something else or nothing at all.
+		s1 := `<script ` + emittedSrcAttr(t, rendered, "/static/js/qrcode.min.js") + `></script>`
+		s2 := `<script ` + emittedSrcAttr(t, rendered, "/static/js/api.js") + `></script>`
 		mutated := strings.Replace(rendered, s1, "__PLACEHOLDER__", 1)
 		mutated = strings.Replace(mutated, s2, s1, 1)
 		mutated = strings.Replace(mutated, "__PLACEHOLDER__", s2, 1)
@@ -691,9 +694,12 @@ func TestRenderedVPNTemplateRejectPreBootstrapMutants(t *testing.T) {
 	})
 
 	t.Run("CoreScriptNomodule", func(t *testing.T) {
-		mutated := strings.Replace(rendered, `src="/static/js/telemetry.js"`, `src="/static/js/telemetry.js" nomodule`, 1)
+		// Read the emitted attribute, for the same reason as the module-type mutant
+		// above: the telemetry module's URL carries the digest of its bytes.
+		target := emittedSrcAttr(t, rendered, "/static/js/telemetry.js")
+		mutated := strings.Replace(rendered, target, withExtraAttribute(target, "nomodule"), 1)
 		if mutated == rendered {
-			t.Fatal("failed to apply core script nomodule mutation")
+			t.Fatalf("failed to apply core script nomodule mutation")
 		}
 		if err := validateRenderedVPNPage(mutated); err == nil {
 			t.Fatal("expected validateRenderedVPNPage to reject core script nomodule attribute, but it passed")
