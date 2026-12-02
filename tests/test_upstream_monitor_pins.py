@@ -375,26 +375,175 @@ def test_the_qualification_job_uses_the_emitted_shared_image() -> None:
     assert _literal_image_references(text) == []
 
 
+def _shell_block(script: str, opener: str) -> str:
+    """The lines of the ``if`` block that starts at ``opener``, closing ``fi`` included."""
+    lines = script.splitlines()
+    start = next(
+        (index for index, line in enumerate(lines) if line.strip().startswith(opener)), None
+    )
+    if start is None:
+        raise AssertionError(f"shell block not found: {opener}")
+    depth = 0
+    for index in range(start, len(lines)):
+        stripped = lines[index].strip()
+        if stripped.startswith("if ") or stripped == "if":
+            depth += 1
+        elif stripped == "fi":
+            depth -= 1
+            if depth == 0:
+                return "\n".join(lines[start : index + 1])
+    raise AssertionError(f"unterminated shell block: {opener}")
+
+
 def test_both_extractions_run_before_any_install_decision() -> None:
     """Extraction is the evidence, so it cannot sit behind "already installed"."""
     script = _toolchain_script()
 
     loader_call = script.index('extract_from_image "$MUSL_LOADER"')
     awg_call = script.index("extract_from_image /usr/local/bin/awg")
-    loader_install = script.index('if [ ! -f "$MUSL_LOADER" ]; then')
-    awg_install = script.index("if ! awg --version")
+    install_decision = script.index("if ! awg --version")
 
     # A runner that already has both binaries must still show both extractions:
     # otherwise a green run cannot tell reuse from extraction.
-    assert loader_call < loader_install, "the loader extraction must not be conditional"
-    assert awg_call < awg_install, "the awg extraction must not be conditional"
+    assert loader_call < awg_call < install_decision, script
 
-    # The installs stay conditional, and never replace a working loader.
-    for guard in (loader_install, awg_install):
-        block = script[guard : script.index("\nfi\n", guard)]
-        assert block.count("sudo install -m 755") == 1, block
+    # Installation keeps the original decision: nothing is installed unless the
+    # CLI does not already work, and then only the loader that is missing.
+    decision = _shell_block(script, "if ! awg --version")
+    assert decision.count("sudo install -m 755") == 2, decision
+    loader_guard = _shell_block(decision, 'if [ ! -f "$MUSL_LOADER" ]')
+    assert loader_guard.count("sudo install -m 755") == 1, loader_guard
+    assert decision.index('if [ ! -f "$MUSL_LOADER" ]') < decision.index(
+        'sudo install -m 755 "$EXTRACT_DIR/awg"'
+    ), decision
     assert script.count("Installed ") == 2
     assert "Extracted $1 from ${QUALIFICATION_IMAGE}" in script
+
+
+def _shim(directory: Path, name: str, body: str) -> None:
+    """A disposable executable standing in for one command the step calls."""
+    script = directory / name
+    script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    script.chmod(0o755)
+
+
+def _run_toolchain_step(
+    tmp_path: Path, *, awg_works: bool, loader_present: bool
+) -> tuple[subprocess.CompletedProcess[str], list[str], Path, Path]:
+    """Run the shipped step with disposable commands, paths and installations."""
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    payload_path = tmp_path / "payload"
+    payload_path.write_bytes(_ELF_HEADER + b"\x00" * 8)
+    record = tmp_path / "installs"
+    record.write_text("", encoding="utf-8")
+    loader = tmp_path / "sandbox" / "ld-musl-x86_64.so.1"
+    loader.parent.mkdir()
+    if loader_present:
+        loader.write_bytes(b"existing loader")
+    cli = tmp_path / "sandbox" / "awg"
+
+    _shim(shim, "sudo", 'exec "$@"\n')
+    _shim(shim, "docker", f"cat {shlex.quote(str(payload_path))}\n")
+    _shim(
+        shim,
+        "install",
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(record))}\ncp "$3" "$4"\n',
+    )
+    _shim(shim, "go", 'echo "go version go1.26.11 linux/amd64"\n')
+    _shim(shim, "amneziawg-go", 'echo "amneziawg-go test"\n')
+    _shim(shim, "awg", "exit 0\n" if awg_works else "exit 1\n")
+
+    # Only the resolution table and the CLI destination are redirected into the
+    # sandbox. Every decision, guard and message stays exactly as shipped.
+    script = _toolchain_script()
+    for original, disposable in (
+        (
+            "x86_64|amd64)  MUSL_LOADER=/lib/ld-musl-x86_64.so.1 ;;",
+            f"x86_64|amd64)  MUSL_LOADER={shlex.quote(str(loader))} ;;",
+        ),
+        (
+            'sudo install -m 755 "$EXTRACT_DIR/awg" /usr/local/bin/awg',
+            f'sudo install -m 755 "$EXTRACT_DIR/awg" {shlex.quote(str(cli))}',
+        ),
+    ):
+        assert original in script, original
+        script = script.replace(original, disposable)
+
+    runner = tmp_path / "runner.sh"
+    runner.write_text(
+        f"QUALIFICATION_IMAGE='example.invalid/qualification:test'\n{script}\n",
+        encoding="utf-8",
+    )
+    extract_dir = tmp_path / "extract"
+    extract_dir.mkdir()
+    result = subprocess.run(
+        ["bash", str(runner)],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}",
+            "TMPDIR": str(extract_dir),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    installs = [line for line in record.read_text(encoding="utf-8").splitlines() if line]
+    return result, installs, loader, cli
+
+
+def _extracted_lines(result: subprocess.CompletedProcess[str]) -> list[str]:
+    return [line for line in result.stdout.splitlines() if line.startswith("Extracted ")]
+
+
+def test_a_working_awg_extracts_both_binaries_and_installs_nothing(tmp_path: Path) -> None:
+    """The original behaviour: a working CLI means the system is left untouched."""
+    result, installs, _loader, _cli = _run_toolchain_step(
+        tmp_path, awg_works=True, loader_present=False
+    )
+
+    assert result.returncode == 0, result.stderr
+    extracted = _extracted_lines(result)
+    assert len(extracted) == 2, result.stdout
+    digest = hashlib.sha256(_ELF_HEADER + b"\x00" * 8).hexdigest()
+    for line in extracted:
+        assert line.startswith("Extracted ") and "from example.invalid/qualification:test:" in line
+        assert line.endswith(f"bytes, sha256 {digest}"), line
+    assert installs == [], installs
+    assert "Installed " not in result.stdout
+
+
+def test_a_broken_awg_installs_the_loader_then_the_cli(tmp_path: Path) -> None:
+    """The original order and scope: missing loader first, then the CLI."""
+    payload = _ELF_HEADER + b"\x00" * 8
+    result, installs, loader, cli = _run_toolchain_step(
+        tmp_path, awg_works=False, loader_present=False
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert len(_extracted_lines(result)) == 2, result.stdout
+    assert len(installs) == 2, installs
+    assert installs[0].startswith("-m 755 ") and installs[0].endswith(str(loader)), installs
+    assert installs[1].startswith("-m 755 ") and installs[1].endswith(str(cli)), installs
+    assert loader.read_bytes() == payload
+    assert cli.read_bytes() == payload
+    assert "Installed musl loader" in result.stdout
+    assert "Installed awg CLI" in result.stdout
+
+
+def test_an_existing_loader_is_kept_when_the_cli_is_broken(tmp_path: Path) -> None:
+    """A present loader is never replaced, but both extractions are still proven."""
+    result, installs, loader, cli = _run_toolchain_step(
+        tmp_path, awg_works=False, loader_present=True
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert len(_extracted_lines(result)) == 2, result.stdout
+    assert len(installs) == 1, installs
+    assert installs[0].endswith(str(cli)), installs
+    assert loader.read_bytes() == b"existing loader"
+    assert "Installed musl loader" not in result.stdout
+    assert "Installed awg CLI" in result.stdout
 
 
 @pytest.mark.parametrize(

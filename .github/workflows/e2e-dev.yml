@@ -303,10 +303,12 @@ jobs:
             *) echo "Unsupported architecture for the awg CLI tool: $(uname -m)" >&2; exit 1 ;;
           esac
           # Both binaries are extracted from the pinned image into a disposable
-          # directory on every run, and installed only where a working copy is
-          # absent. The extraction used to sit inside those "only if missing"
-          # branches, so a green run could not show whether the binaries came
-          # from this image or were already on the runner (issue #1003).
+          # directory on every run, so the log always shows where they came
+          # from. The extraction used to sit inside the "only if missing"
+          # branches, so a green run could not distinguish an extraction from
+          # reuse (issue #1003). Installation keeps its original decision: it
+          # happens only when the CLI does not already work, and then only the
+          # loader that is missing is added.
           EXTRACT_DIR="$(mktemp -d)"
           trap 'rm -rf "$EXTRACT_DIR"' EXIT
           extract_from_image() {  # <path inside the image> <local destination>
@@ -326,11 +328,12 @@ jobs:
           }
           extract_from_image "$MUSL_LOADER" "$EXTRACT_DIR/$(basename "$MUSL_LOADER")"
           extract_from_image /usr/local/bin/awg "$EXTRACT_DIR/awg"
-          if [ ! -f "$MUSL_LOADER" ]; then
-            sudo install -m 755 "$EXTRACT_DIR/$(basename "$MUSL_LOADER")" "$MUSL_LOADER"
-            echo "Installed musl loader $MUSL_LOADER from ${QUALIFICATION_IMAGE}"
-          fi
           if ! awg --version >/dev/null 2>&1; then
+            echo "Installing functional awg CLI tool and musl runtime..."
+            if [ ! -f "$MUSL_LOADER" ]; then
+              sudo install -m 755 "$EXTRACT_DIR/$(basename "$MUSL_LOADER")" "$MUSL_LOADER"
+              echo "Installed musl loader $MUSL_LOADER from ${QUALIFICATION_IMAGE}"
+            fi
             sudo install -m 755 "$EXTRACT_DIR/awg" /usr/local/bin/awg
             echo "Installed awg CLI /usr/local/bin/awg from ${QUALIFICATION_IMAGE}"
           fi
