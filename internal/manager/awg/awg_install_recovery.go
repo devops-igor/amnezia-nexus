@@ -123,7 +123,7 @@ func (m *AWGManager) verifyInstalledAWGRuntime(ctx context.Context, client ssh.S
 	cmd := fmt.Sprintf("docker exec %s awg showconf awg0", ssh.EscapeShellArg(name))
 	live, _, code, err := client.RunSudoCommand(ctx, cmd)
 	if err != nil || code != 0 {
-		return errors.New("cannot verify existing AWG runtime")
+		return errors.New("cannot read the running AWG configuration")
 	}
 	diskSections, err := installedAWGSections(saved)
 	if err != nil {
@@ -134,7 +134,7 @@ func (m *AWGManager) verifyInstalledAWGRuntime(ctx context.Context, client ssh.S
 		return err
 	}
 	if !reflect.DeepEqual(diskSections, liveSections) {
-		return errors.New("saved and live AWG state differ; refusing destructive retry")
+		return errors.New("saved and live AWG configuration differ")
 	}
 	return nil
 }
