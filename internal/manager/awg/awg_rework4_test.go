@@ -35,6 +35,11 @@ type rework4Host struct {
 	chmodErr         bool
 	restartErr       bool
 	transportUnknown bool
+	// stepStderr replaces the remote stderr of a failed required step, and
+	// stepTransportErr replaces the transport error returned for a lost reply.
+	// Tests use them to prove remote text never reaches the returned error.
+	stepStderr       string
+	stepTransportErr error
 	// staleRuntime makes the restarted container keep its previous interface
 	// configuration, so the readback disagrees with the saved config.
 	staleRuntime bool
@@ -72,7 +77,13 @@ func newRework4Host(t *testing.T, status string) *rework4Host {
 
 func (h *rework4Host) requiredStepFailure() (string, string, int, error) {
 	if h.transportUnknown {
+		if h.stepTransportErr != nil {
+			return "", "", 0, h.stepTransportErr
+		}
 		return "", "", 0, errors.New("ssh: connection lost after dispatch")
+	}
+	if h.stepStderr != "" {
+		return "", h.stepStderr, 1, nil
 	}
 	return "", "command failed", 1, nil
 }

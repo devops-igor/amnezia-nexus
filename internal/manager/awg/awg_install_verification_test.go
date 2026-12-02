@@ -150,12 +150,13 @@ func TestFreshAWGInstallRequiredStepFailureIsNotSuccess(t *testing.T) {
 		},
 		{
 			// The copy landed but the reply was lost: the outcome is unknown,
-			// not success, and the copy must not be issued again.
+			// not success, and the copy must not be issued again. The raw
+			// transport text is replaced by a bounded category.
 			name:        "config_copy_lost_reply",
 			mutate:      func(h *rework4Host) { h.copyConfigErr = true; h.transportUnknown = true },
 			failed:      cmdConfigCopy,
 			issued:      freshInstallRequiredSteps[:1],
-			wantErrPart: "connection lost",
+			wantErrPart: "AWG configuration copy failed: SSH transport error",
 		},
 		{
 			name:        "startup_script_copy_exit",
@@ -183,7 +184,7 @@ func TestFreshAWGInstallRequiredStepFailureIsNotSuccess(t *testing.T) {
 			mutate:      func(h *rework4Host) { h.restartErr = true; h.transportUnknown = true },
 			failed:      cmdRestart,
 			issued:      freshInstallRequiredSteps,
-			wantErrPart: "connection lost",
+			wantErrPart: "AWG service restart failed: SSH transport error",
 		},
 	}
 

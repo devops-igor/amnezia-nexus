@@ -362,20 +362,37 @@ iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || iptabl
 // runRequiredProvisioningStep runs one command whose effect a fresh AWG
 // installation depends on. A transport error leaves the remote outcome
 // unknown, and a non-zero exit can still follow partial script effects, so
-// both are failures here. Only stderr is quoted: stdout may carry remote data
-// that must not be copied into an operator-visible error.
+// both are failures here. The returned error names the phase and its outcome
+// but deliberately carries no remote text: stderr and transport error text
+// can hold credentials, hostnames or account detail, and the install handler
+// logs this error verbatim.
 func runRequiredProvisioningStep(ctx context.Context, client ssh.SSHClient, step, cmd string) error {
-	_, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	_, _, code, err := client.RunSudoCommand(ctx, cmd)
 	if err != nil {
-		return fmt.Errorf("%s failed: %w", step, err)
+		return fmt.Errorf("%s failed: %w", step, requiredStepTransportError(err))
 	}
 	if code != 0 {
-		if detail := strings.TrimSpace(errOut); detail != "" {
-			return fmt.Errorf("%s failed (exit %d): %s", step, code, detail)
-		}
 		return fmt.Errorf("%s failed (exit %d)", step, code)
 	}
 	return nil
+}
+
+// requiredStepTransportError reduces a transport failure to a bounded
+// category. Cancellation, deadline and connection state keep their typed
+// sentinels so callers can still classify an aborted install, while every
+// other transport error collapses to one fixed message and cannot carry
+// remote output or connection detail into operator-visible diagnostics.
+func requiredStepTransportError(err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ssh.ErrCommandTimeout):
+		return fmt.Errorf("timed out: %w", context.DeadlineExceeded)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("canceled: %w", context.Canceled)
+	case errors.Is(err, ssh.ErrNotConnected):
+		return fmt.Errorf("SSH connection unavailable: %w", ssh.ErrNotConnected)
+	default:
+		return errors.New("SSH transport error")
+	}
 }
 
 // Bounds for the fresh-install runtime readback. `docker restart` returns once
