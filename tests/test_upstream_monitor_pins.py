@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +27,18 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 READER = REPO_ROOT / "scripts" / "upstream_monitor_pins.py"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "upstream-monitor.yml"
+QUALIFICATION_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "e2e-dev.yml"
+
+# A literal AmneziaWG image reference: the pinned repository followed by a tag,
+# optionally digest-pinned. A workflow meant to consume the shared definition
+# may not spell one out, because a pin bump would leave it on the old image.
+_LITERAL_IMAGE = re.compile(r"devopsigor/amneziawg:[^\s\"'`]+")
+
+
+def _literal_image_references(text: str) -> list[str]:
+    """Every literal AmneziaWG image reference in ``text``."""
+    return _LITERAL_IMAGE.findall(text)
+
 
 # A tree in the shape the repository ships: the module path, the pinned
 # versions, the image repository and revision as literals, and the base image
@@ -274,3 +287,46 @@ def test_the_monitor_step_fails_instead_of_defaulting_when_a_pin_is_absent(
 
     assert exit_info.value.code != 0
     assert "pinned_repo" not in namespace
+
+
+# -- the qualification workflow -------------------------------------------------
+
+
+def test_the_qualification_job_uses_the_emitted_shared_image() -> None:
+    """The two extractions must consume the definition, not carry a copy of it."""
+    text = QUALIFICATION_WORKFLOW.read_text(encoding="utf-8")
+
+    # The value is emitted once, by the supported reader, into a step output.
+    assert 'PINS="$(python3 scripts/upstream_monitor_pins.py)"' in text
+    assert 'echo "image=${QUALIFICATION_IMAGE}" >> "$GITHUB_OUTPUT"' in text
+    # Nothing scrapes the pin out of Go source here; the emitter is the reader.
+    for scrape in (r"PinnedAWGBaseImage\s*=", r"PinnedAWGGoVersion\s*="):
+        assert scrape not in text, f"e2e-dev.yml must not scrape {scrape} out of Go source"
+    # ...and the extraction step consumes that output rather than its own copy.
+    assert "QUALIFICATION_IMAGE: ${{ steps.qual-image.outputs.image }}" in text
+
+    # Both extractions, the musl loader and the awg CLI, take the same value.
+    extractions = [line for line in text.splitlines() if "--entrypoint cat" in line]
+    assert len(extractions) == 2, extractions
+    for line in extractions:
+        assert '"$QUALIFICATION_IMAGE"' in line, line
+    assert _literal_image_references(text) == []
+
+
+def test_a_reintroduced_literal_image_tag_fails_the_guard() -> None:
+    """The regression must catch the literal, not merely happen to be green."""
+    text = QUALIFICATION_WORKFLOW.read_text(encoding="utf-8")
+    shipped = str(_load_reader().read_pins(REPO_ROOT)["base_image"])
+
+    reintroduced = text.replace(
+        'sudo docker run --rm --entrypoint cat "$QUALIFICATION_IMAGE"',
+        f"sudo docker run --rm --entrypoint cat {shipped}",
+        1,
+    )
+    assert reintroduced != text, "the extraction line the guard covers has moved"
+
+    assert _literal_image_references(reintroduced) == [shipped]
+
+    # A digest-pinned reference is a literal tag too, so it is caught as well.
+    digest_pinned = f"{shipped}@sha256:{'0' * 64}"
+    assert _literal_image_references(f"docker run {digest_pinned} true") == [digest_pinned]

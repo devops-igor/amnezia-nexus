@@ -262,8 +262,29 @@ jobs:
         run: |
           mkdir -p test-artifacts/runtime test-artifacts/public
 
+      - name: Resolve Qualification Image Pin
+        if: ${{ steps.qual-mode.outputs.mode != 'standard' }}
+        id: qual-image
+        run: |
+          # The qualification image is defined once in internal/version, which
+          # derives it from the pinned source version. Read it from that
+          # definition through the supported emitter instead of repeating the tag
+          # here: these literals kept extracting binaries from the previous image
+          # after a pin bump while everything else had moved (issue #1003).
+          PINS="$(python3 scripts/upstream_monitor_pins.py)"
+          QUALIFICATION_IMAGE="$(printf '%s' "${PINS}" \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["base_image"])')"
+          if [ -z "${QUALIFICATION_IMAGE}" ]; then
+            echo "Error: internal/version did not yield a qualification image." >&2
+            exit 1
+          fi
+          echo "image=${QUALIFICATION_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "Qualification image: ${QUALIFICATION_IMAGE}"
+
       - name: Ensure Qualification Toolchain
         if: ${{ steps.qual-mode.outputs.mode != 'standard' }}
+        env:
+          QUALIFICATION_IMAGE: ${{ steps.qual-image.outputs.image }}
         run: |
           mkdir -p bin
           # Build and install amneziawg-go userspace daemon if not already available
@@ -283,10 +304,10 @@ jobs:
               *) echo "Unsupported architecture for the awg CLI tool: $(uname -m)" >&2; exit 1 ;;
             esac
             if [ ! -f "$MUSL_LOADER" ]; then
-              sudo docker run --rm --entrypoint cat devopsigor/amneziawg:v3.1.20261116-1 "$MUSL_LOADER" | sudo tee "$MUSL_LOADER" >/dev/null
+              sudo docker run --rm --entrypoint cat "$QUALIFICATION_IMAGE" "$MUSL_LOADER" | sudo tee "$MUSL_LOADER" >/dev/null
               sudo chmod 755 "$MUSL_LOADER"
             fi
-            sudo docker run --rm --entrypoint cat devopsigor/amneziawg:v3.1.20261116-1 /usr/local/bin/awg | sudo tee /usr/local/bin/awg >/dev/null
+            sudo docker run --rm --entrypoint cat "$QUALIFICATION_IMAGE" /usr/local/bin/awg | sudo tee /usr/local/bin/awg >/dev/null
             sudo chmod 755 /usr/local/bin/awg
           fi
           echo "Toolchain status:"
