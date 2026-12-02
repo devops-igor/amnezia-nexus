@@ -45,8 +45,8 @@ func TestNotificationsSettingsTemplateContract(t *testing.T) {
 			t.Errorf("notification partial is missing element %q", id)
 		}
 	}
-	if !strings.Contains(templateText, `/static/js/notifications_settings.js?v={{ .app_version }}`) {
-		t.Error("notification module must load with a cache-busting version parameter")
+	if !strings.Contains(templateText, `{{ asset_url "/static/js/notifications_settings.js" }}`) {
+		t.Error("notification module must load under the digest of its own bytes, not a release constant")
 	}
 	if !strings.Contains(cardText, `{{ if is_admin .current_user }}`) {
 		t.Error("notification card must be guarded by the admin role")

@@ -705,15 +705,12 @@ func TestStyleCSSConcatenationParity(t *testing.T) {
 	}
 }
 
-// assetVersionAction is the template action that carries the release version in
-// a cache-busting query. It covers the assets a release changed.
-const assetVersionAction = "{{ .app_version }}"
-
-// versionedTemplateAsset is the src attribute a settings template must carry for
-// path. Every settings controller is served from /static, whose cached copy
-// outlives a release, so the attribute must name the release version.
-func versionedTemplateAsset(path string) string {
-	return `src="` + path + "?v=" + assetVersionAction + `"`
+// assetTemplateRef is how a shipped template must name the asset at path: through
+// asset_url, whose query is the digest of that asset's own bytes. The release
+// version is not an identity a template may spell any more, because it does not
+// move when the file changes.
+func assetTemplateRef(path string) string {
+	return `{{ asset_url "` + path + `" }}`
 }
 
 // stylesheetLinksOf reads the stylesheet links of one shell template as
@@ -758,12 +755,11 @@ func TestStylesheetTemplateLoadOrder(t *testing.T) {
 				if close := strings.Index(cleanHTML[lastIdx:], ">"); close >= 0 {
 					endIdx = lastIdx + close
 				}
-				// The actions allowed between the links are the two cache
-				// identities: the release version, and the asset's own bytes.
-				// Any other action (a conditional include, a range) could change
-				// which stylesheets load or in what order.
-				linkSpan := strings.ReplaceAll(cleanHTML[firstIdx:endIdx], assetVersionAction, "")
-				linkSpan = normalizeAssetActions(linkSpan)
+				// The only action allowed between the links is the asset's own
+				// bytes. Any other action (the release version, a conditional
+				// include, a range) could change which stylesheets load or in
+				// what order.
+				linkSpan := normalizeAssetActions(cleanHTML[firstIdx:endIdx])
 				if strings.Contains(linkSpan, "{{") {
 					t.Fatalf("%s contains Go template actions between stylesheet links", tmpl)
 				}
@@ -799,21 +795,17 @@ func TestStylesheetTemplateLoadOrder(t *testing.T) {
 		})
 	}
 
-	t.Run("OnlyTheCacheIdentityActionsAreAllowedBetweenLinks", func(t *testing.T) {
-		allowed := `<link href="/static/css/a.css?v={{ .app_version }}"><link href="/static/css/b.css?v={{ .app_version }}">`
-		if strings.Contains(strings.ReplaceAll(allowed, assetVersionAction, ""), "{{") {
-			t.Fatal("the version action should be one permitted action")
-		}
-		contentIdentity := `<link href="{{ asset_url "/static/css/a.css" }}"><link href="/static/css/b.css?v={{ .app_version }}">`
-		if strings.Contains(normalizeAssetActions(strings.ReplaceAll(contentIdentity, assetVersionAction, "")), "{{") {
-			t.Fatal("the content-derived action should be the other permitted action")
+	t.Run("OnlyTheAssetURLActionIsAllowedBetweenLinks", func(t *testing.T) {
+		allowed := `<link href="{{ asset_url "/static/css/a.css" }}"><link href="{{ asset_url "/static/css/b.css" }}">`
+		if strings.Contains(normalizeAssetActions(allowed), "{{") {
+			t.Fatal("the content-derived action should be the only permitted action between links")
 		}
 		for _, other := range []string{
+			`<link href="/static/css/a.css?v={{ .app_version }}"><link href="/static/css/b.css">`,
 			`<link href="/static/css/a.css?v={{ .other }}"><link href="/static/css/b.css">`,
 			`<link href="/static/css/a.css">{{ if .x }}<link href="/static/css/m.css">{{ end }}<link href="/static/css/b.css">`,
 		} {
-			rejected := strings.ReplaceAll(other, assetVersionAction, "")
-			if !strings.Contains(normalizeAssetActions(rejected), "{{") {
+			if !strings.Contains(normalizeAssetActions(other), "{{") {
 				t.Fatalf("a different action must still be rejected: %s", other)
 			}
 		}

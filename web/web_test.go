@@ -106,7 +106,7 @@ func TestModernJavaScriptAndInteractiveComponents(t *testing.T) {
 	}
 	baseStr := string(baseData)
 	requiredIntegrations := []string{
-		"src=\"/static/js/api.js",
+		`asset_url "/static/js/api.js"`,
 		"id=\"nexusConfirmModal\"",
 		"id=\"nexusConfirmTitle\"",
 		"id=\"nexusConfirmBody\"",

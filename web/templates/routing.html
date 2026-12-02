@@ -17,10 +17,10 @@
      The save model loads first: it discovers [data-settings-card] on its own and
      is what the policy controller reports its dirty and busy state through. Both
      register their DOMContentLoaded work in load order, so the module has to be
-     parsed before the controller that calls it. It keeps the application-version
-     query it carries on the Settings page, because its bytes move with the
-     release and not with this move. */}}
-<script src="/static/js/settings_cards.js?v={{ .app_version }}"></script>
+     parsed before the controller that calls it. It is requested through
+     asset_url like every other versioned asset, so its URL follows its own
+     bytes rather than the release constant. */}}
+<script src="{{ asset_url "/static/js/settings_cards.js" }}"></script>
 <div class="settings-grid">
     {{ template "settings_policy" . }}
     {{ template "settings_policy_client" . }}

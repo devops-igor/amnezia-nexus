@@ -52,7 +52,7 @@ func TestPolicyControllerURLIsDerivedFromItsBytes(t *testing.T) {
 		t.Fatalf("the settings page does not load %s at all", controller)
 	}
 
-	want := controller + "?v=" + deliveredAssetDigest(t, controller)
+	want := controller + "?v=" + shippedAssetDigest(t, controller)
 	if emitted != want {
 		t.Fatalf("the page requests %s at %q, want %q; a browser that cached this controller under "+
 			"another URL — the release-version URL the predecessor served — keeps running the "+
@@ -61,14 +61,14 @@ func TestPolicyControllerURLIsDerivedFromItsBytes(t *testing.T) {
 
 	// The URL must not be the release version. This is the specific identity the
 	// predecessor served, so asserting it directly states the defect that was fixed.
-	if versioned := versionedAssetURL(controller); emitted == versioned {
+	if versioned := controller + "?v=" + config.AppVersion; emitted == versioned {
 		t.Fatalf("the page requests %s at the release URL %q, which the predecessor also served; "+
 			"a returning browser keeps the incompatible controller", controller, versioned)
 	}
 
 	// And the digest must not accidentally coincide with the release constant, which
 	// would make the two identities indistinguishable for this asset.
-	if digest := deliveredAssetDigest(t, controller); digest == config.AppVersion {
+	if digest := shippedAssetDigest(t, controller); digest == config.AppVersion {
 		t.Fatalf("the controller's byte identity %q equals the release version, so it would follow "+
 			"the build rather than the bytes", digest)
 	}
