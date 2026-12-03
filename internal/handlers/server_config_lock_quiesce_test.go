@@ -235,6 +235,7 @@ func TestSaveServerConfigHandlerUnrelatedFailureKeepsGenericResponse(t *testing.
 // already had. It covers the install sibling, whose full fixture is heavier than the mapping.
 func TestRemoteLockQuiesceMappings(t *testing.T) {
 	quiesce := fmt.Errorf("acquire remote lock on server 7: %w", awg.ErrRemoteLockLegacyGateUnproven)
+	unsupported := fmt.Errorf("acquire remote lock on server 7: %w", awg.ErrRemoteLockCapabilityUnsupported)
 	invalidXray := fmt.Errorf("%w: bad json", xray.ErrInvalidConfiguration)
 	generic := errors.New("simulated apply failure")
 	dns := fmt.Errorf("%w: simulated", naive.ErrDNSValidation)
@@ -257,6 +258,17 @@ func TestRemoteLockQuiesceMappings(t *testing.T) {
 			wantStatus: http.StatusConflict,
 			wantCode:   "remote_lock_quiesce_required",
 			wantDetail: remoteLockQuiesceDetail,
+		},
+		{
+			name: "xray/naive save: unsupported lock capability",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeXrayOrNaiveSaveError(w, 7, err)
+				return true
+			},
+			err:        unsupported,
+			wantStatus: http.StatusConflict,
+			wantCode:   "remote_lock_unsupported",
+			wantDetail: remoteLockCapabilityDetail,
 		},
 		{
 			name: "xray/naive save: invalid configuration",
@@ -292,6 +304,17 @@ func TestRemoteLockQuiesceMappings(t *testing.T) {
 			wantDetail: remoteLockQuiesceDetail,
 		},
 		{
+			name: "awg save: unsupported lock capability",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeAWGSaveError(w, context.Background(), &models.Server{ID: 7}, err)
+				return true
+			},
+			err:        unsupported,
+			wantStatus: http.StatusConflict,
+			wantCode:   "remote_lock_unsupported",
+			wantDetail: remoteLockCapabilityDetail,
+		},
+		{
 			name: "awg save: unrelated failure",
 			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
 				h.writeAWGSaveError(w, context.Background(), &models.Server{ID: 7}, err)
@@ -312,6 +335,17 @@ func TestRemoteLockQuiesceMappings(t *testing.T) {
 			wantStatus: http.StatusConflict,
 			wantCode:   "remote_lock_quiesce_required",
 			wantDetail: remoteLockQuiesceDetail,
+		},
+		{
+			name: "install: unsupported lock capability",
+			apply: func(h *Handlers, w *httptest.ResponseRecorder, err error) bool {
+				h.writeInstallError(w, 7, err)
+				return true
+			},
+			err:        unsupported,
+			wantStatus: http.StatusConflict,
+			wantCode:   "remote_lock_unsupported",
+			wantDetail: remoteLockCapabilityDetail,
 		},
 		{
 			name: "install: dns validation",
@@ -352,14 +386,22 @@ func TestRemoteLockQuiesceMappings(t *testing.T) {
 	}
 }
 
-// TestRemoteLockQuiesceErrorIsNarrow proves the recognisable refusal is the only thing the
-// mapping claims, so an unrelated error is never turned into the quiesce instruction.
-func TestRemoteLockQuiesceErrorIsNarrow(t *testing.T) {
+// TestRemoteLockRefusalErrorIsNarrow proves the recognisable refusals are the only thing the
+// mapping claims, so an unrelated error is never turned into a fixed instruction.
+func TestRemoteLockRefusalErrorIsNarrow(t *testing.T) {
 	w := httptest.NewRecorder()
-	if (&Handlers{}).writeRemoteLockQuiesceError(w, 7, errors.New("simulated failure")) {
-		t.Fatal("an unrelated error was mapped to the quiesce instruction")
+	if (&Handlers{}).writeRemoteLockRefusalError(w, 7, errors.New("simulated failure")) {
+		t.Fatal("an unrelated error was mapped to a fixed remote lock instruction")
 	}
 	if w.Body.Len() != 0 {
 		t.Fatalf("an unrelated error produced a response: %s", w.Body.String())
 	}
+
+	// Control: the capability refusal is handled by the same mapping, so the assertion above
+	// is not passing for a function that never handles anything.
+	w = httptest.NewRecorder()
+	if !(&Handlers{}).writeRemoteLockRefusalError(w, 7, fmt.Errorf("acquire remote lock on server 7: %w", awg.ErrRemoteLockCapabilityUnsupported)) {
+		t.Fatal("the capability refusal was not mapped to its instruction")
+	}
+	assertServerConfigResponse(t, w, http.StatusConflict, "remote_lock_unsupported")
 }
