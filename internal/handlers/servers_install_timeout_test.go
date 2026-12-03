@@ -45,21 +45,23 @@ func TestInstallProtocolHandler_WriteDeadlineAndContextTimeout(t *testing.T) {
 	var capturedDeadline time.Time
 	var deadlineFound bool
 
-	mockSSH := &testMockSSHClient{
-		cmdFunc: func(ctx context.Context, cmd string) (string, string, int, error) {
-			// Remote-lock release/heartbeat calls have intentionally shorter child
-			// deadlines. Record the request budget, not the last cleanup call.
-			if dl, ok := ctx.Deadline(); ok {
-				if dl.After(capturedDeadline) {
-					capturedDeadline = dl
-				}
-				deadlineFound = true
+	mockSSH := &testMockSSHClient{}
+	mockSSH.cmdFunc = func(ctx context.Context, cmd string) (string, string, int, error) {
+		// Remote-lock release/heartbeat calls have intentionally shorter child
+		// deadlines. Record the request budget, not the last cleanup call.
+		if dl, ok := ctx.Deadline(); ok {
+			if dl.After(capturedDeadline) {
+				capturedDeadline = dl
 			}
-			if strings.Contains(cmd, "ss -lun") || strings.Contains(cmd, "docker ps") {
-				return "", "", 0, nil
-			}
-			return "ok", "", 0, nil
-		},
+			deadlineFound = true
+		}
+		if out, errOut, code, err, handled := mockSSH.handleAWGProvisioning(cmd); handled {
+			return out, errOut, code, err
+		}
+		if strings.Contains(cmd, "ss -lun") || strings.Contains(cmd, "docker ps") {
+			return "", "", 0, nil
+		}
+		return "ok", "", 0, nil
 	}
 	h, db, _ := setupTestHandlersWithMockSSH(t, mockSSH)
 	ctx := context.Background()

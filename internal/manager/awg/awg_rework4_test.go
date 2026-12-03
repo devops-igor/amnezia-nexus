@@ -3,6 +3,7 @@ package awg
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -26,6 +27,29 @@ type rework4Host struct {
 	listOutput string
 	runtimeErr bool
 	remnants   string
+	// Fresh-provisioning failure injection. Each flag fails one required step
+	// after its remote effect: a nonzero exit, or (transportUnknown) a lost
+	// reply whose effect may already have applied.
+	copyConfigErr    bool
+	copyStartErr     bool
+	chmodErr         bool
+	restartErr       bool
+	transportUnknown bool
+	// stepStderr replaces the remote stderr of a failed required step, and
+	// stepTransportErr replaces the transport error returned for a lost reply.
+	// Tests use them to prove remote text never reaches the returned error.
+	stepStderr       string
+	stepTransportErr error
+	// staleRuntime makes the restarted container keep its previous interface
+	// configuration, so the readback disagrees with the saved config.
+	staleRuntime bool
+	// savedConfigOverride replaces what the copy step stores, so the container
+	// disk disagrees with the configuration the install intended.
+	savedConfigOverride string
+	// runtimePendingAttempts makes showconf fail for the first N observations,
+	// as while the refreshed entrypoint is still bringing the interface up.
+	runtimePendingAttempts int
+	showconfCalls          int
 }
 
 func newRework4Host(t *testing.T, status string) *rework4Host {
@@ -51,9 +75,49 @@ func newRework4Host(t *testing.T, status string) *rework4Host {
 	return &rework4Host{mockAWGSSHClient: newMockAWGSSHClient(), status: status, config: conf, runtime: conf}
 }
 
+func (h *rework4Host) requiredStepFailure() (string, string, int, error) {
+	if h.transportUnknown {
+		if h.stepTransportErr != nil {
+			return "", "", 0, h.stepTransportErr
+		}
+		return "", "", 0, errors.New("ssh: connection lost after dispatch")
+	}
+	if h.stepStderr != "" {
+		return "", h.stepStderr, 1, nil
+	}
+	return "", "command failed", 1, nil
+}
+
 func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
 	h.commands = append(h.commands, cmd)
 	switch {
+	case strings.Contains(cmd, "docker cp") && strings.Contains(cmd, "_amnz_awg0.conf"):
+		h.config = string(h.files["/tmp/_amnz_awg0.conf"])
+		if h.savedConfigOverride != "" {
+			h.config = h.savedConfigOverride
+		}
+		if h.copyConfigErr {
+			return h.requiredStepFailure()
+		}
+		return "", "", 0, nil
+	case strings.Contains(cmd, "docker cp") && strings.Contains(cmd, "_amnz_start.sh"):
+		if h.copyStartErr {
+			return h.requiredStepFailure()
+		}
+		return "", "", 0, nil
+	case strings.Contains(cmd, "chmod +x /opt/amnezia/start.sh"):
+		if h.chmodErr {
+			return h.requiredStepFailure()
+		}
+		return "", "", 0, nil
+	case strings.Contains(cmd, "docker restart"):
+		if !h.staleRuntime {
+			h.runtime = h.config
+		}
+		if h.restartErr {
+			return h.requiredStepFailure()
+		}
+		return "amnezia-awg2", "", 0, nil
 	case strings.Contains(cmd, "find /opt/amnezia"):
 		return h.remnants, "", 0, nil
 	case strings.Contains(cmd, "docker ps -a"):
@@ -84,12 +148,15 @@ func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, s
 		h.status = "running"
 		return "amnezia-awg2", "", 0, nil
 	case strings.Contains(cmd, "showconf awg0"):
+		h.showconfCalls++
+		if h.runtimePendingAttempts > 0 {
+			h.runtimePendingAttempts--
+			return "", "interface not ready", 1, nil
+		}
 		if h.status != "running" || h.runtimeErr {
 			return "", "container stopped", 1, nil
 		}
 		return h.runtime, "", 0, nil
-	case strings.Contains(cmd, "docker cp") && strings.Contains(cmd, "_amnz_awg0.conf"):
-		h.config = string(h.files["/tmp/_amnz_awg0.conf"])
 	case strings.Contains(cmd, "docker run -d"):
 		h.status = "running"
 	}

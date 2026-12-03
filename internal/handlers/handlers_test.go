@@ -243,6 +243,9 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 	if strings.Contains(cmd, "docker --version") {
 		return "Docker version 24.0.5, build cedb786", "", 0, nil
 	}
+	if out, errOut, code, err, handled := m.handleAWGProvisioning(cmd); handled {
+		return out, errOut, code, err
+	}
 	if strings.Contains(cmd, "top -bn1") || strings.Contains(cmd, "===CPU===") {
 		return "===CPU===\n5.0\n===RAM===\n1048576 2097152\n===DISK===\n1073741824 2147483648\n===NET===\n1000 2000\n===UPTIME===\nup 10 days\n", "", 0, nil
 	}
@@ -258,6 +261,26 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 		return "", "", 0, nil
 	}
 	return "ok", "", 0, nil
+}
+
+// handleAWGProvisioning models the AWG container disk and running interface for
+// fixtures that install through the real manager: the configuration copy stores
+// the uploaded bytes, and both the saved and live readbacks return what that
+// copy actually applied. It reports whether cmd was one of those steps.
+func (m *testMockSSHClient) handleAWGProvisioning(cmd string) (string, string, int, error, bool) {
+	if strings.Contains(cmd, "docker cp") && strings.Contains(cmd, "_amnz_awg0.conf") {
+		if content, ok := m.uploadedFiles["/tmp/_amnz_awg0.conf"]; ok {
+			m.uploadedFiles["/opt/amnezia/awg/awg0.conf"] = content
+		}
+		return "ok", "", 0, nil, true
+	}
+	if strings.Contains(cmd, "tar -xOf") || strings.Contains(cmd, "showconf awg0") {
+		if content, ok := m.uploadedFiles["/opt/amnezia/awg/awg0.conf"]; ok {
+			return string(content), "", 0, nil, true
+		}
+		return "", "configuration unavailable", 1, nil, true
+	}
+	return "", "", 0, nil, false
 }
 
 func (m *testMockSSHClient) RunScript(ctx context.Context, script string) (string, string, int, error) {

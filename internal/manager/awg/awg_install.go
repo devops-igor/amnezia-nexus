@@ -2,10 +2,12 @@ package awg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
 	"net"
+	"reflect"
 	"strings"
 	"time"
 
@@ -254,7 +256,6 @@ func (m *AWGManager) initializeServerKeysAndConfig(ctx context.Context, client s
 			return fmt.Errorf("failed to generate server keypair: %w", err)
 		}
 	}
-	populateAWGServerProtocols(server, serverPubKey, port, awgParams)
 	serverPSK, err := GeneratePSK()
 	if err != nil {
 		return fmt.Errorf("failed to generate server psk: %w", err)
@@ -283,10 +284,18 @@ echo "%s" > %s
 	}
 	serverConfig := RenderServerConfig(serverPrivKey, AWGDefaults["subnet_ip"], AWGDefaults["subnet_cidr"], port, awgParams.MTU, awgParams, peers)
 	if err := client.UploadSudoFile(ctx, "/tmp/_amnz_awg0.conf", []byte(serverConfig), 0600); err != nil {
-		return err
+		return fmt.Errorf("failed to upload AWG configuration: %w", err)
 	}
-	_, _, _, _ = client.RunSudoCommand(ctx, fmt.Sprintf("docker cp '/tmp/_amnz_awg0.conf' %s:'/opt/amnezia/awg/awg0.conf'", ssh.EscapeShellArg(cName)))
+	// The steps from here to the restart are required for a truthful
+	// installation: a non-zero exit or a transport error leaves the remote
+	// effect unknown, so it is returned as a failure instead of being retried,
+	// replaced or reported as success. The staged copy carries the private key,
+	// so it is removed even when the copy itself failed.
+	copyConfigErr := runRequiredProvisioningStep(ctx, client, "AWG configuration copy", fmt.Sprintf("docker cp '/tmp/_amnz_awg0.conf' %s:'/opt/amnezia/awg/awg0.conf'", ssh.EscapeShellArg(cName)))
 	_, _, _, _ = client.RunSudoCommand(ctx, "rm -f /tmp/_amnz_awg0.conf")
+	if copyConfigErr != nil {
+		return copyConfigErr
+	}
 
 	startScript := `#!/bin/bash
 ip -4 rule del not fwmark 51820 table 51820 2>/dev/null || true
@@ -316,19 +325,130 @@ tail -f /dev/null
 `
 
 	if err := client.UploadSudoFile(ctx, "/tmp/_amnz_start.sh", []byte(startScript), 0755); err != nil {
+		return fmt.Errorf("failed to upload AWG startup script: %w", err)
+	}
+	copyStartErr := runRequiredProvisioningStep(ctx, client, "AWG startup-script copy", fmt.Sprintf("docker cp '/tmp/_amnz_start.sh' %s:'/opt/amnezia/start.sh'", ssh.EscapeShellArg(cName)))
+	_, _, _, _ = client.RunSudoCommand(ctx, "rm -f /tmp/_amnz_start.sh")
+	if copyStartErr != nil {
+		return copyStartErr
+	}
+	if err := runRequiredProvisioningStep(ctx, client, "AWG startup-script permission change", fmt.Sprintf("docker exec %s chmod +x /opt/amnezia/start.sh", ssh.EscapeShellArg(cName))); err != nil {
 		return err
 	}
-	_, _, _, _ = client.RunSudoCommand(ctx, fmt.Sprintf("docker cp '/tmp/_amnz_start.sh' %s:'/opt/amnezia/start.sh'", ssh.EscapeShellArg(cName)))
-	_, _, _, _ = client.RunSudoCommand(ctx, fmt.Sprintf("docker exec %s chmod +x /opt/amnezia/start.sh", ssh.EscapeShellArg(cName)))
-	_, _, _, _ = client.RunSudoCommand(ctx, "rm -f /tmp/_amnz_start.sh")
-	_, _, _, _ = client.RunSudoCommand(ctx, fmt.Sprintf("docker restart %s", ssh.EscapeShellArg(cName)))
+	if err := runRequiredProvisioningStep(ctx, client, "AWG service restart", fmt.Sprintf("docker restart %s", ssh.EscapeShellArg(cName))); err != nil {
+		return err
+	}
 
+	// Firewall application keeps its historical best-effort behavior: this
+	// slice does not change firewall or security rules, and a failed
+	// sysctl/iptables tail is not treated as proof of a working installation.
 	firewallScript := `
 sysctl -w net.ipv4.ip_forward=1
 iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || iptables -A INPUT -p icmp --icmp-type echo-request -j DROP
 `
 	_, _, _, _ = client.RunSudoScript(ctx, firewallScript)
+
+	// Published metadata is derived from an installation that has been proven:
+	// the saved configuration and the running interface must both match what
+	// this call intended. A missing, unreadable or mismatching readback is a
+	// failure, not a success with unverified state.
+	if err := m.verifyFreshAWGInstallation(ctx, client, cName, serverConfig); err != nil {
+		return err
+	}
+	populateAWGServerProtocols(server, serverPubKey, port, awgParams)
 	return nil
+}
+
+// runRequiredProvisioningStep runs one command whose effect a fresh AWG
+// installation depends on. A transport error leaves the remote outcome
+// unknown, and a non-zero exit can still follow partial script effects, so
+// both are failures here. The returned error names the phase and its outcome
+// but deliberately carries no remote text: stderr and transport error text
+// can hold credentials, hostnames or account detail, and the install handler
+// logs this error verbatim.
+func runRequiredProvisioningStep(ctx context.Context, client ssh.SSHClient, step, cmd string) error {
+	_, _, code, err := client.RunSudoCommand(ctx, cmd)
+	if err != nil {
+		return fmt.Errorf("%s failed: %w", step, requiredStepTransportError(err))
+	}
+	if code != 0 {
+		return fmt.Errorf("%s failed (exit %d)", step, code)
+	}
+	return nil
+}
+
+// requiredStepTransportError reduces a transport failure to a bounded
+// category. Cancellation, deadline and connection state keep their typed
+// sentinels so callers can still classify an aborted install, while every
+// other transport error collapses to one fixed message and cannot carry
+// remote output or connection detail into operator-visible diagnostics.
+func requiredStepTransportError(err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ssh.ErrCommandTimeout):
+		return fmt.Errorf("timed out: %w", context.DeadlineExceeded)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("canceled: %w", context.Canceled)
+	case errors.Is(err, ssh.ErrNotConnected):
+		return fmt.Errorf("SSH connection unavailable: %w", ssh.ErrNotConnected)
+	default:
+		return errors.New("SSH transport error")
+	}
+}
+
+// Bounds for the fresh-install runtime readback. `docker restart` returns once
+// the container is running, while its entrypoint may still be bringing the
+// interface up, so the read-only observation waits briefly. The wait never
+// repeats a mutating step.
+var (
+	awgFreshVerifyAttempts = 20
+	awgFreshVerifyDelay    = 500 * time.Millisecond
+)
+
+// verifyFreshAWGInstallation proves that the configuration just written to the
+// container disk and the interface currently running both match the intended
+// installation, before the caller may publish installed metadata. Container
+// existence alone is not sufficient. The check is strictly read-only: it never
+// re-uploads, restarts, repairs or deletes state, and every unreadable or
+// mismatching observation is a failure.
+func (m *AWGManager) verifyFreshAWGInstallation(ctx context.Context, client ssh.SSHClient, cName, intended string) error {
+	saved, err := m.readInstalledAWGConfig(ctx, client, cName)
+	if err != nil {
+		return fmt.Errorf("cannot confirm the saved AWG configuration: %w", err)
+	}
+	intendedSections, err := installedAWGSections(intended)
+	if err != nil {
+		return fmt.Errorf("cannot parse the intended AWG configuration: %w", err)
+	}
+	savedSections, err := installedAWGSections(saved)
+	if err != nil {
+		return fmt.Errorf("cannot parse the saved AWG configuration: %w", err)
+	}
+	if !reflect.DeepEqual(intendedSections, savedSections) {
+		return errors.New("saved AWG configuration does not match the requested installation")
+	}
+	return m.waitForFreshAWGRuntime(ctx, client, cName, saved)
+}
+
+// waitForFreshAWGRuntime observes the running interface until it matches the
+// saved configuration or the bounded window ends. It is read-only: it never
+// re-applies, restarts or repairs anything, and context cancellation stops it
+// between observations.
+func (m *AWGManager) waitForFreshAWGRuntime(ctx context.Context, client ssh.SSHClient, cName, saved string) error {
+	var lastErr error
+	for attempt := 0; attempt < awgFreshVerifyAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("AWG interface verification interrupted: %w", ctx.Err())
+			case <-time.After(awgFreshVerifyDelay):
+			}
+		}
+		lastErr = m.verifyInstalledAWGRuntime(ctx, client, cName, saved)
+		if lastErr == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("running AWG interface does not match the saved installation: %w", lastErr)
 }
 
 func populateAWGServerProtocols(server *models.Server, serverPubKey, port string, awgParams *AWGParams) {
