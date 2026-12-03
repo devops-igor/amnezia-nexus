@@ -5,6 +5,19 @@ package vpn
 // must remember that obligation across passes: the withdrawal step erases the
 // resolver record, so a later pass cannot re-derive that a handoff is pending.
 // Everything here is called with peerSync.mu held by reconcileNow.
+//
+// Two kinds of memory live here, and they are deliberately separate:
+//
+//   - pendingQuiesce: this key's predecessor writer (and, where it gates the
+//     handoff, its routing session) is not yet PROVEN retired. An address with
+//     a pending key must not be published.
+//   - retainedOwners: the last authorization evidence for a key whose resolver
+//     record was withdrawn. A resolver MISS is not proof that a peer is new —
+//     the record may have been withdrawn by a pass that could not finish — so
+//     this is what a later pass compares the durable intent against.
+//
+// Keeping the second is what stops a failed pass from turning a still-running
+// predecessor into a "stable" peer on recovery (F408-02).
 
 import (
 	"context"
@@ -35,6 +48,100 @@ func (s *peerSynchronizer) markQuiescePending(key string) {
 	s.pendingQuiesce[key] = struct{}{}
 }
 
+// retain records the last authorization evidence for a peer whose record is
+// about to leave the resolver. It says "this key was last authorized for THIS
+// owner" and survives every withdrawal and failure path, so a later pass never
+// has to treat a missing resolver entry as proof of a new peer.
+func (s *peerSynchronizer) retain(owner ingress.PeerOwnership) {
+	if owner.PeerPublicKey == "" {
+		return
+	}
+	if s.retainedOwners == nil {
+		s.retainedOwners = make(map[string]ingress.PeerOwnership)
+	}
+	s.retainedOwners[owner.PeerPublicKey] = owner
+}
+
+// retainOwners records predecessor evidence for a whole published snapshot.
+func (s *peerSynchronizer) retainOwners(owners []ingress.PeerOwnership) {
+	for _, owner := range owners {
+		s.retain(owner)
+	}
+}
+
+// predecessorOwnership answers "who was this key last authorized for?" from
+// the two independent sources that can still answer after a withdrawal: the
+// resolver's published record, and the retained evidence a previous pass left
+// behind. It reports false only when the key has no authorization history at
+// all in this engine lifetime, which is the genuine first-install and
+// post-restart case.
+func (s *peerSynchronizer) predecessorOwnership(key string) (ingress.PeerOwnership, bool) {
+	if published, ok := s.resolver.PeekOwnership(key); ok {
+		return published, true
+	}
+	prev, ok := s.retainedOwners[key]
+	return prev, ok
+}
+
+// settleRetained drops the predecessor evidence this pass DISCHARGED. A key
+// that is still desired has just been published — only after the upstream
+// device was verified and, when the authorization differed, only after the
+// predecessor writer was removed and joined — so the evidence has served its
+// purpose. A key that is no longer desired is dropped once it is verifiably
+// absent upstream; while it is still on the device the removal is the proof and
+// pendingQuiesce keeps the address closed until it lands.
+func (s *peerSynchronizer) settleRetained(desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus) {
+	for key := range s.retainedOwners {
+		if _, stillDesired := desired[key]; stillDesired {
+			delete(s.retainedOwners, key)
+			continue
+		}
+		if _, present := actual[key]; present {
+			continue
+		}
+		delete(s.retainedOwners, key)
+	}
+}
+
+// markRevokePending records that a key's routing session could not be retired.
+// The session teardown gates the handoff, so the obligation has to outlive the
+// pass that failed it (F408-02): a later pass retries it before publication.
+func (s *peerSynchronizer) markRevokePending(key string) {
+	if s.pendingRevoke == nil {
+		s.pendingRevoke = make(map[string]struct{})
+	}
+	s.pendingRevoke[key] = struct{}{}
+}
+
+// revokePending reports whether the key still owes a routing-session teardown.
+func (s *peerSynchronizer) revokePending(key string) bool {
+	_, pending := s.pendingRevoke[key]
+	return pending
+}
+
+// retryPendingRevokes retries every routing-session teardown an earlier pass
+// could not complete. Each success clears the obligation; each failure is
+// returned so the pass cannot publish over an unretired session.
+func (s *peerSynchronizer) retryPendingRevokes(ctx context.Context) []error {
+	if len(s.pendingRevoke) == 0 || s.revokeSession == nil {
+		return nil
+	}
+	keys := make([]string, 0, len(s.pendingRevoke))
+	for key := range s.pendingRevoke {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var failures []error
+	for _, key := range keys {
+		if err := s.revokeSession(ctx, key); err != nil {
+			failures = append(failures, fmt.Errorf("retry revoke session %s: %w", ingress.RedactKey(key), err))
+			continue
+		}
+		delete(s.pendingRevoke, key)
+	}
+	return failures
+}
+
 // settleQuiesce clears the obligations this pass actually discharged. An entry
 // survives unless the pass proved the old writer gone (a successful removal, or
 // verified absence from a status read that succeeded) AND — when the peer is
@@ -46,6 +153,12 @@ func (s *peerSynchronizer) settleQuiesce(quiesced map[string]struct{}, actual ma
 	}
 	verified := countsRefreshed && len(verifyFailures) == 0
 	for key := range s.pendingQuiesce {
+		if s.revokePending(key) {
+			// The writer barrier may be proven, but the routing
+			// session that gated the handoff was not retired and is
+			// retried by a later pass: the obligation survives.
+			continue
+		}
 		if _, gone := quiesced[key]; !gone {
 			if _, present := actual[key]; present {
 				// The peer is still on the device and this pass did
@@ -104,6 +217,11 @@ func (s *peerSynchronizer) removeDriftedPeers(ctx context.Context, keys []string
 		if s.revokeSession != nil {
 			if err := s.revokeSession(ctx, key); err != nil {
 				failures = append(failures, fmt.Errorf("revoke session %s: %w", ingress.RedactKey(key), err))
+				// The teardown gates the handoff, so the obligation
+				// outlives this pass and a later one retries it.
+				s.markRevokePending(key)
+			} else {
+				delete(s.pendingRevoke, key)
 			}
 		}
 		err := s.portal.RemovePeer(key)

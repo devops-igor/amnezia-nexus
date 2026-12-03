@@ -107,6 +107,27 @@ type peerSynchronizer struct {
 	// for the whole pass).
 	pendingQuiesce map[string]struct{}
 
+	// retainedOwners is the last authorization evidence for peers whose
+	// resolver record was withdrawn, keyed by peer public key. A resolver
+	// MISS must never be read as "this peer is new": a failed durable read or
+	// a failed upstream status withdraws records without being able to prove
+	// the previous writer gone, and the next pass has to compare durable
+	// intent against what was actually published before (issue #408 F408-02).
+	// Guarded by s.mu.
+	retainedOwners map[string]ingress.PeerOwnership
+
+	// pendingRevoke is the set of peers whose routing-session teardown has
+	// not been proven. The teardown gates the handoff, so a pass that could
+	// not complete it must not publish the replacement, and a later pass
+	// retries it (issue #408 F408-02). Guarded by s.mu.
+	pendingRevoke map[string]struct{}
+
+	// desiredFn is the durable-intent reader. Nil means the real database
+	// (s.desired). Tests set it to inject a transient durable-read failure or
+	// a superseding commit inside one pass; production never sets it.
+	// Guarded by s.mu, like every other field reconcileNow reads.
+	desiredFn func(context.Context) (map[string]desiredPeer, int, error)
+
 	// nowFn is the injectable time source used to stamp the divergence start
 	// (issue #424 round 5, item B). It is set once by newPeerSynchronizer and
 	// only swapped by setNowFuncForTest before the worker starts, and it is
@@ -190,6 +211,8 @@ func newPeerSynchronizer(db *database.DB, portal portalPeerDevice, resolver *ing
 		revokeSession:      revokeSession,
 		listActiveSessions: listActiveSessions,
 		pendingQuiesce:     make(map[string]struct{}),
+		retainedOwners:     make(map[string]ingress.PeerOwnership),
+		pendingRevoke:      make(map[string]struct{}),
 		nowFn:              func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -559,6 +582,25 @@ func (s *peerSynchronizer) setPortalDeviceForTest(device portalPeerDevice) {
 	s.portal = device
 }
 
+// setDesiredReaderForTest installs a durable-intent reader under s.mu, so a
+// test can inject a transient durable-read failure or a superseding commit
+// without touching the database. Call it before the pass it should govern
+// (after quiesceNotifyWorker), exactly like setPortalDeviceForTest.
+func (s *peerSynchronizer) setDesiredReaderForTest(fn func(context.Context) (map[string]desiredPeer, int, error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.desiredFn = fn
+}
+
+// readDesired is the pass's single entry point to durable intent (see
+// desiredFn).
+func (s *peerSynchronizer) readDesired(ctx context.Context) (map[string]desiredPeer, int, error) {
+	if s.desiredFn != nil {
+		return s.desiredFn(ctx)
+	}
+	return s.desired(ctx)
+}
+
 // EnqueueFailures reports how many post-commit reconcile requests could not
 // be queued and the most recent reason. Never silently zero when nonzero.
 // The same numbers are folded into PeerSyncStatus, which is the state an
@@ -858,10 +900,18 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	}
 	configDrift := s.portalConfigDrift(ctx)
 	s.status.PortalConfigRestartRequired = configDrift != nil
-	desired, invalid, err := s.desired(ctx)
+	desired, invalid, err := s.readDesired(ctx)
 	if err != nil {
 		// A failed durable read cannot justify keeping stale plaintext
-		// ownership, especially just after a committed revocation.
+		// ownership, especially just after a committed revocation. It
+		// also cannot PROVE that the records it is about to withdraw
+		// belong to stable peers: the affected set is unknown. Retain the
+		// predecessor evidence for every owner that is authorized right
+		// now, then close every address; a later pass compares the
+		// recovered durable intent against it instead of treating the
+		// now-missing resolver entry as a brand-new peer (issue #408
+		// F408-02).
+		s.retainOwners(s.resolver.Snapshot())
 		_ = s.resolver.Replace(nil)
 		return s.fail(err)
 	}
@@ -955,6 +1005,11 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// old writer gone AND (for a peer that is still desired) the replacement
 	// is present in the verified upstream set. Anything else keeps the
 	// address closed on the next pass by construction.
+	//
+	// A routing-session teardown that an earlier pass could not complete is
+	// retried here, before the obligation is settled: the teardown gates the
+	// handoff, so it must not be forgotten (issue #408 F408-02).
+	failures = append(failures, s.retryPendingRevokes(ctx)...)
 	s.settleQuiesce(quiesced, actual, desired, verifyFailures, countsRefreshed)
 
 	// Desired-set-driven Nexus routing cleanup (finding 4): independent
@@ -973,16 +1028,88 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// every desired peer is installed upstream and verified, and no
 	// retired key remains authorized or upstream-configured. Until this
 	// line, transition IPs resolve to nothing and their packets drop.
+	//
+	// Publication is bound to the durable intent that authorised this
+	// pass: a superseding commit during reconciliation must not be
+	// overwritten by a desired map captured before it (issue #408 F408-02).
+	if err := s.publishDesired(ctx, desired); err != nil {
+		return s.fail(err)
+	}
+	s.settleRetained(desired, actual)
+	s.status.LastSuccessfulReconcile = time.Now().UTC()
+	s.status.LastError = ""
+	return nil
+}
+
+// publishDesired republishes the desired ownership map only while the durable
+// intent behind it is still current. The pass reads durable state, repairs the
+// upstream device and verifies it, which takes long enough for an access change
+// to commit in the middle; publishing the snapshot captured at the start would
+// then authorize an owner the durable state has already replaced, and the
+// misplaced authorization would stand until the next pass.
+//
+// The re-read is deliberately a full re-derivation compared field by field, not
+// a "did anything change?" flag: a change and a change-back inside the window
+// must publish the state the durable store actually holds, while any surviving
+// difference defers publication and leaves the affected addresses closed until
+// the next pass (fail closed, never a partial publish).
+//
+// The residual window is the instant between this read and Replace. Closing it
+// completely needs a durable revision compared inside the publishing
+// transaction, which this surface does not have; the window is reduced from a
+// whole reconciliation pass to a single in-memory swap, and a commit that lands
+// inside it is repaired by the next pass while the interposed owner is never
+// published.
+func (s *peerSynchronizer) publishDesired(ctx context.Context, desired map[string]desiredPeer) error {
+	current, _, err := s.readDesired(ctx)
+	if err != nil {
+		// The intent behind this pass can no longer be confirmed, so
+		// nothing it would publish is justified. Close what it was about
+		// to authorize and let the next pass re-establish it.
+		s.closeSuperseded(desired, nil)
+		return fmt.Errorf("re-read durable ownership before publication: %w", err)
+	}
+	if len(current) != len(desired) {
+		s.closeSuperseded(desired, current)
+		return errors.New("durable ownership changed during reconciliation; publication deferred")
+	}
+	for key, want := range desired {
+		now, ok := current[key]
+		if !ok || now.peer.AllowedIP != want.peer.AllowedIP || !ownershipAgrees(now.owner, want.owner) {
+			s.closeSuperseded(desired, current)
+			return fmt.Errorf("durable ownership of peer %s changed during reconciliation; publication deferred", ingress.RedactKey(key))
+		}
+	}
 	owners := make([]ingress.PeerOwnership, 0, len(desired))
 	for _, entry := range desired {
 		owners = append(owners, entry.owner)
 	}
-	if err := s.resolver.Replace(owners); err != nil {
-		return s.fail(err)
+	return s.resolver.Replace(owners)
+}
+
+// closeSuperseded withdraws the authorization for every address this pass can
+// no longer justify, and keeps the withdrawn owner as predecessor evidence.
+// current is the freshest durable intent (nil when it could not be re-read):
+// a peer still desired under the same authorization and address keeps its
+// published record and nothing else does.
+func (s *peerSynchronizer) closeSuperseded(desired map[string]desiredPeer, current map[string]desiredPeer) {
+	for key, want := range desired {
+		now, stillDesired := current[key]
+		if stillDesired && now.peer.AllowedIP == want.peer.AllowedIP && ownershipAgrees(now.owner, want.owner) {
+			continue
+		}
+		if owner, tracked := s.resolver.PeekOwnership(key); tracked {
+			s.retain(owner)
+			s.resolver.Remove(key)
+			continue
+		}
+		// The key may not be the one currently published on the address
+		// (an address swap, or a key the pass never got to publish).
+		for _, owner := range s.resolver.FilterIPs([]netip.Addr{want.owner.IP}) {
+			s.retain(owner)
+			s.resolver.Remove(owner.PeerPublicKey)
+		}
 	}
-	s.status.LastSuccessfulReconcile = time.Now().UTC()
-	s.status.LastError = ""
-	return nil
 }
 
 // ownershipAgrees reports whether a resolver record and a desired owner are
@@ -1014,16 +1141,21 @@ func ownershipAgrees(published, want ingress.PeerOwnership) bool {
 // reassignment and across a connection-row recreation — so the resolver is
 // the only place the PREVIOUS owner is still observable.
 //
-// A peer the resolver does not track at all has no published owner and
-// therefore nothing to transition away from: it is treated as unchanged, so
-// the normal pending-install path (withdraw, install, verify, publish)
-// handles it. That is the first-install and post-crash case, and it must
-// not be mistaken for an ownership transition. "Unchanged" here therefore
-// means "no previous owner to move away from", NOT "already verified".
+// A resolver MISS is NOT proof that the peer is new (issue #408 F408-02). The
+// record may have been withdrawn by a pass that could not finish — a failed
+// durable read, a failed upstream status, a failed removal — so the retained
+// predecessor evidence answers instead. Only a key with no authorization
+// history at all in this engine lifetime is treated as unchanged, which is the
+// genuine first-install and post-restart case; "unchanged" there means "no
+// previous owner to move away from", NOT "already verified".
 func (s *peerSynchronizer) ownershipUnchanged(want ingress.PeerOwnership) bool {
 	published, tracked := s.resolver.Lookup(want.IP)
 	if !tracked {
-		return true
+		prev, retained := s.retainedOwners[want.PeerPublicKey]
+		if !retained {
+			return true
+		}
+		return ownershipAgrees(prev, want)
 	}
 	// A record for this address under a DIFFERENT peer key fails the
 	// comparison inside ownershipAgrees: the address now answers for
@@ -1074,6 +1206,15 @@ func (s *peerSynchronizer) failClosedWithoutStatus(ctx context.Context, desired 
 	sort.Strings(withdrawn)
 	var failures []error
 	for _, key := range withdrawn {
+		if owner, tracked := s.resolver.PeekOwnership(key); tracked {
+			// The status read failed, so the previous writer could
+			// not be proven gone. Keep its authorization evidence and
+			// record the retirement obligation, otherwise the next
+			// pass would see no resolver entry and no obligation and
+			// treat the still-running writer as stable (F408-02).
+			s.retain(owner)
+			s.markQuiescePending(key)
+		}
 		if _, tracked := s.resolver.Remove(key); !tracked {
 			continue
 		}
@@ -1081,6 +1222,7 @@ func (s *peerSynchronizer) failClosedWithoutStatus(ctx context.Context, desired 
 			continue
 		}
 		if err := s.revokeSession(ctx, key); err != nil {
+			s.markRevokePending(key)
 			failures = append(failures, fmt.Errorf("revoke session %s: %w", ingress.RedactKey(key), err))
 		}
 	}
@@ -1281,6 +1423,14 @@ func (s *peerSynchronizer) withdrawTransitionOwnership(retireKeys []string, desi
 	transitionIPs := make(map[netip.Addr]struct{})
 	removed := make([]string, 0, len(retireKeys))
 	for _, key := range retireKeys {
+		if owner, tracked := s.resolver.PeekOwnership(key); tracked {
+			// The record is about to leave the resolver, so this is
+			// the last moment its owner is observable. Keep it as
+			// predecessor evidence: a later pass must be able to tell
+			// "this key was authorized for that principal" from "this
+			// key is new" (issue #408 F408-02).
+			s.retain(owner)
+		}
 		if ip, tracked := s.resolver.Remove(key); tracked {
 			transitionIPs[ip] = struct{}{}
 		}
@@ -1306,6 +1456,7 @@ func (s *peerSynchronizer) withdrawTransitionOwnership(retireKeys []string, desi
 		// The replacement key's own entry is absent until verification
 		// publishes the desired map, so removing whatever currently maps
 		// a transition IP cannot evict a verified owner.
+		s.retain(owner)
 		s.resolver.Remove(owner.PeerPublicKey)
 	}
 	return removed
