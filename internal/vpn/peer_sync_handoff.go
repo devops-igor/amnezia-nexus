@@ -266,16 +266,13 @@ func (s *peerSynchronizer) addMissingPeers(actual map[string]clientawg.PeerStatu
 		want := desired[key]
 		have, exists := actual[key]
 		_, mustRestore := reAdd[key]
-		if exists && have.AllowedIP == want.peer.AllowedIP && !mustRestore {
-			continue
-		}
-		if _, deny := refused[key]; deny {
-			// Already reported as a refusal; installing it is the
-			// exact thing the policy forbids.
-			continue
-		}
-		if _, closed := blocked[want.owner.IP]; closed {
+		_, denied := refused[key]
+		_, closed := blocked[want.owner.IP]
+		install, blocked := installDecision(have, exists, want, mustRestore, denied, closed)
+		if blocked {
 			failures = append(failures, fmt.Errorf("add peer %s: address %s still held by an unquiesced predecessor", ingress.RedactKey(key), want.owner.IP))
+		}
+		if !install {
 			continue
 		}
 		if err := s.portal.AddPeer(want.peer); err != nil {
@@ -288,4 +285,22 @@ func (s *peerSynchronizer) addMissingPeers(actual map[string]clientawg.PeerStatu
 		}
 	}
 	return failures
+}
+
+// installDecision answers whether one desired peer must be installed and whether
+// its address is closed. It is the whole policy of the add half in one place: an
+// exact match is left alone, a refused credential is never installed, and an
+// address whose predecessor is not proven gone stays closed and is reported
+// (issue #408 D3, F408-03).
+func installDecision(have clientawg.PeerStatus, exists bool, want desiredPeer, mustRestore, denied, closed bool) (install bool, blocked bool) {
+	if exists && have.AllowedIP == want.peer.AllowedIP && !mustRestore {
+		return false, false
+	}
+	if denied {
+		return false, false
+	}
+	if closed {
+		return false, true
+	}
+	return true, false
 }
