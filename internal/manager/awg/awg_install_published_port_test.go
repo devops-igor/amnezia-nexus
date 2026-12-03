@@ -41,12 +41,12 @@ func TestAWGConvergedInstallRepeatRejectsUnpublishedListenPort(t *testing.T) {
 	if !errors.Is(err, ErrAWGInstallPortNotPublished) {
 		t.Fatalf("failure is not typed as an unpublished port: %v", err)
 	}
-	for _, want := range []string{"51821", "uninstall"} {
+	for _, want := range []string{"51821", "Uninstall action"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("refusal %q does not name %q", err, want)
 		}
 	}
-	if strings.Contains(err.Error(), "server_config/save") {
+	if strings.Contains(err.Error(), "Config view") {
 		t.Errorf("refusal offers the configuration-save route, which cannot change a published port: %q", err)
 	}
 	if got := awgSnapshotAWGMetadata(t, server); !reflect.DeepEqual(got, metadata) {
@@ -123,5 +123,143 @@ func TestAWGConvergedInstallRepeatFailsWhenPublicationIsUnreadable(t *testing.T)
 	}
 	if got := awgSnapshotAWGMetadata(t, server); !reflect.DeepEqual(got, metadata) {
 		t.Error("failed convergence rewrote the stored metadata")
+	}
+}
+
+// A publication can forward the right port number on a host address that does
+// not cover the address the panel advertises — a Docker daemon that restricts
+// the default publication address produces exactly that, even though the panel's
+// own `-p port:port/udp` asks for every address. Clients are told to connect to
+// the advertised address, so convergence is reported only when an effective
+// binding covers it. The wildcard binding is the positive control: the same
+// converged repeat still succeeds.
+func TestAWGConvergedInstallRepeatChecksPublishedAddress(t *testing.T) {
+	cases := []struct {
+		name    string
+		hostIP  string
+		wantErr bool
+	}{
+		{name: "wildcard_binding_covers_advertised_address", hostIP: "0.0.0.0"},
+		{name: "loopback_binding_does_not_cover_advertised_address", hostIP: "127.0.0.1", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{"port": "51820", "awg_profile": "standard"}
+			h, mgr, server, installed := newConvergedAWGHost(t, params)
+			h.publishedHostIP = tc.hostIP
+			metadata := awgSnapshotAWGMetadata(t, server)
+			before := len(h.commands)
+
+			err := mgr.Install(context.Background(), server, params)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("a converged installation publishing its address was refused: %v", err)
+				}
+				if h.config != installed {
+					t.Fatal("converged repeat replaced the saved configuration")
+				}
+				if got := awgSnapshotAWGMetadata(t, server); !reflect.DeepEqual(got, metadata) {
+					t.Errorf("converged repeat rewrote the stored metadata: got %v, want %v", got, metadata)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("a publication that does not cover the advertised address was reported as convergence")
+			}
+			if !errors.Is(err, ErrAWGInstallAddressNotPublished) {
+				t.Fatalf("failure is not typed as an unpublished address: %v", err)
+			}
+			if errors.Is(err, ErrAWGInstallPortNotPublished) {
+				t.Errorf("an address-only mismatch was reported as an unpublished port: %v", err)
+			}
+			for _, want := range []string{"51820", "does not cover the address this server advertises"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name %q", err, want)
+				}
+			}
+			// A reinstall reproduces the identical host binding, so offering it
+			// would name a route that cannot achieve the change.
+			if strings.Contains(err.Error(), "install it again") {
+				t.Errorf("address refusal offers a reinstall, which cannot change the host publication: %q", err)
+			}
+			if got := awgSnapshotAWGMetadata(t, server); !reflect.DeepEqual(got, metadata) {
+				t.Errorf("failed convergence rewrote the stored metadata: got %v, want %v", got, metadata)
+			}
+			if h.config != installed {
+				t.Fatal("failed convergence replaced the saved configuration")
+			}
+			awgAssertNoForbiddenCommands(t, awgCommandsSince(h, before))
+			awgAssertCommandIssued(t, awgCommandsSince(h, before), "NetworkSettings.Ports")
+		})
+	}
+}
+
+// awgPublishedHostCovers is the one decision that decides whether a Docker
+// publication reaches the address clients are told to use. Its inputs are the
+// binding address Docker reports and the address the panel stores for the
+// server, and it must refuse what it cannot establish rather than assume.
+func TestAWGPublishedHostCoversAdvertisedAddress(t *testing.T) {
+	cases := []struct {
+		name       string
+		hostIP     string
+		advertised string
+		want       bool
+	}{
+		{name: "empty_binding_is_every_address", hostIP: "", advertised: "198.51.100.81", want: true},
+		{name: "ipv4_wildcard_covers_ipv4", hostIP: "0.0.0.0", advertised: "198.51.100.81", want: true},
+		{name: "ipv4_wildcard_covers_hostname", hostIP: "0.0.0.0", advertised: "vpn.example.com", want: true},
+		{name: "ipv6_wildcard_covers_ipv6", hostIP: "::", advertised: "2001:db8::1", want: true},
+		{name: "ipv6_wildcard_covers_hostname", hostIP: "::", advertised: "vpn.example.com", want: true},
+		{name: "ipv6_wildcard_does_not_establish_ipv4_coverage", hostIP: "::", advertised: "198.51.100.81", want: false},
+		{name: "same_address", hostIP: "198.51.100.81", advertised: "198.51.100.81", want: true},
+		{name: "bracketed_advertised_ipv6", hostIP: "2001:db8::1", advertised: "[2001:db8::1]", want: true},
+		{name: "loopback_does_not_cover_public_address", hostIP: "127.0.0.1", advertised: "198.51.100.81", want: false},
+		{name: "loopback_covers_a_loopback_advertisement", hostIP: "127.0.0.1", advertised: "127.0.0.1", want: true},
+		{name: "specific_binding_cannot_establish_hostname_coverage", hostIP: "198.51.100.81", advertised: "vpn.example.com", want: false},
+		{name: "unparseable_binding_is_not_coverage", hostIP: "all-interfaces", advertised: "198.51.100.81", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := awgPublishedHostCovers(tc.hostIP, tc.advertised); got != tc.want {
+				t.Errorf("awgPublishedHostCovers(%q, %q) = %v, want %v", tc.hostIP, tc.advertised, got, tc.want)
+			}
+		})
+	}
+}
+
+// The classification keeps the existing port-number checks and adds address
+// coverage: a mapping is usable only when its host port agrees and one of its
+// bindings covers the advertised address. Dual-stack publications carry an
+// entry per address family, so a wildcard entry for the advertised family is
+// coverage even when the other family's entry is present.
+func TestAWGCheckUDPPublicationClassifiesMapping(t *testing.T) {
+	const advertised = "198.51.100.81"
+	cases := []struct {
+		name string
+		raw  string
+		want awgPublicationStatus
+	}{
+		{name: "wildcard_same_port", raw: `{"51820/udp":[{"HostIp":"0.0.0.0","HostPort":"51820"}]}`, want: awgPublicationPublished},
+		{name: "empty_binding_same_port", raw: `{"51820/udp":[{"HostIp":"","HostPort":"51820"}]}`, want: awgPublicationPublished},
+		{name: "dual_stack_wildcard_same_port", raw: `{"51820/udp":[{"HostIp":"0.0.0.0","HostPort":"51820"},{"HostIp":"::","HostPort":"51820"}]}`, want: awgPublicationPublished},
+		{name: "matching_specific_address", raw: `{"51820/udp":[{"HostIp":"198.51.100.81","HostPort":"51820"}]}`, want: awgPublicationPublished},
+		{name: "loopback_same_port", raw: `{"51820/udp":[{"HostIp":"127.0.0.1","HostPort":"51820"}]}`, want: awgPublicationWrongAddress},
+		{name: "missing_mapping", raw: `{"51821/udp":[{"HostIp":"0.0.0.0","HostPort":"51821"}]}`, want: awgPublicationMissing},
+		{name: "wrong_host_port", raw: `{"51820/udp":[{"HostIp":"0.0.0.0","HostPort":"51822"}]}`, want: awgPublicationWrongPort},
+		{name: "one_entry_forwards_another_port", raw: `{"51820/udp":[{"HostIp":"0.0.0.0","HostPort":"51820"},{"HostIp":"127.0.0.1","HostPort":"51821"}]}`, want: awgPublicationWrongPort},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := awgCheckUDPPublication(tc.raw, "51820", advertised)
+			if err != nil {
+				t.Fatalf("awgCheckUDPPublication: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("awgCheckUDPPublication(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+	if _, err := awgCheckUDPPublication("not-json", "51820", advertised); err == nil {
+		t.Error("an unparseable mapping was classified instead of reported as unreadable")
 	}
 }

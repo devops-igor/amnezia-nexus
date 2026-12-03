@@ -50,6 +50,13 @@ w.eval(%s);
   assert(log.textContent.includes(marker), 'the operator cannot read the failure as text');
   assert.strictEqual(log.getElementsByClassName('log-line error').length, 1, 'the failure is not reported as one error line');
 
+  // A conflict about a saved setting carries its in-place remedy in the detail.
+  // The browser must show the server's text, so the operator can act on it.
+  failure = Object.assign(new Error('AWG installation settings differ: apply the change through the Config view on this server: edit the configuration text and click Save; alternatively, remove the protocol through the Uninstall action on this server and install it again'), {status: 409});
+  await w.installProtocol();
+  assert(log.textContent.includes('Config view'), 'the in-place remedy is not shown to the operator');
+  assert(log.textContent.includes('Uninstall action'), 'the alternative remedy is not shown to the operator');
+
   failure = null;
   result = {status: 'ok', log: ['built <b>container</b>']};
   await w.installProtocol();

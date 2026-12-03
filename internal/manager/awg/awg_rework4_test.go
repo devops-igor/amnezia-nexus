@@ -56,8 +56,13 @@ type rework4Host struct {
 	// container-side port -> host-side port. It is the container's deployment, not
 	// its saved configuration, so a test can move the saved and live listen port
 	// while the binding stays where the container was created with it.
-	published    map[string]string
-	publishedErr bool
+	published map[string]string
+	// publishedHostIP is the host address Docker binds the publication to. The
+	// panel's own `docker run -p port:port/udp` binds every address, which Docker
+	// reports as 0.0.0.0; a test lowers it to model a host whose Docker daemon
+	// restricts the default publication address.
+	publishedHostIP string
+	publishedErr    bool
 }
 
 func newRework4Host(t *testing.T, status string) *rework4Host {
@@ -88,6 +93,7 @@ func newRework4Host(t *testing.T, status string) *rework4Host {
 		config:           conf,
 		runtime:          conf,
 		published:        map[string]string{port: port},
+		publishedHostIP:  "0.0.0.0",
 	}
 }
 
@@ -164,7 +170,7 @@ func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, s
 		}
 		bindings := make(map[string][]map[string]string, len(h.published))
 		for containerPort, hostPort := range h.published {
-			bindings[containerPort+"/udp"] = []map[string]string{{"HostIp": "0.0.0.0", "HostPort": hostPort}}
+			bindings[containerPort+"/udp"] = []map[string]string{{"HostIp": h.publishedHostIP, "HostPort": hostPort}}
 		}
 		raw, err := json.Marshal(bindings)
 		if err != nil {

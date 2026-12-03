@@ -202,26 +202,26 @@ func TestAWGInstallRepeatRefusesChangedSettings(t *testing.T) {
 			name:     "port",
 			change:   map[string]any{"port": "51821", "awg_profile": "standard"},
 			want:     "listen port",
-			routes:   []string{"uninstall"},
-			noRoutes: []string{"server_config/save"},
+			routes:   []string{"Uninstall action"},
+			noRoutes: []string{"Config view"},
 		},
 		{
 			name:   "profile_mtu",
 			change: map[string]any{"port": "51820", "awg_profile": "pro"},
 			want:   "MTU",
-			routes: []string{"server_config/save", "uninstall"},
+			routes: []string{"Config view", "Uninstall action"},
 		},
 		{
 			name:   "profile_parameters",
 			change: map[string]any{"port": "51820", "awg_profile": "lite"},
 			want:   "obfuscation",
-			routes: []string{"server_config/save", "uninstall"},
+			routes: []string{"Config view", "Uninstall action"},
 		},
 		{
 			name:   "header_protection",
 			change: map[string]any{"port": "51820", "awg_profile": "standard", "awg_header_protection": false},
 			want:   "header protection",
-			routes: []string{"server_config/save", "uninstall"},
+			routes: []string{"Config view", "Uninstall action"},
 		},
 	}
 	for _, tc := range cases {
@@ -285,7 +285,7 @@ func TestAWGInstallRepeatRefusesUninspectableInstallation(t *testing.T) {
 			// record instead.
 			name:   "container_missing_with_metadata",
 			mutate: func(h *rework4Host) { h.status = "missing" },
-			want:   "uninstall",
+			want:   "Uninstall action",
 		},
 	}
 	for _, tc := range cases {
@@ -384,7 +384,7 @@ func TestAWGInstallLostReplyIsReconciledByInspection(t *testing.T) {
 	if err == nil {
 		t.Fatal("a repeat whose running state is unknown was reported as success")
 	}
-	for _, want := range []string{"left untouched", "uninstall"} {
+	for _, want := range []string{"left untouched", "Uninstall action"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("repeat error %q does not report %q", err, want)
 		}

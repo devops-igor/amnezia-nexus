@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -27,29 +28,33 @@ func preserveAWGInstallation(params map[string]any) bool {
 // that differ from the AWG installation already present on the server. An
 // install never replaces an existing installation, so the request is refused
 // before any identity material is generated or any container is removed, and
-// the error names the supported paths for changing an installed server.
+// the error names the supported actions for changing an installed server.
 var ErrAWGInstallIntentConflict = errors.New("AWG installation settings differ from the request")
 
-// awgInstalledSettingsPath is the supported request path for applying settings
-// to an AWG server that is already installed: the transactional configure
-// transaction with rollback and identity reconciliation. It is named in the
-// refusal so an operator is not left to repeat the install.
-const awgInstalledSettingsPath = "POST /api/servers/{server_id}/server_config/save with protocol \"awg\""
+// awgInstalledSettingsAction names the panel control that applies a setting the
+// saved configuration carries: the server's Config view, whose Save button runs
+// the transactional configuration save with rollback and identity
+// reconciliation. It is named by what the operator sees rather than by a
+// request path, because the shared error sanitizer treats "/a/b" text as a
+// filesystem path and replaces it with "***": a path written into this guidance
+// reached the operator as an instruction they could not follow.
+const awgInstalledSettingsAction = "the Config view on this server: edit the configuration text and click Save"
 
-// awgUninstallPath removes an installed protocol so that a later install may
-// create a new installation (new identity, new published port).
-const awgUninstallPath = "POST /api/servers/{server_id}/uninstall"
+// awgUninstallAction names the panel control that removes an installed protocol
+// so that a later install may create a new installation (new identity, new
+// published port). It is described the same way, for the same reason.
+const awgUninstallAction = "the Uninstall action on this server"
 
 // awgSettingsChangeGuidance is the supported path for a setting the saved
 // configuration carries: the transactional configuration save applies it, and a
 // fresh installation is the alternative.
-const awgSettingsChangeGuidance = "Apply the change through " + awgInstalledSettingsPath + ", or remove the protocol through " + awgUninstallPath + " before installing again"
+const awgSettingsChangeGuidance = "Apply the change through " + awgInstalledSettingsAction + "; alternatively, remove the protocol through " + awgUninstallAction + " and install it again"
 
 // awgPublishedPortChangeGuidance is the supported path for the listen port. The
 // port is published by the container, so the configuration-save path cannot
 // change it and naming that path here would offer the operator a route that
 // cannot achieve the change.
-const awgPublishedPortChangeGuidance = "Remove the protocol through " + awgUninstallPath + " and install it again with the requested port; the listen port is published by the container, so saving the configuration cannot change it"
+const awgPublishedPortChangeGuidance = "Remove the protocol through " + awgUninstallAction + " and install it again with the requested port; the listen port is published by the container, so saving the configuration cannot change it"
 
 // awgInstallIntent is the part of an install request that decides the shape of
 // the installation it creates: the published listen port, the obfuscation
@@ -281,11 +286,11 @@ func awgInstalledContainerName(ctx context.Context, client ssh.SSHClient) (strin
 // create a new installation.
 func awgFreshHostIsProvable(ctx context.Context, client ssh.SSHClient, server *models.Server) error {
 	if _, exists := server.Protocols["awg"]; exists {
-		return fmt.Errorf("existing AWG metadata but no container; an install never replaces an existing installation. If this installation is gone, remove the protocol through %s and install it again", awgUninstallPath)
+		return fmt.Errorf("existing AWG metadata but no container; an install never replaces an existing installation. If this installation is gone, remove the protocol through %s and install it again", awgUninstallAction)
 	}
 	remnants, _, code, err := client.RunSudoCommand(ctx, "if [ -d /opt/amnezia ]; then find /opt/amnezia -type f \\( -name '*wg0.conf' -o -name 'wireguard_server_private_key.key' \\) -print; fi")
 	if err != nil || code != 0 || strings.TrimSpace(remnants) != "" {
-		return fmt.Errorf("cannot establish a fresh AWG installation; refusing identity replacement. Remove the protocol through %s and install it again to create a new installation", awgUninstallPath)
+		return fmt.Errorf("cannot establish a fresh AWG installation; refusing identity replacement. Remove the protocol through %s and install it again to create a new installation", awgUninstallAction)
 	}
 	return nil
 }
@@ -420,13 +425,13 @@ func (m *AWGManager) reconcileExistingAWGInstallation(
 
 	if verifyErr := m.startAndVerifyExistingInstallation(ctx, client, existing); verifyErr != nil {
 		return false, fmt.Errorf("the existing AWG installation does not match the configuration saved in its container and was left untouched; remove the protocol through %s and install it again to rebuild the installation: %w",
-			awgUninstallPath, verifyErr)
+			awgUninstallAction, verifyErr)
 	}
 	// Saved configuration and the running interface agreeing only proves what
 	// the container serves. It does not prove Docker forwards that UDP port to
-	// the container, so convergence is reported only after the published
-	// mapping agrees too.
-	if err := m.verifyPublishedAWGPort(ctx, client, existing.Container, existing.Port); err != nil {
+	// the container on the address clients are told to use, so convergence is
+	// reported only after the published mapping agrees too.
+	if err := m.verifyPublishedAWGPort(ctx, client, existing.Container, existing.Port, server.Host); err != nil {
 		return false, err
 	}
 
@@ -461,6 +466,18 @@ func (m *AWGManager) startAndVerifyExistingInstallation(ctx context.Context, cli
 // not publish the UDP port its saved and live configuration serve.
 var ErrAWGInstallPortNotPublished = errors.New("the installed AWG container does not publish its listen port")
 
+// ErrAWGInstallAddressNotPublished reports that the AWG container publishes its
+// listen port, but only on a host address that does not cover the address the
+// panel advertises for the server, so clients cannot reach the installation
+// where they are told to connect.
+var ErrAWGInstallAddressNotPublished = errors.New("the installed AWG container does not publish its listen port on the advertised address")
+
+// awgPublishedAddressChangeGuidance names what can make the publication cover
+// the advertised address. Reinstalling is deliberately not named: a host whose
+// Docker daemon restricts the address published ports bind to would reproduce
+// the same binding, so a reinstall is not a route that can achieve this change.
+const awgPublishedAddressChangeGuidance = "Publish the port on the address clients are told to use on the Docker host (a host-wide Docker setting can restrict the default publication address), or correct the address this server advertises in the panel"
+
 // awgContainerPortBinding is one entry of Docker's NetworkSettings.Ports map for
 // a container port: the host address and port Docker forwards to it.
 type awgContainerPortBinding struct {
@@ -468,51 +485,127 @@ type awgContainerPortBinding struct {
 	HostPort string `json:"HostPort"`
 }
 
-// awgPublishesUDPPort reports whether Docker's port map for the container binds
-// host UDP port port to container UDP port port. The panel's own deployment is a
-// one-to-one publication, so a missing key, a binding to another host port, an
-// unreadable host port or a binding where any entry disagrees all mean the
-// installation is not served where its configuration and clients expect it.
-func awgPublishesUDPPort(raw, port string) (bool, error) {
+// awgPublicationStatus classifies a container's UDP publication for one listen
+// port and the address the panel advertises for the server.
+type awgPublicationStatus int
+
+const (
+	// awgPublicationUnknown is the zero value: the mapping could not be read.
+	awgPublicationUnknown awgPublicationStatus = iota
+	// awgPublicationPublished means the port is forwarded to the address clients
+	// are told to use.
+	awgPublicationPublished
+	// awgPublicationMissing means the container publishes no mapping for the port.
+	awgPublicationMissing
+	// awgPublicationWrongPort means a mapping exists but forwards a different
+	// host port, so the port clients are told to use is not the one listened on.
+	awgPublicationWrongPort
+	// awgPublicationWrongAddress means the port is forwarded on the same host
+	// port, but on an address that does not cover the advertised one.
+	awgPublicationWrongAddress
+)
+
+// awgPublishedHostCovers reports whether a Docker publication bound to hostIP
+// serves clients that connect to the address the panel advertises.
+//
+// Docker spells a publication on every host address as an empty HostIp or one
+// of the unspecified addresses, so an empty binding, 0.0.0.0 and :: cover
+// respectively every address, every IPv4 address and every IPv6 address. Any
+// concrete binding address is covered only by a binding to that same address: a
+// publication restricted to loopback (for example by a host-wide Docker setting
+// that changes the address published ports bind to) does not serve a server the
+// panel advertises at a public address. A hostname in the panel cannot be
+// compared with a binding address without resolving it — a source of truth this
+// check does not have — so only a wildcard binding establishes coverage for one,
+// and an unestablished binding is a failure rather than an assumption.
+func awgPublishedHostCovers(hostIP, advertised string) bool {
+	if strings.TrimSpace(hostIP) == "" {
+		return true
+	}
+	bound := net.ParseIP(strings.Trim(strings.TrimSpace(hostIP), "[]"))
+	if bound == nil {
+		return false
+	}
+	advertisedIP := net.ParseIP(strings.Trim(strings.TrimSpace(advertised), "[]"))
+	if bound.IsUnspecified() {
+		if bound.To4() != nil {
+			// 0.0.0.0 covers every address a hostname can resolve to over IPv4.
+			return advertisedIP == nil || advertisedIP.To4() != nil
+		}
+		return advertisedIP == nil || advertisedIP.To4() == nil
+	}
+	if advertisedIP == nil {
+		return false
+	}
+	return bound.Equal(advertisedIP)
+}
+
+// awgCheckUDPPublication reports how Docker's port map for the container
+// publishes the host UDP port the installation serves, measured against the
+// address the panel advertises for that server.
+//
+// The panel's own deployment is a one-to-one publication, so a missing key, a
+// binding to another host port or an unreadable host port mean the installation
+// is not served where its configuration and clients expect it. The host port is
+// still required to agree on every entry; the advertised address is covered when
+// at least one agreeing entry binds it, because Docker lists an entry per address
+// family and a dual-stack publication legitimately carries both a wildcard IPv4
+// and a wildcard IPv6 binding. An unreadable mapping is an error, never evidence
+// that the port is published.
+func awgCheckUDPPublication(raw, port, advertised string) (awgPublicationStatus, error) {
 	var ports map[string][]awgContainerPortBinding
 	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &ports); err != nil {
-		return false, errors.New("cannot parse the published AWG port mapping")
+		return awgPublicationUnknown, errors.New("cannot parse the published AWG port mapping")
 	}
 	bindings := ports[port+"/udp"]
 	if len(bindings) == 0 {
-		return false, nil
+		return awgPublicationMissing, nil
 	}
+	addressCovered := false
 	for _, binding := range bindings {
 		hostPort, err := canonicalAWGListenPort(binding.HostPort)
 		if err != nil || hostPort != port {
-			return false, nil
+			return awgPublicationWrongPort, nil
+		}
+		if awgPublishedHostCovers(binding.HostIP, advertised) {
+			addressCovered = true
 		}
 	}
-	return true, nil
+	if !addressCovered {
+		return awgPublicationWrongAddress, nil
+	}
+	return awgPublicationPublished, nil
 }
 
 // verifyPublishedAWGPort proves, without changing anything, that the container's
 // effective Docker deployment forwards the requested host UDP port to the port
-// the container serves. An installation can serve a new listen port in its saved
-// and live configuration while Docker still publishes the port the container was
-// created with — the configuration-save path rewrites the file and re-applies it,
-// never the container's bindings — so the readbacks that prove configuration
-// alone would report a convergence that no client can reach. An unreadable
-// mapping is a failure too: it is not evidence that the port is published.
-func (m *AWGManager) verifyPublishedAWGPort(ctx context.Context, client ssh.SSHClient, name, port string) error {
+// the container serves, on the address the panel advertises for that server. An
+// installation can serve a new listen port in its saved and live configuration
+// while Docker still publishes the port the container was created with — the
+// configuration-save path rewrites the file and re-applies it, never the
+// container's bindings — and it can publish on a host address that does not
+// cover the advertised one, so the readbacks that prove configuration alone
+// would report a convergence that no client can reach. An unreadable mapping is
+// a failure too: it is not evidence that the port is published.
+func (m *AWGManager) verifyPublishedAWGPort(ctx context.Context, client ssh.SSHClient, name, port, advertised string) error {
 	out, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("docker inspect -f '{{json .NetworkSettings.Ports}}' %s", ssh.EscapeShellArg(name)))
 	if err != nil || code != 0 {
 		return errors.New("cannot read the published AWG port mapping")
 	}
-	published, err := awgPublishesUDPPort(out, port)
+	status, err := awgCheckUDPPublication(out, port, advertised)
 	if err != nil {
 		return err
 	}
-	if !published {
+	switch status {
+	case awgPublicationPublished:
+		return nil
+	case awgPublicationWrongAddress:
+		return fmt.Errorf("%w: the saved configuration and the running interface use port %s, but the container forwards that port only on a host address that does not cover the address this server advertises for clients. %s",
+			ErrAWGInstallAddressNotPublished, port, awgPublishedAddressChangeGuidance)
+	default:
 		return fmt.Errorf("%w: the saved configuration and the running interface use port %s, but the container's published UDP mapping does not. %s",
 			ErrAWGInstallPortNotPublished, port, awgPublishedPortChangeGuidance)
 	}
-	return nil
 }
 
 // keepAWGMetadataForInstallation makes the panel's stored AWG metadata agree

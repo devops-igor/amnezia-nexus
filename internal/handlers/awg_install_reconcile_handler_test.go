@@ -180,17 +180,26 @@ func TestInstallProtocolHandlerReturnsIntentConflictAs409(t *testing.T) {
 	if resp.Error != "install_intent_conflict" {
 		t.Fatalf("expected error code install_intent_conflict, got %q (body: %s)", resp.Error, body)
 	}
-	// The response carries the manager's observations and names the uninstall
-	// route. The shared error sanitiser redacts any "/a/b" text as a filesystem
-	// path, so the route's leading segments arrive as "***"; this asserts the
-	// part the operator can still recognise.
-	for _, want := range []string{"55424", "51820", "uninstall"} {
+	// The response carries the manager's observations and names the panel control
+	// that can change a published port. The shared error sanitiser redacts
+	// "/a/b" text as a filesystem path, so the remedy is described by the control
+	// the operator sees; this asserts that instruction survives sanitisation with
+	// the actions in the order that works.
+	for _, want := range []string{"55424", "51820", "Uninstall action"} {
 		if !strings.Contains(resp.Detail, want) {
 			t.Fatalf("conflict detail does not mention %q: %q", want, resp.Detail)
 		}
 	}
-	if !strings.Contains(resp.Detail, "/{server_id}/uninstall") {
-		t.Fatalf("conflict detail does not name the uninstall route: %q", resp.Detail)
+	if uninstall, install := strings.Index(resp.Detail, "Uninstall action"), strings.Index(resp.Detail, "install it again"); uninstall < 0 || install < 0 || uninstall > install {
+		t.Fatalf("conflict detail does not name uninstall before install: %q", resp.Detail)
+	}
+	// A port is published by the container, so saving configuration cannot
+	// change it; offering that remedy would name a route that cannot work.
+	if strings.Contains(resp.Detail, "Config view") {
+		t.Fatalf("conflict detail offers the configuration-save action for a published port: %q", resp.Detail)
+	}
+	if strings.Contains(resp.Detail, "***") {
+		t.Fatalf("the sanitizer redacted part of the remedy: %q", resp.Detail)
 	}
 	// The refusal must not disclose installation material.
 	key, _ := deriveTestKey(t, 131)
@@ -307,7 +316,7 @@ func TestInstallProtocolHandlerConflictNeverRepeatsNodeText(t *testing.T) {
 			t.Errorf("conflict detail repeats node-supplied text (%q): %q", leaked, resp.Detail)
 		}
 	}
-	for _, want := range []string{"MTU", "cannot read", "uninstall"} {
+	for _, want := range []string{"MTU", "cannot read", "Uninstall action"} {
 		if !strings.Contains(resp.Detail, want) {
 			t.Errorf("conflict detail does not name %q: %q", want, resp.Detail)
 		}
@@ -346,13 +355,13 @@ func TestInstallProtocolHandlerReportsUnpublishedPortAs409(t *testing.T) {
 	if resp.Error != "install_port_not_published" {
 		t.Fatalf("expected error code install_port_not_published, got %q (body: %s)", resp.Error, body)
 	}
-	for _, want := range []string{"55424", "/{server_id}/uninstall"} {
+	for _, want := range []string{"55424", "Uninstall action"} {
 		if !strings.Contains(resp.Detail, want) {
 			t.Errorf("port conflict detail does not name %q: %q", want, resp.Detail)
 		}
 	}
-	if strings.Contains(resp.Detail, "server_config/save") {
-		t.Errorf("port conflict detail offers the configuration-save route, which cannot change a published port: %q", resp.Detail)
+	if strings.Contains(resp.Detail, "Config view") {
+		t.Errorf("port conflict detail offers the configuration-save action, which cannot change a published port: %q", resp.Detail)
 	}
 
 	saved4, err := db.GetServer(context.Background(), serverID)
@@ -365,5 +374,112 @@ func TestInstallProtocolHandlerReportsUnpublishedPortAs409(t *testing.T) {
 	}
 	if awgMeta["port"] != "55424" || awgMeta["installed"] != true {
 		t.Fatalf("refused install promoted the new port: %v", awgMeta)
+	}
+}
+
+// A conflict about a setting the saved configuration carries must reach the
+// operator with the in-place remedy intact. The shared sanitiser runs over every
+// error detail and strips "/a/b" text, so the remedy is named by the panel
+// control the operator sees. The non-destructive route is offered before the
+// destructive alternative, and the destructive one is still named because it
+// does achieve the change.
+func TestInstallProtocolHandlerSettingsConflictKeepsConfigSaveRemedy(t *testing.T) {
+	saved := awgInstalledHostConfig(t, "55424")
+	mock := awgConvergedHostMock(saved, `{"55424/udp":[{"HostIp":"0.0.0.0","HostPort":"55424"}]}`)
+	h, db, _ := setupTestHandlersWithMockSSH(t, mock)
+
+	serverID, err := db.CreateServer(context.Background(), &models.Server{
+		Name:      "Settings-Conflict-Server",
+		Host:      "198.51.100.21",
+		SSHUser:   "root",
+		Protocols: map[string]any{"awg": map[string]any{"port": "55424", "installed": true}},
+	})
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+
+	headerProtection := false
+	profile := models.AWGProfilePro
+	status, resp, body := postInstallRequestThroughRouter(t, h, serverID, models.InstallProtocolRequest{
+		Protocol:            "awg",
+		Port:                "55424",
+		AWGProfile:          &profile,
+		AWGHeaderProtection: &headerProtection,
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("expected %d for a settings-only conflict, got %d (body: %s)", http.StatusConflict, status, body)
+	}
+	if resp.Error != "install_intent_conflict" {
+		t.Fatalf("expected error code install_intent_conflict, got %q (body: %s)", resp.Error, body)
+	}
+	for _, want := range []string{"MTU 1320", "MTU 1280", "Config view", "Save", "Uninstall action"} {
+		if !strings.Contains(resp.Detail, want) {
+			t.Errorf("settings conflict detail does not name %q: %q", want, resp.Detail)
+		}
+	}
+	if save, uninstall := strings.Index(resp.Detail, "Config view"), strings.Index(resp.Detail, "Uninstall action"); save < 0 || uninstall < 0 || save > uninstall {
+		t.Errorf("settings conflict does not offer the in-place remedy before the destructive one: %q", resp.Detail)
+	}
+	if strings.Contains(resp.Detail, "***") {
+		t.Errorf("the sanitizer redacted part of the remedy: %q", resp.Detail)
+	}
+}
+
+// A container can forward the right port number on a host address that does not
+// cover the address the panel advertises. That is not convergence and not a port
+// mismatch either: the response must say so, and it must not offer a
+// configuration save or a reinstall, neither of which changes where Docker binds.
+func TestInstallProtocolHandlerReportsUnpublishedAddressAs409(t *testing.T) {
+	saved := awgInstalledHostConfig(t, "55424")
+	// The port matches on saved, live and Docker; only the bound address differs.
+	mock := awgConvergedHostMock(saved, `{"55424/udp":[{"HostIp":"127.0.0.1","HostPort":"55424"}]}`)
+	h, db, _ := setupTestHandlersWithMockSSH(t, mock)
+
+	serverID, err := db.CreateServer(context.Background(), &models.Server{
+		Name:      "Unpublished-Address-Server",
+		Host:      "198.51.100.22",
+		SSHUser:   "root",
+		Protocols: map[string]any{"awg": map[string]any{"port": "55424", "installed": true}},
+	})
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+
+	headerProtection := false
+	status, resp, body := postInstallRequestThroughRouter(t, h, serverID, models.InstallProtocolRequest{
+		Protocol:            "awg",
+		Port:                "55424",
+		AWGHeaderProtection: &headerProtection,
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("expected %d for an unpublished address, got %d (body: %s)", http.StatusConflict, status, body)
+	}
+	if resp.Error != "install_address_not_published" {
+		t.Fatalf("expected error code install_address_not_published, got %q (body: %s)", resp.Error, body)
+	}
+	for _, want := range []string{"55424", "does not cover the address this server advertises"} {
+		if !strings.Contains(resp.Detail, want) {
+			t.Errorf("address conflict detail does not name %q: %q", want, resp.Detail)
+		}
+	}
+	for _, offered := range []string{"Config view", "install it again"} {
+		if strings.Contains(resp.Detail, offered) {
+			t.Errorf("address conflict offers %q, which cannot change the host publication: %q", offered, resp.Detail)
+		}
+	}
+	if strings.Contains(resp.Detail, "***") {
+		t.Errorf("the sanitizer redacted part of the detail: %q", resp.Detail)
+	}
+
+	saved4, err := db.GetServer(context.Background(), serverID)
+	if err != nil {
+		t.Fatalf("GetServer: %v", err)
+	}
+	awgMeta, ok := saved4.Protocols["awg"].(map[string]any)
+	if !ok {
+		t.Fatal("refused install removed the recorded AWG installation")
+	}
+	if awgMeta["port"] != "55424" || awgMeta["installed"] != true {
+		t.Fatalf("refused install rewrote the recorded AWG installation: %v", awgMeta)
 	}
 }

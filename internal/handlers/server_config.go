@@ -206,6 +206,14 @@ func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err 
 		h.JSONError(w, http.StatusConflict, "install_port_not_published", err.Error())
 		return
 	}
+	// The port can be forwarded on the right number but a host address that does
+	// not cover the address clients are told to use. Saying so is what separates a
+	// misconfigured host publication from an unpublished port, and neither a
+	// configuration save nor a reinstall can change it.
+	if errors.Is(err, awg.ErrAWGInstallAddressNotPublished) {
+		h.JSONError(w, http.StatusConflict, "install_address_not_published", err.Error())
+		return
+	}
 	if errors.Is(err, naive.ErrDNSValidation) || strings.Contains(err.Error(), "pre-flight DNS validation failed") {
 		h.JSONError(w, http.StatusBadRequest, "dns_validation_failed", err.Error())
 		return

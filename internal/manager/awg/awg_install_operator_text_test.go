@@ -60,7 +60,7 @@ func TestAWGInstallConflictNeverRepeatsUnreadableNodeText(t *testing.T) {
 					t.Errorf("refusal repeats node-supplied text (%q): %q", leaked, text)
 				}
 			}
-			for _, want := range []string{tc.dimension, "cannot read", "uninstall"} {
+			for _, want := range []string{tc.dimension, "cannot read", "Uninstall action"} {
 				if !strings.Contains(text, want) {
 					t.Errorf("refusal %q does not name %q", text, want)
 				}
@@ -91,7 +91,7 @@ func TestAWGInstallConflictNamesNumericObservedValue(t *testing.T) {
 	if !errors.Is(err, ErrAWGInstallIntentConflict) {
 		t.Fatalf("refusal is not typed as an intent conflict: %v", err)
 	}
-	for _, want := range []string{"MTU 1442", "MTU 1280", "server_config/save"} {
+	for _, want := range []string{"MTU 1442", "MTU 1280", "Config view"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("refusal %q does not name %q", err, want)
 		}
