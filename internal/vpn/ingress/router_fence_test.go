@@ -179,12 +179,12 @@ func TestWithdrawalCannotCommitWhileAnAdmissionIsInFlight(t *testing.T) {
 func TestPublicationWaitsForWarmDispatchAndRetiresTheOldStamp(t *testing.T) {
 	const assignedIP = "10.40.0.2"
 	ip := netip.MustParseAddr(assignedIP)
-	router, resolver, admission, fwd := fixture(t, testPeer1, assignedIP)
+	_, resolver, admission, fwd := fixture(t, testPeer1, assignedIP)
 	live := &countingLiveness{}
-	// The firewall this test installs is the one production has: accepted
-	// traffic refreshes liveness, drops never do. Rebuild the router with a
-	// counter so the warm path's refresh is observable.
-	router = NewRouter(resolver, admission, fwd, live)
+	// The router this test installs is the one production has: accepted
+	// traffic refreshes liveness, drops never do. The liveness counter makes
+	// the warm path's refresh observable.
+	router := NewRouter(resolver, admission, fwd, live)
 
 	// Warm the route under the first incarnation.
 	if err := router.HandlePacket(outbound(router, buildPacket(t, ip, 50))); err != nil {
