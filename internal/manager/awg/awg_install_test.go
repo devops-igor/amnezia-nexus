@@ -313,10 +313,10 @@ func TestInstall_CreatesAWG2Container_CommandsAndConfig(t *testing.T) {
 			}
 			return "", "", 0, nil
 		}
-		if strings.Contains(cmd, "docker cp") {
-			return "", "", 0, nil
-		}
-		return "OK", "", 0, nil
+		// The shared mock models the container disk and running interface, so
+		// the copy and postcondition readbacks see the configuration this
+		// install actually applied instead of a constant.
+		return client.defaultRunSudo(cmd)
 	}
 
 	mgr := NewAWGManager(&mockAWGSSHProvider{client: client})

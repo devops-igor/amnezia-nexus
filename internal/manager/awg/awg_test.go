@@ -137,6 +137,11 @@ func (m *mockAWGSSHClient) defaultRunSudo(cmd string) (string, string, int, erro
 		}
 		return "", "", 0, nil
 	}
+	if strings.Contains(cmd, "docker cp") && strings.Contains(cmd, "tar -xOf") {
+		// Model the container disk: reads return the configuration the copy
+		// step actually stored, not a constant.
+		return string(m.files["/opt/amnezia/awg/awg0.conf"]), "", 0, nil
+	}
 	if strings.Contains(cmd, "docker cp") && strings.Contains(cmd, "_amnz_awg0.conf") {
 		m.files["/opt/amnezia/awg/awg0.conf"] = m.files["/tmp/_amnz_awg0.conf"]
 		return "", "", 0, nil
@@ -165,6 +170,11 @@ func (m *mockAWGSSHClient) defaultRunSudo(cmd string) (string, string, int, erro
 	}
 	if strings.Contains(cmd, "wireguard_psk.key") {
 		return "serverPSK1234567890123456789012345678901234=", "", 0, nil
+	}
+	if strings.Contains(cmd, "showconf awg0") {
+		// Model the running interface: the refreshed entrypoint applies the
+		// configuration stored on the container disk.
+		return string(m.files["/opt/amnezia/awg/awg0.conf"]), "", 0, nil
 	}
 	if strings.Contains(cmd, "show all") && strings.Contains(cmd, "awg") {
 		return "peer: pubkey1\n  latest handshake: 1 minute ago\n  transfer: 1.50 MiB received, 3.20 MiB sent\n  allowed ips: 10.8.1.2/32\n", "", 0, nil
