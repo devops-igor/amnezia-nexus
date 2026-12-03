@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -93,5 +95,139 @@ func TestInstallProtocolHandlerDoesNotReplaceARecordedInstallation(t *testing.T)
 	}
 	if awgMeta["port"] != "55424" || awgMeta["installed"] != true {
 		t.Fatalf("refused install rewrote the recorded AWG installation: %v", awgMeta)
+	}
+}
+
+// awgInstalledHostConfig is the configuration an installed AWG container holds,
+// in the shape docker cp | tar -xOf returns it: a real private key, the published
+// listen port and the profile values that installation was created with.
+func awgInstalledHostConfig(t *testing.T, port string) string {
+	t.Helper()
+	key, _ := deriveTestKey(t, 131)
+	return "[Interface]\nPrivateKey = " + key + "\nAddress = 10.8.1.1/24\nMTU = 1280\nListenPort = " + port +
+		"\nJc = 6\nJmin = 50\nS1 = 50\nS3 = 20\nS4 = 15\n"
+}
+
+// awgInstallErrorBody is the error payload the handler returns.
+type awgInstallErrorBody struct {
+	Error  string `json:"error"`
+	Detail string `json:"detail"`
+}
+
+// postInstallThroughRouter drives one install request through the real handler
+// and manager and returns the response.
+func postInstallThroughRouter(t *testing.T, h *Handlers, serverID int64, port string) (int, awgInstallErrorBody, string) {
+	t.Helper()
+	r := setupFullServerRouter(h)
+	body, _ := json.Marshal(models.InstallProtocolRequest{Protocol: "awg", Port: port})
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/install", serverID), bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	var resp awgInstallErrorBody
+	if w.Body.Len() > 0 {
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	}
+	return w.Code, resp, w.Body.String()
+}
+
+// A request that would change the settings of an installed server is refused by
+// the manager. The operator must be able to act on that refusal, so the handler
+// reports it as a conflict with its own code and returns the manager's message
+// instead of the generic install failure whose detail stayed in the log.
+func TestInstallProtocolHandlerReturnsIntentConflictAs409(t *testing.T) {
+	saved := awgInstalledHostConfig(t, "55424")
+	mock := &testMockSSHClient{}
+	mock.cmdFunc = func(_ context.Context, cmd string) (string, string, int, error) {
+		switch {
+		case strings.Contains(cmd, "docker ps -a --filter name=amnezia-awg"):
+			return "amnezia-awg\n", "", 0, nil
+		case strings.Contains(cmd, "docker inspect -f '{{.State.Status}}'"):
+			return "running\n", "", 0, nil
+		case strings.Contains(cmd, "tar -xOf"):
+			return saved, "", 0, nil
+		case strings.Contains(cmd, "docker --version"):
+			return "Docker version 24.0.5, build cedb786", "", 0, nil
+		}
+		return "ok", "", 0, nil
+	}
+	h, db, _ := setupTestHandlersWithMockSSH(t, mock)
+
+	recorded := map[string]any{"awg": map[string]any{"port": "55424", "installed": true}}
+	serverID, err := db.CreateServer(context.Background(), &models.Server{
+		Name:      "Conflict-Install-Server",
+		Host:      "1.1.1.6",
+		SSHUser:   "root",
+		Protocols: recorded,
+	})
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+
+	// The requested port differs from the published one, which a running
+	// installation cannot absorb.
+	status, resp, body := postInstallThroughRouter(t, h, serverID, "51820")
+	if status != http.StatusConflict {
+		t.Fatalf("expected %d for a conflicting install, got %d (body: %s)", http.StatusConflict, status, body)
+	}
+	if resp.Error != "install_intent_conflict" {
+		t.Fatalf("expected error code install_intent_conflict, got %q (body: %s)", resp.Error, body)
+	}
+	// The response carries the manager's observations and names the uninstall
+	// route. The shared error sanitiser redacts any "/a/b" text as a filesystem
+	// path, so the route's leading segments arrive as "***"; this asserts the
+	// part the operator can still recognise.
+	for _, want := range []string{"55424", "51820", "uninstall"} {
+		if !strings.Contains(resp.Detail, want) {
+			t.Fatalf("conflict detail does not mention %q: %q", want, resp.Detail)
+		}
+	}
+	if !strings.Contains(resp.Detail, "/{server_id}/uninstall") {
+		t.Fatalf("conflict detail does not name the uninstall route: %q", resp.Detail)
+	}
+	// The refusal must not disclose installation material.
+	key, _ := deriveTestKey(t, 131)
+	if strings.Contains(resp.Detail, key) {
+		t.Fatalf("conflict detail leaked the saved private key: %q", resp.Detail)
+	}
+	if strings.Contains(resp.Detail, "1.1.1.6") {
+		t.Fatalf("conflict detail leaked the server address: %q", resp.Detail)
+	}
+}
+
+// A failure that is not an intent conflict keeps the response it had: the
+// conflict mapping must not absorb unrelated install failures.
+func TestInstallProtocolHandlerKeepsOtherInstallFailuresGeneric(t *testing.T) {
+	mock := &testMockSSHClient{}
+	mock.cmdFunc = func(_ context.Context, cmd string) (string, string, int, error) {
+		switch {
+		case strings.Contains(cmd, "docker ps -a --filter name=amnezia-awg"):
+			return "", "daemon unavailable", 1, errors.New("dockerd unreachable")
+		case strings.Contains(cmd, "docker --version"):
+			return "Docker version 24.0.5, build cedb786", "", 0, nil
+		}
+		return "ok", "", 0, nil
+	}
+	h, db, _ := setupTestHandlersWithMockSSH(t, mock)
+
+	serverID, err := db.CreateServer(context.Background(), &models.Server{
+		Name:      "Generic-Failure-Server",
+		Host:      "1.1.1.7",
+		SSHUser:   "root",
+		Protocols: make(map[string]any),
+	})
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+
+	status, resp, body := postInstallThroughRouter(t, h, serverID, "51820")
+	if status != http.StatusInternalServerError {
+		t.Fatalf("expected %d for an unrelated install failure, got %d (body: %s)", http.StatusInternalServerError, status, body)
+	}
+	if resp.Error != "install_failed" {
+		t.Fatalf("expected error code install_failed, got %q (body: %s)", resp.Error, body)
+	}
+	if resp.Detail != "Failed to install protocol" {
+		t.Fatalf("expected the generic install detail, got %q", resp.Detail)
 	}
 }

@@ -181,9 +181,20 @@ func (h *Handlers) writeXrayOrNaiveSaveError(w http.ResponseWriter, serverID int
 }
 
 // writeInstallError maps a protocol install failure to its response: the fixed quiesce
-// instruction first, then the pre-flight DNS validation detail, then the generic failure.
+// instruction first, then the refusal of a request that would replace an existing
+// installation with different settings, then the pre-flight DNS validation detail, then
+// the generic failure.
 func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err error) {
 	if h.writeRemoteLockQuiesceError(w, serverID, err) {
+		return
+	}
+	// An install never replaces the installation already on the host, so a request
+	// that asks for different settings is refused rather than applied. That refusal
+	// is the only text that tells an operator which request path can change an
+	// installed server, so it is returned to the caller instead of being logged and
+	// replaced by the generic failure below.
+	if errors.Is(err, awg.ErrAWGInstallIntentConflict) {
+		h.JSONError(w, http.StatusConflict, "install_intent_conflict", err.Error())
 		return
 	}
 	if errors.Is(err, naive.ErrDNSValidation) || strings.Contains(err.Error(), "pre-flight DNS validation failed") {
