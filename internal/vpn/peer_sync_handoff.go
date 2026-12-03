@@ -253,8 +253,9 @@ func (s *peerSynchronizer) removeDriftedPeers(ctx context.Context, keys []string
 // It refuses any address in blocked: that set is the caller's statement that
 // the predecessor writer for the address is not proven gone, and installing a
 // replacement there would either fail upstream or leave the stale writer
-// authorized for an address it must vacate.
-func (s *peerSynchronizer) addMissingPeers(actual map[string]clientawg.PeerStatus, desired map[string]desiredPeer, reAdd map[string]struct{}, blocked map[netip.Addr]struct{}) []error {
+// authorized for an address it must vacate. A peer in refused is never added:
+// that credential belongs to another principal (issue #408 F408-03).
+func (s *peerSynchronizer) addMissingPeers(actual map[string]clientawg.PeerStatus, desired map[string]desiredPeer, reAdd map[string]struct{}, blocked map[netip.Addr]struct{}, refused map[string]error) []error {
 	var failures []error
 	keys := make([]string, 0, len(desired))
 	for key := range desired {
@@ -266,6 +267,11 @@ func (s *peerSynchronizer) addMissingPeers(actual map[string]clientawg.PeerStatu
 		have, exists := actual[key]
 		_, mustRestore := reAdd[key]
 		if exists && have.AllowedIP == want.peer.AllowedIP && !mustRestore {
+			continue
+		}
+		if _, deny := refused[key]; deny {
+			// Already reported as a refusal; installing it is the
+			// exact thing the policy forbids.
 			continue
 		}
 		if _, closed := blocked[want.owner.IP]; closed {

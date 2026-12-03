@@ -24,12 +24,15 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
 // statusFailDevice fails ONLY the upstream status read and leaves peer
@@ -214,16 +217,18 @@ func createPeerForUser(t *testing.T, svc *Service, db *database.DB, username str
 	return peer, saved, conn.UserID, conn.ID
 }
 
-// TestPeerSyncUserReassignmentRetiresOwnershipAndReadmits is F1's headline
-// case, driven end to end through a REAL upstream client engine: a live
-// ingress session for user A, then UpdateConnection moves the connection to
-// user B with the same key and the same assigned IP.
+// TestPeerSyncCrossPrincipalReassignmentIsRefusedAndRetiresOwnership is F1's
+// headline case under the issue #408 credential policy: a live ingress session
+// for user A, then UpdateConnection moves the connection to user B with the
+// SAME key and the same assigned IP.
 //
-// The previous owner's session must be retired, fresh admission must happen
-// under user B, the routing attribution must follow the move, and the
-// backend gauge must be decremented for A exactly once and incremented for
-// B exactly once. Nothing may remain attributed to A.
-func TestPeerSyncUserReassignmentRetiresOwnershipAndReadmits(t *testing.T) {
+// Re-adding that key separates A's queued work; it does not revoke a credential
+// A still holds. The transfer is therefore REFUSED: the previous owner's
+// session is retired exactly once, the gauge is released, the address closes,
+// and nothing is authorized for B under a credential A can still use. The
+// successor control (a rotated credential) is a separate test below, so the
+// negative and the positive direction cannot share one fixture expectation.
+func TestPeerSyncCrossPrincipalReassignmentIsRefusedAndRetiresOwnership(t *testing.T) {
 	ctx := t.Context()
 	db := setupTestDB(t)
 	svc := newIngressEngineService(t, db)
@@ -270,39 +275,38 @@ func TestPeerSyncUserReassignmentRetiresOwnershipAndReadmits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create target user: %v", err)
 	}
+	// Control the notification worker BEFORE the durable change commits: the
+	// only pass that may act on this change is the one this test runs.
+	if err := engine.stopPeerSyncWorker(); err != nil {
+		t.Fatalf("stop notify worker: %v", err)
+	}
 	if ok, err := db.UpdateConnection(ctx, connID, map[string]any{"user_id": newUser}); !ok || err != nil {
 		t.Fatalf("durable reassignment: ok=%v err=%v", ok, err)
 	}
-	// Count every upstream peer edit from here. A same-key, same-IP ownership
-	// handoff must REMOVE and JOIN the old writer and only then re-add the
-	// peer (issue #408 D3): the old receiver can otherwise keep emitting
-	// plaintext that the replacement's authorization would admit. This
-	// replaces the previous "no upstream churn" expectation for this
-	// operation, which the design deliberately changes — the handoff now
-	// costs one remove/join/re-add, still with no protocol rekey.
+	// Count every upstream peer edit from here. The credential is retired
+	// (removed and joined) and never re-added, because re-adding it would
+	// authorize the previous principal's key for the new owner.
 	counter := &countingDevice{real: engine.Portal()}
 	engine.peerSync.setPortalDeviceForTest(counter)
-	engine.peerSync.quiesceNotifyWorker()
-	if err := engine.peerSync.reconcileNow(ctx); err != nil {
-		t.Fatalf("reconcile after reassignment: %v", err)
+	if err := engine.peerSync.reconcileNow(ctx); err == nil {
+		t.Fatal("reconcile authorized a credential that belongs to the previous principal")
+	} else if !strings.Contains(err.Error(), "refusing to re-authorize") {
+		t.Fatalf("refusal error = %v, want the credential-reuse refusal", err)
 	}
-	if added, removed := counter.churn(); len(added) != 1 || len(removed) != 1 ||
-		added[0] != peer.publicKey || removed[0] != peer.publicKey {
-		t.Fatalf("same-key ownership handoff did not remove/join/re-add the old writer: added=%v removed=%v", added, removed)
+	if added, removed := counter.churn(); len(added) != 0 || len(removed) != 1 || removed[0] != peer.publicKey {
+		t.Fatalf("the reused credential was not retired exactly once: added=%v removed=%v", added, removed)
 	}
-	if edits := counter.edits(); len(edits) != 2 || edits[0] != "remove:"+peer.publicKey || edits[1] != "add:"+peer.publicKey {
-		t.Fatalf("handoff did not quiesce the old writer BEFORE re-adding the peer: %v", edits)
+	if edits := counter.edits(); len(edits) != 1 || edits[0] != "remove:"+peer.publicKey {
+		t.Fatalf("refused handoff edit sequence = %v, want exactly one removal and no re-add", edits)
 	}
 
-	// Fail-closed hand-off: the lease now resolves to the new owner, under a
-	// FRESH authorization incarnation, so a packet stamped before the move
-	// can never be attributed to it.
-	owner, tracked := engine.Resolver().Lookup(ip)
-	if !tracked || owner.UserID != newUser || owner.ConnectionID != connID {
-		t.Fatalf("resolver did not hand the lease to the new owner: tracked=%v owner=%+v", tracked, owner)
+	// Fail closed: the address is NOT published for the new owner, and the
+	// predecessor evidence survives so a later pass keeps refusing.
+	if owner, tracked := engine.Resolver().Lookup(ip); tracked {
+		t.Fatalf("the reused credential was published for the new principal: %+v", owner)
 	}
-	if _, newToken, ok := engine.Resolver().Authorize(ip); !ok || newToken == oldToken {
-		t.Fatalf("handoff did not mint a fresh authorization incarnation: ok=%v old=%d new=%d", ok, oldToken, newToken)
+	if prev, ok := engine.peerSync.retainedOwners[peer.publicKey]; !ok || prev.UserID != oldUser {
+		t.Fatalf("the predecessor principal was forgotten: %+v", prev)
 	}
 	// The previous owner's session is gone, torn down exactly once, and the
 	// backend gauge released exactly once.
@@ -318,43 +322,103 @@ func TestPeerSyncUserReassignmentRetiresOwnershipAndReadmits(t *testing.T) {
 		t.Fatalf("previous owner's forwarder route survived: %q", route)
 	}
 
-	// Fresh admission under the new durable owner, on the untouched upstream
-	// peer (the reassignment must not churn AWG protocol state).
-	fresh := engineUDPPacket(ip, netip.MustParseAddr("198.51.100.7"), 0x391F0002)
-	uc.inject(t, fresh)
-	stopPump = pumpEnginePacketUntil(t, uc, fresh, nil)
-	newSess, ok := waitForSession(t, svc, peer.publicKey)
-	if !ok {
-		t.Fatal("fresh admission under the new owner never ran")
+	// A packet from the reused credential is not admitted: the address is
+	// closed, so the queue consumer classifies it before any effect. Both
+	// envelope shapes are covered — an unstamped one is unmapped, and the
+	// packet stamped under the retired incarnation is stale.
+	replayed := engineUDPPacket(ip, netip.MustParseAddr("198.51.100.7"), 0x391F0002)
+	if err := engine.Router().HandlePacket(outbound(engine, replayed)); !errors.Is(err, ingress.ErrDropUnmapped) {
+		t.Fatalf("unstamped packet for the closed address = %v, want ErrDropUnmapped", err)
 	}
-	freshQueue, ok := svc.forwarder.GetBackendPacketChannel(newSess.BackendTunnelID)
-	if !ok {
-		t.Fatalf("backend %d queue missing after reassignment", newSess.BackendTunnelID)
+	if err := engine.Router().HandlePacket(virtualtun.OutboundPacket{Payload: replayed, Token: oldToken, Stamped: true}); !errors.Is(err, ingress.ErrDropStaleOwnership) {
+		t.Fatalf("retired-stamp packet for the closed address = %v, want ErrDropStaleOwnership", err)
 	}
-	awaitEngineBackendPacket(t, freshQueue, fresh)
-	stopPump()
-
-	if newSess.ID == oldSess.ID {
-		t.Fatal("reassignment reused the previous owner's routing session")
+	if sess, ok := svc.sessionMgr.GetSessionSnapshotByPeer(peer.publicKey); ok {
+		t.Fatalf("the refused credential created a routing session: %+v", sess)
 	}
-	if newSess.UserID != newUser {
-		t.Fatalf("fresh session attributed to %s, want the new owner %s", newSess.UserID, newUser)
+	if got := svc.freshSessionRegistrations.Load(); got != 1 {
+		t.Fatalf("fresh session registrations = %d, want still 1 (no successor admit)", got)
 	}
-	if newSess.AssignedIP != peer.assignedIP {
-		t.Fatalf("fresh session IP %q, want the unchanged durable lease %q", newSess.AssignedIP, peer.assignedIP)
+	// A later pass keeps refusing: the predecessor principal is remembered
+	// rather than washed out by the withdrawal.
+	if err := engine.peerSync.reconcileNow(ctx); err == nil {
+		t.Fatal("a later pass stopped refusing the reused credential")
 	}
-	if got := svc.forwarder.RouteSessionID(peer.publicKey); got != newSess.ID {
-		t.Fatalf("route session %q, want the fresh session %q", got, newSess.ID)
-	}
-	// Exactly one increment for the new owner, and no second teardown.
-	assertBackendCount(t, svc, newSess.BackendTunnelID, 1)
-	if got := svc.freshSessionRegistrations.Load(); got != 2 {
-		t.Fatalf("fresh session registrations = %d, want exactly 2 (one per owner)", got)
-	}
-	if got := revokes.get(); got != 1 {
-		t.Fatalf("re-admission re-ran the teardown: %d total, want still 1", got)
+	if owner, tracked := engine.Resolver().Lookup(ip); tracked {
+		t.Fatalf("a later pass published the reused credential: %+v", owner)
 	}
 	assertNoLiveSessionFor(t, svc, peer.publicKey, oldUser)
+}
+
+// TestPeerSyncRotatedCredentialIsAuthorizedForTheNewPrincipal is the
+// genuinely authorised successor control for the refusal above: the same
+// address, reassigned to the same new user, is admitted once the client
+// credential is ROTATED — a different peer key at the same lease. The retired
+// credential stays unauthorised, so rotation is what buys access, not a
+// re-add of the old key.
+func TestPeerSyncRotatedCredentialIsAuthorizedForTheNewPrincipal(t *testing.T) {
+	ctx := t.Context()
+	db := setupTestDB(t)
+	svc := newIngressEngineService(t, db)
+	peer, _, oldUser, connID := createPeerForUser(t, svc, db, "rotate-source")
+	ip := netip.MustParseAddr(peer.assignedIP)
+	engine := startEngine(t, svc, "rotate-portal", []clientawg.Peer{
+		{PublicKey: peer.publicKey, AllowedIP: netip.PrefixFrom(ip, 32)},
+	})
+	if err := engine.stopPeerSyncWorker(); err != nil {
+		t.Fatalf("stop notify worker: %v", err)
+	}
+
+	// The durable move: user B takes the lease, the old credential is retired
+	// and a NEW key is issued for the same assigned address.
+	newUser, err := db.CreateUser(ctx, &models.User{Username: "rotate-target", Role: "user", Enabled: true})
+	if err != nil {
+		t.Fatalf("create target user: %v", err)
+	}
+	_, newKey := engineKeys(t)
+	if _, err := db.CreateConnection(ctx, &models.UserConnection{
+		UserID:       newUser,
+		ServerID:     0,
+		Protocol:     "awg",
+		ClientID:     newKey,
+		Name:         "rotated credential",
+		ClientParams: map[string]any{"assigned_ip": peer.assignedIP},
+	}); err != nil {
+		t.Fatalf("create rotated connection: %v", err)
+	}
+	// Retire the old credential's durable claim on the address so exactly one
+	// peer is desired for it.
+	if ok, err := db.UpdateConnection(ctx, connID, map[string]any{"client_params": map[string]any{
+		"assigned_ip": peer.assignedIP, "disabled": true,
+	}}); !ok || err != nil {
+		t.Fatalf("retire old connection: ok=%v err=%v", ok, err)
+	}
+
+	if err := engine.peerSync.reconcileNow(ctx); err != nil {
+		t.Fatalf("reconcile after rotation: %v", err)
+	}
+	owner, token, ok := engine.Resolver().Authorize(ip)
+	if !ok || owner.PeerPublicKey != newKey || owner.UserID != newUser {
+		t.Fatalf("rotated credential was not authorized: ok=%v owner=%+v", ok, owner)
+	}
+	if token == 0 {
+		t.Fatal("rotated credential published without an incarnation")
+	}
+	if prev, tracked := engine.Resolver().PeekOwnership(peer.publicKey); tracked {
+		t.Fatalf("the retired credential is still authorized: %+v", prev)
+	}
+	// The rotated peer's packet is admitted for the new principal. The lookup
+	// is by the ROTATED key: the retired connection row still names the same
+	// lease, so an address-keyed lookup could resolve the old key.
+	rotated := engineUDPPacket(ip, netip.MustParseAddr("198.51.100.7"), 0x40830001)
+	if err := engine.Router().HandlePacket(outbound(engine, rotated)); err != nil {
+		t.Fatalf("rotated credential packet: %v", err)
+	}
+	sess, ok := svc.sessionMgr.GetSessionSnapshotByPeer(newKey)
+	if !ok || sess.UserID != newUser {
+		t.Fatalf("rotated credential was not admitted for its principal: ok=%v sess=%+v", ok, sess)
+	}
+	_ = oldUser
 }
 
 // TestPeerSyncConnectionIDReassignmentRetiresOwnership proves the same
@@ -568,13 +632,12 @@ func TestPeerSyncOwnershipTransitionSparesForeignSessions(t *testing.T) {
 		}
 	}
 
-	newUser, err := db.CreateUser(ctx, &models.User{Username: "reassign-portal-next", Role: "user", Enabled: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := db.UpdateConnection(ctx, portalConnID, map[string]any{"user_id": newUser}); !ok || err != nil {
-		t.Fatalf("durable reassignment: ok=%v err=%v", ok, err)
-	}
+	// A same-principal ownership transition (connection row replaced) triggers
+	// the portal teardown this test measures, without transferring the
+	// credential to another user (which the credential policy refuses).
+	portalConn := portalConnOf(t, db, portalPeer.publicKey)
+	_ = portalUser
+	replacePortalConnectionID(t, db, portalConn)
 	engine.peerSync.quiesceNotifyWorker()
 	if err := engine.peerSync.reconcileNow(ctx); err != nil {
 		t.Fatalf("reconcile after reassignment: %v", err)

@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
 )
 
@@ -60,22 +59,21 @@ func TestQueuedPacketFromBeforeHandoffIsDroppedAsStale(t *testing.T) {
 		t.Fatalf("no authorization incarnation published for %s", ip)
 	}
 
-	// The durable ownership handoff: same peer key, same address, new user.
+	// The durable ownership handoff: same peer key, same address, and the same
+	// principal, with the connection row replaced (a connection reopen). The
+	// credential is NOT transferred to another user here — a cross-principal
+	// move is refused outright (see the rotation control below) — but the
+	// address still moves to a new authorization incarnation, so the queued
+	// packet must not survive it.
 	conn := portalConnOf(t, db, peer.publicKey)
-	newUser, err := db.CreateUser(ctx, &models.User{Username: "provenance-b", Role: "user", Enabled: true})
-	if err != nil {
-		t.Fatalf("create target user: %v", err)
-	}
-	if ok, err := db.UpdateConnection(ctx, conn.ID, map[string]any{"user_id": newUser}); !ok || err != nil {
-		t.Fatalf("durable reassignment: ok=%v err=%v", ok, err)
-	}
+	newConnID := replacePortalConnectionID(t, db, conn)
 	// The REAL transition wiring (withdraw -> remove/join -> re-add ->
 	// verify -> publish), not a test-double.
 	if err := engine.ReconcilePeers(ctx); err != nil {
 		t.Fatalf("reconcile after handoff: %v", err)
 	}
 	owner, newToken, ok := engine.Resolver().Authorize(ip)
-	if !ok || owner.UserID != newUser || newToken == oldToken {
+	if !ok || owner.ConnectionID != newConnID || newToken == oldToken {
 		t.Fatalf("handoff published ok=%v owner=%+v token=%d (old %d)", ok, owner, newToken, oldToken)
 	}
 
@@ -114,8 +112,8 @@ func TestQueuedPacketFromBeforeHandoffIsDroppedAsStale(t *testing.T) {
 	if !ok {
 		t.Fatal("the replacement identity was never admitted")
 	}
-	if sess.UserID != newUser {
-		t.Fatalf("session attributed to %s, want the replacement %s", sess.UserID, newUser)
+	if sess.UserID != owner.UserID {
+		t.Fatalf("session attributed to %s, want the published owner %s", sess.UserID, owner.UserID)
 	}
 	queue, ok := svc.forwarder.GetBackendPacketChannel(sess.BackendTunnelID)
 	if !ok {

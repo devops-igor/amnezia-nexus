@@ -954,7 +954,8 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 
 	// Classify the upstream peer set, then withdraw the ownership of every
 	// address in transition BEFORE any of it is re-authorized.
-	stableActual, retireKeys, handoffKeys := s.classifyActual(actual, desired)
+	refused := s.crossPrincipalRefusals(desired)
+	stableActual, retireKeys, handoffKeys := s.classifyActual(actual, desired, refused)
 	removed := s.withdrawTransitionOwnership(retireKeys, desired, stableActual)
 
 	// Retire the previous owner's routing session for every handoff, then
@@ -970,11 +971,17 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	for _, key := range handoffKeys {
 		s.markQuiescePending(key)
 	}
+	// A refused credential is retired like any other non-stable peer: its
+	// session is revoked and its upstream peer removed, and it is never
+	// re-added, so nothing keeps running for an authorization this pass
+	// refuses to publish.
 	quiesceKeys := append(append([]string(nil), retireKeys...), handoffKeys...)
+	quiesceKeys = append(quiesceKeys, sortedKeysOf(refused)...)
 	sort.Strings(quiesceKeys)
 	removalFailures, quiesced := s.removeDriftedPeers(ctx, quiesceKeys, desired)
-	failures := removalFailures
-	failures = append(failures, s.addMissingPeers(actual, desired, quiesced, s.blockedAddresses(quiesceKeys, actual, desired, quiesced))...)
+	failures := refusalErrors(refused)
+	failures = append(failures, removalFailures...)
+	failures = append(failures, s.addMissingPeers(actual, desired, quiesced, s.blockedAddresses(quiesceKeys, actual, desired, quiesced), refused)...)
 
 	// Verify the upstream device against the desired set (finding 1,
 	// steps 5-6): only after verification may ownership be published.
@@ -1367,6 +1374,61 @@ func (s *peerSynchronizer) portalConfigDrift(ctx context.Context) error {
 	return nil
 }
 
+// crossPrincipalRefusals reports, per peer key, whether authorizing the durable
+// peer would republish a credential this engine already issued to a DIFFERENT
+// principal (issue #408 F408-03).
+//
+// The distinction matters: re-adding the same key separates old QUEUED work, it
+// does not revoke a credential somebody else still holds. When the durable
+// ownership of a key moves to another user, the previous user keeps the private
+// key, so authorizing the new owner would hand the previous holder's traffic to
+// the new principal — and the new principal's traffic to the previous holder.
+// The rule is therefore to refuse the transfer and keep the address closed
+// until a DIFFERENT credential is issued; only the same principal (a connection
+// replacement or reopen) keeps the writer barrier and is re-authorized.
+//
+// The predecessor principal is read from the resolver's published record or the
+// retained evidence, i.e. from what this engine actually authorized before —
+// never inferred from the absence of a record.
+func (s *peerSynchronizer) crossPrincipalRefusals(desired map[string]desiredPeer) map[string]error {
+	refused := make(map[string]error)
+	for key, want := range desired {
+		prev, known := s.predecessorOwnership(key)
+		if !known || prev.UserID == want.owner.UserID {
+			continue
+		}
+		refused[key] = fmt.Errorf(
+			"refusing to re-authorize peer %s for a different user: the credential was issued to the previous owner, which still holds it; issue a new client credential",
+			ingress.RedactKey(key),
+		)
+	}
+	return refused
+}
+
+// refusalErrors flattens the refusals into a deterministic error list.
+func refusalErrors(refused map[string]error) []error {
+	keys := make([]string, 0, len(refused))
+	for key := range refused {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]error, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, refused[key])
+	}
+	return out
+}
+
+// sortedKeysOf returns the map's keys in sorted order.
+func sortedKeysOf[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // classifyActual splits the upstream peer set into the pass's three buckets
 // (finding 1, step 1):
 //
@@ -1393,11 +1455,20 @@ func (s *peerSynchronizer) portalConfigDrift(ctx context.Context) error {
 // must NOT withdraw: only peers that are absent, moved, or transitioning have
 // their address closed. Keys are returned sorted so the teardown order is
 // deterministic.
-func (s *peerSynchronizer) classifyActual(actual map[string]clientawg.PeerStatus, desired map[string]desiredPeer) (map[string]clientawg.PeerStatus, []string, []string) {
+func (s *peerSynchronizer) classifyActual(actual map[string]clientawg.PeerStatus, desired map[string]desiredPeer, refused map[string]error) (map[string]clientawg.PeerStatus, []string, []string) {
 	stable := make(map[string]clientawg.PeerStatus, len(actual))
 	var retireKeys, handoffKeys []string
 	for key, have := range actual {
 		want, isDesired := desired[key]
+		if isDesired {
+			if _, isRefused := refused[key]; isRefused {
+				// The pass refuses to republish this credential for
+				// a different principal, so the peer is neither
+				// stable nor a handoff: it is retired below and
+				// never re-added.
+				continue
+			}
+		}
 		switch {
 		case !isDesired || want.peer.AllowedIP != have.AllowedIP:
 			retireKeys = append(retireKeys, key)

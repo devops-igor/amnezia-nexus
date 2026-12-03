@@ -14,7 +14,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
@@ -88,14 +87,10 @@ func TestHandoffRemovalFailureKeepsAddressClosedUntilRecovery(t *testing.T) {
 		t.Fatalf("no authorization incarnation published for %s", ip)
 	}
 
-	// Same-key, same-address ownership handoff.
-	newUser, err := db.CreateUser(ctx, &models.User{Username: "handoff-remove-fail-target", Role: "user", Enabled: true})
-	if err != nil {
-		t.Fatalf("create target user: %v", err)
-	}
-	if ok, err := db.UpdateConnection(ctx, conn.ID, map[string]any{"user_id": newUser}); !ok || err != nil {
-		t.Fatalf("durable reassignment: ok=%v err=%v", ok, err)
-	}
+	// Same-key, same-address, same-principal ownership handoff (the connection
+	// row is replaced, which is exactly the writer-barrier case the credential
+	// policy still authorizes; a move to a DIFFERENT user is refused instead).
+	newConnID := replacePortalConnectionID(t, db, conn)
 
 	dev := &removeFailDevice{real: engine.Portal(), failKey: peer.publicKey, fails: 1}
 	engine.peerSync.setPortalDeviceForTest(dev)
@@ -130,8 +125,8 @@ func TestHandoffRemovalFailureKeepsAddressClosedUntilRecovery(t *testing.T) {
 		t.Fatalf("recovery pass: %v", err)
 	}
 	owner, newToken, ok := engine.Resolver().Authorize(ip)
-	if !ok || owner.UserID != newUser {
-		t.Fatalf("recovery did not publish the new owner: ok=%v owner=%+v", ok, owner)
+	if !ok || owner.ConnectionID != newConnID {
+		t.Fatalf("recovery did not publish the replaced connection: ok=%v owner=%+v", ok, owner)
 	}
 	if newToken == oldToken {
 		t.Fatalf("recovery resurrected the retired incarnation (%d)", newToken)
@@ -168,8 +163,8 @@ func TestHandoffRemovalFailureKeepsAddressClosedUntilRecovery(t *testing.T) {
 		t.Fatalf("current-incarnation packet after recovery: %v", err)
 	}
 	sess, admitted := svc.sessionMgr.GetSessionSnapshotByPeer(peer.publicKey)
-	if !admitted || sess.UserID != newUser {
-		t.Fatalf("recovery did not admit the new owner: admitted=%v sess=%+v", admitted, sess)
+	if !admitted || sess.UserID != conn.UserID {
+		t.Fatalf("recovery did not admit the current principal: admitted=%v sess=%+v", admitted, sess)
 	}
 }
 
@@ -198,13 +193,10 @@ func TestHandoffLeavesUnaffectedPeerAuthorizationAndSessionIntact(t *testing.T) 
 	}
 
 	connA := portalConnOf(t, db, a.publicKey)
-	newUser, err := db.CreateUser(ctx, &models.User{Username: "unaffected-a-target", Role: "user", Enabled: true})
-	if err != nil {
-		t.Fatalf("create target user: %v", err)
-	}
-	if ok, err := db.UpdateConnection(ctx, connA.ID, map[string]any{"user_id": newUser}); !ok || err != nil {
-		t.Fatalf("durable reassignment: ok=%v err=%v", ok, err)
-	}
+	// Same-principal ownership handoff (connection row replaced): a transition
+	// that keeps the writer barrier. A move to a different user would be
+	// refused by the credential policy and is covered separately.
+	newConnA := replacePortalConnectionID(t, db, connA)
 
 	dev := &countingDevice{real: engine.Portal()}
 	engine.peerSync.setPortalDeviceForTest(dev)
@@ -220,8 +212,11 @@ func TestHandoffLeavesUnaffectedPeerAuthorizationAndSessionIntact(t *testing.T) 
 	if _, gotB, _ := engine.Resolver().Authorize(ipB); gotB != tokenB {
 		t.Fatalf("the unaffected peer's incarnation changed: %d -> %d", tokenB, gotB)
 	}
-	if _, gotA, _ := engine.Resolver().Authorize(ipA); gotA == tokenA {
-		t.Fatalf("the transitioning peer kept its incarnation: %d", gotA)
+	if _, gotA, tracked := engine.Resolver().Authorize(ipA); !tracked || gotA == tokenA {
+		t.Fatalf("the transitioning peer did not get a fresh incarnation: tracked=%v token=%d", tracked, gotA)
+	}
+	if owner, _, _ := engine.Resolver().Authorize(ipA); owner.ConnectionID != newConnA {
+		t.Fatalf("the transitioning peer published the wrong connection: %+v", owner)
 	}
 	if snap, ok := svc.sessionMgr.GetSessionSnapshotByPeer(b.publicKey); !ok || snap.ID != sessB.ID {
 		t.Fatalf("the unaffected peer's routing session changed: ok=%v sess=%+v", ok, snap)
