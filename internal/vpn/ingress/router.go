@@ -192,40 +192,46 @@ func NewRouter(resolver *Resolver, admission Admission, fwd *forwarder.Forwarder
 	}
 }
 
-// admissionFence is the packet's provenance decision. It parses the source,
-// resolves the address's CURRENT authorization (owner and incarnation in one
-// read) and requires the packet's own stamp to BE that incarnation. It returns
-// the owner to admit and dispatch under, or the classified drop the packet must
-// take — every route, session, liveness and accounting effect happens only
-// after this decision, so a stale packet cannot cause any of them.
+// enterFence is the packet's provenance decision AND the admission fence. It
+// parses the source, takes the address's shared admission/operation fence and
+// resolves the address's CURRENT authorization (owner and incarnation) in one
+// read under it, then requires the packet's own stamp to BE that incarnation.
 //
-// ONE read is the point: comparing a token and then resolving the owner again
-// would be two observations of a mutable incarnation.
-func (r *Router) admissionFence(pkt virtualtun.OutboundPacket) (PeerOwnership, virtualtun.AuthorizationToken, error) {
+// The returned release function holds the fence for the whole caller
+// operation; it must be called on every non-error path. That is what makes the
+// decision binding rather than advisory: a withdrawal or publication for this
+// address cannot commit until the caller's effects are complete, so a packet
+// that passed the fence can no longer be overtaken by one (issue #408
+// F408-01), and a packet that arrives after it fails here before any effect.
+//
+// ONE read is also the point: comparing a token and then resolving the owner
+// again would be two observations of a mutable incarnation.
+func (r *Router) enterFence(pkt virtualtun.OutboundPacket) (PeerOwnership, virtualtun.AuthorizationToken, func(), error) {
 	src, ok := ParseIPv4Source(pkt.Payload)
 	if !ok {
 		r.malformedDrops.Add(1)
-		return PeerOwnership{}, 0, dropError(ErrDropMalformed, ReasonMalformed)
+		return PeerOwnership{}, 0, nil, dropError(ErrDropMalformed, ReasonMalformed)
 	}
-	owner, token, known := r.resolver.Authorize(src)
+	owner, token, release, known := r.resolver.EnterAuthorization(src)
 	if !known {
 		if pkt.Stamped {
 			// The address was authorized when this packet entered the
 			// queue and is not any more: a retired incarnation.
 			r.staleDrops.Add(1)
-			return PeerOwnership{}, 0, dropError(ErrDropStaleOwnership, ReasonStaleOwnership)
+			return PeerOwnership{}, 0, nil, dropError(ErrDropStaleOwnership, ReasonStaleOwnership)
 		}
 		r.unmappedDrops.Add(1)
-		return PeerOwnership{}, 0, dropError(ErrDropUnmapped, ReasonUnmappedSource)
+		return PeerOwnership{}, 0, nil, dropError(ErrDropUnmapped, ReasonUnmappedSource)
 	}
 	if !pkt.Stamped || pkt.Token != token {
 		// Either no authorization was captured for the packet at the write
 		// boundary, or it carries a different incarnation than the one in
 		// force now. Both are unattributable provenance: fail closed.
+		release()
 		r.staleDrops.Add(1)
-		return PeerOwnership{}, 0, dropError(ErrDropStaleOwnership, ReasonStaleOwnership)
+		return PeerOwnership{}, 0, nil, dropError(ErrDropStaleOwnership, ReasonStaleOwnership)
 	}
-	return owner, token, nil
+	return owner, token, release, nil
 }
 
 // HandlePacket processes one plaintext packet taken from the portal queue. It
@@ -233,9 +239,9 @@ func (r *Router) admissionFence(pkt virtualtun.OutboundPacket) (PeerOwnership, v
 // packet was accepted, and that stamp is the packet's provenance: the peer
 // that authenticated it upstream is not observable here (the upstream engine
 // owns that boundary and is not forked), so the panel fences ownership
-// authorization instead — admissionFence decides whether the packet may be
+// authorization instead — enterFence decides whether the packet may be
 // served, then this method admits the owning peer lazily and dispatches to the
-// exact admitted session.
+// exact admitted session while holding that decision's fence.
 //
 // A packet that does not carry the current incarnation is STALE: it was
 // accepted before an ownership transition and must never be admitted,
@@ -248,13 +254,20 @@ func (r *Router) admissionFence(pkt virtualtun.OutboundPacket) (PeerOwnership, v
 // Liveness seam and are throttled there.
 //
 // There is deliberately no packet-free or plain-[]byte entry point: a packet
-// without a stamp is classified by admissionFence (stale or unmapped), never
+// without a stamp is classified by enterFence (stale or unmapped), never
 // resolved by looking its address's owner up again.
 func (r *Router) HandlePacket(pkt virtualtun.OutboundPacket) error {
-	owner, token, err := r.admissionFence(pkt)
+	owner, token, release, err := r.enterFence(pkt)
 	if err != nil {
 		return err
 	}
+	// The address fence is held until every effect of this packet — admission,
+	// route registration, submission, accounting and the liveness refresh —
+	// is complete. A withdrawal or publication for this address therefore
+	// cannot interleave between the fence decision and those effects (issue
+	// #408 F408-01), and it cannot return before this packet's effects are
+	// visible.
+	defer release()
 
 	// Fast path: a previously admitted identity, admitted under THIS
 	// incarnation, whose forwarder route is still live.
