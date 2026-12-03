@@ -402,6 +402,14 @@ func (h *Handlers) ClearServerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The clear is a host-wide teardown; see acquireHostTeardownLock for the
+	// resource it takes and the no-effect guarantee of a refusal.
+	unlock, ok := h.acquireHostTeardownLock(ctx, w, client, serverID)
+	if !ok {
+		return
+	}
+	defer unlock()
+
 	if err := h.teardownServerContainers(ctx, client); err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "operation_failed", fmt.Sprintf("Failed to teardown server containers: %v", err))
 		return
@@ -814,7 +822,7 @@ func (h *Handlers) UninstallProtocolHandler(w http.ResponseWriter, r *http.Reque
 	protoMgr, err := h.GetProtocolManager(req.Protocol)
 	if err == nil && protoMgr != nil {
 		if err := protoMgr.Uninstall(ctx, server); err != nil {
-			h.JSONError(w, http.StatusInternalServerError, "uninstall_failed", fmt.Sprintf("Failed to remove protocol container: %v", err))
+			h.writeUninstallError(w, serverID, err)
 			return
 		}
 	}

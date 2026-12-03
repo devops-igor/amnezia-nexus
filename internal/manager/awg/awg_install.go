@@ -507,17 +507,26 @@ func (m *AWGManager) Install(ctx context.Context, server *models.Server, params 
 		return err
 	}
 
-	if err := ensureDockerInstalled(ctx, client); err != nil {
-		return err
-	}
 	m.mu.Lock()
 	installHook := m.installHook
 	m.mu.Unlock()
+
+	// The checked remote lock has to be established before the first mutation of
+	// the installation, and installing Docker is one: ensureDockerInstalled runs a
+	// package update/install and then enables or starts the daemon. Taking the lock
+	// first means a target whose exclusive kernel file lock cannot be established is
+	// refused while the host software is still untouched, which is exactly what the
+	// capability refusal told the operator. The bootstrap then runs inside the same
+	// install-wide exclusion as the container build and configuration.
 	unlock, err := m.acquireRemoteServerLock(ctx, client, server.ID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+
+	if err := ensureDockerInstalled(ctx, client); err != nil {
+		return err
+	}
 
 	preserveContainers := preserveAWGInstallation(params)
 	if preserveContainers {
@@ -580,11 +589,25 @@ func (m *AWGManager) Install(ctx context.Context, server *models.Server, params 
 }
 
 // Uninstall stops and removes all AWG containers and clean up directories.
+//
+// It takes the same checked remote lock every other AWG mutation takes before its
+// first stop, remove or directory deletion: an uninstall removes the running tunnel
+// and its configuration, so a target whose exclusive kernel file lock cannot be
+// established is refused while the host is untouched. The capability refusal is
+// returned before any docker or filesystem command runs, so a refused uninstall
+// changes nothing. The per-server mutex is taken after the remote lock so no remote
+// call is made while holding it.
 func (m *AWGManager) Uninstall(ctx context.Context, server *models.Server) error {
 	client, err := m.getSSHClient(ctx, server)
 	if err != nil {
 		return err
 	}
+
+	unlock, err := m.acquireRemoteServerLock(ctx, client, server.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

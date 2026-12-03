@@ -195,6 +195,16 @@ func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err 
 	h.JSONError(w, http.StatusInternalServerError, "install_failed", "Failed to install protocol")
 }
 
+// writeUninstallError maps a protocol uninstall failure to its response: the fixed
+// remote lock refusal first, then the generic failure. A refusal is returned before the
+// manager's first stop or removal, so its caller must not clean up records either.
+func (h *Handlers) writeUninstallError(w http.ResponseWriter, serverID int64, err error) {
+	if h.writeRemoteLockRefusalError(w, serverID, err) {
+		return
+	}
+	h.JSONError(w, http.StatusInternalServerError, "uninstall_failed", fmt.Sprintf("Failed to remove protocol container: %v", err))
+}
+
 // writeAWGSaveError maps an AWG configuration-save failure to its response: a remote-lock
 // quiesce refusal first, then the quarantine the remote rollback failure requires, then the
 // existing post-apply and generic outcomes.
