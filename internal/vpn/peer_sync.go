@@ -869,6 +869,93 @@ func isIPv4Broadcast(block netip.Prefix, ip netip.Addr) bool {
 	return w == v|mask
 }
 
+// ready reports whether the synchronizer holds the collaborators every pass
+// needs. s.portal is deliberately not part of it: it is read under s.mu because
+// a test may swap it while a pass is running.
+func (s *peerSynchronizer) ready() bool {
+	return s != nil && s.db != nil && s.resolver != nil
+}
+
+// noteInvalidRows logs a change in the number of excluded durable rows, so
+// silent filtering stays observable without re-logging the same count.
+func (s *peerSynchronizer) noteInvalidRows(invalid int) {
+	if invalid > 0 && invalid != s.status.InvalidRows {
+		log.Printf("[vpn/peer-sync] excluded %d invalid or conflicting durable portal peer rows", invalid)
+	}
+}
+
+// appendConfigDrift folds a portal configuration drift into the pass failures.
+func appendConfigDrift(failures []error, drift error) []error {
+	if drift == nil {
+		return failures
+	}
+	return append(failures, drift)
+}
+
+// repairOutcome is what one pass's repair half established, and what the
+// publication decision and the next pass's obligations need from it.
+type repairOutcome struct {
+	// removed lists the retired peer keys whose routing cleanup the caller
+	// must still run.
+	removed []string
+	// quiesced is the set of keys this pass proved retired upstream.
+	quiesced map[string]struct{}
+	// verifyFailures is empty only when the upstream device matched the
+	// durable desired set after the repair.
+	verifyFailures []error
+	// countsRefreshed reports whether the verification re-read actually
+	// succeeded (it decides whether the divergence clock may be re-armed).
+	countsRefreshed bool
+	// failures collects every repair-side error, including credential
+	// refusals, so the caller cannot publish over one.
+	failures []error
+}
+
+// repairRuntime is the mutating half of a pass. It classifies the upstream peer
+// set, withdraws the ownership of every address in transition BEFORE anything
+// may be re-authorized, quiesces (revokes and removes) every non-stable peer,
+// re-adds what the durable set wants and verifies the result. It never
+// publishes: the caller publishes only when it returns no failures.
+func (s *peerSynchronizer) repairRuntime(ctx context.Context, desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus) repairOutcome {
+	// Classify the upstream peer set, then withdraw the ownership of every
+	// address in transition BEFORE any of it is re-authorized.
+	refused := s.crossPrincipalRefusals(desired)
+	stableActual, retireKeys, handoffKeys := s.classifyActual(actual, desired, refused)
+	out := repairOutcome{removed: s.withdrawTransitionOwnership(retireKeys, desired, stableActual)}
+
+	// Retire the previous owner's routing session for every handoff, then
+	// quiesce every non-stable upstream peer BEFORE anything may be
+	// re-authorized for its address (issue #408 D3): the upstream removal
+	// joins the peer's receive worker, so after a successful RemovePeer the
+	// old writer can no longer emit plaintext into the portal queue.
+	//
+	// The obligation is recorded BEFORE the attempt, because it must survive
+	// a failed removal: the withdrawal above already erased the resolver
+	// record, so the next pass would otherwise see "no previous owner" and
+	// classify the still-running old writer as a stable peer.
+	for _, key := range handoffKeys {
+		s.markQuiescePending(key)
+	}
+	// A refused credential is retired like any other non-stable peer: its
+	// session is revoked and its upstream peer removed, and it is never
+	// re-added, so nothing keeps running for an authorization this pass
+	// refuses to publish.
+	quiesceKeys := append(append([]string(nil), retireKeys...), handoffKeys...)
+	quiesceKeys = append(quiesceKeys, sortedKeysOf(refused)...)
+	sort.Strings(quiesceKeys)
+	removalFailures, quiesced := s.removeDriftedPeers(ctx, quiesceKeys, desired)
+	out.quiesced = quiesced
+	out.failures = refusalErrors(refused)
+	out.failures = append(out.failures, removalFailures...)
+	out.failures = append(out.failures, s.addMissingPeers(actual, desired, quiesced, s.blockedAddresses(quiesceKeys, actual, desired, quiesced), refused)...)
+
+	// Verify the upstream device against the desired set (finding 1,
+	// steps 5-6): only after verification may ownership be published.
+	out.verifyFailures, out.countsRefreshed = s.verifyPeers(desired)
+	out.failures = append(out.failures, out.verifyFailures...)
+	return out
+}
+
 // reconcileNow runs one full reconciliation synchronously. It takes
 // peerSync.mu and, through the revokeSession callback, Service.mu; it must
 // therefore never run while Service.mu is held (issue #391 round 4a,
@@ -890,7 +977,7 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// The immutable collaborators are checked before locking; s.portal is
 	// read only under s.mu, because setPortalDeviceForTest may swap it while
 	// the notify worker is mid-reconcile.
-	if s == nil || s.db == nil || s.resolver == nil {
+	if !s.ready() {
 		return errors.New("peer synchronizer is not initialized")
 	}
 	s.mu.Lock()
@@ -915,9 +1002,7 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 		_ = s.resolver.Replace(nil)
 		return s.fail(err)
 	}
-	if invalid > 0 && invalid != s.status.InvalidRows {
-		log.Printf("[vpn/peer-sync] excluded %d invalid or conflicting durable portal peer rows", invalid)
-	}
+	s.noteInvalidRows(invalid)
 	s.status.DesiredPeers, s.status.InvalidRows = len(desired), invalid
 
 	current, err := s.portal.Status()
@@ -952,41 +1037,10 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// such failure would understate a real, still-standing divergence.
 	s.noteDivergenceState(s.now())
 
-	// Classify the upstream peer set, then withdraw the ownership of every
-	// address in transition BEFORE any of it is re-authorized.
-	refused := s.crossPrincipalRefusals(desired)
-	stableActual, retireKeys, handoffKeys := s.classifyActual(actual, desired, refused)
-	removed := s.withdrawTransitionOwnership(retireKeys, desired, stableActual)
-
-	// Retire the previous owner's routing session for every handoff, then
-	// quiesce every non-stable upstream peer BEFORE anything may be
-	// re-authorized for its address (issue #408 D3): the upstream removal
-	// joins the peer's receive worker, so after a successful RemovePeer the
-	// old writer can no longer emit plaintext into the portal queue.
-	//
-	// The obligation is recorded BEFORE the attempt, because it must survive
-	// a failed removal: the withdrawal above already erased the resolver
-	// record, so the next pass would otherwise see "no previous owner" and
-	// classify the still-running old writer as a stable peer.
-	for _, key := range handoffKeys {
-		s.markQuiescePending(key)
-	}
-	// A refused credential is retired like any other non-stable peer: its
-	// session is revoked and its upstream peer removed, and it is never
-	// re-added, so nothing keeps running for an authorization this pass
-	// refuses to publish.
-	quiesceKeys := append(append([]string(nil), retireKeys...), handoffKeys...)
-	quiesceKeys = append(quiesceKeys, sortedKeysOf(refused)...)
-	sort.Strings(quiesceKeys)
-	removalFailures, quiesced := s.removeDriftedPeers(ctx, quiesceKeys, desired)
-	failures := refusalErrors(refused)
-	failures = append(failures, removalFailures...)
-	failures = append(failures, s.addMissingPeers(actual, desired, quiesced, s.blockedAddresses(quiesceKeys, actual, desired, quiesced), refused)...)
-
-	// Verify the upstream device against the desired set (finding 1,
-	// steps 5-6): only after verification may ownership be published.
-	verifyFailures, countsRefreshed := s.verifyPeers(desired)
-	failures = append(failures, verifyFailures...)
+	// Repair the runtime to match the desired set. Nothing is published here:
+	// every transition address stays closed until this half has removed and
+	// joined the predecessor writers and the upstream device verifies.
+	repair := s.repairRuntime(ctx, desired, actual)
 
 	// Re-evaluate the divergence from the POST-REPAIR counts (issue #424
 	// round 6, finding 1). The evaluation above ran from the counts read
@@ -1006,7 +1060,7 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// failed upstream Status leaves ActualPeers at its pre-repair value, and
 	// re-arming the clock from a count that was never refreshed is exactly
 	// the understatement the early-return comment above guards against.
-	s.reconcileDivergenceAfterVerify(countsRefreshed)
+	s.reconcileDivergenceAfterVerify(repair.countsRefreshed)
 
 	// A predecessor obligation is discharged only when this pass proves the
 	// old writer gone AND (for a peer that is still desired) the replacement
@@ -1016,17 +1070,14 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// A routing-session teardown that an earlier pass could not complete is
 	// retried here, before the obligation is settled: the teardown gates the
 	// handoff, so it must not be forgotten (issue #408 F408-02).
-	failures = append(failures, s.retryPendingRevokes(ctx)...)
-	s.settleQuiesce(quiesced, actual, desired, verifyFailures, countsRefreshed)
+	failures := append(repair.failures, s.retryPendingRevokes(ctx)...)
+	s.settleQuiesce(repair.quiesced, actual, desired, repair.verifyFailures, repair.countsRefreshed)
 
 	// Desired-set-driven Nexus routing cleanup (finding 4): independent
 	// of upstream peer presence. A missing upstream peer must never
 	// suppress Nexus session/route/accounting cleanup.
-	failures = append(failures, s.cleanupOrphanedRouting(ctx, desired, removed)...)
-
-	if configDrift != nil {
-		failures = append(failures, configDrift)
-	}
+	failures = append(failures, s.cleanupOrphanedRouting(ctx, desired, repair.removed)...)
+	failures = appendConfigDrift(failures, configDrift)
 	if len(failures) != 0 {
 		return s.fail(errors.Join(failures...))
 	}

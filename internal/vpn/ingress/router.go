@@ -274,14 +274,19 @@ func (r *Router) HandlePacket(pkt virtualtun.OutboundPacket) error {
 	if route, live := r.routeLive(owner, token); live {
 		return r.submit(owner, route, pkt.Payload)
 	}
+	return r.admitAndDispatch(owner, token, pkt.Payload)
+}
 
-	// Slow path: admit under the router's serialization lock.
+// admitAndDispatch is HandlePacket's slow path: admit the owning peer under the
+// router's serialization lock, bind the memo to the exact incarnation, and
+// dispatch. It runs with the address fence already held by HandlePacket.
+func (r *Router) admitAndDispatch(owner PeerOwnership, token virtualtun.AuthorizationToken, packet []byte) error {
 	r.stateMu.Lock()
 	// Double-check after acquiring the lock: a concurrent first packet for
 	// the same peer may have completed admission already.
 	if route, live := r.routeLiveLocked(owner, token); live {
 		r.stateMu.Unlock()
-		return r.submit(owner, route, pkt.Payload)
+		return r.submit(owner, route, packet)
 	}
 	session, backend, err := r.admission.EnsureSession(owner)
 	if err != nil {
@@ -333,7 +338,7 @@ func (r *Router) HandlePacket(pkt virtualtun.OutboundPacket) error {
 	retirement.Wait()
 	r.admittedSessions.Add(1)
 
-	return r.submit(owner, route, pkt.Payload)
+	return r.submit(owner, route, packet)
 }
 
 // routeLive reports whether the memoized admission for the owner still matches

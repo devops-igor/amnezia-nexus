@@ -347,11 +347,8 @@ func (r *Resolver) Len() int {
 // 4-byte IPv4 address and carry a peer key; anything else is rejected.
 // Error strings name the conflicting address and redact peer keys.
 func (r *Resolver) Update(o PeerOwnership) error {
-	if !o.IP.IsValid() || !o.IP.Is4() || o.IP.Unmap() != o.IP || o.IP == (netip.Addr{}) {
-		return fmt.Errorf("ingress: assignment must be a nonzero 4-byte IPv4 address, got %v", o.IP)
-	}
-	if o.PeerPublicKey == "" {
-		return fmt.Errorf("ingress: assignment for %s has no peer public key", o.IP)
+	if err := validateAssignmentTarget(o); err != nil {
+		return err
 	}
 	// The fence is taken for every address this update can mutate: the new
 	// one, and the address the peer is moving away from. Both are drained
@@ -369,20 +366,10 @@ func (r *Resolver) Update(o PeerOwnership) error {
 	defer release()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if old, ok := r.byIP[o.IP]; ok && old.PeerPublicKey != o.PeerPublicKey {
-		return fmt.Errorf("ingress: assigned IP %s owned by conflicting peers %s and %s", o.IP, RedactKey(old.PeerPublicKey), RedactKey(o.PeerPublicKey))
+	if err := r.rejectForeignAddressLocked(o); err != nil {
+		return err
 	}
-	if oldIP, ok := r.byPeer[o.PeerPublicKey]; ok && oldIP != o.IP {
-		// Replacement: the peer's lease moved. Drop the stale IP mapping
-		// inside the same critical section so no concurrent Lookup can
-		// observe the old IP still pointing at this peer after the new
-		// one is installed (and vice versa). The retired address's
-		// incarnation dies with it.
-		if cur, tracked := r.byIP[oldIP]; tracked && cur.PeerPublicKey == o.PeerPublicKey {
-			delete(r.byIP, oldIP)
-			delete(r.tokenByIP, oldIP)
-		}
-	}
+	r.dropMovedAddressLocked(o)
 	// The incarnation is preserved only when the address keeps the SAME
 	// authorization: re-asserting an unchanged lease (a #391 re-sync, a
 	// rekey, a routing re-admission) must not invalidate packets already
@@ -393,6 +380,41 @@ func (r *Resolver) Update(o PeerOwnership) error {
 	r.byIP[o.IP] = o
 	r.byPeer[o.PeerPublicKey] = o.IP
 	return nil
+}
+
+// validateAssignmentTarget rejects an assignment the resolver cannot install.
+func validateAssignmentTarget(o PeerOwnership) error {
+	if !o.IP.IsValid() || !o.IP.Is4() || o.IP.Unmap() != o.IP || o.IP == (netip.Addr{}) {
+		return fmt.Errorf("ingress: assignment must be a nonzero 4-byte IPv4 address, got %v", o.IP)
+	}
+	if o.PeerPublicKey == "" {
+		return fmt.Errorf("ingress: assignment for %s has no peer public key", o.IP)
+	}
+	return nil
+}
+
+// rejectForeignAddressLocked keeps replacement scoped to a peer's own lease: an
+// address already published for a DIFFERENT peer is a fail-closed conflict, not
+// something this update may repossess. Caller holds the map write lock.
+func (r *Resolver) rejectForeignAddressLocked(o PeerOwnership) error {
+	if old, ok := r.byIP[o.IP]; ok && old.PeerPublicKey != o.PeerPublicKey {
+		return fmt.Errorf("ingress: assigned IP %s owned by conflicting peers %s and %s", o.IP, RedactKey(old.PeerPublicKey), RedactKey(o.PeerPublicKey))
+	}
+	return nil
+}
+
+// dropMovedAddressLocked retires the peer's previous address when its durable
+// lease moved, inside the same critical section that installs the new one, so no
+// concurrent Lookup observes a mixture. Caller holds the map write lock.
+func (r *Resolver) dropMovedAddressLocked(o PeerOwnership) {
+	oldIP, tracked := r.byPeer[o.PeerPublicKey]
+	if !tracked || oldIP == o.IP {
+		return
+	}
+	if cur, held := r.byIP[oldIP]; held && cur.PeerPublicKey == o.PeerPublicKey {
+		delete(r.byIP, oldIP)
+		delete(r.tokenByIP, oldIP)
+	}
 }
 
 // incarnationLocked returns the authorization token to publish for owner at ip:

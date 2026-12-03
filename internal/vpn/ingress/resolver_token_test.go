@@ -139,3 +139,44 @@ func TestPacketStamperStampsPerPacketSource(t *testing.T) {
 		t.Fatal("stamper authorized a malformed packet")
 	}
 }
+
+// A predecessor principal is looked up by PEER KEY, not by address: after a
+// withdrawal the address-keyed map has no record, and an ownership move changes
+// the address a key answers for. PeekOwnership is that read (issue #408
+// F408-03), and its answer must be a real published record or nothing.
+func TestPeekOwnershipReadsPublishedRecordByPeerKey(t *testing.T) {
+	r := NewResolver()
+	if _, ok := r.PeekOwnership("pk-absent"); ok {
+		t.Fatal("an unpublished key was reported as published")
+	}
+	if _, ok := r.PeekOwnership(""); ok {
+		t.Fatal("the empty key was reported as published")
+	}
+	first := owner("pk-a", "conn-1", "user-1", "10.40.0.9")
+	if err := r.Update(first); err != nil {
+		t.Fatalf("seed resolver: %v", err)
+	}
+	got, ok := r.PeekOwnership("pk-a")
+	if !ok || got != first {
+		t.Fatalf("published record = %+v (ok=%v), want %+v", got, ok, first)
+	}
+	// A lease move changes the address the key answers for; the peer-key read
+	// follows it while the old address stops answering.
+	moved := owner("pk-a", "conn-1", "user-1", "10.40.0.10")
+	if err := r.Update(moved); err != nil {
+		t.Fatalf("move lease: %v", err)
+	}
+	if got, ok := r.PeekOwnership("pk-a"); !ok || got.IP != moved.IP {
+		t.Fatalf("after the move PeekOwnership = %+v (ok=%v), want IP %s", got, ok, moved.IP)
+	}
+	if _, ok := r.Lookup(first.IP); ok {
+		t.Fatalf("the retired address %s still answers", first.IP)
+	}
+	// Withdrawal leaves no record: absence is absence, never a stale owner.
+	if _, removed := r.Remove("pk-a"); !removed {
+		t.Fatal("remove did not report the tracked peer")
+	}
+	if _, ok := r.PeekOwnership("pk-a"); ok {
+		t.Fatal("a withdrawn peer still reported a published record")
+	}
+}
