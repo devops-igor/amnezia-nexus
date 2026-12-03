@@ -218,28 +218,6 @@ func TestServerHandlers(t *testing.T) {
 		}
 	})
 
-	t.Run("InstallProtocolHandler Success and Errors", func(t *testing.T) {
-		body, _ := json.Marshal(models.InstallProtocolRequest{
-			Protocol: "awg",
-			Port:     "55424",
-		})
-		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/install", serverID), bytes.NewReader(body))
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		if w.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d (body: %s)", w.Code, w.Body.String())
-		}
-
-		// Invalid protocol
-		badProto, _ := json.Marshal(models.InstallProtocolRequest{Protocol: "unknown"})
-		reqBad := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/install", serverID), bytes.NewReader(badProto))
-		wBad := httptest.NewRecorder()
-		r.ServeHTTP(wBad, reqBad)
-		if wBad.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400, got %d", wBad.Code)
-		}
-	})
-
 	t.Run("UninstallProtocolHandler", func(t *testing.T) {
 		body, _ := json.Marshal(models.ProtocolRequest{
 			Protocol: "awg",

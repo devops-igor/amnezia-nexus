@@ -268,6 +268,17 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 // the uploaded bytes, and both the saved and live readbacks return what that
 // copy actually applied. It reports whether cmd was one of those steps.
 func (m *testMockSSHClient) handleAWGProvisioning(cmd string) (string, string, int, error, bool) {
+	if strings.Contains(cmd, "docker ps -a --filter name=amnezia-awg ") {
+		// The install asks for the list of every AWG container before it
+		// provisions. These fixtures model a host that holds none, so the list
+		// is empty instead of the generic placeholder a real docker never
+		// returns for a name list.
+		return "", "", 0, nil, true
+	}
+	if strings.Contains(cmd, "find /opt/amnezia") {
+		// No identity artifacts survive from an earlier installation.
+		return "", "", 0, nil, true
+	}
 	if strings.Contains(cmd, "docker cp") && strings.Contains(cmd, "_amnz_awg0.conf") {
 		if content, ok := m.uploadedFiles["/tmp/_amnz_awg0.conf"]; ok {
 			m.uploadedFiles["/opt/amnezia/awg/awg0.conf"] = content

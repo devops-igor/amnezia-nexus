@@ -22,62 +22,406 @@ func preserveAWGInstallation(params map[string]any) bool {
 	return false
 }
 
+// ErrAWGInstallIntentConflict reports that an install request asks for settings
+// that differ from the AWG installation already present on the server. An
+// install never replaces an existing installation, so the request is refused
+// before any identity material is generated or any container is removed, and
+// the error names the supported paths for changing an installed server.
+var ErrAWGInstallIntentConflict = errors.New("AWG installation settings differ from the request")
+
+// awgInstalledSettingsPath is the supported request path for applying settings
+// to an AWG server that is already installed: the transactional configure
+// transaction with rollback and identity reconciliation. It is named in the
+// refusal so an operator is not left to repeat the install.
+const awgInstalledSettingsPath = "POST /api/servers/{server_id}/server_config/save with protocol \"awg\""
+
+// awgUninstallPath removes an installed protocol so that a later install may
+// create a new installation (new identity, new published port).
+const awgUninstallPath = "POST /api/servers/{server_id}/uninstall"
+
+// awgInstallIntent is the part of an install request that decides the shape of
+// the installation it creates: the published listen port, the obfuscation
+// profile and whether AWG 3.x header protection is enabled. Random key material
+// and generated obfuscation values are deliberately excluded — a repeat request
+// generates them anew, so they cannot identify an existing installation. The CPS
+// mimicry protocol (awg_cps_protocol) is excluded for the same reason at a
+// different layer: it shapes the client-side I1-I5 blobs and never appears in
+// the server installation, so it is neither part of the installation's identity
+// nor changed by an install.
+type awgInstallIntent struct {
+	Port             string // canonical decimal listen port
+	Profile          string // "lite", "standard" or "pro"
+	HeaderProtection bool
+}
+
+// awgProfileRange is an inclusive range of values GenerateAWGParams draws a
+// profile parameter from.
+type awgProfileRange struct{ lo, hi int }
+
+// withHeaderProtectionFloor returns the range the generator can leave behind
+// when header protection is enabled: S1-S4 are floored at 12 (the upstream
+// header cipher nonce size), and a range entirely below the floor collapses to
+// that single value.
+func (r awgProfileRange) withHeaderProtectionFloor() awgProfileRange {
+	if r.hi < 12 {
+		return awgProfileRange{12, 12}
+	}
+	if r.lo < 12 {
+		return awgProfileRange{12, r.hi}
+	}
+	return r
+}
+
+// awgProfileGenerationRanges records, per profile, the inclusive ranges
+// GenerateAWGParams draws its obfuscation values from, plus the MTU that
+// distinguishes the pro profile.
+//
+// These ranges exist because the profile NAME is not persisted in the saved
+// configuration while the values it produced are. An install request is
+// therefore compared with an installation by asking whether the installation's
+// values are ones the requested profile generates. A value outside every
+// documented range (a legacy or operator-edited installation) is not treated as
+// matching: the refusal keeps identity intact rather than replacing it, and the
+// answering paths named in the refusal remain available.
+var awgProfileGenerationRanges = map[string]struct {
+	jc   awgProfileRange
+	jmin awgProfileRange
+	s1   awgProfileRange
+	s3   awgProfileRange
+	s4   awgProfileRange
+	mtu  string
+}{
+	"lite": {
+		jc: awgProfileRange{3, 5}, jmin: awgProfileRange{5, 15},
+		s1: awgProfileRange{97, 107}, s3: awgProfileRange{16, 26}, s4: awgProfileRange{4, 10},
+		mtu: "1280",
+	},
+	"standard": {
+		jc: awgProfileRange{5, 8}, jmin: awgProfileRange{30, 80},
+		s1: awgProfileRange{30, 80}, s3: awgProfileRange{15, 32}, s4: awgProfileRange{12, 20},
+		mtu: "1280",
+	},
+	"pro": {
+		jc: awgProfileRange{4, 16}, jmin: awgProfileRange{50, 256},
+		s1: awgProfileRange{15, 150}, s3: awgProfileRange{8, 64}, s4: awgProfileRange{6, 31},
+		mtu: "1320",
+	},
+}
+
+// awgInstallIntentConflict builds the typed refusal for one differing setting.
+// The detail names the observed and requested value, both of which are
+// non-secret installation settings.
+func awgInstallIntentConflict(dimension, installed, requested string) error {
+	return fmt.Errorf("%w: the installed AWG server has %s %q, but this request asks for %q; an install never replaces an existing installation. Apply the change through %s, or remove the protocol through %s before installing again",
+		ErrAWGInstallIntentConflict, dimension, installed, requested, awgInstalledSettingsPath, awgUninstallPath)
+}
+
+// awgIntentMismatch reports a typed refusal when the saved configuration does
+// not describe the requested intent, and nil when it does.
+func awgIntentMismatch(existing *awgExistingInstallation, want awgInstallIntent) error {
+	if existing.Port != want.Port {
+		return awgInstallIntentConflict("listen port", existing.Port, want.Port)
+	}
+	installedHP := strings.TrimSpace(existing.Values["header_protection_key"]) != ""
+	if installedHP != want.HeaderProtection {
+		return awgInstallIntentConflict("header protection",
+			awgEnabledWord(installedHP), awgEnabledWord(want.HeaderProtection))
+	}
+	if wantMTU := awgProfileMTU(want.Profile); existing.Values["mtu"] != wantMTU {
+		return awgInstallIntentConflict("MTU", existing.Values["mtu"], wantMTU)
+	}
+	if label, value, fits := awgParamsFitProfile(existing.Values, want.Profile, want.HeaderProtection); !fits {
+		r := awgProfileFieldRange(want.Profile, label, want.HeaderProtection)
+		return awgInstallIntentConflict("obfuscation parameter "+label, value,
+			fmt.Sprintf("a value the %s profile generates (%d-%d)", want.Profile, r.lo, r.hi))
+	}
+	return nil
+}
+
+func awgEnabledWord(enabled bool) string {
+	if enabled {
+		return "enabled"
+	}
+	return "disabled"
+}
+
+// awgProfileMTU is the interface MTU GenerateAWGParams pins for a profile. The
+// saved configuration always records it, and it is what distinguishes the pro
+// profile, whose obfuscation ranges overlap the other two.
+func awgProfileMTU(profile string) string {
+	if profile == "pro" {
+		return "1320"
+	}
+	return "1280"
+}
+
+// awgParamsFitProfile reports the first generated obfuscation value in the
+// saved configuration that the requested profile would not have produced. S2 is
+// excluded deliberately: it is derived from S1 to satisfy the anti-collision
+// rules and may legitimately sit outside the profile's draw range.
+func awgParamsFitProfile(values map[string]string, profile string, headerProtection bool) (label, value string, fits bool) {
+	checks := []struct {
+		key   string
+		label string
+	}{
+		{"junk_packet_count", "Jc"},
+		{"junk_packet_min_size", "Jmin"},
+		{"init_packet_junk_size", "S1"},
+		{"cookie_reply_packet_junk_size", "S3"},
+		{"transport_packet_junk_size", "S4"},
+	}
+	for _, check := range checks {
+		r := awgProfileFieldRange(profile, check.label, headerProtection)
+		raw := strings.TrimSpace(values[check.key])
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < r.lo || parsed > r.hi {
+			return check.label, raw, false
+		}
+	}
+	return "", "", true
+}
+
+func awgProfileFieldRange(profile, label string, headerProtection bool) awgProfileRange {
+	ranges := awgProfileGenerationRanges[profile]
+	var r awgProfileRange
+	switch label {
+	case "Jc":
+		return ranges.jc
+	case "Jmin":
+		return ranges.jmin
+	case "S1":
+		r = ranges.s1
+	case "S3":
+		r = ranges.s3
+	default:
+		r = ranges.s4
+	}
+	if headerProtection {
+		r = r.withHeaderProtectionFloor()
+	}
+	return r
+}
+
+// awgExistingInstallation is the read-only result of inspecting the host: the
+// single AWG container, its docker state and what its saved configuration says.
+type awgExistingInstallation struct {
+	Container string
+	State     string
+	Config    string
+	PublicKey string
+	Params    *AWGParams
+	Values    map[string]string // parsed saved configuration
+	Port      string            // canonical saved listen port
+}
+
+// awgInstalledContainerName returns the single AWG container docker lists on the
+// host, or "" when it lists none. More than one candidate, or a name that is not
+// a valid AWG container name, is ambiguous and never resolved by guessing.
+func awgInstalledContainerName(ctx context.Context, client ssh.SSHClient) (string, error) {
+	out, _, code, err := client.RunSudoCommand(ctx, "docker ps -a --filter name=amnezia-awg --format '{{.Names}}'")
+	if err != nil || code != 0 {
+		return "", errors.New("cannot determine existing AWG installations")
+	}
+	names := strings.Fields(out)
+	if len(names) == 0 {
+		return "", nil
+	}
+	if len(names) != 1 || !IsValidContainerName(names[0]) || !strings.HasPrefix(names[0], "amnezia-awg") {
+		return "", errors.New("ambiguous AWG container selection")
+	}
+	return names[0], nil
+}
+
+// awgFreshHostIsProvable confirms that a host which lists no AWG container also
+// holds no durable identity evidence. Only such a host may be initialized: host
+// remnants or a metadata record can outlive an interrupted or deleted container,
+// so neither is evidence that a new identity is wanted. Both refusals name the
+// uninstall path, which clears the record and the remnants so a later install may
+// create a new installation.
+func awgFreshHostIsProvable(ctx context.Context, client ssh.SSHClient, server *models.Server) error {
+	if _, exists := server.Protocols["awg"]; exists {
+		return fmt.Errorf("existing AWG metadata but no container; an install never replaces an existing installation. If this installation is gone, remove the protocol through %s and install it again", awgUninstallPath)
+	}
+	remnants, _, code, err := client.RunSudoCommand(ctx, "if [ -d /opt/amnezia ]; then find /opt/amnezia -type f \\( -name '*wg0.conf' -o -name 'wireguard_server_private_key.key' \\) -print; fi")
+	if err != nil || code != 0 || strings.TrimSpace(remnants) != "" {
+		return fmt.Errorf("cannot establish a fresh AWG installation; refusing identity replacement. Remove the protocol through %s and install it again to create a new installation", awgUninstallPath)
+	}
+	return nil
+}
+
+// awgContainerState returns the docker state of an existing AWG container. A
+// state that this code cannot reason about is refused rather than treated as
+// stopped or as absent.
+func awgContainerState(ctx context.Context, client ssh.SSHClient, name string) (string, error) {
+	state, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("docker inspect -f '{{.State.Status}}' %s", ssh.EscapeShellArg(name)))
+	if err != nil || code != 0 {
+		return "", errors.New("cannot inspect existing AWG container")
+	}
+	state = strings.TrimSpace(state)
+	switch state {
+	case "running", "exited", "created":
+		return state, nil
+	default:
+		return "", errors.New("existing AWG container is not in a recoverable state")
+	}
+}
+
+// inspectExistingAWGInstallation lists and inspects the AWG containers on the
+// host without changing anything.
+//
+// It returns (nil, nil) only when the host holds no container and no durable
+// identity evidence, which is the only state an install may initialize. Every
+// other unreadable or ambiguous state is an error: a failed inspection is never
+// evidence that no installation exists.
+//
+// Both the preserved install path and the ordinary install path decide from
+// this one inspection, so the two cannot disagree about what the host holds.
+func (m *AWGManager) inspectExistingAWGInstallation(ctx context.Context, client ssh.SSHClient, server *models.Server) (*awgExistingInstallation, error) {
+	name, err := awgInstalledContainerName(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	if name == "" {
+		if err := awgFreshHostIsProvable(ctx, client, server); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	state, err := awgContainerState(ctx, client, name)
+	if err != nil {
+		return nil, err
+	}
+	conf, err := m.readInstalledAWGConfig(ctx, client, name)
+	if err != nil {
+		return nil, err
+	}
+	pub, params, err := installedAWGMetadata(conf)
+	if err != nil {
+		return nil, err
+	}
+	values, _, _ := ParseServerConfig(conf)
+	port, err := canonicalAWGListenPort(values["port"])
+	if err != nil {
+		return nil, errors.New("invalid saved AWG listen port")
+	}
+	return &awgExistingInstallation{
+		Container: name,
+		State:     state,
+		Config:    conf,
+		PublicKey: pub,
+		Params:    params,
+		Values:    values,
+		Port:      port,
+	}, nil
+}
+
 // recoverAWGInstallation runs before random parameter/key generation. The remote
 // interface lock serializes it with peer/config changes, without holding m.mu
 // during SSH I/O. Never infer "fresh" from an unsuccessful inspect or read.
 func (m *AWGManager) recoverAWGInstallation(ctx context.Context, client ssh.SSHClient, server *models.Server) (bool, error) {
-	out, _, code, err := client.RunSudoCommand(ctx, "docker ps -a --filter name=amnezia-awg --format '{{.Names}}'")
-	if err != nil || code != 0 {
-		return false, errors.New("cannot determine existing AWG installations")
+	existing, err := m.inspectExistingAWGInstallation(ctx, client, server)
+	if err != nil {
+		return false, err
 	}
-	names := strings.Fields(out)
-	if len(names) == 0 {
-		if _, exists := server.Protocols["awg"]; exists {
-			return false, errors.New("existing AWG metadata but no container; refusing identity replacement")
-		}
-		// A missing container is fresh only with no durable identity evidence.
-		// Host-side remnants can outlive an interrupted/deleted container.
-		remnants, _, code, err := client.RunSudoCommand(ctx, "if [ -d /opt/amnezia ]; then find /opt/amnezia -type f \\( -name '*wg0.conf' -o -name 'wireguard_server_private_key.key' \\) -print; fi")
-		if err != nil || code != 0 || strings.TrimSpace(remnants) != "" {
-			return false, errors.New("cannot establish a fresh AWG installation; refusing identity replacement")
-		}
+	if existing == nil {
 		return false, nil
 	}
-	if len(names) != 1 || !IsValidContainerName(names[0]) || !strings.HasPrefix(names[0], "amnezia-awg") {
-		return false, errors.New("ambiguous AWG container selection")
-	}
-	name := names[0]
-	state, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("docker inspect -f '{{.State.Status}}' %s", ssh.EscapeShellArg(name)))
-	if err != nil || code != 0 {
-		return false, errors.New("cannot inspect existing AWG container")
-	}
-	switch strings.TrimSpace(state) {
-	case "running", "exited", "created":
-	default:
-		return false, errors.New("existing AWG container is not in a recoverable state")
-	}
-	conf, err := m.readInstalledAWGConfig(ctx, client, name)
-	if err != nil {
-		return false, err
-	}
-	pub, params, err := installedAWGMetadata(conf)
-	if err != nil {
-		return false, err
-	}
-	if strings.TrimSpace(state) != "running" {
-		if _, _, code, err := client.RunSudoCommand(ctx, "docker start "+ssh.EscapeShellArg(name)); err != nil || code != 0 {
+	if existing.State != "running" {
+		if _, _, code, err := client.RunSudoCommand(ctx, "docker start "+ssh.EscapeShellArg(existing.Container)); err != nil || code != 0 {
 			return false, errors.New("failed to start existing AWG container")
 		}
 	}
-	if err := m.verifyInstalledAWGRuntime(ctx, client, name, conf); err != nil {
+	if err := m.verifyInstalledAWGRuntime(ctx, client, existing.Container, existing.Config); err != nil {
 		return false, err
 	}
 	// Replace only AWG metadata, so stale optional fields (e.g. a prior HP key)
 	// cannot survive when the actual saved installation uses AWG 2.x semantics.
 	delete(server.Protocols, "awg")
-	populateAWGServerProtocols(server, pub, params.Port, params)
-	m.setCachedContainerForClient(client, name)
+	populateAWGServerProtocols(server, existing.PublicKey, existing.Params.Port, existing.Params)
+	m.setCachedContainerForClient(client, existing.Container)
 	return true, nil
+}
+
+// reconcileExistingAWGInstallation decides whether an install request must
+// initialize a new installation or reconcile with the one the host already
+// holds. A nil error with reconciled=true means the request describes the
+// installed server and that server was verified in place, so the caller must
+// not generate identity, upload configuration, remove the container or replace
+// it. A nil error with reconciled=false means the host holds no installation
+// and the caller may initialize one.
+//
+// A request that differs from the installation is refused with
+// ErrAWGInstallIntentConflict: replacing a live server to satisfy a changed
+// request would rotate its identity and drop its peers.
+//
+// The only mutation on the reconciled path is starting a stopped container whose
+// saved configuration already matches the request, which applies that saved
+// configuration instead of replacing it. A running interface that disagrees with
+// the saved configuration is left untouched and reported: re-applying it here
+// could silently drop peers that only the live interface holds, so repairing
+// that disagreement is not this path's decision.
+func (m *AWGManager) reconcileExistingAWGInstallation(
+	ctx context.Context,
+	client ssh.SSHClient,
+	server *models.Server,
+	want awgInstallIntent,
+) (reconciled bool, err error) {
+	existing, err := m.inspectExistingAWGInstallation(ctx, client, server)
+	if err != nil {
+		return false, err
+	}
+	if existing == nil {
+		return false, nil
+	}
+	if err := awgIntentMismatch(existing, want); err != nil {
+		return false, err
+	}
+
+	started := false
+	if existing.State != "running" {
+		if _, _, code, err := client.RunSudoCommand(ctx, "docker start "+ssh.EscapeShellArg(existing.Container)); err != nil || code != 0 {
+			return false, errors.New("failed to start the existing AWG container")
+		}
+		started = true
+	}
+	var verifyErr error
+	if started {
+		// A container this call just started needs the same bounded, read-only
+		// wait a fresh install uses while its entrypoint brings the interface up.
+		verifyErr = m.waitForFreshAWGRuntime(ctx, client, existing.Container, existing.Config)
+	} else {
+		verifyErr = m.verifyInstalledAWGRuntime(ctx, client, existing.Container, existing.Config)
+	}
+	if verifyErr != nil {
+		return false, fmt.Errorf("the existing AWG installation does not match the configuration saved in its container and was left untouched; remove the protocol through %s and install it again to rebuild the installation: %w",
+			awgUninstallPath, verifyErr)
+	}
+
+	keepAWGMetadataForInstallation(server, existing)
+	m.setCachedContainerForClient(client, existing.Container)
+	return true, nil
+}
+
+// keepAWGMetadataForInstallation makes the panel's stored AWG metadata agree
+// with the installation that was just verified, without re-deriving it. The
+// saved configuration cannot carry the client-side obfuscation blobs (I1-I5) an
+// operator may rely on, so rewriting the record from the configuration would
+// discard live client material; only a record that is absent (for example after
+// a metadata write that never landed) is derived from the installation.
+func keepAWGMetadataForInstallation(server *models.Server, existing *awgExistingInstallation) {
+	meta, ok := server.Protocols["awg"].(map[string]any)
+	if !ok || len(meta) == 0 {
+		delete(server.Protocols, "awg")
+		populateAWGServerProtocols(server, existing.PublicKey, existing.Params.Port, existing.Params)
+		return
+	}
+	if fmt.Sprint(meta["public_key"]) != existing.PublicKey {
+		meta["public_key"] = existing.PublicKey
+	}
+	if stored, err := canonicalAWGListenPort(fmt.Sprint(meta["port"])); err != nil || stored != existing.Port {
+		meta["port"] = existing.Port
+	}
+	server.Protocols["awg"] = meta
 }
 
 // docker cp works for stopped containers too. Read the tar stream on the host;
@@ -174,6 +518,18 @@ func normalizeAWGRuntimeDisabledFlags(sections map[string]map[string]string) {
 	}
 }
 
+// canonicalAWGListenPort reduces a listen port to its decimal identity, which
+// is what the pinned userspace engine prints. A port is a number, so a saved
+// spelling with leading zeros describes the same port as the engine's unpadded
+// readback; a value that is not a usable port is refused rather than folded.
+func canonicalAWGListenPort(raw string) (string, error) {
+	port, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 16)
+	if err != nil || port == 0 {
+		return "", errors.New("invalid AWG listen port")
+	}
+	return strconv.FormatUint(port, 10), nil
+}
+
 // normalizeAWGRuntimeListenPort folds a listen port's configured spelling into
 // the decimal form the pinned userspace engine prints. The port is a number:
 // a saved spelling with leading zeros describes the same port as the engine's
@@ -189,11 +545,11 @@ func normalizeAWGRuntimeListenPort(sections map[string]map[string]string) error 
 	if !ok {
 		return nil
 	}
-	port, err := strconv.ParseUint(raw, 10, 16)
-	if err != nil || port == 0 {
+	port, err := canonicalAWGListenPort(raw)
+	if err != nil {
 		return errors.New("invalid AWG listen port in the observed configuration")
 	}
-	iface["listenport"] = strconv.FormatUint(port, 10)
+	iface["listenport"] = port
 	return nil
 }
 
