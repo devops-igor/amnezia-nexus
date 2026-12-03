@@ -182,8 +182,9 @@ func (h *Handlers) writeXrayOrNaiveSaveError(w http.ResponseWriter, serverID int
 
 // writeInstallError maps a protocol install failure to its response: the fixed quiesce
 // instruction first, then the refusal of a request that would replace an existing
-// installation with different settings, then the pre-flight DNS validation detail, then
-// the generic failure.
+// installation with different settings, then an installation that cannot serve the port
+// its configuration uses, then the pre-flight DNS validation detail, then the generic
+// failure.
 func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err error) {
 	if h.writeRemoteLockQuiesceError(w, serverID, err) {
 		return
@@ -195,6 +196,14 @@ func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err 
 	// replaced by the generic failure below.
 	if errors.Is(err, awg.ErrAWGInstallIntentConflict) {
 		h.JSONError(w, http.StatusConflict, "install_intent_conflict", err.Error())
+		return
+	}
+	// The container publishes the listen port, so an installation whose mapping does
+	// not forward it cannot converge by saving configuration. The refusal names the
+	// only path that can change the publication, and it is a constant plus validated
+	// values, so it discloses nothing observed on the node.
+	if errors.Is(err, awg.ErrAWGInstallPortNotPublished) {
+		h.JSONError(w, http.StatusConflict, "install_port_not_published", err.Error())
 		return
 	}
 	if errors.Is(err, naive.ErrDNSValidation) || strings.Contains(err.Error(), "pre-flight DNS validation failed") {

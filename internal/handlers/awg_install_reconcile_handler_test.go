@@ -118,8 +118,15 @@ type awgInstallErrorBody struct {
 // and manager and returns the response.
 func postInstallThroughRouter(t *testing.T, h *Handlers, serverID int64, port string) (int, awgInstallErrorBody, string) {
 	t.Helper()
+	return postInstallRequestThroughRouter(t, h, serverID, models.InstallProtocolRequest{Protocol: "awg", Port: port})
+}
+
+// postInstallRequestThroughRouter drives an arbitrary install request through the
+// real handler and manager and returns the response.
+func postInstallRequestThroughRouter(t *testing.T, h *Handlers, serverID int64, install models.InstallProtocolRequest) (int, awgInstallErrorBody, string) {
+	t.Helper()
 	r := setupFullServerRouter(h)
-	body, _ := json.Marshal(models.InstallProtocolRequest{Protocol: "awg", Port: port})
+	body, _ := json.Marshal(install)
 	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/install", serverID), bytes.NewReader(body))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -229,5 +236,134 @@ func TestInstallProtocolHandlerKeepsOtherInstallFailuresGeneric(t *testing.T) {
 	}
 	if resp.Detail != "Failed to install protocol" {
 		t.Fatalf("expected the generic install detail, got %q", resp.Detail)
+	}
+}
+
+// awgConvergedHostMock serves the observations a converged AWG installation
+// produces: the single container, its running state, its saved configuration as
+// both the disk read and the running interface, and the UDP mapping Docker
+// publishes for it.
+func awgConvergedHostMock(saved, publishedPorts string) *testMockSSHClient {
+	mock := &testMockSSHClient{}
+	mock.cmdFunc = func(_ context.Context, cmd string) (string, string, int, error) {
+		switch {
+		case strings.Contains(cmd, "docker ps -a --filter name=amnezia-awg"):
+			return "amnezia-awg\n", "", 0, nil
+		case strings.Contains(cmd, "NetworkSettings.Ports"):
+			return publishedPorts, "", 0, nil
+		case strings.Contains(cmd, "docker inspect -f '{{.State.Status}}'"):
+			return "running\n", "", 0, nil
+		case strings.Contains(cmd, "tar -xOf"):
+			return saved, "", 0, nil
+		case strings.Contains(cmd, "showconf awg0"):
+			return saved, "", 0, nil
+		case strings.Contains(cmd, "docker --version"):
+			return "Docker version 24.0.5, build cedb786", "", 0, nil
+		}
+		return "ok", "", 0, nil
+	}
+	return mock
+}
+
+// The conflict detail reaches the operator's panel, so it must never carry a
+// value the managed node supplied verbatim: a malformed observation is
+// described, and the dimension name is kept so the operator knows which setting
+// is wrong.
+func TestInstallProtocolHandlerConflictNeverRepeatsNodeText(t *testing.T) {
+	const marker = `<img src=x onerror="window.__injected=1">`
+	saved := strings.Replace(awgInstalledHostConfig(t, "55424"), "MTU = 1280", "MTU = "+marker, 1)
+	if !strings.Contains(saved, marker) {
+		t.Fatal("fixture: the malformed MTU was not written into the saved configuration")
+	}
+	mock := awgConvergedHostMock(saved, `{"55424/udp":[{"HostIp":"0.0.0.0","HostPort":"55424"}]}`)
+	h, db, _ := setupTestHandlersWithMockSSH(t, mock)
+
+	serverID, err := db.CreateServer(context.Background(), &models.Server{
+		Name:      "Node-Text-Conflict-Server",
+		Host:      "198.51.100.18",
+		SSHUser:   "root",
+		Protocols: map[string]any{"awg": map[string]any{"port": "55424", "installed": true}},
+	})
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+
+	// The saved configuration carries no header-protection key, so the request
+	// must describe the same 2.x semantics to reach the MTU comparison.
+	headerProtection := false
+	status, resp, body := postInstallRequestThroughRouter(t, h, serverID, models.InstallProtocolRequest{
+		Protocol:            "awg",
+		Port:                "55424",
+		AWGHeaderProtection: &headerProtection,
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("expected %d for an unreadable installed setting, got %d (body: %s)", http.StatusConflict, status, body)
+	}
+	if resp.Error != "install_intent_conflict" {
+		t.Fatalf("expected error code install_intent_conflict, got %q (body: %s)", resp.Error, body)
+	}
+	for _, leaked := range []string{marker, "onerror", "<"} {
+		if strings.Contains(resp.Detail, leaked) {
+			t.Errorf("conflict detail repeats node-supplied text (%q): %q", leaked, resp.Detail)
+		}
+	}
+	for _, want := range []string{"MTU", "cannot read", "uninstall"} {
+		if !strings.Contains(resp.Detail, want) {
+			t.Errorf("conflict detail does not name %q: %q", want, resp.Detail)
+		}
+	}
+}
+
+// A container that does not publish the port its configuration serves has not
+// converged, and the operator needs the one path that can change the mapping:
+// uninstall and install again. The configuration-save route cannot change a
+// published port, so the refusal must not offer it.
+func TestInstallProtocolHandlerReportsUnpublishedPortAs409(t *testing.T) {
+	saved := awgInstalledHostConfig(t, "55424")
+	// The container still publishes the port it was created with.
+	mock := awgConvergedHostMock(saved, `{"55425/udp":[{"HostIp":"0.0.0.0","HostPort":"55425"}]}`)
+	h, db, _ := setupTestHandlersWithMockSSH(t, mock)
+
+	serverID, err := db.CreateServer(context.Background(), &models.Server{
+		Name:      "Unpublished-Port-Server",
+		Host:      "198.51.100.19",
+		SSHUser:   "root",
+		Protocols: map[string]any{"awg": map[string]any{"port": "55424", "installed": true}},
+	})
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+
+	headerProtection := false
+	status, resp, body := postInstallRequestThroughRouter(t, h, serverID, models.InstallProtocolRequest{
+		Protocol:            "awg",
+		Port:                "55424",
+		AWGHeaderProtection: &headerProtection,
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("expected %d for an installation that does not publish its port, got %d (body: %s)", http.StatusConflict, status, body)
+	}
+	if resp.Error != "install_port_not_published" {
+		t.Fatalf("expected error code install_port_not_published, got %q (body: %s)", resp.Error, body)
+	}
+	for _, want := range []string{"55424", "/{server_id}/uninstall"} {
+		if !strings.Contains(resp.Detail, want) {
+			t.Errorf("port conflict detail does not name %q: %q", want, resp.Detail)
+		}
+	}
+	if strings.Contains(resp.Detail, "server_config/save") {
+		t.Errorf("port conflict detail offers the configuration-save route, which cannot change a published port: %q", resp.Detail)
+	}
+
+	saved4, err := db.GetServer(context.Background(), serverID)
+	if err != nil {
+		t.Fatalf("GetServer: %v", err)
+	}
+	awgMeta, ok := saved4.Protocols["awg"].(map[string]any)
+	if !ok {
+		t.Fatal("refused install removed the recorded AWG installation")
+	}
+	if awgMeta["port"] != "55424" || awgMeta["installed"] != true {
+		t.Fatalf("refused install promoted the new port: %v", awgMeta)
 	}
 }

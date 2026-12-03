@@ -3,9 +3,11 @@ package awg
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -50,6 +52,12 @@ type rework4Host struct {
 	// as while the refreshed entrypoint is still bringing the interface up.
 	runtimePendingAttempts int
 	showconfCalls          int
+	// published models Docker's effective UDP port publication for the container:
+	// container-side port -> host-side port. It is the container's deployment, not
+	// its saved configuration, so a test can move the saved and live listen port
+	// while the binding stays where the container was created with it.
+	published    map[string]string
+	publishedErr bool
 }
 
 func newRework4Host(t *testing.T, status string) *rework4Host {
@@ -72,7 +80,26 @@ func newRework4Host(t *testing.T, status string) *rework4Host {
 	}
 	conf := RenderServerConfig(key, "192.0.2.1", "24", "51999", "1320", p, []AWGPeer{{PublicKey: pub, PresharedKey: psk, AllowedIPs: "192.0.2.2/32"}})
 	conf += "# retained operator comment\n"
-	return &rework4Host{mockAWGSSHClient: newMockAWGSSHClient(), status: status, config: conf, runtime: conf}
+	values, _, _ := ParseServerConfig(conf)
+	port := values["port"]
+	return &rework4Host{
+		mockAWGSSHClient: newMockAWGSSHClient(),
+		status:           status,
+		config:           conf,
+		runtime:          conf,
+		published:        map[string]string{port: port},
+	}
+}
+
+// awgDockerRunPublishedPort reads the host and container UDP port out of the
+// panel's own `docker run ... -p 'host':'container'/udp` command, so a fresh
+// installation publishes exactly the port the real command publishes.
+func awgDockerRunPublishedPort(cmd string) (host, container string, ok bool) {
+	m := regexp.MustCompile(`-p '([0-9]+)':'([0-9]+)'/udp`).FindStringSubmatch(cmd)
+	if m == nil {
+		return "", "", false
+	}
+	return m[1], m[2], true
 }
 
 func (h *rework4Host) requiredStepFailure() (string, string, int, error) {
@@ -131,6 +158,19 @@ func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, s
 			return "", "", 0, nil
 		}
 		return "amnezia-awg2\n", "", 0, nil
+	case strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, "NetworkSettings.Ports"):
+		if h.publishedErr {
+			return "", "no such object", 1, nil
+		}
+		bindings := make(map[string][]map[string]string, len(h.published))
+		for containerPort, hostPort := range h.published {
+			bindings[containerPort+"/udp"] = []map[string]string{{"HostIp": "0.0.0.0", "HostPort": hostPort}}
+		}
+		raw, err := json.Marshal(bindings)
+		if err != nil {
+			return "", "marshal failed", 1, nil
+		}
+		return string(raw), "", 0, nil
 	case strings.Contains(cmd, "docker inspect"):
 		if h.inspectErr {
 			return "running", "", 1, nil
@@ -159,6 +199,9 @@ func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, s
 		return h.runtime, "", 0, nil
 	case strings.Contains(cmd, "docker run -d"):
 		h.status = "running"
+		if host, container, ok := awgDockerRunPublishedPort(cmd); ok {
+			h.published = map[string]string{container: host}
+		}
 	}
 	return h.mockAWGSSHClient.defaultRunSudo(cmd)
 }

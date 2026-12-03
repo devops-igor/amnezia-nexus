@@ -3,6 +3,7 @@ package awg
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -38,6 +39,17 @@ const awgInstalledSettingsPath = "POST /api/servers/{server_id}/server_config/sa
 // awgUninstallPath removes an installed protocol so that a later install may
 // create a new installation (new identity, new published port).
 const awgUninstallPath = "POST /api/servers/{server_id}/uninstall"
+
+// awgSettingsChangeGuidance is the supported path for a setting the saved
+// configuration carries: the transactional configuration save applies it, and a
+// fresh installation is the alternative.
+const awgSettingsChangeGuidance = "Apply the change through " + awgInstalledSettingsPath + ", or remove the protocol through " + awgUninstallPath + " before installing again"
+
+// awgPublishedPortChangeGuidance is the supported path for the listen port. The
+// port is published by the container, so the configuration-save path cannot
+// change it and naming that path here would offer the operator a route that
+// cannot achieve the change.
+const awgPublishedPortChangeGuidance = "Remove the protocol through " + awgUninstallPath + " and install it again with the requested port; the listen port is published by the container, so saving the configuration cannot change it"
 
 // awgInstallIntent is the part of an install request that decides the shape of
 // the installation it creates: the published listen port, the obfuscation
@@ -109,31 +121,60 @@ var awgProfileGenerationRanges = map[string]struct {
 }
 
 // awgInstallIntentConflict builds the typed refusal for one differing setting.
-// The detail names the observed and requested value, both of which are
-// non-secret installation settings.
-func awgInstallIntentConflict(dimension, installed, requested string) error {
-	return fmt.Errorf("%w: the installed AWG server has %s %q, but this request asks for %q; an install never replaces an existing installation. Apply the change through %s, or remove the protocol through %s before installing again",
-		ErrAWGInstallIntentConflict, dimension, installed, requested, awgInstalledSettingsPath, awgUninstallPath)
+//
+// observed and requested are complete phrases the caller assembles only from
+// values this code validated or generated: canonical decimal numbers, the two
+// enabled words, profile labels and profile ranges. Text read from the managed
+// node is never interpolated, because the refusal is rendered in the operator's
+// panel and a compromised node would otherwise be able to put arbitrary text —
+// including markup the browser may parse — into the panel's origin. An
+// observation this code cannot read is therefore described, not repeated.
+func awgInstallIntentConflict(observed, requested, guidance string) error {
+	return fmt.Errorf("%w: the installed AWG server %s, but this install request %s; an install never replaces an existing installation. %s",
+		ErrAWGInstallIntentConflict, observed, requested, guidance)
+}
+
+// awgObservedNumber renders a numeric value read from an installation as the
+// canonical decimal spelling it denotes. ok is false for anything that is not an
+// integer this code can name; a caller must then describe the observation
+// without repeating it, since the text came from the managed node.
+func awgObservedNumber(raw string) (string, bool) {
+	parsed, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	return strconv.Itoa(parsed), true
 }
 
 // awgIntentMismatch reports a typed refusal when the saved configuration does
 // not describe the requested intent, and nil when it does.
 func awgIntentMismatch(existing *awgExistingInstallation, want awgInstallIntent) error {
 	if existing.Port != want.Port {
-		return awgInstallIntentConflict("listen port", existing.Port, want.Port)
+		return awgInstallIntentConflict(
+			"has the listen port "+existing.Port,
+			"asks for the listen port "+want.Port,
+			awgPublishedPortChangeGuidance)
 	}
 	installedHP := strings.TrimSpace(existing.Values["header_protection_key"]) != ""
 	if installedHP != want.HeaderProtection {
-		return awgInstallIntentConflict("header protection",
-			awgEnabledWord(installedHP), awgEnabledWord(want.HeaderProtection))
+		return awgInstallIntentConflict(
+			"has header protection "+awgEnabledWord(installedHP),
+			"asks for header protection "+awgEnabledWord(want.HeaderProtection),
+			awgSettingsChangeGuidance)
 	}
 	if wantMTU := awgProfileMTU(want.Profile); existing.Values["mtu"] != wantMTU {
-		return awgInstallIntentConflict("MTU", existing.Values["mtu"], wantMTU)
+		if observed, ok := awgObservedNumber(existing.Values["mtu"]); ok {
+			return awgInstallIntentConflict("has MTU "+observed, "asks for MTU "+wantMTU, awgSettingsChangeGuidance)
+		}
+		return awgInstallIntentConflict("has an MTU value this code cannot read", "asks for MTU "+wantMTU, awgSettingsChangeGuidance)
 	}
 	if label, value, fits := awgParamsFitProfile(existing.Values, want.Profile, want.HeaderProtection); !fits {
 		r := awgProfileFieldRange(want.Profile, label, want.HeaderProtection)
-		return awgInstallIntentConflict("obfuscation parameter "+label, value,
-			fmt.Sprintf("a value the %s profile generates (%d-%d)", want.Profile, r.lo, r.hi))
+		requested := fmt.Sprintf("asks for obfuscation parameter %s within %d-%d (%s profile)", label, r.lo, r.hi, want.Profile)
+		if observed, ok := awgObservedNumber(value); ok {
+			return awgInstallIntentConflict("has obfuscation parameter "+label+" "+observed, requested, awgSettingsChangeGuidance)
+		}
+		return awgInstallIntentConflict("has a value for obfuscation parameter "+label+" this code cannot read", requested, awgSettingsChangeGuidance)
 	}
 	return nil
 }
@@ -377,29 +418,101 @@ func (m *AWGManager) reconcileExistingAWGInstallation(
 		return false, err
 	}
 
-	started := false
-	if existing.State != "running" {
-		if _, _, code, err := client.RunSudoCommand(ctx, "docker start "+ssh.EscapeShellArg(existing.Container)); err != nil || code != 0 {
-			return false, errors.New("failed to start the existing AWG container")
-		}
-		started = true
-	}
-	var verifyErr error
-	if started {
-		// A container this call just started needs the same bounded, read-only
-		// wait a fresh install uses while its entrypoint brings the interface up.
-		verifyErr = m.waitForFreshAWGRuntime(ctx, client, existing.Container, existing.Config)
-	} else {
-		verifyErr = m.verifyInstalledAWGRuntime(ctx, client, existing.Container, existing.Config)
-	}
-	if verifyErr != nil {
+	if verifyErr := m.startAndVerifyExistingInstallation(ctx, client, existing); verifyErr != nil {
 		return false, fmt.Errorf("the existing AWG installation does not match the configuration saved in its container and was left untouched; remove the protocol through %s and install it again to rebuild the installation: %w",
 			awgUninstallPath, verifyErr)
+	}
+	// Saved configuration and the running interface agreeing only proves what
+	// the container serves. It does not prove Docker forwards that UDP port to
+	// the container, so convergence is reported only after the published
+	// mapping agrees too.
+	if err := m.verifyPublishedAWGPort(ctx, client, existing.Container, existing.Port); err != nil {
+		return false, err
 	}
 
 	keepAWGMetadataForInstallation(server, existing)
 	m.setCachedContainerForClient(client, existing.Container)
 	return true, nil
+}
+
+// startAndVerifyExistingInstallation brings a stopped container up and proves the
+// running interface matches the configuration saved in that container.
+//
+// A container this call started needs the same bounded, read-only wait a fresh
+// install uses while its entrypoint brings the interface up. A container that
+// was already running is observed once: a stable disagreement is reported
+// rather than waited out, because waiting cannot repair it and re-applying the
+// saved configuration could silently drop peers only the live interface holds.
+func (m *AWGManager) startAndVerifyExistingInstallation(ctx context.Context, client ssh.SSHClient, existing *awgExistingInstallation) error {
+	started := false
+	if existing.State != "running" {
+		if _, _, code, err := client.RunSudoCommand(ctx, "docker start "+ssh.EscapeShellArg(existing.Container)); err != nil || code != 0 {
+			return errors.New("failed to start the existing AWG container")
+		}
+		started = true
+	}
+	if started {
+		return m.waitForFreshAWGRuntime(ctx, client, existing.Container, existing.Config)
+	}
+	return m.verifyInstalledAWGRuntime(ctx, client, existing.Container, existing.Config)
+}
+
+// ErrAWGInstallPortNotPublished reports that the AWG container on the host does
+// not publish the UDP port its saved and live configuration serve.
+var ErrAWGInstallPortNotPublished = errors.New("the installed AWG container does not publish its listen port")
+
+// awgContainerPortBinding is one entry of Docker's NetworkSettings.Ports map for
+// a container port: the host address and port Docker forwards to it.
+type awgContainerPortBinding struct {
+	HostIP   string `json:"HostIp"`
+	HostPort string `json:"HostPort"`
+}
+
+// awgPublishesUDPPort reports whether Docker's port map for the container binds
+// host UDP port port to container UDP port port. The panel's own deployment is a
+// one-to-one publication, so a missing key, a binding to another host port, an
+// unreadable host port or a binding where any entry disagrees all mean the
+// installation is not served where its configuration and clients expect it.
+func awgPublishesUDPPort(raw, port string) (bool, error) {
+	var ports map[string][]awgContainerPortBinding
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &ports); err != nil {
+		return false, errors.New("cannot parse the published AWG port mapping")
+	}
+	bindings := ports[port+"/udp"]
+	if len(bindings) == 0 {
+		return false, nil
+	}
+	for _, binding := range bindings {
+		hostPort, err := canonicalAWGListenPort(binding.HostPort)
+		if err != nil || hostPort != port {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// verifyPublishedAWGPort proves, without changing anything, that the container's
+// effective Docker deployment forwards the requested host UDP port to the port
+// the container serves. An installation can serve a new listen port in its saved
+// and live configuration while Docker still publishes the port the container was
+// created with — the configuration-save path rewrites the file and re-applies it,
+// never the container's bindings — so the readbacks that prove configuration
+// alone would report a convergence that no client can reach. An unreadable
+// mapping is a failure too: it is not evidence that the port is published.
+func (m *AWGManager) verifyPublishedAWGPort(ctx context.Context, client ssh.SSHClient, name, port string) error {
+	out, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("docker inspect -f '{{json .NetworkSettings.Ports}}' %s", ssh.EscapeShellArg(name)))
+	if err != nil || code != 0 {
+		return errors.New("cannot read the published AWG port mapping")
+	}
+	published, err := awgPublishesUDPPort(out, port)
+	if err != nil {
+		return err
+	}
+	if !published {
+		return fmt.Errorf("%w: the saved configuration and the running interface use port %s, but the container's published UDP mapping does not. %s",
+			ErrAWGInstallPortNotPublished, port, awgPublishedPortChangeGuidance)
+	}
+	return nil
 }
 
 // keepAWGMetadataForInstallation makes the panel's stored AWG metadata agree

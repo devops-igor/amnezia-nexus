@@ -187,17 +187,42 @@ func TestAWGConvergedInstallRepeatStartsStoppedInstallation(t *testing.T) {
 // A request that differs from the installation is refused before anything is
 // generated or removed: silently replacing the server would rotate its identity
 // and drop every peer. The refusal is typed and names the paths that can change
-// an installed server.
+// an installed server — and only those: the listen port is published by the
+// container, so saving the configuration cannot change it and the refusal must
+// not offer that route.
 func TestAWGInstallRepeatRefusesChangedSettings(t *testing.T) {
 	cases := []struct {
-		name   string
-		change map[string]any
-		want   string
+		name     string
+		change   map[string]any
+		want     string
+		routes   []string
+		noRoutes []string
 	}{
-		{"port", map[string]any{"port": "51821", "awg_profile": "standard"}, "listen port"},
-		{"profile_mtu", map[string]any{"port": "51820", "awg_profile": "pro"}, "MTU"},
-		{"profile_parameters", map[string]any{"port": "51820", "awg_profile": "lite"}, "obfuscation parameter"},
-		{"header_protection", map[string]any{"port": "51820", "awg_profile": "standard", "awg_header_protection": false}, "header protection"},
+		{
+			name:     "port",
+			change:   map[string]any{"port": "51821", "awg_profile": "standard"},
+			want:     "listen port",
+			routes:   []string{"uninstall"},
+			noRoutes: []string{"server_config/save"},
+		},
+		{
+			name:   "profile_mtu",
+			change: map[string]any{"port": "51820", "awg_profile": "pro"},
+			want:   "MTU",
+			routes: []string{"server_config/save", "uninstall"},
+		},
+		{
+			name:   "profile_parameters",
+			change: map[string]any{"port": "51820", "awg_profile": "lite"},
+			want:   "obfuscation",
+			routes: []string{"server_config/save", "uninstall"},
+		},
+		{
+			name:   "header_protection",
+			change: map[string]any{"port": "51820", "awg_profile": "standard", "awg_header_protection": false},
+			want:   "header protection",
+			routes: []string{"server_config/save", "uninstall"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,9 +237,17 @@ func TestAWGInstallRepeatRefusesChangedSettings(t *testing.T) {
 			if !errors.Is(err, ErrAWGInstallIntentConflict) {
 				t.Fatalf("refusal is not typed as an intent conflict: %v", err)
 			}
-			for _, want := range []string{tc.want, "server_config/save", "uninstall"} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("refusal %q does not name %q", err, want)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("refusal %q does not name %q", err, tc.want)
+			}
+			for _, route := range tc.routes {
+				if !strings.Contains(err.Error(), route) {
+					t.Errorf("refusal %q does not name the %q route", err, route)
+				}
+			}
+			for _, route := range tc.noRoutes {
+				if strings.Contains(err.Error(), route) {
+					t.Errorf("refusal %q offers the %q route, which cannot achieve this change", err, route)
 				}
 			}
 			if h.config != installed {
