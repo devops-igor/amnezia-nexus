@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
 // PeerOwnership is the durable ownership record for one assigned client IPv4.
@@ -26,17 +27,40 @@ type PeerOwnership struct {
 // state. Lookups take an RLock and are safe for concurrent use on the packet
 // hot path; Update, Remove, and Reload serialize under the write lock. The
 // zero value is not usable: construct with NewResolver or LoadResolver.
+//
+// # Authorization incarnations
+//
+// Each installed address also carries an opaque AuthorizationToken — the
+// per-address authorization INCARNATION the outbound write boundary stamps on
+// every packet it accepts (see virtualtun.Authorizer). The token is minted
+// from one engine-scoped monotonic counter when an address becomes authorized
+// and is never reused, so a retired incarnation can never be confused with a
+// later one for the same address, even across a removal and recreation
+// (A -> B -> A). Authorize reports the owner and the token from ONE read, so
+// the two can never be observed from different incarnations.
+//
+// Publishing the SAME ownership again does not bump the token: routine rekey,
+// roaming, backend migration and session reap refresh durable state and the
+// resolver without invalidating queued packets or churning upstream peers.
 type Resolver struct {
 	mu     sync.RWMutex
 	byIP   map[netip.Addr]PeerOwnership
 	byPeer map[string]netip.Addr
+	// tokenByIP is written only inside the same critical section as byIP, so
+	// a record and its incarnation always move together.
+	tokenByIP map[netip.Addr]virtualtun.AuthorizationToken
+	// tokenSeq is the engine-scoped monotonic allocator. It is never reset:
+	// reuse within one engine lifetime would make a retired stamp valid
+	// again.
+	tokenSeq virtualtun.AuthorizationToken
 }
 
 // NewResolver returns an empty resolver.
 func NewResolver() *Resolver {
 	return &Resolver{
-		byIP:   make(map[netip.Addr]PeerOwnership),
-		byPeer: make(map[string]netip.Addr),
+		byIP:      make(map[netip.Addr]PeerOwnership),
+		byPeer:    make(map[string]netip.Addr),
+		tokenByIP: make(map[netip.Addr]virtualtun.AuthorizationToken),
 	}
 }
 
@@ -186,8 +210,10 @@ func PeerKeyFingerprint(key string) string {
 	return "pk" + hex.EncodeToString(sum[:PeerKeyFingerprintBytes]) + "-" + strconv.Itoa(len(key))
 }
 
-// insert adds one ownership entry, failing closed on conflicts. Caller holds
-// no locks; used by LoadResolver on a fresh resolver only.
+// insert adds one ownership entry, failing closed on conflicts, and mints its
+// authorization incarnation. Caller holds no locks; used by LoadResolver on a
+// fresh resolver only (Replace/install assigns tokens from the live allocator
+// instead).
 func (r *Resolver) insert(o PeerOwnership) error {
 	if old, ok := r.byIP[o.IP]; ok {
 		return fmt.Errorf("ingress: assigned IP %s owned by conflicting peers %s and %s", o.IP, RedactKey(old.PeerPublicKey), RedactKey(o.PeerPublicKey))
@@ -197,7 +223,18 @@ func (r *Resolver) insert(o PeerOwnership) error {
 	}
 	r.byIP[o.IP] = o
 	r.byPeer[o.PeerPublicKey] = o.IP
+	r.tokenSeq++
+	r.tokenByIP[o.IP] = r.tokenSeq
 	return nil
+}
+
+// sameOwnership reports whether two records name the same authorization for
+// the same address. The address itself is the map key at every call site and
+// is therefore not compared here.
+func sameOwnership(a, b PeerOwnership) bool {
+	return a.PeerPublicKey == b.PeerPublicKey &&
+		a.ConnectionID == b.ConnectionID &&
+		a.UserID == b.UserID
 }
 
 // Lookup returns the durable owner of an assigned IPv4. Non-IPv4 (or invalid)
@@ -210,6 +247,55 @@ func (r *Resolver) Lookup(ip netip.Addr) (PeerOwnership, bool) {
 	defer r.mu.RUnlock()
 	o, ok := r.byIP[ip]
 	return o, ok
+}
+
+// Authorize resolves an assigned IPv4's owner AND its authorization
+// incarnation in ONE read, which is what makes the fence a fence: the router
+// compares a packet's stamp against the token returned here and then carries
+// exactly this owner through admission and dispatch, so it can never compare
+// one incarnation's token and route the packet as another's.
+//
+// It reports false when the address is not currently authorized, including a
+// record that carries no incarnation.
+func (r *Resolver) Authorize(ip netip.Addr) (PeerOwnership, virtualtun.AuthorizationToken, bool) {
+	if !ip.IsValid() || !ip.Is4() {
+		return PeerOwnership{}, 0, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	o, ok := r.byIP[ip]
+	if !ok {
+		return PeerOwnership{}, 0, false
+	}
+	token := r.tokenByIP[ip]
+	if token == 0 {
+		// Authorization without an incarnation would authorize an
+		// unstampable address: fail closed rather than minting one here,
+		// where the read is not part of a publication.
+		return PeerOwnership{}, 0, false
+	}
+	return o, token, true
+}
+
+// NewPacketStamper returns the write-boundary Authorizer for this resolver: it
+// parses the packet's source address from the very buffer being written and
+// captures the current authorization (owner and token) in one state read.
+//
+// This is the ONE definition of the stamping rule: the ingress engine installs
+// it on the portal queue, and tests use the same constructor, so a test can
+// never certify a stamping rule the production path does not apply.
+func (r *Resolver) NewPacketStamper() virtualtun.Authorizer {
+	return func(packet []byte) (virtualtun.AuthorizationToken, bool) {
+		src, ok := ParseIPv4Source(packet)
+		if !ok {
+			return 0, false
+		}
+		_, token, ok := r.Authorize(src)
+		if !ok {
+			return 0, false
+		}
+		return token, true
+	}
 }
 
 // LookupByPeer returns the durable assignment of a peer public key.
@@ -255,18 +341,47 @@ func (r *Resolver) Update(o PeerOwnership) error {
 		// Replacement: the peer's lease moved. Drop the stale IP mapping
 		// inside the same critical section so no concurrent Lookup can
 		// observe the old IP still pointing at this peer after the new
-		// one is installed (and vice versa).
+		// one is installed (and vice versa). The retired address's
+		// incarnation dies with it.
 		if cur, tracked := r.byIP[oldIP]; tracked && cur.PeerPublicKey == o.PeerPublicKey {
 			delete(r.byIP, oldIP)
+			delete(r.tokenByIP, oldIP)
 		}
 	}
+	// The incarnation is preserved only when the address keeps the SAME
+	// authorization: re-asserting an unchanged lease (a #391 re-sync, a
+	// rekey, a routing re-admission) must not invalidate packets already
+	// stamped under it. Any other change to who owns the address — another
+	// peer, another connection, another user at the same key and address —
+	// is a new incarnation.
+	r.tokenByIP[o.IP] = r.incarnationLocked(o.IP, o)
 	r.byIP[o.IP] = o
 	r.byPeer[o.PeerPublicKey] = o.IP
 	return nil
 }
 
+// incarnationLocked returns the authorization token to publish for owner at ip:
+// the token already published there when the address keeps exactly the same
+// authorization, and a fresh one from the monotonic allocator otherwise. A
+// retired token is never reissued, so an address that is withdrawn and later
+// authorized again for the same key, connection, user and address still gets a
+// new incarnation.
+//
+// Caller holds the write lock, and must call this BEFORE installing the new
+// record (it compares against the currently published one).
+func (r *Resolver) incarnationLocked(ip netip.Addr, owner PeerOwnership) virtualtun.AuthorizationToken {
+	if current, ok := r.byIP[ip]; ok && sameOwnership(current, owner) {
+		if token := r.tokenByIP[ip]; token != 0 {
+			return token
+		}
+	}
+	r.tokenSeq++
+	return r.tokenSeq
+}
+
 // Remove drops one peer's assignment and reports the removed address when the
-// peer was tracked. Removing an unknown peer is a no-op.
+// peer was tracked. Removing an unknown peer is a no-op. The address's
+// authorization incarnation is retired with it and is never reissued.
 func (r *Resolver) Remove(peerPublicKey string) (netip.Addr, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -276,6 +391,7 @@ func (r *Resolver) Remove(peerPublicKey string) (netip.Addr, bool) {
 	}
 	if o, tracked := r.byIP[ip]; tracked && o.PeerPublicKey == peerPublicKey {
 		delete(r.byIP, ip)
+		delete(r.tokenByIP, ip)
 	}
 	delete(r.byPeer, peerPublicKey)
 	return ip, true
@@ -323,24 +439,29 @@ func (r *Resolver) FilterIPs(ips []netip.Addr) []PeerOwnership {
 // success the backing maps are swapped in one step: concurrent lookups
 // observe either the old or the new contents, never a mixture. On error the
 // previous contents are left untouched.
+//
+// Incarnations follow the same rule as Replace: an address whose authorization
+// is unchanged keeps its token; every changed address gets a fresh one from
+// the live allocator, so a reload can neither resurrect a retired token nor
+// invalidate authorized in-flight work.
 func (r *Resolver) Reload(ctx context.Context, db *database.DB) error {
 	fresh, _, err := LoadResolver(ctx, db)
 	if err != nil {
 		return err
 	}
-	fresh.mu.RLock()
-	byIP, byPeer := fresh.byIP, fresh.byPeer
-	fresh.mu.RUnlock()
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.byIP, r.byPeer = byIP, byPeer
-	return nil
+	return r.Replace(fresh.Snapshot())
 }
 
 // Replace installs one validated desired ownership snapshot atomically. It is
 // used with the exact durable peer set given to the upstream device, so a
 // revoked peer cannot keep a stale plaintext route while removal is retried.
+//
+// Authorization incarnations: an address whose authorization is unchanged
+// keeps the token already published for it (routine rekey, roaming, backend
+// migration and session reap must not invalidate queued packets); every other
+// address — new, moved, or handed to another principal — is minted a fresh
+// token from the live monotonic allocator. A retired address is simply absent,
+// so its token can never authorize anything again.
 func (r *Resolver) Replace(owners []PeerOwnership) error {
 	fresh := NewResolver()
 	for _, owner := range owners {
@@ -351,8 +472,14 @@ func (r *Resolver) Replace(owners []PeerOwnership) error {
 			return err
 		}
 	}
+	nextByIP, nextByPeer := fresh.byIP, fresh.byPeer
+
 	r.mu.Lock()
-	r.byIP, r.byPeer = fresh.byIP, fresh.byPeer
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	tokens := make(map[netip.Addr]virtualtun.AuthorizationToken, len(nextByIP))
+	for ip, owner := range nextByIP {
+		tokens[ip] = r.incarnationLocked(ip, owner)
+	}
+	r.byIP, r.byPeer, r.tokenByIP = nextByIP, nextByPeer, tokens
 	return nil
 }

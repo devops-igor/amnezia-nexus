@@ -8,6 +8,18 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 )
 
+// receivedImmediately reports whether a receive on ch returns without blocking,
+// and the channel's ok flag when it does. It proves an OPEN but empty channel
+// blocks (received=false) without hanging the test.
+func receivedImmediately[T any](ch <-chan T) (received, ok bool) {
+	select {
+	case _, ok := <-ch:
+		return true, ok
+	case <-time.After(20 * time.Millisecond):
+		return false, false
+	}
+}
+
 // drainEvents ranges over vt.Events until it closes, reporting what it saw.
 func drainEvents(vt *VirtualTUN) <-chan []tun.Event {
 	ch := make(chan []tun.Event, 1)
@@ -98,12 +110,11 @@ func TestEventsClosePreservesPacketAccounting(t *testing.T) {
 		t.Fatalf("stats after Close = %+v, want 1/1 drained and 2 total drops", s)
 	}
 	// An open empty channel blocks; a closed one reports ok=false at once.
-	for name, ch := range map[string]<-chan []byte{"inbound": vt.Inbound(), "outbound": vt.Outbound()} {
-		select {
-		case _, ok := <-ch:
-			t.Fatalf("%s channel closed=%v after Close; it must stay open and empty", name, !ok)
-		case <-time.After(20 * time.Millisecond):
-		}
+	if received, ok := receivedImmediately(vt.Inbound()); received {
+		t.Fatalf("inbound channel closed=%v after Close; it must stay open and empty", !ok)
+	}
+	if received, ok := receivedImmediately(vt.Outbound()); received {
+		t.Fatalf("outbound channel closed=%v after Close; it must stay open and empty", !ok)
 	}
 	// An open event channel would block here: that hang IS the pre-fix defect,
 	// so it must fail on the bound instead.

@@ -24,6 +24,7 @@ func addIngressLosses(a, b ingressLossTotals) ingressLossTotals {
 	a.router.MalformedPacketDrops += b.router.MalformedPacketDrops
 	a.router.UnmappedSourceIPDrops += b.router.UnmappedSourceIPDrops
 	a.router.OwnershipMismatchDrops += b.router.OwnershipMismatchDrops
+	a.router.StaleOwnershipDrops += b.router.StaleOwnershipDrops
 	a.router.AdmissionRejectedDrops += b.router.AdmissionRejectedDrops
 	a.router.NoActiveBackendDrops += b.router.NoActiveBackendDrops
 	a.router.RouteRegistrationErrors += b.router.RouteRegistrationErrors
@@ -43,6 +44,7 @@ func ingressLossDelta(after, before ingressLossTotals) ingressLossTotals {
 	after.router.MalformedPacketDrops -= before.router.MalformedPacketDrops
 	after.router.UnmappedSourceIPDrops -= before.router.UnmappedSourceIPDrops
 	after.router.OwnershipMismatchDrops -= before.router.OwnershipMismatchDrops
+	after.router.StaleOwnershipDrops -= before.router.StaleOwnershipDrops
 	after.router.AdmissionRejectedDrops -= before.router.AdmissionRejectedDrops
 	after.router.NoActiveBackendDrops -= before.router.NoActiveBackendDrops
 	after.router.RouteRegistrationErrors -= before.router.RouteRegistrationErrors

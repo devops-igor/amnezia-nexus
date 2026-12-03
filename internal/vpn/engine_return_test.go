@@ -51,14 +51,14 @@ func TestEngineReturnOwnershipFreshReuseReplacementAndLegacyMemo(t *testing.T) {
 	}
 	router := ingress.NewRouterWithReturnPath(resolver, serviceIngressAdmission{svc: svc, returnPath: path}, svc.forwarder, nil, path)
 	packet := ownedIngressPacket(peer.ip.String())
-	if err := router.HandlePacket(packet); err != nil {
+	if err := router.HandlePacket(outboundFor(resolver, packet)); err != nil {
 		t.Fatal(err)
 	}
 	if !svc.forwarder.HasSessionRouteWithReturnPath(peer.peerKey, old.ID, peer.connID, peer.ip.String(), backend.ID, path) {
 		t.Fatal("reused legacy session missing owned return path")
 	}
 	for range 3 {
-		if err := router.HandlePacket(packet); err != nil {
+		if err := router.HandlePacket(outboundFor(resolver, packet)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -68,7 +68,7 @@ func TestEngineReturnOwnershipFreshReuseReplacementAndLegacyMemo(t *testing.T) {
 	// A rollback listener can replace an identical tuple: owner-sensitive memo
 	// must detect that, rebind it, and still preserve the routing session.
 	svc.forwarder.RegisterSession(old.ID, peer.connID, peer.peerKey, peer.ip.String(), backend.ID)
-	if err := router.HandlePacket(packet); err != nil {
+	if err := router.HandlePacket(outboundFor(resolver, packet)); err != nil {
 		t.Fatal(err)
 	}
 	if router.StatsSnapshot().AdmittedSessions != 2 {
@@ -106,7 +106,7 @@ func TestEngineReturnOwnershipFreshReuseReplacementAndLegacyMemo(t *testing.T) {
 	if restored.ID != current.ID || !svc.forwarder.HasSessionRouteWithReturnPath(peer.peerKey, current.ID, peer.connID, peer.ip.String(), newBackend.ID, next) {
 		t.Fatal("new engine did not reuse session with fresh owner")
 	}
-	if err := router.HandlePacket(packet); err == nil {
+	if err := router.HandlePacket(outboundFor(resolver, packet)); err == nil {
 		t.Fatal("old engine submitted after new owner took over")
 	}
 	if !svc.forwarder.HasSessionRouteWithReturnPath(peer.peerKey, current.ID, peer.connID, peer.ip.String(), newBackend.ID, next) {

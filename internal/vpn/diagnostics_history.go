@@ -160,6 +160,7 @@ var knownDropReasonKeys = []string{
 	"client_unmapped_source",
 	"client_mismatch",
 	"client_rejected",
+	"client_stale_ownership",
 	"client_backend_queue_full",
 	"client_rate_limited",
 	"client_no_healthy_backend",
@@ -186,6 +187,7 @@ func dropReasonTotals(d DropCategoryBreakdown) map[string]uint64 {
 	return map[string]uint64{
 		"client_malformed": d.ClientMalformed, "client_unmapped_source": d.ClientUnmappedSource,
 		"client_mismatch": d.ClientMismatch, "client_rejected": d.ClientRejected,
+		"client_stale_ownership":    d.ClientStaleOwnership,
 		"client_backend_queue_full": d.ClientBackendQueueFull, "client_rate_limited": d.ClientRateLimited,
 		"client_no_healthy_backend": d.ClientNoHealthyBackend, "client_virtualtun_drops": d.ClientVirtualTUNDrops,
 		"client_backend_device_queue_full": d.ClientBackendDeviceQueueFull,

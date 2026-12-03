@@ -23,6 +23,12 @@ const (
 	// ReasonOwnershipMismatch marks packets whose source IP is durably owned
 	// by a different peer than the one admission authenticated.
 	ReasonOwnershipMismatch DropReason = "ownership_mismatch_drops"
+	// ReasonStaleOwnership marks packets whose authorization stamp — the
+	// ownership incarnation captured when the packet crossed the TUN write
+	// boundary — is not the address's current incarnation (issue #408). It
+	// is one reason with one accounting owner (the router), and it carries
+	// no key, address or payload labels.
+	ReasonStaleOwnership DropReason = "stale_ownership_drops"
 )
 
 // Sentinel errors wrap every HandlePacket drop, letting callers and tests
@@ -34,6 +40,11 @@ var (
 	ErrDropUnmapped = errors.New("ingress: unmapped source IP")
 	// ErrDropMismatch wraps ownership mismatch rejections.
 	ErrDropMismatch = errors.New("ingress: source IP ownership mismatch")
+	// ErrDropStaleOwnership wraps rejections of packets whose authorization
+	// stamp is not the source address's current ownership incarnation: a
+	// packet that was accepted before an ownership transition and consumed
+	// after it (issue #408).
+	ErrDropStaleOwnership = errors.New("ingress: stale packet ownership")
 	// ErrAdmissionRejected wraps peer rejection by the admission callback
 	// (unknown peer, disabled or expired user, traffic limit, no healthy
 	// backend). Data-plane backpressure, not a programming error.

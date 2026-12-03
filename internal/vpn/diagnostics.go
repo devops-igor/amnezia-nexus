@@ -122,10 +122,18 @@ type ForwardLatencyDiagnostics struct {
 // DropCategoryBreakdown separates drops by specific root cause without double counting.
 type DropCategoryBreakdown struct {
 	// Client -> Backend (Ingress to forwarder)
-	ClientMalformed        uint64 `json:"client_malformed"`
-	ClientUnmappedSource   uint64 `json:"client_unmapped_source"`
-	ClientMismatch         uint64 `json:"client_mismatch"`
-	ClientRejected         uint64 `json:"client_rejected"`
+	ClientMalformed      uint64 `json:"client_malformed"`
+	ClientUnmappedSource uint64 `json:"client_unmapped_source"`
+	ClientMismatch       uint64 `json:"client_mismatch"`
+	ClientRejected       uint64 `json:"client_rejected"`
+	// ClientStaleOwnership counts packets the portal queue accepted under an
+	// ownership incarnation that was no longer current when admission read
+	// them (issue #408). One reason, one accounting owner (the router's
+	// stale-ownership drop), no key/address/payload labels. It is disjoint
+	// from every other client reason: the packet is classified before
+	// admission, so it can neither be counted as unmapped/mismatched nor
+	// reach the forwarder's own drop counters.
+	ClientStaleOwnership   uint64 `json:"client_stale_ownership"`
 	ClientBackendQueueFull uint64 `json:"client_backend_queue_full"`
 	ClientRateLimited      uint64 `json:"client_rate_limited"`
 	ClientNoHealthyBackend uint64 `json:"client_no_healthy_backend"`

@@ -48,13 +48,14 @@ func (d statusFailDevice) AddPeer(peer clientawg.Peer) error { return d.real.Add
 func (d statusFailDevice) RemovePeer(key string) error { return d.real.RemovePeer(key) }
 
 // countingDevice records every peer edit the reconciler makes, so a test can
-// assert that a routing-ownership handoff causes NO upstream churn. The
-// handoff's whole point is that the upstream peer is already exactly right.
+// assert the exact remove/join/re-add sequence of an ownership handoff (or its
+// absence for a peer whose ownership is unchanged).
 type countingDevice struct {
 	real     portalPeerDevice
 	mu       sync.Mutex
 	added    []string
 	removed  []string
+	sequence []string
 	statuses int
 }
 
@@ -68,6 +69,7 @@ func (d *countingDevice) Status() (clientawg.Status, error) {
 func (d *countingDevice) AddPeer(peer clientawg.Peer) error {
 	d.mu.Lock()
 	d.added = append(d.added, peer.PublicKey)
+	d.sequence = append(d.sequence, "add:"+peer.PublicKey)
 	d.mu.Unlock()
 	return d.real.AddPeer(peer)
 }
@@ -75,6 +77,7 @@ func (d *countingDevice) AddPeer(peer clientawg.Peer) error {
 func (d *countingDevice) RemovePeer(key string) error {
 	d.mu.Lock()
 	d.removed = append(d.removed, key)
+	d.sequence = append(d.sequence, "remove:"+key)
 	d.mu.Unlock()
 	return d.real.RemovePeer(key)
 }
@@ -83,6 +86,13 @@ func (d *countingDevice) churn() (added, removed []string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]string(nil), d.added...), append([]string(nil), d.removed...)
+}
+
+// edits returns the ordered peer-edit sequence ("add:<key>" / "remove:<key>").
+func (d *countingDevice) edits() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.sequence...)
 }
 
 // revokeCounter counts the routing teardowns of one peer key, so a test can
@@ -158,7 +168,7 @@ func assertNoLiveSessionFor(t *testing.T, svc *Service, peerKey, userID string) 
 func admitThroughRouter(t *testing.T, svc *Service, engine *IngressEngine, ip netip.Addr, marker uint32) models.VPNSession {
 	t.Helper()
 	pkt := engineUDPPacket(ip, netip.MustParseAddr("198.51.100.7"), marker)
-	if err := engine.Router().HandlePacket(pkt); err != nil {
+	if err := engine.Router().HandlePacket(outbound(engine, pkt)); err != nil {
 		t.Fatalf("ingress admission for %s: %v", ip, err)
 	}
 	sess, ok := svc.sessionMgr.GetSessionSnapshotByPeer(peerKeyOf(t, svc, ip))
@@ -252,6 +262,10 @@ func TestPeerSyncUserReassignmentRetiresOwnershipAndReadmits(t *testing.T) {
 	t.Cleanup(func() { svc.SetPreRevokeCloseHookForTest(nil) })
 
 	// The durable move: same connection row, same key, same IP, new owner.
+	_, oldToken, hadToken := engine.Resolver().Authorize(ip)
+	if !hadToken {
+		t.Fatalf("no authorization incarnation was published for %s", ip)
+	}
 	newUser, err := db.CreateUser(ctx, &models.User{Username: "reassign-target", Role: "user", Enabled: true})
 	if err != nil {
 		t.Fatalf("create target user: %v", err)
@@ -259,22 +273,36 @@ func TestPeerSyncUserReassignmentRetiresOwnershipAndReadmits(t *testing.T) {
 	if ok, err := db.UpdateConnection(ctx, connID, map[string]any{"user_id": newUser}); !ok || err != nil {
 		t.Fatalf("durable reassignment: ok=%v err=%v", ok, err)
 	}
-	// Count every upstream peer edit from here: a handoff must cost one
-	// Nexus-side re-admission, never an AWG protocol churn.
+	// Count every upstream peer edit from here. A same-key, same-IP ownership
+	// handoff must REMOVE and JOIN the old writer and only then re-add the
+	// peer (issue #408 D3): the old receiver can otherwise keep emitting
+	// plaintext that the replacement's authorization would admit. This
+	// replaces the previous "no upstream churn" expectation for this
+	// operation, which the design deliberately changes — the handoff now
+	// costs one remove/join/re-add, still with no protocol rekey.
 	counter := &countingDevice{real: engine.Portal()}
 	engine.peerSync.setPortalDeviceForTest(counter)
 	engine.peerSync.quiesceNotifyWorker()
 	if err := engine.peerSync.reconcileNow(ctx); err != nil {
 		t.Fatalf("reconcile after reassignment: %v", err)
 	}
-	if added, removed := counter.churn(); len(added) != 0 || len(removed) != 0 {
-		t.Fatalf("a pure user reassignment churned upstream AWG state: added=%v removed=%v", added, removed)
+	if added, removed := counter.churn(); len(added) != 1 || len(removed) != 1 ||
+		added[0] != peer.publicKey || removed[0] != peer.publicKey {
+		t.Fatalf("same-key ownership handoff did not remove/join/re-add the old writer: added=%v removed=%v", added, removed)
+	}
+	if edits := counter.edits(); len(edits) != 2 || edits[0] != "remove:"+peer.publicKey || edits[1] != "add:"+peer.publicKey {
+		t.Fatalf("handoff did not quiesce the old writer BEFORE re-adding the peer: %v", edits)
 	}
 
-	// Fail-closed hand-off: the lease now resolves to the new owner.
+	// Fail-closed hand-off: the lease now resolves to the new owner, under a
+	// FRESH authorization incarnation, so a packet stamped before the move
+	// can never be attributed to it.
 	owner, tracked := engine.Resolver().Lookup(ip)
 	if !tracked || owner.UserID != newUser || owner.ConnectionID != connID {
 		t.Fatalf("resolver did not hand the lease to the new owner: tracked=%v owner=%+v", tracked, owner)
+	}
+	if _, newToken, ok := engine.Resolver().Authorize(ip); !ok || newToken == oldToken {
+		t.Fatalf("handoff did not mint a fresh authorization incarnation: ok=%v old=%d new=%d", ok, oldToken, newToken)
 	}
 	// The previous owner's session is gone, torn down exactly once, and the
 	// backend gauge released exactly once.
@@ -636,7 +664,7 @@ func TestPeerSyncStatusFailureStillRevokesIneligibleLivePeer(t *testing.T) {
 	// The peer's own traffic no longer resolves to any owner, so the fast
 	// path cannot keep forwarding it.
 	before := engine.Router().StatsSnapshot()
-	_ = engine.Router().HandlePacket(engineUDPPacket(ip, netip.MustParseAddr("198.51.100.7"), 0x391F0032))
+	_ = engine.Router().HandlePacket(outbound(engine, engineUDPPacket(ip, netip.MustParseAddr("198.51.100.7"), 0x391F0032)))
 	after := engine.Router().StatsSnapshot()
 	if after.UnmappedSourceIPDrops != before.UnmappedSourceIPDrops+1 {
 		t.Fatalf("traffic from the revoked peer was not dropped as unmapped: %+v", after)
@@ -818,7 +846,7 @@ func TestPeerSyncStatusFailureSparesEligiblePeers(t *testing.T) {
 	if got := svc.forwarder.RouteSessionID(kept.publicKey); got != keptSess.ID {
 		t.Fatalf("a status failure disturbed an eligible peer's route: %q, want %q", got, keptSess.ID)
 	}
-	if err := engine.Router().HandlePacket(engineUDPPacket(keptIP, netip.MustParseAddr("198.51.100.7"), 0x391F0053)); err != nil {
+	if err := engine.Router().HandlePacket(outbound(engine, engineUDPPacket(keptIP, netip.MustParseAddr("198.51.100.7"), 0x391F0053))); err != nil {
 		t.Fatalf("a status failure broke the still-eligible peer's forwarding: %v", err)
 	}
 	assertTotalBackendCount(t, svc, 1)
@@ -888,7 +916,7 @@ func TestPeerSyncStatusFailureRecoversOnNextReconcile(t *testing.T) {
 	if owner, tracked := engine.Resolver().Lookup(keptIP); !tracked || owner.ConnectionID != keptConnID {
 		t.Fatalf("the recovery pass disturbed the eligible peer's ownership: tracked=%v owner=%+v", tracked, owner)
 	}
-	if err := engine.Router().HandlePacket(engineUDPPacket(keptIP, netip.MustParseAddr("198.51.100.7"), 0x391F0063)); err != nil {
+	if err := engine.Router().HandlePacket(outbound(engine, engineUDPPacket(keptIP, netip.MustParseAddr("198.51.100.7"), 0x391F0063))); err != nil {
 		t.Fatalf("the eligible peer does not forward after recovery: %v", err)
 	}
 

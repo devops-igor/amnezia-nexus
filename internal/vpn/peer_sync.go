@@ -93,6 +93,20 @@ type peerSynchronizer struct {
 	status        PeerSyncStatus
 	revokeSession func(ctx context.Context, peerKey string) error
 
+	// pendingQuiesce remembers, across passes, every peer key whose OLD writer
+	// has not yet been proven gone (issue #408): a key leaves it only in a
+	// pass that successfully removed the peer from the upstream device and
+	// (when it is still desired) re-added and verified it.
+	//
+	// It is the durable memory the reconcile loop needs because a failed
+	// removal cannot be re-derived: the withdrawal step already erased the
+	// resolver record, so the next pass sees "no previous owner" for the
+	// address and would classify the still-running old writer as STABLE —
+	// exactly the state in which a later publish would authorize the old
+	// writer's traffic as the new owner. Guarded by s.mu (reconcile holds it
+	// for the whole pass).
+	pendingQuiesce map[string]struct{}
+
 	// nowFn is the injectable time source used to stamp the divergence start
 	// (issue #424 round 5, item B). It is set once by newPeerSynchronizer and
 	// only swapped by setNowFuncForTest before the worker starts, and it is
@@ -175,6 +189,7 @@ func newPeerSynchronizer(db *database.DB, portal portalPeerDevice, resolver *ing
 		settings:           *settings,
 		revokeSession:      revokeSession,
 		listActiveSessions: listActiveSessions,
+		pendingQuiesce:     make(map[string]struct{}),
 		nowFn:              func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -887,82 +902,29 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// such failure would understate a real, still-standing divergence.
 	s.noteDivergenceState(s.now())
 
-	// Classify actual upstream peers (finding 1, step 1):
-	//   stable  - same key, same AllowedIP, present in desired
-	//   handoff - same key, same AllowedIP, present in desired, but the
-	//             durable OWNER moved (issue #391 round 4c, F1: a live
-	//             connection reassigned to another user, or its durable row
-	//             recreated under a new connection id). Key and AllowedIP
-	//             are byte-identical across such a move, so an
-	//             AllowedIP-only comparison cannot see it and the previous
-	//             owner's live session looked stable. A handoff is NOT
-	//             stable and NOT retired: the upstream peer is already
-	//             exactly right, so it is neither removed nor re-added.
-	//   retired - everything else: not desired at all, or desired with a
-	//             different AllowedIP (a key-stable transition whose old
-	//             assignment must be withdrawn before the new install).
-	stableActual := make(map[string]clientawg.PeerStatus, len(actual))
-	var retireKeys []string
-	var handoffKeys []string
-	for key, have := range actual {
-		want, isDesired := desired[key]
-		switch {
-		case !isDesired || want.peer.AllowedIP != have.AllowedIP:
-			retireKeys = append(retireKeys, key)
-		case !s.ownershipUnchanged(want.owner):
-			handoffKeys = append(handoffKeys, key)
-		default:
-			stableActual[key] = have
-		}
-	}
-	sort.Strings(retireKeys)
-	sort.Strings(handoffKeys)
+	// Classify the upstream peer set, then withdraw the ownership of every
+	// address in transition BEFORE any of it is re-authorized.
+	stableActual, retireKeys, handoffKeys := s.classifyActual(actual, desired)
+	removed := s.withdrawTransitionOwnership(retireKeys, desired, stableActual)
 
-	// Withdraw resolver ownership only for IPs involved in transitions
-	// (finding 1, step 2): retired upstream keys and pending-new desired
-	// peers whose IP an upstream entry may still occupy under a different
-	// key or with a different assignment. Stable untouched peers keep
-	// their ownership.
-	transitionIPs := make(map[netip.Addr]struct{})
-	removed := make([]string, 0, len(retireKeys))
-	for _, key := range retireKeys {
-		if ip, tracked := s.resolver.Remove(key); tracked {
-			transitionIPs[ip] = struct{}{}
-		}
-		removed = append(removed, key)
+	// Retire the previous owner's routing session for every handoff, then
+	// quiesce every non-stable upstream peer BEFORE anything may be
+	// re-authorized for its address (issue #408 D3): the upstream removal
+	// joins the peer's receive worker, so after a successful RemovePeer the
+	// old writer can no longer emit plaintext into the portal queue.
+	//
+	// The obligation is recorded BEFORE the attempt, because it must survive
+	// a failed removal: the withdrawal above already erased the resolver
+	// record, so the next pass would otherwise see "no previous owner" and
+	// classify the still-running old writer as a stable peer.
+	for _, key := range handoffKeys {
+		s.markQuiescePending(key)
 	}
-	pendingKeys := make([]string, 0, len(desired))
-	for key := range desired {
-		if _, isStable := stableActual[key]; isStable {
-			continue
-		}
-		pendingKeys = append(pendingKeys, key)
-	}
-	sort.Strings(pendingKeys)
-	for _, key := range pendingKeys {
-		transitionIPs[desired[key].owner.IP] = struct{}{}
-	}
-	transitionAddrs := make([]netip.Addr, 0, len(transitionIPs))
-	for ip := range transitionIPs {
-		transitionAddrs = append(transitionAddrs, ip)
-	}
-	sort.Slice(transitionAddrs, func(i, j int) bool { return transitionAddrs[i].Less(transitionAddrs[j]) })
-	for _, owner := range s.resolver.FilterIPs(transitionAddrs) {
-		// The replacement key's own entry is absent until verification
-		// publishes the desired map, so removing whatever currently maps
-		// a transition IP cannot evict a verified owner.
-		s.resolver.Remove(owner.PeerPublicKey)
-	}
-
-	// Retire the previous owner's routing session for every handoff, using
-	// the same revokeSession callback the retirement path uses so the
-	// session, its forwarder route and the backend gauge move exactly once
-	// (F1). Their upstream peers are already correct, so nothing is removed
-	// or re-added for them: the handoff costs one Nexus-side re-admission,
-	// not an AWG protocol churn.
-	failures := s.retireHandoffSessions(ctx, handoffKeys)
-	failures = append(failures, s.removeDriftedPeers(ctx, actual, desired, stableActual)...)
-	failures = append(failures, s.addMissingPeers(actual, desired)...)
+	quiesceKeys := append(append([]string(nil), retireKeys...), handoffKeys...)
+	sort.Strings(quiesceKeys)
+	removalFailures, quiesced := s.removeDriftedPeers(ctx, quiesceKeys, desired)
+	failures := removalFailures
+	failures = append(failures, s.addMissingPeers(actual, desired, quiesced, s.blockedAddresses(quiesceKeys, actual, desired, quiesced))...)
 
 	// Verify the upstream device against the desired set (finding 1,
 	// steps 5-6): only after verification may ownership be published.
@@ -988,6 +950,12 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// re-arming the clock from a count that was never refreshed is exactly
 	// the understatement the early-return comment above guards against.
 	s.reconcileDivergenceAfterVerify(countsRefreshed)
+
+	// A predecessor obligation is discharged only when this pass proves the
+	// old writer gone AND (for a peer that is still desired) the replacement
+	// is present in the verified upstream set. Anything else keeps the
+	// address closed on the next pass by construction.
+	s.settleQuiesce(quiesced, actual, desired, verifyFailures, countsRefreshed)
 
 	// Desired-set-driven Nexus routing cleanup (finding 4): independent
 	// of upstream peer presence. A missing upstream peer must never
@@ -1061,29 +1029,6 @@ func (s *peerSynchronizer) ownershipUnchanged(want ingress.PeerOwnership) bool {
 	// comparison inside ownershipAgrees: the address now answers for
 	// someone else.
 	return ownershipAgrees(published, want)
-}
-
-// retireHandoffSessions revokes the routing session of every peer whose
-// durable owner moved while its upstream identity stayed identical (F1).
-// The keys arrive already sorted, so the teardown order is deterministic and
-// two handoffs can never interleave.
-//
-// The withdrawal of the previous owner's authorization has already happened
-// (the handoff's assigned IP is in transitionIPs), so at this point the old
-// session can no longer admit or forward anything: revoking it is pure
-// cleanup, and the next packet re-admits under the new owner once the
-// verified desired map is published.
-func (s *peerSynchronizer) retireHandoffSessions(ctx context.Context, keys []string) []error {
-	if s.revokeSession == nil {
-		return nil
-	}
-	var failures []error
-	for _, key := range keys {
-		if err := s.revokeSession(ctx, key); err != nil {
-			failures = append(failures, fmt.Errorf("retire reassigned session %s: %w", ingress.RedactKey(key), err))
-		}
-	}
-	return failures
 }
 
 // failClosedWithoutStatus withdraws the authorization the durable state no
@@ -1280,72 +1225,90 @@ func (s *peerSynchronizer) portalConfigDrift(ctx context.Context) error {
 	return nil
 }
 
-// removeDriftedPeers retires actual upstream peers that are not stably
-// desired: not in the desired set at all, or desired with a different
-// AllowedIP (a key-stable transition; the old assignment was already
-// withdrawn from the resolver and the replacement is installed after this
-// pass). Stable peers (same key, same AllowedIP, desired) are untouched.
-// For every retired key the Nexus routing session is revoked first, then
-// the upstream peer is removed.
-func (s *peerSynchronizer) removeDriftedPeers(ctx context.Context, actual map[string]clientawg.PeerStatus, desired map[string]desiredPeer, stableActual map[string]clientawg.PeerStatus) []error {
-	var failures []error
-	// Remove all stale and changed assignments before adding. This also
-	// handles two peers swapping IPs without stealing either AllowedIP.
-	keys := make([]string, 0, len(actual))
-	for key := range actual {
-		if _, stable := stableActual[key]; stable {
-			continue
+// classifyActual splits the upstream peer set into the pass's three buckets
+// (finding 1, step 1):
+//
+//	stable  - same key, same AllowedIP, present in desired
+//	handoff - same key, same AllowedIP, present in desired, but the durable
+//	          OWNER moved (issue #391 round 4c, F1: a live connection
+//	          reassigned to another user, or its durable row recreated under
+//	          a new connection id), OR a previous pass left an unresolved
+//	          predecessor obligation for the key (issue #408). Key and
+//	          AllowedIP are byte-identical across such a move, so an
+//	          AllowedIP-only comparison cannot see it and the previous
+//	          owner's live session looked stable.
+//
+//	          A handoff is NOT stable: the old writer must be removed and
+//	          joined before the address may be authorized again (issue #408
+//	          D3). It is re-added in the same pass, so the cost is one
+//	          upstream remove/join/re-add and one Nexus-side re-admission —
+//	          never a protocol rekey.
+//	retired - everything else: not desired at all, or desired with a different
+//	          AllowedIP (a key-stable transition whose old assignment must be
+//	          withdrawn before the new install).
+//
+// The returned stable set is also the set whose published ownership this pass
+// must NOT withdraw: only peers that are absent, moved, or transitioning have
+// their address closed. Keys are returned sorted so the teardown order is
+// deterministic.
+func (s *peerSynchronizer) classifyActual(actual map[string]clientawg.PeerStatus, desired map[string]desiredPeer) (map[string]clientawg.PeerStatus, []string, []string) {
+	stable := make(map[string]clientawg.PeerStatus, len(actual))
+	var retireKeys, handoffKeys []string
+	for key, have := range actual {
+		want, isDesired := desired[key]
+		switch {
+		case !isDesired || want.peer.AllowedIP != have.AllowedIP:
+			retireKeys = append(retireKeys, key)
+		case !s.ownershipUnchanged(want.owner) || s.quiescePending(key):
+			handoffKeys = append(handoffKeys, key)
+		default:
+			stable[key] = have
 		}
-		keys = append(keys, key)
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		want, exists := desired[key]
-		if exists && want.peer.AllowedIP == actual[key].AllowedIP {
-			// Stable as of this pass's Status snapshot; already excluded
-			// above via stableActual. Kept as defense against a key being
-			// in both maps.
-			continue
-		}
-		if s.revokeSession != nil {
-			if err := s.revokeSession(ctx, key); err != nil {
-				failures = append(failures, fmt.Errorf("revoke session %s: %w", ingress.RedactKey(key), err))
-			}
-		}
-		if err := s.portal.RemovePeer(key); err != nil {
-			if exists {
-				s.status.UpdateFailures++
-			} else {
-				s.status.RemoveFailures++
-			}
-			failures = append(failures, fmt.Errorf("remove peer %s: %w", ingress.RedactKey(key), err))
-		}
-	}
-	return failures
+	sort.Strings(retireKeys)
+	sort.Strings(handoffKeys)
+	return stable, retireKeys, handoffKeys
 }
 
-func (s *peerSynchronizer) addMissingPeers(actual map[string]clientawg.PeerStatus, desired map[string]desiredPeer) []error {
-	var failures []error
-	keys := make([]string, 0, len(desired))
-	for key := range desired {
-		keys = append(keys, key)
+// withdrawTransitionOwnership removes the resolver's authorization for every
+// IP involved in a transition (finding 1, step 2): retired upstream keys and
+// pending-new desired peers whose IP an upstream entry may still occupy under a
+// different key or with a different assignment. Stable untouched peers keep
+// their ownership, so a routine reconcile closes nothing.
+//
+// It returns the retired key list for the routing cleanup that follows.
+func (s *peerSynchronizer) withdrawTransitionOwnership(retireKeys []string, desired map[string]desiredPeer, stableActual map[string]clientawg.PeerStatus) []string {
+	transitionIPs := make(map[netip.Addr]struct{})
+	removed := make([]string, 0, len(retireKeys))
+	for _, key := range retireKeys {
+		if ip, tracked := s.resolver.Remove(key); tracked {
+			transitionIPs[ip] = struct{}{}
+		}
+		removed = append(removed, key)
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		want := desired[key]
-		if have, exists := actual[key]; exists && have.AllowedIP == want.peer.AllowedIP {
+	pendingKeys := make([]string, 0, len(desired))
+	for key := range desired {
+		if _, isStable := stableActual[key]; isStable {
 			continue
 		}
-		if err := s.portal.AddPeer(want.peer); err != nil {
-			if _, exists := actual[key]; exists {
-				s.status.UpdateFailures++
-			} else {
-				s.status.AddFailures++
-			}
-			failures = append(failures, fmt.Errorf("add peer %s: %w", ingress.RedactKey(key), err))
-		}
+		pendingKeys = append(pendingKeys, key)
 	}
-	return failures
+	sort.Strings(pendingKeys)
+	for _, key := range pendingKeys {
+		transitionIPs[desired[key].owner.IP] = struct{}{}
+	}
+	transitionAddrs := make([]netip.Addr, 0, len(transitionIPs))
+	for ip := range transitionIPs {
+		transitionAddrs = append(transitionAddrs, ip)
+	}
+	sort.Slice(transitionAddrs, func(i, j int) bool { return transitionAddrs[i].Less(transitionAddrs[j]) })
+	for _, owner := range s.resolver.FilterIPs(transitionAddrs) {
+		// The replacement key's own entry is absent until verification
+		// publishes the desired map, so removing whatever currently maps
+		// a transition IP cannot evict a verified owner.
+		s.resolver.Remove(owner.PeerPublicKey)
+	}
+	return removed
 }
 
 // reconcileDivergenceAfterVerify re-evaluates the divergence clock once the

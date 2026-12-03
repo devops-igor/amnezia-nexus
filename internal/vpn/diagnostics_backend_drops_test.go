@@ -62,16 +62,16 @@ func (d *realVtunBackendDevice) Write(p []byte) (int, error) {
 // Read is the production backend->client return direction:
 // VirtualTUN.ReceiveOutbound feeds AWGClientDevice.Read.
 func (d *realVtunBackendDevice) Read(p []byte) (int, error) {
-	pkt, err := d.vtun.ReceiveOutbound()
+	pkt, err := d.vtun.ReceiveOutboundPacket()
 	if err != nil {
 		return 0, err
 	}
-	if len(pkt) > len(p) {
+	if len(pkt.Payload) > len(p) {
 		// Oversized: the real Read path drops rather than truncates.
 		d.vtun.RecordDrop()
 		return 0, nil
 	}
-	return copy(p, pkt), nil
+	return copy(p, pkt.Payload), nil
 }
 
 func (d *realVtunBackendDevice) Close() error { return d.vtun.Close() }
