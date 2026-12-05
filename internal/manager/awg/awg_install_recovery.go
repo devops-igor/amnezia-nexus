@@ -472,11 +472,27 @@ var ErrAWGInstallPortNotPublished = errors.New("the installed AWG container does
 // where they are told to connect.
 var ErrAWGInstallAddressNotPublished = errors.New("the installed AWG container does not publish its listen port on the advertised address")
 
+// ErrAWGInstallAddressUnverified reports that the AWG container publishes its
+// listen port, but the panel advertises the server by a hostname it does not
+// resolve and the publication does not serve both address families, so this
+// check cannot establish that the advertised endpoint is reachable. It is a
+// refusal, not a claim of a known mismatch: publishing only one family may serve
+// a single-family name, and an installation must not be reported as complete on
+// evidence that does not exist.
+var ErrAWGInstallAddressUnverified = errors.New("the installed AWG container's publication cannot be shown to cover the hostname this server advertises")
+
 // awgPublishedAddressChangeGuidance names what can make the publication cover
 // the advertised address. Reinstalling is deliberately not named: a host whose
 // Docker daemon restricts the address published ports bind to would reproduce
 // the same binding, so a reinstall is not a route that can achieve this change.
 const awgPublishedAddressChangeGuidance = "Publish the port on the address clients are told to use on the Docker host (a host-wide Docker setting can restrict the default publication address), or correct the address this server advertises in the panel"
+
+// awgPublishedHostnameChangeGuidance names what makes a publication verifiable
+// for a server the panel advertises by a hostname. A reinstall is deliberately
+// not named for the same reason as above: it reproduces the host's publication,
+// which is what this check could not verify. Only both families, or a literal
+// advertised address, let the publication be matched to the endpoint.
+const awgPublishedHostnameChangeGuidance = "Publish the port on both IPv4 and IPv6 on the Docker host, or advertise this server by a literal IPv4 or IPv6 address so the publication can be checked against it"
 
 // awgContainerPortBinding is one entry of Docker's NetworkSettings.Ports map for
 // a container port: the host address and port Docker forwards to it.
@@ -503,41 +519,92 @@ const (
 	// awgPublicationWrongAddress means the port is forwarded on the same host
 	// port, but on an address that does not cover the advertised one.
 	awgPublicationWrongAddress
+	// awgPublicationAddressUnverified means the port is forwarded on the same
+	// host port, but the advertised address is an unresolved name and the
+	// publication does not serve both address families, so this check cannot
+	// establish that clients reach it.
+	awgPublicationAddressUnverified
 )
 
-// awgPublishedHostCovers reports whether a Docker publication bound to hostIP
-// serves clients that connect to the address the panel advertises.
-//
-// Docker spells a publication on every host address as an empty HostIp or one
-// of the unspecified addresses, so an empty binding, 0.0.0.0 and :: cover
-// respectively every address, every IPv4 address and every IPv6 address. Any
-// concrete binding address is covered only by a binding to that same address: a
-// publication restricted to loopback (for example by a host-wide Docker setting
-// that changes the address published ports bind to) does not serve a server the
-// panel advertises at a public address. A hostname in the panel cannot be
-// compared with a binding address without resolving it — a source of truth this
-// check does not have — so only a wildcard binding establishes coverage for one,
-// and an unestablished binding is a failure rather than an assumption.
-func awgPublishedHostCovers(hostIP, advertised string) bool {
-	if strings.TrimSpace(hostIP) == "" {
-		return true
-	}
-	bound := net.ParseIP(strings.Trim(strings.TrimSpace(hostIP), "[]"))
-	if bound == nil {
-		return false
-	}
-	advertisedIP := net.ParseIP(strings.Trim(strings.TrimSpace(advertised), "[]"))
-	if bound.IsUnspecified() {
-		if bound.To4() != nil {
-			// 0.0.0.0 covers every address a hostname can resolve to over IPv4.
-			return advertisedIP == nil || advertisedIP.To4() != nil
+// awgBindingCoverage is what the bindings Docker holds for one container port
+// serve: the address families published as a wildcard, and the concrete host
+// addresses bound. An empty HostIp is Docker's spelling of a publication on
+// every host address, so it serves both families.
+type awgBindingCoverage struct {
+	ipv4Wildcard bool
+	ipv6Wildcard bool
+	addresses    []net.IP
+}
+
+// awgPublicationBindingCoverage collects what the bindings serve. An address
+// this code cannot read establishes nothing and is ignored, never counted as
+// coverage.
+func awgPublicationBindingCoverage(bindings []awgContainerPortBinding) awgBindingCoverage {
+	var coverage awgBindingCoverage
+	for _, binding := range bindings {
+		hostIP := strings.TrimSpace(binding.HostIP)
+		if hostIP == "" {
+			coverage.ipv4Wildcard, coverage.ipv6Wildcard = true, true
+			continue
 		}
-		return advertisedIP == nil || advertisedIP.To4() == nil
+		bound := net.ParseIP(strings.Trim(hostIP, "[]"))
+		if bound == nil {
+			continue
+		}
+		if !bound.IsUnspecified() {
+			coverage.addresses = append(coverage.addresses, bound)
+			continue
+		}
+		if bound.To4() != nil {
+			coverage.ipv4Wildcard = true
+		} else {
+			coverage.ipv6Wildcard = true
+		}
 	}
+	return coverage
+}
+
+// awgPublicationAddressStatus reports how the bindings Docker holds for the
+// container's UDP port relate to the address the panel advertises for the
+// server. Only an established coverage is reported as published; an unresolved
+// advertised name whose coverage cannot be established is unverified, never
+// assumed.
+//
+// Docker spells a publication on every host address as an empty HostIp, and one
+// entry per address family otherwise: 0.0.0.0 is every IPv4 address and :: is
+// every IPv6 address. A literal advertised address is therefore covered by a
+// binding to that same address or by a wildcard for its family.
+//
+// A hostname is the case this rule exists for. The check holds no resolution
+// result, so the family clients will reach cannot be narrowed: an AAAA-only name
+// against an IPv4-only publication is a deployment whose advertised endpoint is
+// unusable, and the reverse has the same error. Only a publication that serves
+// both families — an empty binding, or a wildcard for IPv4 and one for IPv6 —
+// can be shown to serve an unresolved name. A single-family wildcard, and any
+// concrete binding, is unverified rather than covered: absence of a literal
+// parse is not evidence of coverage.
+func awgPublicationAddressStatus(bindings []awgContainerPortBinding, advertised string) awgPublicationStatus {
+	coverage := awgPublicationBindingCoverage(bindings)
+	advertisedIP := net.ParseIP(strings.Trim(strings.TrimSpace(advertised), "[]"))
 	if advertisedIP == nil {
-		return false
+		if coverage.ipv4Wildcard && coverage.ipv6Wildcard {
+			return awgPublicationPublished
+		}
+		return awgPublicationAddressUnverified
 	}
-	return bound.Equal(advertisedIP)
+	if advertisedIP.To4() != nil {
+		if coverage.ipv4Wildcard {
+			return awgPublicationPublished
+		}
+	} else if coverage.ipv6Wildcard {
+		return awgPublicationPublished
+	}
+	for _, bound := range coverage.addresses {
+		if bound.Equal(advertisedIP) {
+			return awgPublicationPublished
+		}
+	}
+	return awgPublicationWrongAddress
 }
 
 // awgCheckUDPPublication reports how Docker's port map for the container
@@ -547,8 +614,8 @@ func awgPublishedHostCovers(hostIP, advertised string) bool {
 // The panel's own deployment is a one-to-one publication, so a missing key, a
 // binding to another host port or an unreadable host port mean the installation
 // is not served where its configuration and clients expect it. The host port is
-// still required to agree on every entry; the advertised address is covered when
-// at least one agreeing entry binds it, because Docker lists an entry per address
+// still required to agree on every entry; the advertised address is then decided
+// over every agreeing entry together, because Docker lists an entry per address
 // family and a dual-stack publication legitimately carries both a wildcard IPv4
 // and a wildcard IPv6 binding. An unreadable mapping is an error, never evidence
 // that the port is published.
@@ -561,20 +628,15 @@ func awgCheckUDPPublication(raw, port, advertised string) (awgPublicationStatus,
 	if len(bindings) == 0 {
 		return awgPublicationMissing, nil
 	}
-	addressCovered := false
+	agreeing := make([]awgContainerPortBinding, 0, len(bindings))
 	for _, binding := range bindings {
 		hostPort, err := canonicalAWGListenPort(binding.HostPort)
 		if err != nil || hostPort != port {
 			return awgPublicationWrongPort, nil
 		}
-		if awgPublishedHostCovers(binding.HostIP, advertised) {
-			addressCovered = true
-		}
+		agreeing = append(agreeing, binding)
 	}
-	if !addressCovered {
-		return awgPublicationWrongAddress, nil
-	}
-	return awgPublicationPublished, nil
+	return awgPublicationAddressStatus(agreeing, advertised), nil
 }
 
 // verifyPublishedAWGPort proves, without changing anything, that the container's
@@ -586,7 +648,9 @@ func awgCheckUDPPublication(raw, port, advertised string) (awgPublicationStatus,
 // container's bindings — and it can publish on a host address that does not
 // cover the advertised one, so the readbacks that prove configuration alone
 // would report a convergence that no client can reach. An unreadable mapping is
-// a failure too: it is not evidence that the port is published.
+// a failure too: it is not evidence that the port is published, and an advertised
+// hostname the check cannot resolve is reported as unverified rather than
+// assumed reachable through whichever family happened to be published.
 func (m *AWGManager) verifyPublishedAWGPort(ctx context.Context, client ssh.SSHClient, name, port, advertised string) error {
 	out, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("docker inspect -f '{{json .NetworkSettings.Ports}}' %s", ssh.EscapeShellArg(name)))
 	if err != nil || code != 0 {
@@ -602,6 +666,9 @@ func (m *AWGManager) verifyPublishedAWGPort(ctx context.Context, client ssh.SSHC
 	case awgPublicationWrongAddress:
 		return fmt.Errorf("%w: the saved configuration and the running interface use port %s, but the container forwards that port only on a host address that does not cover the address this server advertises for clients. %s",
 			ErrAWGInstallAddressNotPublished, port, awgPublishedAddressChangeGuidance)
+	case awgPublicationAddressUnverified:
+		return fmt.Errorf("%w: the saved configuration and the running interface use port %s, but the container's published UDP mapping does not serve both address families, and this server is advertised by a hostname whose addresses this panel does not resolve. %s",
+			ErrAWGInstallAddressUnverified, port, awgPublishedHostnameChangeGuidance)
 	default:
 		return fmt.Errorf("%w: the saved configuration and the running interface use port %s, but the container's published UDP mapping does not. %s",
 			ErrAWGInstallPortNotPublished, port, awgPublishedPortChangeGuidance)

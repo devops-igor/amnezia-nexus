@@ -62,7 +62,11 @@ type rework4Host struct {
 	// reports as 0.0.0.0; a test lowers it to model a host whose Docker daemon
 	// restricts the default publication address.
 	publishedHostIP string
-	publishedErr    bool
+	// publishedHostIPs, when set, replaces publishedHostIP with one binding per
+	// address so a test can model a dual-stack publication, which Docker reports
+	// as an entry per address family.
+	publishedHostIPs []string
+	publishedErr     bool
 }
 
 func newRework4Host(t *testing.T, status string) *rework4Host {
@@ -169,8 +173,16 @@ func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, s
 			return "", "no such object", 1, nil
 		}
 		bindings := make(map[string][]map[string]string, len(h.published))
+		hostIPs := h.publishedHostIPs
+		if len(hostIPs) == 0 {
+			hostIPs = []string{h.publishedHostIP}
+		}
 		for containerPort, hostPort := range h.published {
-			bindings[containerPort+"/udp"] = []map[string]string{{"HostIp": h.publishedHostIP, "HostPort": hostPort}}
+			entries := make([]map[string]string, 0, len(hostIPs))
+			for _, hostIP := range hostIPs {
+				entries = append(entries, map[string]string{"HostIp": hostIP, "HostPort": hostPort})
+			}
+			bindings[containerPort+"/udp"] = entries
 		}
 		raw, err := json.Marshal(bindings)
 		if err != nil {

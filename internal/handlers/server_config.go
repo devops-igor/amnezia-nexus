@@ -214,6 +214,14 @@ func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err 
 		h.JSONError(w, http.StatusConflict, "install_address_not_published", err.Error())
 		return
 	}
+	// A hostname the panel does not resolve and a publication that serves one
+	// address family: the endpoint may be reachable, but this check cannot prove
+	// it, so the installation is not reported as complete. The honest response is
+	// that coverage is unverified, not that it is known to be wrong.
+	if errors.Is(err, awg.ErrAWGInstallAddressUnverified) {
+		h.JSONError(w, http.StatusConflict, "install_address_unverified", err.Error())
+		return
+	}
 	if errors.Is(err, naive.ErrDNSValidation) || strings.Contains(err.Error(), "pre-flight DNS validation failed") {
 		h.JSONError(w, http.StatusBadRequest, "dns_validation_failed", err.Error())
 		return
