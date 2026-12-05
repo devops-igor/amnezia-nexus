@@ -498,6 +498,67 @@ func initializeServerKeysAndConfig(ctx context.Context, client ssh.SSHClient, po
 	return (&AWGManager{}).initializeServerKeysAndConfig(ctx, client, port, awgParams)
 }
 
+// normalizeAWGProfile maps a requested profile name onto the one
+// GenerateAWGParams actually generates with: the two named profiles are kept and
+// every other spelling falls back to "standard", exactly as the generator does.
+// It exists so the install request can be compared with an existing installation
+// using the same profile the request would have generated.
+func normalizeAWGProfile(profile string) string {
+	switch p := strings.ToLower(strings.TrimSpace(profile)); p {
+	case "lite", "pro":
+		return p
+	default:
+		return "standard"
+	}
+}
+
+// awgInstallRequest is the requested shape of an installation: the listen port
+// exactly as requested (used to render the configuration), the generator profile
+// and whether header protection is enabled.
+type awgInstallRequest struct {
+	Port             string
+	Profile          string
+	HeaderProtection bool
+}
+
+// reconcileInstallRequest decides whether this request must provision a new
+// installation or reconcile with the one the host already holds. It performs no
+// remote work and no randomness of its own: it derives the requested shape and
+// asks the reconciliation, so a reconciled request returns before the caller
+// generates any identity material.
+func (m *AWGManager) reconcileInstallRequest(
+	ctx context.Context,
+	client ssh.SSHClient,
+	server *models.Server,
+	params map[string]any,
+) (awgInstallRequest, bool, error) {
+	req := awgInstallRequest{Port: AWGDefaults["port"], Profile: "standard", HeaderProtection: true}
+	if p, ok := params["port"]; ok && fmt.Sprint(p) != "" {
+		req.Port = fmt.Sprint(p)
+	}
+	if p, ok := params["awg_profile"]; ok && fmt.Sprint(p) != "" {
+		req.Profile = fmt.Sprint(p)
+	}
+	// AWG 3.1 header protection defaults to ON: new installs get 3.x semantics
+	// unless explicitly disabled (compat mode for 2.0 backends).
+	if v, ok := parseBoolParam(params["awg_header_protection"]); ok {
+		req.HeaderProtection = v
+	}
+	requestedPort, err := canonicalAWGListenPort(req.Port)
+	if err != nil {
+		return req, false, err
+	}
+	reconciled, err := m.reconcileExistingAWGInstallation(ctx, client, server, awgInstallIntent{
+		Port:             requestedPort,
+		Profile:          normalizeAWGProfile(req.Profile),
+		HeaderProtection: req.HeaderProtection,
+	})
+	if err != nil {
+		return req, false, err
+	}
+	return req, reconciled, nil
+}
+
 // Install deploys Docker (if missing), builds the AWG container, configures parameters, and starts the service.
 func (m *AWGManager) Install(ctx context.Context, server *models.Server, params map[string]any) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
@@ -527,27 +588,24 @@ func (m *AWGManager) Install(ctx context.Context, server *models.Server, params 
 		}
 	}
 
-	port := AWGDefaults["port"]
-	if p, ok := params["port"]; ok && fmt.Sprint(p) != "" {
-		port = fmt.Sprint(p)
+	// Reconcile before any randomness is generated. An install never replaces
+	// the installation that is already on the host: a request that describes it
+	// is verified in place and returns success, and a request that differs is
+	// refused with the paths that can change an installed server named. Nothing
+	// below runs for either outcome, so no key, PSK or parameter is generated.
+	request, reconciled, err := m.reconcileInstallRequest(ctx, client, server, params)
+	if err != nil {
+		return err
+	}
+	if reconciled {
+		return nil
 	}
 
-	profile := "standard"
-	if p, ok := params["awg_profile"]; ok && fmt.Sprint(p) != "" {
-		profile = fmt.Sprint(p)
-	}
-
-	// AWG 3.1 header protection defaults to ON: new installs get 3.x semantics
-	// unless explicitly disabled (compat mode for 2.0 backends).
-	hpOn := true
-	if v, ok := parseBoolParam(params["awg_header_protection"]); ok {
-		hpOn = v
-	}
-	awgParams, err := GenerateAWGParams(profile, hpOn)
+	awgParams, err := GenerateAWGParams(request.Profile, request.HeaderProtection)
 	if err != nil {
 		return fmt.Errorf("failed to generate AWG params: %w", err)
 	}
-	awgParams.Port = port
+	awgParams.Port = request.Port
 
 	cpsProto := "sip"
 	if params != nil {
@@ -559,7 +617,7 @@ func (m *AWGManager) Install(ctx context.Context, server *models.Server, params 
 	if err != nil || d == "" {
 		d = cps.FallbackDomains[cpsProto]
 	}
-	if cpsPackets, err := cps.GenerateCPSPackets(profile, d, cpsProto); err == nil {
+	if cpsPackets, err := cps.GenerateCPSPackets(request.Profile, d, cpsProto); err == nil {
 		awgParams.I1 = cpsPackets["i1"]
 		awgParams.I2 = cpsPackets["i2"]
 		awgParams.I3 = cpsPackets["i3"]
@@ -573,10 +631,10 @@ func (m *AWGManager) Install(ctx context.Context, server *models.Server, params 
 	if err := prepareHostAndContainers(ctx, client, preserveContainers); err != nil {
 		return err
 	}
-	if err := m.buildAndRunAWGContainer(ctx, client, port); err != nil {
+	if err := m.buildAndRunAWGContainer(ctx, client, request.Port); err != nil {
 		return err
 	}
-	return m.initializeServerKeysAndConfig(ctx, client, port, awgParams, params, server)
+	return m.initializeServerKeysAndConfig(ctx, client, request.Port, awgParams, params, server)
 }
 
 // Uninstall stops and removes all AWG containers and clean up directories.

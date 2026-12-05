@@ -181,9 +181,45 @@ func (h *Handlers) writeXrayOrNaiveSaveError(w http.ResponseWriter, serverID int
 }
 
 // writeInstallError maps a protocol install failure to its response: the fixed quiesce
-// instruction first, then the pre-flight DNS validation detail, then the generic failure.
+// instruction first, then the refusal of a request that would replace an existing
+// installation with different settings, then an installation that cannot serve the port
+// its configuration uses, then the pre-flight DNS validation detail, then the generic
+// failure.
 func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err error) {
 	if h.writeRemoteLockQuiesceError(w, serverID, err) {
+		return
+	}
+	// An install never replaces the installation already on the host, so a request
+	// that asks for different settings is refused rather than applied. That refusal
+	// is the only text that tells an operator which request path can change an
+	// installed server, so it is returned to the caller instead of being logged and
+	// replaced by the generic failure below.
+	if errors.Is(err, awg.ErrAWGInstallIntentConflict) {
+		h.JSONError(w, http.StatusConflict, "install_intent_conflict", err.Error())
+		return
+	}
+	// The container publishes the listen port, so an installation whose mapping does
+	// not forward it cannot converge by saving configuration. The refusal names the
+	// only path that can change the publication, and it is a constant plus validated
+	// values, so it discloses nothing observed on the node.
+	if errors.Is(err, awg.ErrAWGInstallPortNotPublished) {
+		h.JSONError(w, http.StatusConflict, "install_port_not_published", err.Error())
+		return
+	}
+	// The port can be forwarded on the right number but a host address that does
+	// not cover the address clients are told to use. Saying so is what separates a
+	// misconfigured host publication from an unpublished port, and neither a
+	// configuration save nor a reinstall can change it.
+	if errors.Is(err, awg.ErrAWGInstallAddressNotPublished) {
+		h.JSONError(w, http.StatusConflict, "install_address_not_published", err.Error())
+		return
+	}
+	// A hostname the panel does not resolve and a publication that serves one
+	// address family: the endpoint may be reachable, but this check cannot prove
+	// it, so the installation is not reported as complete. The honest response is
+	// that coverage is unverified, not that it is known to be wrong.
+	if errors.Is(err, awg.ErrAWGInstallAddressUnverified) {
+		h.JSONError(w, http.StatusConflict, "install_address_unverified", err.Error())
 		return
 	}
 	if errors.Is(err, naive.ErrDNSValidation) || strings.Contains(err.Error(), "pre-flight DNS validation failed") {

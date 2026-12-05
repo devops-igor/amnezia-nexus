@@ -157,6 +157,17 @@ func (m *mockAWGSSHClient) defaultRunSudo(cmd string) (string, string, int, erro
 		}
 		return "Up 2 hours", "", 0, nil
 	}
+	if strings.Contains(cmd, "docker ps -a --filter name=amnezia-awg ") {
+		// The installation inspection asks for the name list of every AWG
+		// container. This fake models a host that holds none, so the list is
+		// empty instead of the generic placeholder: a real docker returns a
+		// container name here or nothing at all.
+		return "", "", 0, nil
+	}
+	if strings.Contains(cmd, "find /opt/amnezia") {
+		// No identity artifacts left behind while no container exists.
+		return "", "", 0, nil
+	}
 	if strings.Contains(cmd, "docker ps -a --filter name=^") {
 		for _, name := range AWGContainerNames {
 			if strings.Contains(cmd, name) {
