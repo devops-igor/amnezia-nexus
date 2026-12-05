@@ -135,12 +135,26 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 	}
 
 	resolver := ingress.NewResolver()
+	// The write boundary's authorization stamper (issue #408): every plaintext
+	// packet the upstream engine emits toward Nexus is stamped with the
+	// current authorization incarnation of its source address FROM THE SAME
+	// BUFFER being written, before it is accepted into the queue. Installed
+	// here, before the receive loop can run and before the first reconcile
+	// publishes any ownership, so an unauthorized packet is enqueued
+	// unstamped (and dropped at admission) rather than authorized by
+	// whatever later happens to be true when it is consumed.
+	portal.SetOutboundAuthorizer(resolver.NewPacketStamper())
 	// The live-session snapshot is the live side of the Nexus routing cleanup
 	// reconciliation (issue #391 round 4b, S1): a DELETED connection leaves no
 	// user_connections row, so durable enumeration alone would never see its
 	// session. It reads the SessionManager under its own RLock and never
 	// mutates it.
 	peerSync := newPeerSynchronizer(db, portal, resolver, cfg, vpnCfg, s.RevokeUpstreamPeerSession, s.sessionMgr.ListActiveSessionsSnapshot)
+	// Durable session-row deletions a failed teardown left owed are retried by
+	// every pass, outside the runtime locks (issue #408 F408-02B). Wired here,
+	// before the worker starts, so no pass can observe a half-initialized
+	// synchronizer.
+	peerSync.retrySessionCloses = s.retryDurableSessionCloses
 	// The async post-commit reconcile worker, and with it the non-blocking
 	// enqueue path, must exist BEFORE the DB listener is attached: every
 	// later notification is a non-blocking enqueue onto this worker (issue
@@ -260,18 +274,17 @@ func (e *IngressEngine) Start() error {
 				return
 			default:
 			}
-			pkt, err := e.portal.ReceiveOutbound()
+			pkt, err := e.portal.ReceiveOutboundPacket()
 			if err != nil {
 				// The portal is closed (Stop or external shutdown):
 				// the loop's only exit besides stopCh.
 				return
 			}
-			// ReceiveOutbound hands out the TUN's internal buffer view;
-			// HandlePacket finishes with the packet before the next
-			// receive (the loop is single-goroutine), so no copy is
-			// needed — but one is taken anyway to keep the router's
-			// contract independent of the device's buffer lifetime.
-			_ = e.router.HandlePacket(append([]byte(nil), pkt...))
+			// The envelope owns a private copy of the payload and the
+			// authorization stamp captured when the upstream engine
+			// wrote it; the router consumes both and never re-resolves
+			// the address's owner.
+			_ = e.router.HandlePacket(pkt)
 		}
 	}()
 	return nil

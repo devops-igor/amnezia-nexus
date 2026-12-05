@@ -40,12 +40,29 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
 // engineHandshakeTimeout bounds one fresh upstream handshake plus first
 // plaintext delivery through admission and the forwarder queue.
 const engineHandshakeTimeout = 15 * time.Second
+
+// outbound wraps pkt in the queue envelope the production write boundary would
+// produce for it right now, using the engine's own resolver and the SAME
+// stamper the ingress engine installs on the portal queue. A packet for an
+// address the resolver does not currently authorize comes back unstamped,
+// exactly as the write path would enqueue it.
+func outbound(engine *IngressEngine, pkt []byte) virtualtun.OutboundPacket {
+	return outboundFor(engine.Resolver(), pkt)
+}
+
+// outboundFor is outbound for a caller that holds the resolver rather than the
+// engine.
+func outboundFor(resolver *ingress.Resolver, pkt []byte) virtualtun.OutboundPacket {
+	token, ok := resolver.NewPacketStamper()(pkt)
+	return virtualtun.OutboundPacket{Payload: pkt, Token: token, Stamped: ok}
+}
 
 // newIngressEngineService builds a test service whose durable vpn_config
 // carries a REAL portal identity and listen port, exactly the state
@@ -273,10 +290,12 @@ func engineUDPPacket(src, dst netip.Addr, marker uint32) []byte {
 	return p
 }
 
-// startEngine attaches the service forwarder's backend queues for the
-// pool's tunnels (nil devices — see the file-level compromise note),
-// syncs the pool, and constructs + starts the production ingress engine.
-func startEngine(t *testing.T, svc *Service, name string, peers []clientawg.Peer) *IngressEngine {
+// constructEngine attaches the service forwarder's backend queues for the
+// pool's tunnels (nil devices — see the file-level compromise note), syncs the
+// pool, and constructs the production ingress engine WITHOUT starting its
+// receive loop. Tests use it when the portal queue must stay observable (for
+// example a packet that is still queued when an ownership transition runs).
+func constructEngine(t *testing.T, svc *Service, name string, peers []clientawg.Peer) *IngressEngine {
 	t.Helper()
 	ctx := t.Context()
 	if err := svc.pool.SyncFromDB(ctx); err != nil {
@@ -290,6 +309,15 @@ func startEngine(t *testing.T, svc *Service, name string, peers []clientawg.Peer
 		t.Fatalf("engine construction: %v", err)
 	}
 	t.Cleanup(func() { _ = engine.Stop() })
+	return engine
+}
+
+// startEngine attaches the service forwarder's backend queues for the
+// pool's tunnels (nil devices — see the file-level compromise note),
+// syncs the pool, and constructs + starts the production ingress engine.
+func startEngine(t *testing.T, svc *Service, name string, peers []clientawg.Peer) *IngressEngine {
+	t.Helper()
+	engine := constructEngine(t, svc, name, peers)
 	if err := engine.Start(); err != nil {
 		t.Fatalf("engine start: %v", err)
 	}

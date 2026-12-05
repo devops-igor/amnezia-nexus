@@ -73,7 +73,7 @@ func BenchmarkWriteReceiveRoundTrip(b *testing.B) {
 				if _, err := vt.Write(bufs, 16); err != nil {
 					b.Fatalf("Write: %v", err)
 				}
-				if _, err := vt.ReceiveOutbound(); err != nil {
+				if _, err := vt.ReceiveOutboundPacket(); err != nil {
 					b.Fatalf("ReceiveOutbound: %v", err)
 				}
 			}

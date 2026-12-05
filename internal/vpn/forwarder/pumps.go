@@ -23,7 +23,67 @@ func (f *Forwarder) RouteClientToBackendWithReturnPath(peerKey string, packet []
 	return f.routeClientToBackend(peerKey, packet, path)
 }
 
+// RouteClientToBackendExact submits a packet ONLY when the live route for
+// peerKey is still the exact session/connection/assigned-address/backend
+// tuple the caller admitted it under, and refuses with ErrSessionNotRegistered
+// otherwise (issue #408).
+//
+// It exists because RouteClientToBackend resolves the route by peer key at
+// dispatch: a packet admitted under one ownership incarnation could be
+// delivered onto a route re-registered for a later incarnation that keeps the
+// same key and address, charging the successor for a predecessor's packet. The
+// expected-tuple check and the use of the route happen under the same read
+// lock, so the dispatch is a conditional commit rather than a lookup followed
+// by a hope.
+func (f *Forwarder) RouteClientToBackendExact(peerKey, sessionID, connectionID, assignedIP string, backendTunnelID int64, packet []byte) error {
+	return f.routeClientToBackendExpected(peerKey, packet, nil, expectedRouteFor(sessionID, connectionID, assignedIP, backendTunnelID))
+}
+
+// RouteClientToBackendExactWithReturnPath is RouteClientToBackendExact fenced
+// to one engine owner's return path as well.
+func (f *Forwarder) RouteClientToBackendExactWithReturnPath(peerKey, sessionID, connectionID, assignedIP string, backendTunnelID int64, packet []byte, path *ReturnPath) error {
+	if path == nil || path.Closed() {
+		return ErrReturnPathClosed
+	}
+	return f.routeClientToBackendExpected(peerKey, packet, path, expectedRouteFor(sessionID, connectionID, assignedIP, backendTunnelID))
+}
+
+// expectedRouteFor builds the exact-route requirement for one admitted tuple.
+func expectedRouteFor(sessionID, connectionID, assignedIP string, backendTunnelID int64) *expectedRoute {
+	return &expectedRoute{
+		sessionID:       sessionID,
+		connectionID:    connectionID,
+		assignedIP:      assignedIP,
+		backendTunnelID: backendTunnelID,
+	}
+}
+
+// expectedRoute is the exact admitted identity a conditional submission must
+// still find installed. A zero-valued field is not wildcarded: every field is
+// an identity component, and an omitted one would silently widen the check.
+type expectedRoute struct {
+	sessionID       string
+	connectionID    string
+	assignedIP      string
+	backendTunnelID int64
+}
+
+// matches reports whether route is still exactly the expected one.
+func (e *expectedRoute) matches(route *sessionRoute) bool {
+	return route != nil &&
+		route.sessionID == e.sessionID &&
+		route.connectionID == e.connectionID &&
+		route.assignedIP == e.assignedIP &&
+		route.backendTunnelID == e.backendTunnelID
+}
+
 func (f *Forwarder) routeClientToBackend(peerKey string, packet []byte, path *ReturnPath) error {
+	return f.routeClientToBackendExpected(peerKey, packet, path, nil)
+}
+
+// routeClientToBackendExpected is routeClientToBackend with an optional exact
+// route requirement (see RouteClientToBackendExact).
+func (f *Forwarder) routeClientToBackendExpected(peerKey string, packet []byte, path *ReturnPath, expected *expectedRoute) error {
 	var srcIP string
 	if len(packet) >= 20 && (packet[0]>>4) == 4 {
 		srcIP = net.IPv4(packet[12], packet[13], packet[14], packet[15]).String()
@@ -32,6 +92,13 @@ func (f *Forwarder) routeClientToBackend(peerKey string, packet []byte, path *Re
 	f.mu.RLock()
 	route, ok := f.routesByPeer[peerKey]
 	if !ok || (path != nil && route.returnPath != path) {
+		f.mu.RUnlock()
+		return ErrSessionNotRegistered
+	}
+	// Conditional commit: the route this packet was admitted under must still
+	// be the live one, checked in the same critical section that hands the
+	// route to the write path below.
+	if expected != nil && !expected.matches(route) {
 		f.mu.RUnlock()
 		return ErrSessionNotRegistered
 	}

@@ -51,15 +51,17 @@ func (s *Service) SetReconcilePreCommitHook(fn func()) {
 // error: the caller keeps its own responsibilities (IPAM release, remaining
 // sessions) but must not repeat this teardown.
 //
-// Any other CloseSession error leaves the session live and still owning its
-// route, affinity and pool count, so it is returned unretired for the caller
-// to report; this helper never retries or guesses.
+// Any OTHER CloseSession error means the DURABLE row could not be deleted. The
+// runtime session has still been removed (and its route, affinity and pool
+// count are retired here, exactly once), so the error is returned for the
+// caller to report and the reconciler to keep retrying; failing to delete the
+// row is not a reason to leave the peer's routing state running, and a
+// swallowed error here is exactly how a successor was published over a visible
+// predecessor row (issue #408 F408-02B).
 func (s *Service) closeAndRetireSession(ctx context.Context, sess *models.VPNSession, reason string, clearUserAffinity bool) (forwarder.Retirement, error) {
-	if err := s.sessionMgr.CloseSession(ctx, sess.ID, reason); err != nil {
-		if errors.Is(err, session.ErrSessionNotFound) {
-			return forwarder.Retirement{}, nil
-		}
-		return forwarder.Retirement{}, fmt.Errorf("close %s session %s: %w", reason, sess.ID, err)
+	closeErr := s.sessionMgr.CloseSession(ctx, sess.ID, reason)
+	if errors.Is(closeErr, session.ErrSessionNotFound) {
+		return forwarder.Retirement{}, nil
 	}
 	var retirement forwarder.Retirement
 	if s.forwarder != nil {
@@ -73,6 +75,9 @@ func (s *Service) closeAndRetireSession(ctx context.Context, sess *models.VPNSes
 	}
 	if s.pool != nil {
 		s.pool.DecrementConnections(sess.BackendTunnelID)
+	}
+	if closeErr != nil {
+		return retirement, fmt.Errorf("close %s session %s: %w", reason, sess.ID, closeErr)
 	}
 	return retirement, nil
 }
@@ -251,28 +256,45 @@ func (s *Service) RevokeUpstreamPeerSession(ctx context.Context, peerKey string)
 	var retirement forwarder.Retirement
 	var reapedSess *models.VPNSession
 	s.mu.Lock()
-	defer func() {
-		s.mu.Unlock()
-		retirement.Wait()
-		if reapedSess != nil {
-			log.Printf("[vpn/service] revoked upstream peer session (routing-only): id=%s peer=%s user=%s ip=%s tunnel_id=%d",
-				reapedSess.ID, reapedSess.PeerPublicKey, reapedSess.UserID, reapedSess.AssignedIP, reapedSess.BackendTunnelID)
-		}
-	}()
-
 	sess, ok := s.sessionMgr.GetSession(peerKey)
 	if !ok {
+		// No live session does NOT mean the teardown is complete: an earlier
+		// close may have failed to delete the durable row, whose exact
+		// evidence is retained for this retry (issue #408 F408-02B). The
+		// delete runs outside the runtime lock.
+		s.mu.Unlock()
+		if failures := s.sessionMgr.RetryDurableCloses(ctx, peerKey); len(failures) != 0 {
+			return errors.Join(failures...)
+		}
 		return nil
 	}
 	if s.preRevokeCloseHookForTest != nil {
 		s.preRevokeCloseHookForTest(sess.PeerPublicKey, sess.ID)
 	}
-	retirement, err := s.closeAndRetireSession(ctx, sess, "revoked", true)
-	if err != nil {
-		return err
+	var closeErr error
+	retirement, closeErr = s.closeAndRetireSession(ctx, sess, "revoked", true)
+	if closeErr == nil {
+		reapedSess = sess
 	}
-	reapedSess = sess
-	return nil
+	s.mu.Unlock()
+	retirement.Wait()
+	if reapedSess != nil {
+		log.Printf("[vpn/service] revoked upstream peer session (routing-only): id=%s peer=%s user=%s ip=%s tunnel_id=%d",
+			reapedSess.ID, reapedSess.PeerPublicKey, reapedSess.UserID, reapedSess.AssignedIP, reapedSess.BackendTunnelID)
+	}
+	return closeErr
+}
+
+// retryDurableSessionCloses retries every session row whose durable deletion a
+// failed teardown left owed (issue #408 F408-02B), for every peer. It runs from
+// the reconciliation pass, outside every runtime lock, and reports the failures
+// still outstanding so the row cannot stay invisible to the pass that publishes
+// the peer's successor.
+func (s *Service) retryDurableSessionCloses(ctx context.Context) []error {
+	if s == nil || s.sessionMgr == nil {
+		return nil
+	}
+	return s.sessionMgr.RetryDurableCloses(ctx, "")
 }
 
 // SetPreRevokeCloseHookForTest sets a test hook called under s.mu in RevokeUpstreamPeerSession

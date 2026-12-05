@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
 // PeerOwnership is the durable ownership record for one assigned client IPv4.
@@ -26,17 +27,55 @@ type PeerOwnership struct {
 // state. Lookups take an RLock and are safe for concurrent use on the packet
 // hot path; Update, Remove, and Reload serialize under the write lock. The
 // zero value is not usable: construct with NewResolver or LoadResolver.
+//
+// # Authorization incarnations
+//
+// Each installed address also carries an opaque AuthorizationToken — the
+// per-address authorization INCARNATION the outbound write boundary stamps on
+// every packet it accepts (see virtualtun.Authorizer). The token is minted
+// from one engine-scoped monotonic counter when an address becomes authorized
+// and is never reused, so a retired incarnation can never be confused with a
+// later one for the same address, even across a removal and recreation
+// (A -> B -> A). Authorize reports the owner and the token from ONE read, so
+// the two can never be observed from different incarnations.
+//
+// Publishing the SAME ownership again does not bump the token: routine rekey,
+// roaming, backend migration and session reap refresh durable state and the
+// resolver without invalidating queued packets or churning upstream peers.
+//
+// # The admission/operation fence
+//
+// A token alone cannot fence an admission that already PASSED the read, so
+// every address also owns an addrGate that admission holds from the
+// authorization read through its last effect while a withdrawal or
+// publication takes it exclusively. See resolver_fence.go for the contract,
+// the lock order and EnterAuthorization.
 type Resolver struct {
 	mu     sync.RWMutex
 	byIP   map[netip.Addr]PeerOwnership
 	byPeer map[string]netip.Addr
+	// tokenByIP is written only inside the same critical section as byIP, so
+	// a record and its incarnation always move together.
+	tokenByIP map[netip.Addr]virtualtun.AuthorizationToken
+	// tokenSeq is the engine-scoped monotonic allocator. It is never reset:
+	// reuse within one engine lifetime would make a retired stamp valid
+	// again.
+	tokenSeq virtualtun.AuthorizationToken
+
+	// gates holds the per-address admission/operation fence. The map is
+	// append-only and its own mutex never nests with mu or with a gate, so a
+	// goroutine always takes gateMu -> (gate) -> mu and no cycle exists.
+	gates  map[netip.Addr]*addrGate
+	gateMu sync.Mutex
 }
 
 // NewResolver returns an empty resolver.
 func NewResolver() *Resolver {
 	return &Resolver{
-		byIP:   make(map[netip.Addr]PeerOwnership),
-		byPeer: make(map[string]netip.Addr),
+		byIP:      make(map[netip.Addr]PeerOwnership),
+		byPeer:    make(map[string]netip.Addr),
+		tokenByIP: make(map[netip.Addr]virtualtun.AuthorizationToken),
+		gates:     make(map[netip.Addr]*addrGate),
 	}
 }
 
@@ -186,8 +225,10 @@ func PeerKeyFingerprint(key string) string {
 	return "pk" + hex.EncodeToString(sum[:PeerKeyFingerprintBytes]) + "-" + strconv.Itoa(len(key))
 }
 
-// insert adds one ownership entry, failing closed on conflicts. Caller holds
-// no locks; used by LoadResolver on a fresh resolver only.
+// insert adds one ownership entry, failing closed on conflicts, and mints its
+// authorization incarnation. Caller holds no locks; used by LoadResolver on a
+// fresh resolver only (Replace/install assigns tokens from the live allocator
+// instead).
 func (r *Resolver) insert(o PeerOwnership) error {
 	if old, ok := r.byIP[o.IP]; ok {
 		return fmt.Errorf("ingress: assigned IP %s owned by conflicting peers %s and %s", o.IP, RedactKey(old.PeerPublicKey), RedactKey(o.PeerPublicKey))
@@ -197,7 +238,18 @@ func (r *Resolver) insert(o PeerOwnership) error {
 	}
 	r.byIP[o.IP] = o
 	r.byPeer[o.PeerPublicKey] = o.IP
+	r.tokenSeq++
+	r.tokenByIP[o.IP] = r.tokenSeq
 	return nil
+}
+
+// sameOwnership reports whether two records name the same authorization for
+// the same address. The address itself is the map key at every call site and
+// is therefore not compared here.
+func sameOwnership(a, b PeerOwnership) bool {
+	return a.PeerPublicKey == b.PeerPublicKey &&
+		a.ConnectionID == b.ConnectionID &&
+		a.UserID == b.UserID
 }
 
 // Lookup returns the durable owner of an assigned IPv4. Non-IPv4 (or invalid)
@@ -210,6 +262,61 @@ func (r *Resolver) Lookup(ip netip.Addr) (PeerOwnership, bool) {
 	defer r.mu.RUnlock()
 	o, ok := r.byIP[ip]
 	return o, ok
+}
+
+// Authorize resolves an assigned IPv4's owner AND its authorization
+// incarnation in ONE read, which is what makes the fence a fence: the router
+// compares a packet's stamp against the token returned here and then carries
+// exactly this owner through admission and dispatch, so it can never compare
+// one incarnation's token and route the packet as another's.
+//
+// It reports false when the address is not currently authorized, including a
+// record that carries no incarnation.
+//
+// Authorize takes no admission fence: it is the point read a stamper or a
+// caller that will not act on the answer needs. Anything that DOES act on the
+// owner/token — anything that creates a session, registers a route, enqueues,
+// charges or refreshes liveness — must go through EnterAuthorization instead,
+// which holds the fence for the whole operation.
+func (r *Resolver) Authorize(ip netip.Addr) (PeerOwnership, virtualtun.AuthorizationToken, bool) {
+	if !ip.IsValid() || !ip.Is4() {
+		return PeerOwnership{}, 0, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	o, ok := r.byIP[ip]
+	if !ok {
+		return PeerOwnership{}, 0, false
+	}
+	token := r.tokenByIP[ip]
+	if token == 0 {
+		// Authorization without an incarnation would authorize an
+		// unstampable address: fail closed rather than minting one here,
+		// where the read is not part of a publication.
+		return PeerOwnership{}, 0, false
+	}
+	return o, token, true
+}
+
+// NewPacketStamper returns the write-boundary Authorizer for this resolver: it
+// parses the packet's source address from the very buffer being written and
+// captures the current authorization (owner and token) in one state read.
+//
+// This is the ONE definition of the stamping rule: the ingress engine installs
+// it on the portal queue, and tests use the same constructor, so a test can
+// never certify a stamping rule the production path does not apply.
+func (r *Resolver) NewPacketStamper() virtualtun.Authorizer {
+	return func(packet []byte) (virtualtun.AuthorizationToken, bool) {
+		src, ok := ParseIPv4Source(packet)
+		if !ok {
+			return 0, false
+		}
+		_, token, ok := r.Authorize(src)
+		if !ok {
+			return 0, false
+		}
+		return token, true
+	}
 }
 
 // LookupByPeer returns the durable assignment of a peer public key.
@@ -240,42 +347,121 @@ func (r *Resolver) Len() int {
 // 4-byte IPv4 address and carry a peer key; anything else is rejected.
 // Error strings name the conflicting address and redact peer keys.
 func (r *Resolver) Update(o PeerOwnership) error {
+	if err := validateAssignmentTarget(o); err != nil {
+		return err
+	}
+	// The fence is taken for every address this update can mutate: the new
+	// one, and the address the peer is moving away from. Both are drained
+	// before either is written, so an admission in flight on either address
+	// is complete before the swap (issue #408 F408-01). The read below only
+	// LOCATES the peer's old address; the authoritative decision is repeated
+	// under the map lock.
+	addrs := []netip.Addr{o.IP}
+	r.mu.RLock()
+	if oldIP, tracked := r.byPeer[o.PeerPublicKey]; tracked && oldIP != o.IP {
+		addrs = append(addrs, oldIP)
+	}
+	r.mu.RUnlock()
+	release := r.lockAddresses(addrs)
+	defer release()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.rejectForeignAddressLocked(o); err != nil {
+		return err
+	}
+	r.dropMovedAddressLocked(o)
+	// The incarnation is preserved only when the address keeps the SAME
+	// authorization: re-asserting an unchanged lease (a #391 re-sync, a
+	// rekey, a routing re-admission) must not invalidate packets already
+	// stamped under it. Any other change to who owns the address — another
+	// peer, another connection, another user at the same key and address —
+	// is a new incarnation.
+	r.tokenByIP[o.IP] = r.incarnationLocked(o.IP, o)
+	r.byIP[o.IP] = o
+	r.byPeer[o.PeerPublicKey] = o.IP
+	return nil
+}
+
+// validateAssignmentTarget rejects an assignment the resolver cannot install.
+func validateAssignmentTarget(o PeerOwnership) error {
 	if !o.IP.IsValid() || !o.IP.Is4() || o.IP.Unmap() != o.IP || o.IP == (netip.Addr{}) {
 		return fmt.Errorf("ingress: assignment must be a nonzero 4-byte IPv4 address, got %v", o.IP)
 	}
 	if o.PeerPublicKey == "" {
 		return fmt.Errorf("ingress: assignment for %s has no peer public key", o.IP)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if old, ok := r.byIP[o.IP]; ok && old.PeerPublicKey != o.PeerPublicKey {
-		return fmt.Errorf("ingress: assigned IP %s owned by conflicting peers %s and %s", o.IP, RedactKey(old.PeerPublicKey), RedactKey(o.PeerPublicKey))
-	}
-	if oldIP, ok := r.byPeer[o.PeerPublicKey]; ok && oldIP != o.IP {
-		// Replacement: the peer's lease moved. Drop the stale IP mapping
-		// inside the same critical section so no concurrent Lookup can
-		// observe the old IP still pointing at this peer after the new
-		// one is installed (and vice versa).
-		if cur, tracked := r.byIP[oldIP]; tracked && cur.PeerPublicKey == o.PeerPublicKey {
-			delete(r.byIP, oldIP)
-		}
-	}
-	r.byIP[o.IP] = o
-	r.byPeer[o.PeerPublicKey] = o.IP
 	return nil
 }
 
+// rejectForeignAddressLocked keeps replacement scoped to a peer's own lease: an
+// address already published for a DIFFERENT peer is a fail-closed conflict, not
+// something this update may repossess. Caller holds the map write lock.
+func (r *Resolver) rejectForeignAddressLocked(o PeerOwnership) error {
+	if old, ok := r.byIP[o.IP]; ok && old.PeerPublicKey != o.PeerPublicKey {
+		return fmt.Errorf("ingress: assigned IP %s owned by conflicting peers %s and %s", o.IP, RedactKey(old.PeerPublicKey), RedactKey(o.PeerPublicKey))
+	}
+	return nil
+}
+
+// dropMovedAddressLocked retires the peer's previous address when its durable
+// lease moved, inside the same critical section that installs the new one, so no
+// concurrent Lookup observes a mixture. Caller holds the map write lock.
+func (r *Resolver) dropMovedAddressLocked(o PeerOwnership) {
+	oldIP, tracked := r.byPeer[o.PeerPublicKey]
+	if !tracked || oldIP == o.IP {
+		return
+	}
+	if cur, held := r.byIP[oldIP]; held && cur.PeerPublicKey == o.PeerPublicKey {
+		delete(r.byIP, oldIP)
+		delete(r.tokenByIP, oldIP)
+	}
+}
+
+// incarnationLocked returns the authorization token to publish for owner at ip:
+// the token already published there when the address keeps exactly the same
+// authorization, and a fresh one from the monotonic allocator otherwise. A
+// retired token is never reissued, so an address that is withdrawn and later
+// authorized again for the same key, connection, user and address still gets a
+// new incarnation.
+//
+// Caller holds the write lock, and must call this BEFORE installing the new
+// record (it compares against the currently published one).
+func (r *Resolver) incarnationLocked(ip netip.Addr, owner PeerOwnership) virtualtun.AuthorizationToken {
+	if current, ok := r.byIP[ip]; ok && sameOwnership(current, owner) {
+		if token := r.tokenByIP[ip]; token != 0 {
+			return token
+		}
+	}
+	r.tokenSeq++
+	return r.tokenSeq
+}
+
 // Remove drops one peer's assignment and reports the removed address when the
-// peer was tracked. Removing an unknown peer is a no-op.
+// peer was tracked. Removing an unknown peer is a no-op. The address's
+// authorization incarnation is retired with it and is never reissued.
+//
+// The address's exclusive fence is taken before the mutation, so an admission
+// that entered under the retiring incarnation finishes completely before this
+// returns, and one that starts afterwards misses. That ordering is the
+// withdrawal half of the issue #408 F408-01 fence.
 func (r *Resolver) Remove(peerPublicKey string) (netip.Addr, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	ip, ok := r.byPeer[peerPublicKey]
-	if !ok {
+	r.mu.RLock()
+	ip, tracked := r.byPeer[peerPublicKey]
+	r.mu.RUnlock()
+	if !tracked {
 		return netip.Addr{}, false
 	}
-	if o, tracked := r.byIP[ip]; tracked && o.PeerPublicKey == peerPublicKey {
+	release := r.lockAddresses([]netip.Addr{ip})
+	defer release()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ip, tracked = r.byPeer[peerPublicKey]
+	if !tracked {
+		return netip.Addr{}, false
+	}
+	if o, ok := r.byIP[ip]; ok && o.PeerPublicKey == peerPublicKey {
 		delete(r.byIP, ip)
+		delete(r.tokenByIP, ip)
 	}
 	delete(r.byPeer, peerPublicKey)
 	return ip, true
@@ -323,36 +509,164 @@ func (r *Resolver) FilterIPs(ips []netip.Addr) []PeerOwnership {
 // success the backing maps are swapped in one step: concurrent lookups
 // observe either the old or the new contents, never a mixture. On error the
 // previous contents are left untouched.
+//
+// Incarnations follow the same rule as Replace: an address whose authorization
+// is unchanged keeps its token; every changed address gets a fresh one from
+// the live allocator, so a reload can neither resurrect a retired token nor
+// invalidate authorized in-flight work.
 func (r *Resolver) Reload(ctx context.Context, db *database.DB) error {
 	fresh, _, err := LoadResolver(ctx, db)
 	if err != nil {
 		return err
 	}
-	fresh.mu.RLock()
-	byIP, byPeer := fresh.byIP, fresh.byPeer
-	fresh.mu.RUnlock()
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.byIP, r.byPeer = byIP, byPeer
-	return nil
+	return r.Replace(fresh.Snapshot())
 }
 
 // Replace installs one validated desired ownership snapshot atomically. It is
 // used with the exact durable peer set given to the upstream device, so a
 // revoked peer cannot keep a stale plaintext route while removal is retried.
+//
+// Authorization incarnations: an address whose authorization is unchanged
+// keeps the token already published for it (routine rekey, roaming, backend
+// migration and session reap must not invalidate queued packets); every other
+// address — new, moved, or handed to another principal — is minted a fresh
+// token from the live monotonic allocator. A retired address is simply absent,
+// so its token can never authorize anything again.
 func (r *Resolver) Replace(owners []PeerOwnership) error {
+	fresh, err := desiredResolver(owners)
+	if err != nil {
+		return err
+	}
+	nextByIP, nextByPeer := fresh.byIP, fresh.byPeer
+	nextIPs := make([]netip.Addr, 0, len(nextByIP))
+	for ip := range nextByIP {
+		nextIPs = append(nextIPs, ip)
+	}
+
+	// Drain and fence every address whose authorization can change in this
+	// publication: everything currently published plus everything about to
+	// be. The set is taken exclusively BEFORE the map swap, so an admission
+	// in flight on any of these addresses completes first and every later one
+	// observes the new incarnation (issue #408 F408-01). Publication happens
+	// once per reconcile pass, and the ingress engine consumes the queue with
+	// one receive loop, so at most one dispatch is in flight behind it.
+	release := r.lockAddresses(r.affectedAddresses(nextIPs))
+	defer release()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.swapLocked(nextByIP, nextByPeer)
+	return nil
+}
+
+// ReplaceFenced installs the subset of candidates that decide selects.
+//
+// decide runs with the EXCLUSIVE admission fence held on every address this
+// publication can touch — everything currently published plus every candidate.
+// An admission in flight on one of them therefore completes before decide
+// starts, and no admission can start until the map swap or the abort is done.
+// That is what makes a publication decision binding rather than advisory: a
+// caller may perform its final durable-authority re-read inside decide and no
+// admission can interleave between that read and the swap (issue #408 F408-02A,
+// F408-04).
+//
+// decide returns the indexes of the candidates that may be published, in
+// strictly increasing order. Any error — or any index that does not name a
+// candidate — aborts the publication and leaves the published map UNCHANGED;
+// callers that must fail closed withdraw explicitly.
+func (r *Resolver) ReplaceFenced(candidates []PeerOwnership, decide func() ([]int, error)) error {
+	if decide == nil {
+		return fmt.Errorf("ingress: fenced publication requires a decision")
+	}
+	if _, err := desiredResolver(candidates); err != nil {
+		return err
+	}
+	candidateIPs := make([]netip.Addr, 0, len(candidates))
+	for _, owner := range candidates {
+		candidateIPs = append(candidateIPs, owner.IP)
+	}
+	release := r.lockAddresses(r.affectedAddresses(candidateIPs))
+	defer release()
+
+	selected, err := decide()
+	if err != nil {
+		return err
+	}
+	nextByIP := make(map[netip.Addr]PeerOwnership, len(selected))
+	nextByPeer := make(map[string]netip.Addr, len(selected))
+	last := -1
+	for _, index := range selected {
+		if index <= last || index >= len(candidates) {
+			return fmt.Errorf("ingress: fenced publication decision must name a strictly increasing subset of its candidates")
+		}
+		last = index
+		owner := candidates[index]
+		nextByIP[owner.IP] = owner
+		nextByPeer[owner.PeerPublicKey] = owner.IP
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.swapLocked(nextByIP, nextByPeer)
+	return nil
+}
+
+// desiredResolver validates one desired ownership set into a resolver-shaped
+// map, so a publication refuses a set the load-time invariants reject.
+func desiredResolver(owners []PeerOwnership) (*Resolver, error) {
 	fresh := NewResolver()
 	for _, owner := range owners {
 		if !owner.IP.IsValid() || !owner.IP.Is4() || owner.PeerPublicKey == "" {
-			return fmt.Errorf("ingress: invalid desired peer ownership")
+			return nil, fmt.Errorf("ingress: invalid desired peer ownership")
 		}
 		if err := fresh.insert(owner); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	r.mu.Lock()
-	r.byIP, r.byPeer = fresh.byIP, fresh.byPeer
-	r.mu.Unlock()
-	return nil
+	return fresh, nil
+}
+
+// affectedAddresses is every address a publication of the given addresses can
+// touch: the ones currently published and the ones about to be.
+func (r *Resolver) affectedAddresses(next []netip.Addr) []netip.Addr {
+	r.mu.RLock()
+	addresses := make([]netip.Addr, 0, len(r.byIP)+len(next))
+	for ip := range r.byIP {
+		addresses = append(addresses, ip)
+	}
+	r.mu.RUnlock()
+	return append(addresses, next...)
+}
+
+// swapLocked installs the new maps, minting or preserving each address's
+// incarnation against the map being replaced. Caller holds the map write lock
+// and every affected address's exclusive fence.
+func (r *Resolver) swapLocked(nextByIP map[netip.Addr]PeerOwnership, nextByPeer map[string]netip.Addr) {
+	tokens := make(map[netip.Addr]virtualtun.AuthorizationToken, len(nextByIP))
+	for ip, owner := range nextByIP {
+		tokens[ip] = r.incarnationLocked(ip, owner)
+	}
+	r.byIP, r.byPeer, r.tokenByIP = nextByIP, nextByPeer, tokens
+}
+
+// PeekOwnership returns the ownership record published for a peer key, if any.
+// It is the predecessor-evidence read a reconciler needs when it must decide
+// whether a durable peer is the SAME authorization as the one currently
+// published (or one it remembers having published) — the address-keyed Lookup
+// cannot answer that once the address has moved or the record was withdrawn.
+func (r *Resolver) PeekOwnership(peerPublicKey string) (PeerOwnership, bool) {
+	if peerPublicKey == "" {
+		return PeerOwnership{}, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ip, ok := r.byPeer[peerPublicKey]
+	if !ok {
+		return PeerOwnership{}, false
+	}
+	o, ok := r.byIP[ip]
+	if !ok || o.PeerPublicKey != peerPublicKey {
+		return PeerOwnership{}, false
+	}
+	return o, true
 }

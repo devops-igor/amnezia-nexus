@@ -40,7 +40,7 @@ func TestRouterAcceptedTrafficRefreshesLiveness(t *testing.T) {
 	// (The production LastSeen lives in the SessionManager; this contract
 	// test pins the ROUTER side: accepted traffic calls the refresher.)
 	pkt := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
-	if err := router.HandlePacket(pkt); err != nil {
+	if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 		t.Fatalf("first packet: %v", err)
 	}
 	if got := live.touches.Load(); got != 1 {
@@ -50,7 +50,7 @@ func TestRouterAcceptedTrafficRefreshesLiveness(t *testing.T) {
 	// Burst: every accepted packet refreshes (the throttle lives in
 	// SessionLiveness; a bare Liveness sees one call per packet).
 	for range 9 {
-		if err := router.HandlePacket(pkt); err != nil {
+		if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 			t.Fatalf("burst packet: %v", err)
 		}
 	}
@@ -59,15 +59,15 @@ func TestRouterAcceptedTrafficRefreshesLiveness(t *testing.T) {
 	}
 
 	// Drops never refresh: malformed, unmapped, admission-rejected.
-	if err := router.HandlePacket(make([]byte, 12)); !errors.Is(err, ErrDropMalformed) {
+	if err := router.HandlePacket(outbound(router, make([]byte, 12))); !errors.Is(err, ErrDropMalformed) {
 		t.Fatalf("malformed packet = %v", err)
 	}
-	if err := router.HandlePacket(buildPacket(t, netip.MustParseAddr("10.40.9.9"), 40)); !errors.Is(err, ErrDropUnmapped) {
+	if err := router.HandlePacket(outbound(router, buildPacket(t, netip.MustParseAddr("10.40.9.9"), 40))); !errors.Is(err, ErrDropUnmapped) {
 		t.Fatalf("unmapped packet = %v", err)
 	}
 	admission.errFor[peer] = errors.New("no backends")
 	fwd.UnregisterSession(peer) // force re-admission so the rejection path runs
-	if err := router.HandlePacket(pkt); !errors.Is(err, ErrAdmissionRejected) {
+	if err := router.HandlePacket(outbound(router, pkt)); !errors.Is(err, ErrAdmissionRejected) {
 		t.Fatalf("rejected packet = %v", err)
 	}
 	if got := live.touches.Load(); got != 10 {
@@ -82,7 +82,7 @@ func TestRouterNilLivenessStillRoutes(t *testing.T) {
 	const peer = testPeer1
 	router, _, admission, _ := fixture(t, peer, "10.40.0.2")
 	pkt := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
-	if err := router.HandlePacket(pkt); err != nil {
+	if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 		t.Fatalf("packet with nil liveness: %v", err)
 	}
 	if got := admission.calls(peer); got != 1 {
@@ -119,7 +119,7 @@ func TestRouterLivenessSurvivesReaperSweep(t *testing.T) {
 
 	const idleTimeout = 3 * time.Second
 	pkt := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
-	if err := router.HandlePacket(pkt); err != nil {
+	if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 		t.Fatalf("accepted packet: %v", err)
 	}
 	mu.Lock()
@@ -243,7 +243,7 @@ func TestRouterRegistersRoutesWithCheckedAPI(t *testing.T) {
 
 	router := NewRouter(resolver, admission, fwd, nil)
 	pkt := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
-	err = router.HandlePacket(pkt)
+	err = router.HandlePacket(outbound(router, pkt))
 	if err == nil {
 		t.Fatal("route registration at capacity succeeded; want checked error")
 	}

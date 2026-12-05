@@ -127,14 +127,14 @@ func TestRouterDropsAndCounters(t *testing.T) {
 
 	// Malformed: short, non-IPv4, zero length.
 	for _, pkt := range [][]byte{make([]byte, 19), make([]byte, 20), nil} {
-		if err := router.HandlePacket(pkt); !errors.Is(err, ErrDropMalformed) {
+		if err := router.HandlePacket(outbound(router, pkt)); !errors.Is(err, ErrDropMalformed) {
 			t.Fatalf("HandlePacket(% x) = %v, want malformed drop", pkt, err)
 		}
 	}
 
 	// Unmapped source: well-formed packet from an unowned address.
 	unmapped := buildPacket(t, netip.MustParseAddr("10.40.0.250"), 40)
-	if err := router.HandlePacket(unmapped); !errors.Is(err, ErrDropUnmapped) {
+	if err := router.HandlePacket(outbound(router, unmapped)); !errors.Is(err, ErrDropUnmapped) {
 		t.Fatalf("unmapped packet = %v, want unmapped drop", err)
 	}
 
@@ -143,7 +143,7 @@ func TestRouterDropsAndCounters(t *testing.T) {
 		t.Fatal("Remove failed")
 	}
 	removed := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
-	if err := router.HandlePacket(removed); !errors.Is(err, ErrDropUnmapped) {
+	if err := router.HandlePacket(outbound(router, removed)); !errors.Is(err, ErrDropUnmapped) {
 		t.Fatalf("removed-owner packet = %v, want unmapped drop", err)
 	}
 
@@ -165,7 +165,7 @@ func TestRouterAdmissionErrorPropagation(t *testing.T) {
 	admission.errFor[peer] = errors.New("no healthy backends")
 
 	pkt := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
-	err := router.HandlePacket(pkt)
+	err := router.HandlePacket(outbound(router, pkt))
 	if !errors.Is(err, ErrAdmissionRejected) || !strings.Contains(err.Error(), "no healthy backends") {
 		t.Fatalf("admission error not propagated: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestRouterAdmissionErrorPropagation(t *testing.T) {
 	// Admission returning nil handles with nil error is a contract
 	// violation, not a crash.
 	admission.nilFor[peer] = true
-	if err := router.HandlePacket(pkt); !errors.Is(err, ErrAdmissionContract) {
+	if err := router.HandlePacket(outbound(router, pkt)); !errors.Is(err, ErrAdmissionContract) {
 		t.Fatalf("nil-handle admission = %v, want contract violation", err)
 	}
 	stats = router.StatsSnapshot()
@@ -203,7 +203,7 @@ func TestRouterOwnershipMismatchDropsWithoutRouting(t *testing.T) {
 	admission.sessions[peer] = &fakeSession{id: "sess-divergent", assignedIP: "10.40.0.99"}
 
 	pkt := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
-	if err := router.HandlePacket(pkt); !errors.Is(err, ErrDropMismatch) {
+	if err := router.HandlePacket(outbound(router, pkt)); !errors.Is(err, ErrDropMismatch) {
 		t.Fatalf("divergent packet = %v, want mismatch drop", err)
 	}
 	stats := router.StatsSnapshot()
@@ -224,7 +224,7 @@ func TestRouterHappyPathThroughRealForwarder(t *testing.T) {
 
 	// First packet: admission runs, route registers, packet reaches the
 	// backend queue.
-	if err := router.HandlePacket(pkt); err != nil {
+	if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 		t.Fatalf("first packet: %v", err)
 	}
 	beQueue, ok := fwd.GetBackendPacketChannel(backendID)
@@ -245,7 +245,7 @@ func TestRouterHappyPathThroughRealForwarder(t *testing.T) {
 	// Burst of follow-up packets: admission must NOT re-run; the live route
 	// is reused.
 	for range 32 {
-		if err := router.HandlePacket(pkt); err != nil {
+		if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 			t.Fatalf("burst packet: %v", err)
 		}
 	}
@@ -271,7 +271,7 @@ func TestRouterRekeyKeepsSessionStable(t *testing.T) {
 	const peer = testPeer1
 	router, _, admission, fwd := fixture(t, peer, "10.40.0.2")
 	pkt := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
-	if err := router.HandlePacket(pkt); err != nil {
+	if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 		t.Fatalf("first packet: %v", err)
 	}
 	firstSessionID := admission.sessions[peer].id
@@ -282,7 +282,7 @@ func TestRouterRekeyKeepsSessionStable(t *testing.T) {
 	// session and its backend. The deliberate fake replacement below models
 	// what a broken implementation would do; the router must never ask.
 	for range 8 {
-		if err := router.HandlePacket(pkt); err != nil {
+		if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 			t.Fatalf("post-rekey packet: %v", err)
 		}
 	}
@@ -310,7 +310,7 @@ func TestRouterAdmissionExactlyOncePerBurst(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := router.HandlePacket(pkt); err != nil {
+			if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 				t.Errorf("burst packet: %v", err)
 			}
 		}()
@@ -326,14 +326,14 @@ func TestRouterStaleMemoForcesReadmission(t *testing.T) {
 	router, _, admission, fwd := fixture(t, peer, "10.40.0.2")
 
 	pkt := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
-	if err := router.HandlePacket(pkt); err != nil {
+	if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 		t.Fatalf("first packet: %v", err)
 	}
 
 	// Simulate backend death: the forwarder route is unregistered by the
 	// lifecycle path. The next packet must re-admit (fresh backend select).
 	fwd.UnregisterSession(peer)
-	if err := router.HandlePacket(pkt); err != nil {
+	if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 		t.Fatalf("post-teardown packet: %v", err)
 	}
 	if got := admission.calls(peer); got != 2 {
@@ -344,13 +344,13 @@ func TestRouterStaleMemoForcesReadmission(t *testing.T) {
 	// — and, once removed, the source IP no longer resolves at all.
 	router2, resolver2, admission2, _ := fixture(t, testPeer3, "10.40.0.7")
 	pkt3 := buildPacket(t, netip.MustParseAddr("10.40.0.7"), 40)
-	if err := router2.HandlePacket(pkt3); err != nil {
+	if err := router2.HandlePacket(outbound(router2, pkt3)); err != nil {
 		t.Fatalf("router2 first packet: %v", err)
 	}
 	if _, ok := resolver2.Remove(testPeer3); !ok {
 		t.Fatal("resolver2 Remove failed")
 	}
-	if err := router2.HandlePacket(pkt3); !errors.Is(err, ErrDropUnmapped) {
+	if err := router2.HandlePacket(outbound(router2, pkt3)); !errors.Is(err, ErrDropUnmapped) {
 		t.Fatalf("post-revocation packet = %v, want unmapped drop", err)
 	}
 	if got := admission2.calls(testPeer3); got != 1 {
@@ -391,7 +391,7 @@ func TestRouterConcurrentMixedLoad(t *testing.T) {
 		go func(worker int) {
 			defer wg.Done()
 			for range perWorker {
-				if err := router.HandlePacket(packets[worker]); err != nil {
+				if err := router.HandlePacket(outbound(router, packets[worker])); err != nil {
 					t.Errorf("worker %d: %v", worker, err)
 					return
 				}
@@ -405,8 +405,8 @@ func TestRouterConcurrentMixedLoad(t *testing.T) {
 		defer wg.Done()
 		noise := buildPacket(t, netip.MustParseAddr("10.40.9.9"), 40)
 		for range perWorker {
-			_ = router.HandlePacket(make([]byte, 12))
-			_ = router.HandlePacket(noise)
+			_ = router.HandlePacket(outbound(router, make([]byte, 12)))
+			_ = router.HandlePacket(outbound(router, noise))
 		}
 	}()
 	wg.Wait()
@@ -434,7 +434,7 @@ func TestRouterRejectsImpossibleTotalLength(t *testing.T) {
 
 	pkt := buildPacket(t, netip.MustParseAddr("10.40.0.2"), 40)
 	binary.BigEndian.PutUint16(pkt[2:4], 0xFFFF) // impossible total length
-	if err := router.HandlePacket(pkt); !errors.Is(err, ErrDropMalformed) {
+	if err := router.HandlePacket(outbound(router, pkt)); !errors.Is(err, ErrDropMalformed) {
 		t.Fatalf("packet with impossible total length = %v, want malformed drop", err)
 	}
 	if stats := router.StatsSnapshot(); stats.MalformedPacketDrops != 1 {

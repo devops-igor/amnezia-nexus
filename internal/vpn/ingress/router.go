@@ -8,6 +8,7 @@ import (
 
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/forwarder"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/loadbalancer"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
 // SessionHandle exposes the identity fields routing needs from the admitted
@@ -74,14 +75,20 @@ type LivenessRefresher interface {
 
 // routeRegistrar is the forwarder surface the router depends on: CHECKED
 // route registration (capacity exhaustion is an error, issue #388), route
-// verification, and the client-to-backend submission. *forwarder.Forwarder
-// implements it. Registration happens only when the live route does not
-// already match the admitted identity — never per packet — because
-// registration replaces the route generation (stopping the old pump), which
-// must not churn on every datagram.
+// verification, and the client-to-backend submission bound to the EXACT
+// admitted session. *forwarder.Forwarder implements it. Registration happens
+// only when the live route does not already match the admitted identity —
+// never per packet — because registration replaces the route generation
+// (stopping the old pump), which must not churn on every datagram.
+//
+// RouteClientToBackendExact is deliberately session-addressed rather than
+// key-addressed: a submission that resolved the route by peer key at dispatch
+// would deliver a packet admitted under one incarnation onto a route
+// re-registered for a later one that keeps the same key and address, which is
+// exactly the attribution the ownership fence exists to prevent.
 type routeRegistrar interface {
 	TryRegisterSessionWithLimit(sessionID, connectionID, peerKey, assignedIP string, backendTunnelID int64, limitDownBps, limitUpBps int64) (forwarder.Retirement, error)
-	RouteClientToBackend(peerKey string, packet []byte) error
+	RouteClientToBackendExact(peerKey, sessionID, connectionID, assignedIP string, backendTunnelID int64, packet []byte) error
 	HasSessionRoute(peerKey, sessionID, connectionID, assignedIP string, backendTunnelID int64) bool
 }
 
@@ -93,10 +100,19 @@ var _ routeRegistrar = (*forwarder.Forwarder)(nil)
 type Stats struct {
 	// AdmittedSessions counts lazy admissions (first valid plaintext for a
 	// peer without a live matching route), not per-packet events.
-	AdmittedSessions       uint64 `json:"admitted_sessions"`
-	MalformedPacketDrops   uint64 `json:"malformed_packet_drops"`
-	UnmappedSourceIPDrops  uint64 `json:"unmapped_source_ip_drops"`
+	AdmittedSessions      uint64 `json:"admitted_sessions"`
+	MalformedPacketDrops  uint64 `json:"malformed_packet_drops"`
+	UnmappedSourceIPDrops uint64 `json:"unmapped_source_ip_drops"`
+	// OwnershipMismatchDrops counts the defense-in-depth admission check
+	// (an admitted session whose assigned IP disagrees with the durable
+	// record), not a packet-provenance loss.
 	OwnershipMismatchDrops uint64 `json:"ownership_mismatch_drops"`
+	// StaleOwnershipDrops counts packets whose authorization stamp no
+	// longer matches the address's current authorization incarnation —
+	// a queued packet that survived an ownership transition (issue #408).
+	// It is the ONLY counter for this loss: the packet is classified once,
+	// at admission, before any route, session or accounting effect.
+	StaleOwnershipDrops uint64 `json:"stale_ownership_drops"`
 	// NoActiveBackendDrops is a subset of AdmissionRejectedDrops. Diagnostics
 	// subtract it from generic rejections before adding the specific cause.
 	NoActiveBackendDrops    uint64 `json:"no_active_backend_drops"`
@@ -111,12 +127,19 @@ type Stats struct {
 // moves while key and assigned IP stay identical (issue #391 round 4c, F1),
 // the memo must not certify the previous owner's session as the current
 // owner's live route.
+//
+// token is the authorization incarnation (issue #408) the admission ran
+// under. A memo may only serve packets stamped with that same incarnation, so
+// an address that was withdrawn and re-authorized — even for the very same
+// peer key, connection, user and IP (A -> B -> A) — cannot reuse the session
+// the previous incarnation admitted.
 type admittedRoute struct {
 	sessionID    string
 	connectionID string
 	userID       string
 	assignedIP   string
 	backendID    int64
+	token        virtualtun.AuthorizationToken
 }
 
 // Router turns one plaintext packet into a routed backend submission or a
@@ -133,6 +156,7 @@ type Router struct {
 	malformedDrops   atomic.Uint64
 	unmappedDrops    atomic.Uint64
 	mismatchDrops    atomic.Uint64
+	staleDrops       atomic.Uint64
 	rejectedDrops    atomic.Uint64
 	noBackendDrops   atomic.Uint64
 	routeRegErrors   atomic.Uint64
@@ -168,44 +192,101 @@ func NewRouter(resolver *Resolver, admission Admission, fwd *forwarder.Forwarder
 	}
 }
 
-// HandlePacket processes one plaintext IPv4 packet from the upstream client
-// device: parse -> resolve the durable owner of the source IP -> admit the
-// owning peer lazily (skipped while the admitted route is still live, which
-// is what keeps rekeys session-stable: Nexus never sees the upstream
-// handshake, and a live session keeps its backend through rekeys) -> verify
-// exact ownership -> submit the packet to the backend through the forwarder.
-// Every drop is classified and counted.
+// enterFence is the packet's provenance decision AND the admission fence. It
+// parses the source, takes the address's shared admission/operation fence and
+// resolves the address's CURRENT authorization (owner and incarnation) in one
+// read under it, then requires the packet's own stamp to BE that incarnation.
 //
-// Liveness: only ACCEPTED traffic refreshes the peer's backend routing
-// session — drops (malformed, unmapped, mismatched, rejected) never do, and
-// handshakes/rekeys never reach this path at all. Refreshes go through the
-// Liveness seam and are throttled there.
-func (r *Router) HandlePacket(packet []byte) error {
-	src, ok := ParseIPv4Source(packet)
+// The returned release function holds the fence for the whole caller
+// operation; it must be called on every non-error path. That is what makes the
+// decision binding rather than advisory: a withdrawal or publication for this
+// address cannot commit until the caller's effects are complete, so a packet
+// that passed the fence can no longer be overtaken by one (issue #408
+// F408-01), and a packet that arrives after it fails here before any effect.
+//
+// ONE read is also the point: comparing a token and then resolving the owner
+// again would be two observations of a mutable incarnation.
+func (r *Router) enterFence(pkt virtualtun.OutboundPacket) (PeerOwnership, virtualtun.AuthorizationToken, func(), error) {
+	src, ok := ParseIPv4Source(pkt.Payload)
 	if !ok {
 		r.malformedDrops.Add(1)
-		return dropError(ErrDropMalformed, ReasonMalformed)
+		return PeerOwnership{}, 0, nil, dropError(ErrDropMalformed, ReasonMalformed)
 	}
-
-	owner, known := r.resolver.Lookup(src)
+	owner, token, release, known := r.resolver.EnterAuthorization(src)
 	if !known {
+		if pkt.Stamped {
+			// The address was authorized when this packet entered the
+			// queue and is not any more: a retired incarnation.
+			r.staleDrops.Add(1)
+			return PeerOwnership{}, 0, nil, dropError(ErrDropStaleOwnership, ReasonStaleOwnership)
+		}
 		r.unmappedDrops.Add(1)
-		return dropError(ErrDropUnmapped, ReasonUnmappedSource)
+		return PeerOwnership{}, 0, nil, dropError(ErrDropUnmapped, ReasonUnmappedSource)
 	}
-
-	// Fast path: a previously admitted identity whose forwarder route is
-	// still live routes without re-running admission.
-	if r.routeLive(owner) {
-		return r.submit(owner, packet)
+	if !pkt.Stamped || pkt.Token != token {
+		// Either no authorization was captured for the packet at the write
+		// boundary, or it carries a different incarnation than the one in
+		// force now. Both are unattributable provenance: fail closed.
+		release()
+		r.staleDrops.Add(1)
+		return PeerOwnership{}, 0, nil, dropError(ErrDropStaleOwnership, ReasonStaleOwnership)
 	}
+	return owner, token, release, nil
+}
 
-	// Slow path: admit under the router's serialization lock.
+// HandlePacket processes one plaintext packet taken from the portal queue. It
+// carries the authorization stamp the TUN write boundary captured when the
+// packet was accepted, and that stamp is the packet's provenance: the peer
+// that authenticated it upstream is not observable here (the upstream engine
+// owns that boundary and is not forked), so the panel fences ownership
+// authorization instead — enterFence decides whether the packet may be
+// served, then this method admits the owning peer lazily and dispatches to the
+// exact admitted session while holding that decision's fence.
+//
+// A packet that does not carry the current incarnation is STALE: it was
+// accepted before an ownership transition and must never be admitted,
+// forwarded, charged or counted as liveness for the successor. It is dropped
+// once, under the dedicated stale-ownership reason, before any effect.
+//
+// Liveness: only ACCEPTED traffic refreshes the peer's backend routing
+// session — drops (malformed, unmapped, stale, mismatched, rejected) never do,
+// and handshakes/rekeys never reach this path at all. Refreshes go through the
+// Liveness seam and are throttled there.
+//
+// There is deliberately no packet-free or plain-[]byte entry point: a packet
+// without a stamp is classified by enterFence (stale or unmapped), never
+// resolved by looking its address's owner up again.
+func (r *Router) HandlePacket(pkt virtualtun.OutboundPacket) error {
+	owner, token, release, err := r.enterFence(pkt)
+	if err != nil {
+		return err
+	}
+	// The address fence is held until every effect of this packet — admission,
+	// route registration, submission, accounting and the liveness refresh —
+	// is complete. A withdrawal or publication for this address therefore
+	// cannot interleave between the fence decision and those effects (issue
+	// #408 F408-01), and it cannot return before this packet's effects are
+	// visible.
+	defer release()
+
+	// Fast path: a previously admitted identity, admitted under THIS
+	// incarnation, whose forwarder route is still live.
+	if route, live := r.routeLive(owner, token); live {
+		return r.submit(owner, route, pkt.Payload)
+	}
+	return r.admitAndDispatch(owner, token, pkt.Payload)
+}
+
+// admitAndDispatch is HandlePacket's slow path: admit the owning peer under the
+// router's serialization lock, bind the memo to the exact incarnation, and
+// dispatch. It runs with the address fence already held by HandlePacket.
+func (r *Router) admitAndDispatch(owner PeerOwnership, token virtualtun.AuthorizationToken, packet []byte) error {
 	r.stateMu.Lock()
 	// Double-check after acquiring the lock: a concurrent first packet for
 	// the same peer may have completed admission already.
-	if r.routeLiveLocked(owner) {
+	if route, live := r.routeLiveLocked(owner, token); live {
 		r.stateMu.Unlock()
-		return r.submit(owner, packet)
+		return r.submit(owner, route, packet)
 	}
 	session, backend, err := r.admission.EnsureSession(owner)
 	if err != nil {
@@ -242,6 +323,7 @@ func (r *Router) HandlePacket(packet []byte) error {
 		userID:       owner.UserID,
 		assignedIP:   assigned,
 		backendID:    backend.TunnelID(),
+		token:        token,
 	}
 	retirement, regErr := r.registerLocked(owner, route)
 	if regErr != nil {
@@ -256,22 +338,29 @@ func (r *Router) HandlePacket(packet []byte) error {
 	retirement.Wait()
 	r.admittedSessions.Add(1)
 
-	return r.submit(owner, packet)
+	return r.submit(owner, route, packet)
 }
 
-// routeLive reports whether the memoized admission for the owner still
-// matches a live forwarder route. Lock-free shortcut on an empty memo.
-func (r *Router) routeLive(o PeerOwnership) bool {
+// routeLive reports whether the memoized admission for the owner still matches
+// a live forwarder route AND was made under the same authorization
+// incarnation.
+func (r *Router) routeLive(o PeerOwnership, token virtualtun.AuthorizationToken) (admittedRoute, bool) {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
-	return r.routeLiveLocked(o)
+	return r.routeLiveLocked(o, token)
 }
 
 // routeLiveLocked is routeLive; stateMu must be held.
-func (r *Router) routeLiveLocked(o PeerOwnership) bool {
+func (r *Router) routeLiveLocked(o PeerOwnership, token virtualtun.AuthorizationToken) (admittedRoute, bool) {
 	route, ok := r.sessions[o.PeerPublicKey]
 	if !ok {
-		return false
+		return admittedRoute{}, false
+	}
+	// The memo belongs to exactly one authorization incarnation. An address
+	// withdrawn and re-authorized (even for the same key, connection, user
+	// and IP) must not reuse the session the previous incarnation admitted.
+	if route.token != token {
+		return admittedRoute{}, false
 	}
 	// The memo must agree with the resolver's durable record in every field
 	// that names an owner; divergence (a #391 revocation after admission, or
@@ -280,9 +369,12 @@ func (r *Router) routeLiveLocked(o PeerOwnership) bool {
 	// peer's memo keep certifying the PREVIOUS owner's session as this
 	// owner's live route (issue #391 round 4c, F1).
 	if route.assignedIP != o.IP.String() || route.connectionID != o.ConnectionID || route.userID != o.UserID {
-		return false
+		return admittedRoute{}, false
 	}
-	return r.forwarder.HasSessionRoute(o.PeerPublicKey, route.sessionID, route.connectionID, route.assignedIP, route.backendID)
+	if !r.forwarder.HasSessionRoute(o.PeerPublicKey, route.sessionID, route.connectionID, route.assignedIP, route.backendID) {
+		return admittedRoute{}, false
+	}
+	return route, true
 }
 
 // registerLocked installs the route when the forwarder does not already hold
@@ -305,15 +397,20 @@ func (r *Router) registerLocked(o PeerOwnership, route admittedRoute) (forwarder
 	return retirement, nil
 }
 
-// submit hands the packet to the forwarder's client->backend path, with
-// fast-path semantics (srcIP equals the route's assigned IP, so no rebind can
-// occur). Success refreshes the peer's routing-session liveness through the
-// Liveness seam (throttled when supported); failures never touch liveness.
-func (r *Router) submit(o PeerOwnership, packet []byte) error {
-	if err := r.forwarder.RouteClientToBackend(o.PeerPublicKey, packet); err != nil {
+// submit hands the packet to the forwarder's client->backend path bound to the
+// EXACT route this packet was admitted under. It is deliberately not a
+// key-addressed re-lookup: the forwarder must refuse the submission if the
+// live route for that peer is no longer this session/connection/address/
+// backend tuple (a route re-registered for a later incarnation that keeps the
+// same key and address), because delivering it there would attribute one
+// owner's validated packet to another. Success refreshes the peer's
+// routing-session liveness through the Liveness seam (throttled when
+// supported); failures never touch liveness.
+func (r *Router) submit(o PeerOwnership, route admittedRoute, packet []byte) error {
+	if err := r.forwarder.RouteClientToBackendExact(o.PeerPublicKey, route.sessionID, route.connectionID, route.assignedIP, route.backendID, packet); err != nil {
 		// Forwarder-level rejections (queue full, rate limit, backend
-		// missing) are already counted on the forwarder's own counters;
-		// surface the cause to the caller.
+		// missing, route replaced) are already counted on the forwarder's
+		// own counters; surface the cause to the caller.
 		return fmt.Errorf("ingress: forward packet for peer %s: %w", RedactKey(o.PeerPublicKey), err)
 	}
 	r.touchLiveness(o.PeerPublicKey)
@@ -346,6 +443,7 @@ func (r *Router) StatsSnapshot() Stats {
 		MalformedPacketDrops:    r.malformedDrops.Load(),
 		UnmappedSourceIPDrops:   r.unmappedDrops.Load(),
 		OwnershipMismatchDrops:  r.mismatchDrops.Load(),
+		StaleOwnershipDrops:     r.staleDrops.Load(),
 		AdmissionRejectedDrops:  r.rejectedDrops.Load() + noBackend,
 		RouteRegistrationErrors: r.routeRegErrors.Load(),
 	}
