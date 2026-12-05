@@ -150,6 +150,11 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 	// session. It reads the SessionManager under its own RLock and never
 	// mutates it.
 	peerSync := newPeerSynchronizer(db, portal, resolver, cfg, vpnCfg, s.RevokeUpstreamPeerSession, s.sessionMgr.ListActiveSessionsSnapshot)
+	// Durable session-row deletions a failed teardown left owed are retried by
+	// every pass, outside the runtime locks (issue #408 F408-02B). Wired here,
+	// before the worker starts, so no pass can observe a half-initialized
+	// synchronizer.
+	peerSync.retrySessionCloses = s.retryDurableSessionCloses
 	// The async post-commit reconcile worker, and with it the non-blocking
 	// enqueue path, must exist BEFORE the DB listener is attached: every
 	// later notification is a non-blocking enqueue onto this worker (issue
