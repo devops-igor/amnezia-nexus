@@ -86,34 +86,11 @@ func (s *peerSynchronizer) publishDesired(ctx context.Context, candidates map[st
 		owners = append(owners, candidates[key].owner)
 	}
 
-	var withheld []string
+	fence := &publicationFence{synchronizer: s, ctx: ctx, keys: keys, candidates: candidates, baseline: baseline}
 	if s.prePublishHook != nil {
 		s.prePublishHook()
 	}
-	publishErr := s.resolver.ReplaceFenced(owners, func() ([]int, error) {
-		release := s.db.LockPeerAuthorityRead()
-		defer release()
-		current, _, err := s.readDesired(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("re-read durable ownership before publication: %w", err)
-		}
-		keep := make([]int, 0, len(owners))
-		for i, key := range keys {
-			want := candidates[key]
-			now, stillDesired := current[key]
-			if !stillDesired || now.peer.AllowedIP != want.peer.AllowedIP || !ownershipAgrees(now.owner, want.owner) {
-				withheld = append(withheld, key)
-				continue
-			}
-			ownerIdentity := database.PeerAuthorityKey{UserID: want.owner.UserID, ConnectionID: want.owner.ConnectionID}
-			if s.db.PeerAuthoritySuperseded(baseline, ownerIdentity) {
-				withheld = append(withheld, key)
-				continue
-			}
-			keep = append(keep, i)
-		}
-		return keep, nil
-	})
+	publishErr := s.resolver.ReplaceFenced(owners, fence.decide)
 	if publishErr != nil {
 		// The decision could not be made, so nothing this pass would have
 		// published is justified. The published map itself is untouched by
@@ -123,23 +100,68 @@ func (s *peerSynchronizer) publishDesired(ctx context.Context, candidates map[st
 	}
 
 	published := make(map[string]struct{}, len(keys))
-	held := make(map[string]struct{}, len(withheld))
-	for _, key := range withheld {
-		held[key] = struct{}{}
+	withheld := make(map[string]struct{}, len(fence.withheld))
+	for _, key := range fence.withheld {
+		withheld[key] = struct{}{}
 	}
 	for _, key := range keys {
-		if _, ok := held[key]; !ok {
+		if _, held := withheld[key]; !held {
 			published[key] = struct{}{}
 		}
 	}
-	if len(withheld) == 0 {
+	if len(fence.withheld) == 0 {
 		return published, nil
 	}
-	redacted := make([]string, 0, len(withheld))
-	for _, key := range withheld {
+	redacted := make([]string, 0, len(fence.withheld))
+	for _, key := range fence.withheld {
 		redacted = append(redacted, ingress.RedactKey(key))
 	}
 	return published, fmt.Errorf("durable ownership of %s changed during reconciliation; publication deferred", strings.Join(redacted, ", "))
+}
+
+// publicationFence is one fenced publication decision: the candidates, the
+// durable-authority baseline the pass started from, and the candidates the
+// final read withdrew.
+type publicationFence struct {
+	synchronizer *peerSynchronizer
+	ctx          context.Context
+	keys         []string
+	candidates   map[string]desiredPeer
+	baseline     database.PeerAuthorityBaseline
+	withheld     []string
+}
+
+// decide runs inside the resolver's address fences: it re-reads durable intent
+// under the database's authority read lock and reports which candidates may
+// still be published, recording the rest as withheld.
+func (f *publicationFence) decide() ([]int, error) {
+	release := f.synchronizer.db.LockPeerAuthorityRead()
+	defer release()
+	current, _, err := f.synchronizer.readDesired(f.ctx)
+	if err != nil {
+		return nil, fmt.Errorf("re-read durable ownership before publication: %w", err)
+	}
+	keep := make([]int, 0, len(f.keys))
+	for i, key := range f.keys {
+		if f.stillAuthorized(current, key) {
+			keep = append(keep, i)
+			continue
+		}
+		f.withheld = append(f.withheld, key)
+	}
+	return keep, nil
+}
+
+// stillAuthorized reports whether this candidate matches durable intent and no
+// authoritative commit since the pass's baseline touched its ownership.
+func (f *publicationFence) stillAuthorized(current map[string]desiredPeer, key string) bool {
+	want := f.candidates[key]
+	now, stillDesired := current[key]
+	if !stillDesired || now.peer.AllowedIP != want.peer.AllowedIP || !ownershipAgrees(now.owner, want.owner) {
+		return false
+	}
+	identity := database.PeerAuthorityKey{UserID: want.owner.UserID, ConnectionID: want.owner.ConnectionID}
+	return !f.synchronizer.db.PeerAuthoritySuperseded(f.baseline, identity)
 }
 
 // withdrawOwners removes every authorization this pass can no longer justify:

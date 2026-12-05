@@ -8,10 +8,12 @@ package vpn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/netip"
 	"sort"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
 )
 
@@ -172,4 +174,36 @@ func (s *peerSynchronizer) reconcileDivergenceAfterVerify(countsRefreshed bool) 
 		return
 	}
 	s.noteDivergenceState(s.now())
+}
+
+// finishPass runs the settlement, cleanup and publication half of one pass and
+// returns everything that failed. Publication is per peer (issue #408 F408-05):
+// a peer this pass proved — stable and unchanged, or installed and verified —
+// is published even when another peer's repair failed, and a peer whose
+// transition is unresolved stays closed instead of stranding its siblings. The
+// authority fence then re-checks each candidate against durable state at the
+// mutation boundary before it may be installed (issue #408 F408-02A).
+func (s *peerSynchronizer) finishPass(ctx context.Context, desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus, repair repairOutcome, baseline database.PeerAuthorityBaseline, configDrift error) []error {
+	failures := append(repair.failures, s.retryPendingRevokes(ctx)...)
+	failures = append(failures, s.retryDurableSessionCloses(ctx)...)
+	s.settleQuiesce(repair.quiesced, actual, desired, repair.present)
+
+	// Desired-set-driven Nexus routing cleanup (finding 4): independent of
+	// upstream peer presence. A missing upstream peer must never suppress
+	// Nexus session/route/accounting cleanup.
+	failures = append(failures, s.cleanupOrphanedRouting(ctx, desired, repair.removed)...)
+	failures = appendConfigDrift(failures, configDrift)
+
+	candidates, withheld := s.publishCandidates(desired, repair)
+	published, publishErr := s.publishDesired(ctx, candidates, baseline)
+	if publishErr != nil {
+		failures = append(failures, publishErr)
+	}
+	s.settleRetained(desired, actual, published)
+	if len(withheld) != 0 && len(failures) == 0 {
+		// A peer was withheld without any repair error explaining it: report
+		// that rather than a success that silently left an address closed.
+		failures = append(failures, fmt.Errorf("publication withheld for peers without independent verification: %v", withheld))
+	}
+	return failures
 }

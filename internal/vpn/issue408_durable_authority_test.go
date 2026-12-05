@@ -16,6 +16,8 @@ package vpn
 // incarnation must be retired anyway.
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
 // holdAddressFence takes the address's shared admission fence and returns an
@@ -140,6 +143,83 @@ func TestCommittedAccessChangeIsNeverPublishedFromThePassSnapshot(t *testing.T) 
 	}
 	if tokenControl1 != tokenControl0 {
 		t.Fatalf("the unrelated peer's incarnation changed: %d -> %d", tokenControl0, tokenControl1)
+	}
+}
+
+// failingReRead answers the pass's first desired read and fails every later
+// one, which is exactly the publication decision's final read.
+type failingReRead struct {
+	real  func(context.Context) (map[string]desiredPeer, int, error)
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *failingReRead) read(ctx context.Context) (map[string]desiredPeer, int, error) {
+	r.mu.Lock()
+	r.calls++
+	call := r.calls
+	r.mu.Unlock()
+	if call >= 2 {
+		return nil, 0, errors.New("injected durable re-read failure")
+	}
+	return r.real(ctx)
+}
+
+// TestPublicationFailsClosedWhenTheDecisionCannotBeMade proves that an
+// unreadable durable authority at the mutation boundary publishes NOTHING: the
+// candidates this pass would otherwise have authorized are withdrawn instead of
+// being installed from a snapshot the fence could not confirm.
+func TestPublicationFailsClosedWhenTheDecisionCannotBeMade(t *testing.T) {
+	ctx := t.Context()
+	_, engine, changed, control := startTwoPeerEngine(t, "fence-unreadable")
+	ipChanged := netip.MustParseAddr(changed.assignedIP)
+	ipControl := netip.MustParseAddr(control.assignedIP)
+	_, tokenChanged0, ok := engine.Resolver().Authorize(ipChanged)
+	if !ok {
+		t.Fatal("fixture did not publish the changed peer")
+	}
+	_, tokenControl0, ok := engine.Resolver().Authorize(ipControl)
+	if !ok {
+		t.Fatal("fixture did not publish the control peer")
+	}
+
+	reader := &failingReRead{real: engine.peerSync.desired}
+	engine.peerSync.setDesiredReaderForTest(reader.read)
+
+	err := engine.peerSync.reconcileNow(ctx)
+	if err == nil {
+		t.Fatal("reconcile reported success although its publication decision could not read durable intent")
+	}
+	if !strings.Contains(err.Error(), "re-read durable ownership") {
+		t.Fatalf("error = %v, want the unreadable-authority failure", err)
+	}
+	for _, ip := range []netip.Addr{ipChanged, ipControl} {
+		if owner, _, tracked := engine.Resolver().Authorize(ip); tracked {
+			t.Fatalf("%s was published from an unconfirmed snapshot: %+v", ip, owner)
+		}
+	}
+	if _, ok := engine.peerSync.retainedOwners[changed.publicKey]; !ok {
+		t.Fatal("the withheld owner's predecessor evidence was not retained")
+	}
+
+	// The next pass, with a readable authority, republishes both under fresh
+	// incarnations.
+	engine.peerSync.setDesiredReaderForTest(nil)
+	if err := engine.peerSync.reconcileNow(ctx); err != nil {
+		t.Fatalf("recovery pass: %v", err)
+	}
+	for _, tc := range []struct {
+		ip     netip.Addr
+		peer   string
+		token0 virtualtun.AuthorizationToken
+	}{{ipChanged, changed.publicKey, tokenChanged0}, {ipControl, control.publicKey, tokenControl0}} {
+		owner, token, tracked := engine.Resolver().Authorize(tc.ip)
+		if !tracked || owner.PeerPublicKey != tc.peer {
+			t.Fatalf("recovery did not republish %s: tracked=%v owner=%+v", tc.ip, tracked, owner)
+		}
+		if token == tc.token0 {
+			t.Fatalf("recovery resurrected the withdrawn incarnation of %s (%d)", tc.peer, token)
+		}
 	}
 }
 
