@@ -78,6 +78,25 @@ func (s *peerSynchronizer) publishCandidates(desired map[string]desiredPeer, rep
 // would otherwise have authorized.
 func (s *peerSynchronizer) publishDesired(ctx context.Context, candidates map[string]desiredPeer, baseline database.PeerAuthorityBaseline) (map[string]struct{}, error) {
 	keys := sortedKeysOf(candidates)
+	owners := s.retainCandidates(candidates, keys)
+
+	fence := &publicationFence{synchronizer: s, ctx: ctx, keys: keys, candidates: candidates, baseline: baseline}
+	if s.prePublishHook != nil {
+		s.prePublishHook()
+	}
+	if publishErr := s.resolver.ReplaceFenced(owners, fence.decide); publishErr != nil {
+		// The decision could not be made, so nothing this pass would have
+		// published is justified. The published map itself is untouched by
+		// an aborted decision, so withdraw explicitly (fail closed).
+		s.withdrawOwners(candidates)
+		return nil, publishErr
+	}
+	return publicationResult(keys, fence.withheld)
+}
+
+// retainCandidates keeps the record this engine had published for every
+// candidate as predecessor evidence and returns the owners to install.
+func (s *peerSynchronizer) retainCandidates(candidates map[string]desiredPeer, keys []string) []ingress.PeerOwnership {
 	owners := make([]ingress.PeerOwnership, 0, len(keys))
 	for _, key := range keys {
 		if owner, tracked := s.resolver.PeekOwnership(key); tracked {
@@ -85,35 +104,27 @@ func (s *peerSynchronizer) publishDesired(ctx context.Context, candidates map[st
 		}
 		owners = append(owners, candidates[key].owner)
 	}
+	return owners
+}
 
-	fence := &publicationFence{synchronizer: s, ctx: ctx, keys: keys, candidates: candidates, baseline: baseline}
-	if s.prePublishHook != nil {
-		s.prePublishHook()
+// publicationResult splits the candidates into what this pass published and
+// reports the supersession failure when anything was withheld.
+func publicationResult(keys, withheld []string) (map[string]struct{}, error) {
+	held := make(map[string]struct{}, len(withheld))
+	for _, key := range withheld {
+		held[key] = struct{}{}
 	}
-	publishErr := s.resolver.ReplaceFenced(owners, fence.decide)
-	if publishErr != nil {
-		// The decision could not be made, so nothing this pass would have
-		// published is justified. The published map itself is untouched by
-		// an aborted decision, so withdraw explicitly (fail closed).
-		s.withdrawOwners(candidates)
-		return nil, publishErr
-	}
-
 	published := make(map[string]struct{}, len(keys))
-	withheld := make(map[string]struct{}, len(fence.withheld))
-	for _, key := range fence.withheld {
-		withheld[key] = struct{}{}
-	}
 	for _, key := range keys {
-		if _, held := withheld[key]; !held {
+		if _, ok := held[key]; !ok {
 			published[key] = struct{}{}
 		}
 	}
-	if len(fence.withheld) == 0 {
+	if len(withheld) == 0 {
 		return published, nil
 	}
-	redacted := make([]string, 0, len(fence.withheld))
-	for _, key := range fence.withheld {
+	redacted := make([]string, 0, len(withheld))
+	for _, key := range withheld {
 		redacted = append(redacted, ingress.RedactKey(key))
 	}
 	return published, fmt.Errorf("durable ownership of %s changed during reconciliation; publication deferred", strings.Join(redacted, ", "))

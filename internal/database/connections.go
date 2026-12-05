@@ -369,28 +369,16 @@ func (d *DB) deleteConnectionByClientID(ctx context.Context, clientID string, se
 // revokes access: the immediate live-session teardown runs after the commit
 // (issue #391 round 4a, finding 3), then reconciliation is requested.
 func (d *DB) ToggleConnection(ctx context.Context, id string, enabled bool) (bool, error) {
-	var query string
-	if enabled {
-		query = `UPDATE user_connections SET client_params = json_remove(COALESCE(client_params, '{}'), '$.disabled') WHERE id = ?`
-	} else {
-		query = `UPDATE user_connections SET client_params = json_set(COALESCE(client_params, '{}'), '$.disabled', json('true')) WHERE id = ?`
-	}
 	var rows int64
-	var rowsErr error
 	// Enabling or disabling a portal connection is a committed access change:
 	// a publication that read durable intent before it must not republish this
 	// ownership from the older snapshot (issue #408 F408-02A).
 	err := d.commitAuthoritative(func() error {
-		d.writeMu.Lock()
-		defer d.writeMu.Unlock()
-		res, execErr := d.sqlDB.ExecContext(ctx, query, id)
-		if execErr != nil {
-			return fmt.Errorf("failed to toggle connection %s: %w", id, execErr)
-		}
-		rows, rowsErr = res.RowsAffected()
-		return rowsErr
+		var execErr error
+		rows, execErr = d.writeConnectionDisabledFlag(ctx, id, enabled)
+		return execErr
 	}, func() []PeerAuthorityKey {
-		if rowsErr != nil || rows == 0 {
+		if rows == 0 {
 			return nil
 		}
 		return []PeerAuthorityKey{{ConnectionID: id}}
@@ -409,6 +397,27 @@ func (d *DB) ToggleConnection(ctx context.Context, id string, enabled bool) (boo
 		}
 	}
 	return true, d.notifyPeerChange(ctx)
+}
+
+// writeConnectionDisabledFlag writes the disabled flag and reports the affected
+// row count. It is the durable half of ToggleConnection, kept separate so the
+// publication fence around it stays readable.
+func (d *DB) writeConnectionDisabledFlag(ctx context.Context, id string, enabled bool) (int64, error) {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	query := `UPDATE user_connections SET client_params = json_set(COALESCE(client_params, '{}'), '$.disabled', json('true')) WHERE id = ?`
+	if enabled {
+		query = `UPDATE user_connections SET client_params = json_remove(COALESCE(client_params, '{}'), '$.disabled') WHERE id = ?`
+	}
+	res, err := d.sqlDB.ExecContext(ctx, query, id)
+	if err != nil {
+		return 0, fmt.Errorf("failed to toggle connection %s: %w", id, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return rows, nil
 }
 
 // UpdateConnectionTraffic records rx/tx byte traffic delta and cumulative totals.
