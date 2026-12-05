@@ -39,6 +39,14 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
+// packetHeadroom is the front headroom these fixtures reserve before handing a
+// UDP payload to the tunnel's packet connection. The sing dependency removed
+// network.DefaultHeadroom (1024) in "network: Remove lazy headroom", so the
+// value lives here. The tunnel's packet writer only prepends a two-byte length
+// prefix, but the fixtures keep the 1024-byte offset their buffers had before
+// the bump so the packet layout under test is unchanged.
+const packetHeadroom = 1024
+
 var (
 	testCACertPEM []byte
 	testLeafCert  tls.Certificate
@@ -216,7 +224,7 @@ func (h *fixtureHandler) NewPacketConnectionEx(ctx context.Context, conn network
 				return
 			}
 			buffer := buf.New()
-			buffer.Resize(network.DefaultHeadroom, 0)
+			buffer.Resize(packetHeadroom, 0)
 			_, _ = buffer.Write(rawBuf[:n])
 			fromAddr := metadata.SocksaddrFromNet(raddr)
 			if err = conn.WritePacket(buffer, fromAddr); err != nil {
