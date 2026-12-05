@@ -595,8 +595,18 @@ func (m *AWGManager) Install(ctx context.Context, server *models.Server, params 
 // and its configuration, so a target whose exclusive kernel file lock cannot be
 // established is refused while the host is untouched. The capability refusal is
 // returned before any docker or filesystem command runs, so a refused uninstall
-// changes nothing. The per-server mutex is taken after the remote lock so no remote
-// call is made while holding it.
+// changes nothing.
+//
+// It takes no manager-local mutex while it holds that remote lock, and that is part
+// of the contract rather than an omission. Peer and configuration writers acquire
+// the manager mutex first and this remote lock second; taking the manager mutex
+// here, after the remote lock, completes a cycle with any of them - the peer holds
+// the mutex while it waits for this lock, this call holds the lock while it waits
+// for the mutex - which only unwinds when the acquisition budget or the caller's
+// deadline expires. Nothing read or written below is guarded by that mutex (the
+// container cache has its own lock), and the remote lock alone already excludes
+// every mutating caller for the whole teardown, exactly as it does for the
+// installation bootstrap and container build.
 func (m *AWGManager) Uninstall(ctx context.Context, server *models.Server) error {
 	client, err := m.getSSHClient(ctx, server)
 	if err != nil {
@@ -608,9 +618,6 @@ func (m *AWGManager) Uninstall(ctx context.Context, server *models.Server) error
 		return err
 	}
 	defer unlock()
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	m.invalidateContainerCache(server)
 
