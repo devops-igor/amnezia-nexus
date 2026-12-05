@@ -93,6 +93,20 @@ type peerSynchronizer struct {
 	status        PeerSyncStatus
 	revokeSession func(ctx context.Context, peerKey string) error
 
+	// retrySessionCloses retries durable session-row deletions a failed
+	// teardown left owed (issue #408 F408-02B). Nil when the engine has no
+	// session manager attached. It is written once before the worker starts
+	// and read only inside reconcileNow, which holds s.mu.
+	retrySessionCloses func(ctx context.Context) []error
+
+	// prePublishHook is a test seam invoked inside a pass immediately before
+	// the fenced publication, i.e. after the pass read durable intent and
+	// repaired the device but before the publication decision takes the
+	// admission and authority fences. A test uses it to commit a REAL durable
+	// change in exactly that window (issue #408 F408-04). Production leaves it
+	// nil. Guarded by s.mu.
+	prePublishHook func()
+
 	// pendingQuiesce remembers, across passes, every peer key whose OLD writer
 	// has not yet been proven gone (issue #408): a key leaves it only in a
 	// pass that successfully removed the peer from the upstream device and
@@ -592,6 +606,14 @@ func (s *peerSynchronizer) setDesiredReaderForTest(fn func(context.Context) (map
 	s.desiredFn = fn
 }
 
+// setPrePublishHookForTest installs the publication-window test seam under
+// s.mu. Call it before the pass it should govern.
+func (s *peerSynchronizer) setPrePublishHookForTest(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prePublishHook = fn
+}
+
 // readDesired is the pass's single entry point to durable intent (see
 // desiredFn).
 func (s *peerSynchronizer) readDesired(ctx context.Context) (map[string]desiredPeer, int, error) {
@@ -900,7 +922,21 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	}
 	configDrift := s.portalConfigDrift(ctx)
 	s.status.PortalConfigRestartRequired = configDrift != nil
-	desired, invalid, err := s.readDesired(ctx)
+	// The desired map and the authority baseline that publication will be
+	// bound to are captured under the same exclusion of authoritative
+	// commits (issue #408 F408-02A): a commit that lands after this read is
+	// recorded in the ledger and withholds the identity it touched, even if
+	// the desired values it produces happen to be the ones already captured.
+	var desired map[string]desiredPeer
+	var invalid int
+	var err error
+	var baseline database.PeerAuthorityBaseline
+	releaseAuthority := s.db.LockPeerAuthorityRead()
+	desired, invalid, err = s.readDesired(ctx)
+	if err == nil {
+		baseline = s.db.PeerAuthorityBaseline(desiredAuthorityKeys(desired))
+	}
+	releaseAuthority()
 	if err != nil {
 		// A failed durable read cannot justify keeping stale plaintext
 		// ownership, especially just after a committed revocation. It
@@ -976,166 +1012,48 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	s.reconcileDivergenceAfterVerify(repair.countsRefreshed)
 
 	// A predecessor obligation is discharged only when this pass proves the
-	// old writer gone AND (for a peer that is still desired) the replacement
-	// is present in the verified upstream set. Anything else keeps the
-	// address closed on the next pass by construction.
+	// old writer gone AND the replacement for that same key is verified.
+	// Anything else keeps the address closed on the next pass by
+	// construction.
 	//
 	// A routing-session teardown that an earlier pass could not complete is
 	// retried here, before the obligation is settled: the teardown gates the
-	// handoff, so it must not be forgotten (issue #408 F408-02).
+	// handoff, so it must not be forgotten (issue #408 F408-02). The same
+	// applies to a session row whose durable delete failed: it is retried
+	// until the row is verifiably gone (issue #408 F408-02B).
 	failures := append(repair.failures, s.retryPendingRevokes(ctx)...)
-	s.settleQuiesce(repair.quiesced, actual, desired, repair.verifyFailures, repair.countsRefreshed)
+	failures = append(failures, s.retryDurableSessionCloses(ctx)...)
+	s.settleQuiesce(repair.quiesced, actual, desired, repair.present)
 
 	// Desired-set-driven Nexus routing cleanup (finding 4): independent
 	// of upstream peer presence. A missing upstream peer must never
 	// suppress Nexus session/route/accounting cleanup.
 	failures = append(failures, s.cleanupOrphanedRouting(ctx, desired, repair.removed)...)
 	failures = appendConfigDrift(failures, configDrift)
+
+	// Publication is per peer (issue #408 F408-05): a peer this pass proved —
+	// stable and unchanged, or installed and verified — is published even when
+	// another peer's repair failed, and a peer whose transition is unresolved
+	// stays closed instead of stranding its siblings. The authority fence then
+	// re-checks each candidate against durable state at the mutation boundary
+	// before it may be installed (issue #408 F408-02A).
+	candidates, withheld := s.publishCandidates(desired, repair)
+	published, publishErr := s.publishDesired(ctx, candidates, baseline)
+	if publishErr != nil {
+		failures = append(failures, publishErr)
+	}
+	s.settleRetained(desired, actual, published)
+	if len(withheld) != 0 && len(failures) == 0 {
+		// A peer was withheld without any repair error explaining it: report
+		// that rather than a success that silently left an address closed.
+		failures = append(failures, fmt.Errorf("publication withheld for peers without independent verification: %v", withheld))
+	}
 	if len(failures) != 0 {
 		return s.fail(errors.Join(failures...))
 	}
-
-	// Publish the full desired ownership map only now (finding 1, step 7):
-	// every desired peer is installed upstream and verified, and no
-	// retired key remains authorized or upstream-configured. Until this
-	// line, transition IPs resolve to nothing and their packets drop.
-	//
-	// Publication is bound to the durable intent that authorized this
-	// pass: a superseding commit during reconciliation must not be
-	// overwritten by a desired map captured before it (issue #408 F408-02).
-	if err := s.publishDesired(ctx, desired); err != nil {
-		return s.fail(err)
-	}
-	s.settleRetained(desired, actual)
 	s.status.LastSuccessfulReconcile = time.Now().UTC()
 	s.status.LastError = ""
 	return nil
-}
-
-// cleanupOrphanedRouting runs the routing-only teardown for live
-// portal-scope routing sessions whose peer is no longer desired, exactly
-// once per session lifecycle, through the same revokeSession callback the
-// upstream removal path uses (issue #391 round 4a, finding 4). It runs
-// regardless of upstream peer presence: a peer that already vanished from
-// the upstream device must not keep its Nexus session, forwarder route,
-// or backend accounting alive. Only portal-scope sessions are considered:
-// sessions of regular server peers and legacy server tunnels are not this
-// engine's domain.
-//
-// The reconciliation is between the LIVE sessions in the SessionManager and
-// the desired durable peers, NOT between user_connections and the desired set
-// (issue #391 round 4b, S1). A DELETED connection has no user_connections
-// row left, so a durable-row-driven enumeration never saw its peer key, and
-// with the upstream peer also gone removeDriftedPeers never saw it either:
-// neither path revoked, so the session, its forwarder route and the backend
-// ActiveConnections counter leaked while reconciliation reported success.
-// A missing upstream peer AND a missing durable row must never suppress
-// exactly-once Nexus-side teardown, so live sessions are enumerated in their
-// own right here.
-//
-// Portal scope of a live session is resolved without the durable row when the
-// row can no longer answer: an ingress-admitted session is by construction an
-// ingress-engine peer, and a direct-admitted session is classified against
-// its durable connection (server_id 0, awg) exactly as before. A direct
-// session whose durable row is gone is NOT revoked here: it belongs to the
-// post-commit revoke path, which captured the identity before the delete
-// (issue #391 round 4b, finding 1).
-func (s *peerSynchronizer) cleanupOrphanedRouting(ctx context.Context, desired map[string]desiredPeer, alreadyRevoked []string) []error {
-	if s.revokeSession == nil {
-		return nil
-	}
-	// The durable portal-key set still contributes: it covers a live session
-	// whose peer is no longer desired while its row is still present (the
-	// toggle-to-disabled case) and keeps the classification authoritative
-	// for direct-admitted sessions.
-	portalKeys := make(map[string]struct{})
-	if s.db != nil {
-		assignments, err := s.db.GetVPNClientIPAssignments(ctx)
-		if err != nil {
-			return []error{fmt.Errorf("enumerate portal client assignments: %w", err)}
-		}
-		for _, a := range assignments {
-			if a.PeerKey == "" {
-				continue
-			}
-			portalKeys[a.PeerKey] = struct{}{}
-		}
-	}
-	// The live session set is the other side of the reconciliation and is
-	// independent of the durable rows.
-	liveKeys, err := s.livePortalSessionKeys(ctx, portalKeys)
-	if err != nil {
-		return []error{err}
-	}
-	for key := range liveKeys {
-		portalKeys[key] = struct{}{}
-	}
-	revoked := make(map[string]struct{}, len(alreadyRevoked))
-	for _, key := range alreadyRevoked {
-		revoked[key] = struct{}{}
-	}
-	keys := make([]string, 0, len(portalKeys))
-	for key := range portalKeys {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	var failures []error
-	for _, key := range keys {
-		if _, ok := desired[key]; ok {
-			continue
-		}
-		if _, done := revoked[key]; done {
-			continue
-		}
-		if err := s.revokeSession(ctx, key); err != nil {
-			failures = append(failures, fmt.Errorf("revoke session %s: %w", ingress.RedactKey(key), err))
-		}
-	}
-	return failures
-}
-
-// livePortalSessionKeys returns the peer keys of the currently live sessions
-// that are this engine's domain. It is the live-session side of
-// cleanupOrphanedRouting's reconciliation (issue #391 round 4b, S1) and is
-// what makes a DELETED connection's session visible to cleanup at all.
-//
-// A session is in scope when it is connected, has a peer key, and either
-// already appears in known (a portal durable connection is present) or is
-// ingress-admitted (the ingress engine only ever admits its own portal
-// peers, so this needs no durable row). Every other session — a regular
-// server peer, a legacy server tunnel, a direct session whose row is gone
-// — is left to its own lifecycle.
-func (s *peerSynchronizer) livePortalSessionKeys(ctx context.Context, known map[string]struct{}) (map[string]struct{}, error) {
-	if s.listActiveSessions == nil {
-		return nil, nil
-	}
-	keys := make(map[string]struct{})
-	for _, sess := range s.listActiveSessions() {
-		if sess.Status != "connected" || sess.PeerPublicKey == "" {
-			continue
-		}
-		if _, ok := known[sess.PeerPublicKey]; ok {
-			keys[sess.PeerPublicKey] = struct{}{}
-			continue
-		}
-		if sess.AdmittedVia == models.SessionAdmissionIngress {
-			keys[sess.PeerPublicKey] = struct{}{}
-			continue
-		}
-		// Direct-admitted with no known portal row: classify against
-		// durable state, which is still authoritative for rows that exist.
-		if s.db == nil {
-			continue
-		}
-		conn, err := s.db.GetConnectionByClientID(ctx, sess.PeerPublicKey, 0)
-		if err != nil || conn == nil {
-			continue
-		}
-		if conn.ServerID == 0 && models.NormalizeProtocol(conn.Protocol) == "awg" {
-			keys[sess.PeerPublicKey] = struct{}{}
-		}
-	}
-	return keys, nil
 }
 
 func (s *peerSynchronizer) portalConfigDrift(ctx context.Context) error {
@@ -1252,42 +1170,6 @@ func (s *peerSynchronizer) withdrawTransitionOwnership(retireKeys []string, desi
 		s.resolver.Remove(owner.PeerPublicKey)
 	}
 	return removed
-}
-
-// reconcileDivergenceAfterVerify re-evaluates the divergence clock once the
-// post-repair counts are known. It is a method rather than an inline branch
-// only so reconcileNow's cyclomatic complexity does not grow for what is a
-// single lifecycle call; the behavior and the reasoning are exactly as
-// documented at the call site.
-func (s *peerSynchronizer) reconcileDivergenceAfterVerify(countsRefreshed bool) {
-	if !countsRefreshed {
-		return
-	}
-	s.noteDivergenceState(s.now())
-}
-
-// verifyPeers re-reads the upstream device after the repair and compares it
-// against the durable desired set. The boolean return reports whether the
-// re-read SUCCEEDED, and therefore whether s.status.ActualPeers was actually
-// refreshed from the device (issue #424 round 6, finding 1). A caller that
-// maintains the divergence clock must not re-evaluate it on a false here,
-// because the counts it would read were never refreshed.
-func (s *peerSynchronizer) verifyPeers(desired map[string]desiredPeer) ([]error, bool) {
-	after, err := s.portal.Status()
-	if err != nil {
-		return []error{err}, false
-	}
-	s.status.ActualPeers = len(after.Peers)
-	if len(after.Peers) != len(desired) {
-		return []error{errors.New("upstream peer count differs from durable state")}, true
-	}
-	for _, peer := range after.Peers {
-		want, ok := desired[peer.PublicKey]
-		if !ok || want.peer.AllowedIP != peer.AllowedIP {
-			return []error{errors.New("upstream peer assignment differs from durable state")}, true
-		}
-	}
-	return nil, true
 }
 
 func (s *peerSynchronizer) fail(err error) error {

@@ -84,16 +84,24 @@ func (s *peerSynchronizer) predecessorOwnership(key string) (ingress.PeerOwnersh
 }
 
 // settleRetained drops the predecessor evidence this pass DISCHARGED. A key
-// that is still desired has just been published — only after the upstream
-// device was verified and, when the authorization differed, only after the
-// predecessor writer was removed and joined — so the evidence has served its
-// purpose. A key that is no longer desired is dropped once it is verifiably
-// absent upstream; while it is still on the device the removal is the proof and
-// pendingQuiesce keeps the address closed until it lands.
-func (s *peerSynchronizer) settleRetained(desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus) {
+// this pass PUBLISHED has just been installed after the upstream device was
+// verified and, when the authorization differed, after the predecessor writer
+// was removed and joined, so the evidence has served its purpose. A key that is
+// no longer desired is dropped once it is verifiably absent upstream; while it
+// is still on the device the removal is the proof and pendingQuiesce keeps the
+// address closed until it lands.
+//
+// Evidence for a still-desired key this pass did NOT publish is kept: the peer
+// may be closed because its repair is incomplete, and the next pass must still
+// be able to tell "this key was authorized for that principal" from "this key
+// is new" (issue #408 F408-05).
+func (s *peerSynchronizer) settleRetained(desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus, published map[string]struct{}) {
 	for key := range s.retainedOwners {
-		if _, stillDesired := desired[key]; stillDesired {
+		if _, ok := published[key]; ok {
 			delete(s.retainedOwners, key)
+			continue
+		}
+		if _, stillDesired := desired[key]; stillDesired {
 			continue
 		}
 		if _, present := actual[key]; present {
@@ -145,13 +153,17 @@ func (s *peerSynchronizer) retryPendingRevokes(ctx context.Context) []error {
 // settleQuiesce clears the obligations this pass actually discharged. An entry
 // survives unless the pass proved the old writer gone (a successful removal, or
 // verified absence from a status read that succeeded) AND — when the peer is
-// still desired — that the replacement is present in the VERIFIED upstream
-// set. Everything else stays pending, which keeps the address closed.
-func (s *peerSynchronizer) settleQuiesce(quiesced map[string]struct{}, actual map[string]clientawg.PeerStatus, desired map[string]desiredPeer, verifyFailures []error, countsRefreshed bool) {
+// still desired — that the REPLACEMENT for that same key is present in the
+// verified upstream set. Everything else stays pending, which keeps the address
+// closed.
+//
+// The replacement proof is per key, not a property of the whole set: a
+// different peer's unresolved divergence must not hold this handoff open
+// (issue #408 F408-05).
+func (s *peerSynchronizer) settleQuiesce(quiesced map[string]struct{}, actual map[string]clientawg.PeerStatus, desired map[string]desiredPeer, present map[string]clientawg.PeerStatus) {
 	if len(s.pendingQuiesce) == 0 {
 		return
 	}
-	verified := countsRefreshed && len(verifyFailures) == 0
 	for key := range s.pendingQuiesce {
 		if s.revokePending(key) {
 			// The writer barrier may be proven, but the routing
@@ -160,13 +172,13 @@ func (s *peerSynchronizer) settleQuiesce(quiesced map[string]struct{}, actual ma
 			continue
 		}
 		if _, gone := quiesced[key]; !gone {
-			if _, present := actual[key]; present {
+			if _, stillPresent := actual[key]; stillPresent {
 				// The peer is still on the device and this pass did
 				// not remove it: the old writer is still running.
 				continue
 			}
 		}
-		if _, stillDesired := desired[key]; stillDesired && !verified {
+		if want, stillDesired := desired[key]; stillDesired && !assignmentPresent(present, want) {
 			// Quiesced, but the replacement is not verified yet, so the
 			// address must stay closed and the obligation must stay live
 			// (the next pass re-adds and re-verifies).
@@ -174,6 +186,13 @@ func (s *peerSynchronizer) settleQuiesce(quiesced map[string]struct{}, actual ma
 		}
 		delete(s.pendingQuiesce, key)
 	}
+}
+
+// assignmentPresent reports whether the verified upstream set holds this peer
+// with exactly the assignment durable state wants.
+func assignmentPresent(present map[string]clientawg.PeerStatus, want desiredPeer) bool {
+	have, ok := present[want.peer.PublicKey]
+	return ok && have.AllowedIP == want.peer.AllowedIP
 }
 
 // blockedAddresses reports the addresses whose predecessor writer is NOT

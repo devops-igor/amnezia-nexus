@@ -533,16 +533,15 @@ func (r *Resolver) Reload(ctx context.Context, db *database.DB) error {
 // token from the live monotonic allocator. A retired address is simply absent,
 // so its token can never authorize anything again.
 func (r *Resolver) Replace(owners []PeerOwnership) error {
-	fresh := NewResolver()
-	for _, owner := range owners {
-		if !owner.IP.IsValid() || !owner.IP.Is4() || owner.PeerPublicKey == "" {
-			return fmt.Errorf("ingress: invalid desired peer ownership")
-		}
-		if err := fresh.insert(owner); err != nil {
-			return err
-		}
+	fresh, err := desiredResolver(owners)
+	if err != nil {
+		return err
 	}
 	nextByIP, nextByPeer := fresh.byIP, fresh.byPeer
+	nextIPs := make([]netip.Addr, 0, len(nextByIP))
+	for ip := range nextByIP {
+		nextIPs = append(nextIPs, ip)
+	}
 
 	// Drain and fence every address whose authorization can change in this
 	// publication: everything currently published plus everything about to
@@ -551,26 +550,103 @@ func (r *Resolver) Replace(owners []PeerOwnership) error {
 	// observes the new incarnation (issue #408 F408-01). Publication happens
 	// once per reconcile pass, and the ingress engine consumes the queue with
 	// one receive loop, so at most one dispatch is in flight behind it.
-	r.mu.RLock()
-	addresses := make([]netip.Addr, 0, len(r.byIP)+len(nextByIP))
-	for ip := range r.byIP {
-		addresses = append(addresses, ip)
-	}
-	r.mu.RUnlock()
-	for ip := range nextByIP {
-		addresses = append(addresses, ip)
-	}
-	release := r.lockAddresses(addresses)
+	release := r.lockAddresses(r.affectedAddresses(nextIPs))
 	defer release()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.swapLocked(nextByIP, nextByPeer)
+	return nil
+}
+
+// ReplaceFenced installs the subset of candidates that decide selects.
+//
+// decide runs with the EXCLUSIVE admission fence held on every address this
+// publication can touch — everything currently published plus every candidate.
+// An admission in flight on one of them therefore completes before decide
+// starts, and no admission can start until the map swap or the abort is done.
+// That is what makes a publication decision binding rather than advisory: a
+// caller may perform its final durable-authority re-read inside decide and no
+// admission can interleave between that read and the swap (issue #408 F408-02A,
+// F408-04).
+//
+// decide returns the indexes of the candidates that may be published, in
+// strictly increasing order. Any error — or any index that does not name a
+// candidate — aborts the publication and leaves the published map UNCHANGED;
+// callers that must fail closed withdraw explicitly.
+func (r *Resolver) ReplaceFenced(candidates []PeerOwnership, decide func() ([]int, error)) error {
+	if decide == nil {
+		return fmt.Errorf("ingress: fenced publication requires a decision")
+	}
+	if _, err := desiredResolver(candidates); err != nil {
+		return err
+	}
+	candidateIPs := make([]netip.Addr, 0, len(candidates))
+	for _, owner := range candidates {
+		candidateIPs = append(candidateIPs, owner.IP)
+	}
+	release := r.lockAddresses(r.affectedAddresses(candidateIPs))
+	defer release()
+
+	selected, err := decide()
+	if err != nil {
+		return err
+	}
+	nextByIP := make(map[netip.Addr]PeerOwnership, len(selected))
+	nextByPeer := make(map[string]netip.Addr, len(selected))
+	last := -1
+	for _, index := range selected {
+		if index <= last || index >= len(candidates) {
+			return fmt.Errorf("ingress: fenced publication decision must name a strictly increasing subset of its candidates")
+		}
+		last = index
+		owner := candidates[index]
+		nextByIP[owner.IP] = owner
+		nextByPeer[owner.PeerPublicKey] = owner.IP
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.swapLocked(nextByIP, nextByPeer)
+	return nil
+}
+
+// desiredResolver validates one desired ownership set into a resolver-shaped
+// map, so a publication refuses a set the load-time invariants reject.
+func desiredResolver(owners []PeerOwnership) (*Resolver, error) {
+	fresh := NewResolver()
+	for _, owner := range owners {
+		if !owner.IP.IsValid() || !owner.IP.Is4() || owner.PeerPublicKey == "" {
+			return nil, fmt.Errorf("ingress: invalid desired peer ownership")
+		}
+		if err := fresh.insert(owner); err != nil {
+			return nil, err
+		}
+	}
+	return fresh, nil
+}
+
+// affectedAddresses is every address a publication of the given addresses can
+// touch: the ones currently published and the ones about to be.
+func (r *Resolver) affectedAddresses(next []netip.Addr) []netip.Addr {
+	r.mu.RLock()
+	addresses := make([]netip.Addr, 0, len(r.byIP)+len(next))
+	for ip := range r.byIP {
+		addresses = append(addresses, ip)
+	}
+	r.mu.RUnlock()
+	return append(addresses, next...)
+}
+
+// swapLocked installs the new maps, minting or preserving each address's
+// incarnation against the map being replaced. Caller holds the map write lock
+// and every affected address's exclusive fence.
+func (r *Resolver) swapLocked(nextByIP map[netip.Addr]PeerOwnership, nextByPeer map[string]netip.Addr) {
 	tokens := make(map[netip.Addr]virtualtun.AuthorizationToken, len(nextByIP))
 	for ip, owner := range nextByIP {
 		tokens[ip] = r.incarnationLocked(ip, owner)
 	}
 	r.byIP, r.byPeer, r.tokenByIP = nextByIP, nextByPeer, tokens
-	return nil
 }
 
 // PeekOwnership returns the ownership record published for a peer key, if any.

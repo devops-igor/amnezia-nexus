@@ -8,83 +8,178 @@ package vpn
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/netip"
 	"sort"
+	"strings"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
 )
 
-// publishDesired republishes the desired ownership map only while the durable
-// intent behind it is still current. The pass reads durable state, repairs the
-// upstream device and verifies it, which takes long enough for an access change
-// to commit in the middle; publishing the snapshot captured at the start would
-// then authorize an owner the durable state has already replaced, and the
-// misplaced authorization would stand until the next pass.
+// publishCandidates reports which desired peers this pass may publish at all,
+// and which it must keep closed.
 //
-// The re-read is deliberately a full re-derivation compared field by field, not
-// a "did anything change?" flag: a change and a change-back inside the window
-// must publish the state the durable store actually holds, while any surviving
-// difference defers publication and leaves the affected addresses closed until
-// the next pass (fail closed, never a partial publish).
-//
-// The residual window is the instant between this read and Replace. Closing it
-// completely needs a durable revision compared inside the publishing
-// transaction, which this surface does not have; the window is reduced from a
-// whole reconciliation pass to a single in-memory swap, and a commit that lands
-// inside it is repaired by the next pass while the interposed owner is never
-// published.
-func (s *peerSynchronizer) publishDesired(ctx context.Context, desired map[string]desiredPeer) error {
-	current, _, err := s.readDesired(ctx)
-	if err != nil {
-		// The intent behind this pass can no longer be confirmed, so
-		// nothing it would publish is justified. Close what it was about
-		// to authorize and let the next pass re-establish it.
-		s.closeSuperseded(desired, nil)
-		return fmt.Errorf("re-read durable ownership before publication: %w", err)
-	}
-	if len(current) != len(desired) {
-		s.closeSuperseded(desired, current)
-		return errors.New("durable ownership changed during reconciliation; publication deferred")
-	}
+// The decision is per peer on purpose (issue #408 F408-05). One peer's
+// unresolved failure — a removal that keeps failing, a legitimate credential
+// refusal, an upstream read that did not recover — must not withhold an
+// independently verified owner. A candidate is a peer that is either STABLE
+// (its published ownership already matches durable intent and nothing is
+// pending for it) or whose exact assignment was verified present on the device
+// after the repair. Everything else stays closed: it is not published, so its
+// address resolves to nothing and its packets drop.
+func (s *peerSynchronizer) publishCandidates(desired map[string]desiredPeer, repair repairOutcome) (map[string]desiredPeer, []string) {
+	publishable := make(map[string]desiredPeer, len(desired))
+	var withheld []string
 	for key, want := range desired {
-		now, ok := current[key]
-		if !ok || now.peer.AllowedIP != want.peer.AllowedIP || !ownershipAgrees(now.owner, want.owner) {
-			s.closeSuperseded(desired, current)
-			return fmt.Errorf("durable ownership of peer %s changed during reconciliation; publication deferred", ingress.RedactKey(key))
+		if _, denied := repair.refused[key]; denied {
+			withheld = append(withheld, key)
+			continue
 		}
+		if s.quiescePending(key) || s.revokePending(key) {
+			withheld = append(withheld, key)
+			continue
+		}
+		if _, closed := repair.blocked[want.owner.IP]; closed {
+			withheld = append(withheld, key)
+			continue
+		}
+		if _, stable := repair.stable[key]; stable {
+			publishable[key] = want
+			continue
+		}
+		if assignmentPresent(repair.present, want) {
+			publishable[key] = want
+			continue
+		}
+		withheld = append(withheld, key)
 	}
-	owners := make([]ingress.PeerOwnership, 0, len(desired))
-	for _, entry := range desired {
-		owners = append(owners, entry.owner)
-	}
-	return s.resolver.Replace(owners)
+	sort.Strings(withheld)
+	return publishable, withheld
 }
 
-// closeSuperseded withdraws the authorization for every address this pass can
-// no longer justify, and keeps the withdrawn owner as predecessor evidence.
-// current is the freshest durable intent (nil when it could not be re-read):
-// a peer still desired under the same authorization and address keeps its
-// published record and nothing else does.
-func (s *peerSynchronizer) closeSuperseded(desired map[string]desiredPeer, current map[string]desiredPeer) {
-	for key, want := range desired {
-		now, stillDesired := current[key]
-		if stillDesired && now.peer.AllowedIP == want.peer.AllowedIP && ownershipAgrees(now.owner, want.owner) {
-			continue
-		}
+// publishDesired installs the candidates this pass proved, with the durable
+// authority check at the actual mutation boundary.
+//
+// The resolver holds every affected address's admission fence while the final
+// durable re-read runs, and the database's authority read lock excludes any
+// commit that could supersede that read, so no admission and no access change
+// can interleave between the last durable read and the map swap. A candidate is
+// withheld — and therefore closed, because the installed set does not contain
+// it — when durable intent no longer matches it, or when an authoritative
+// commit since this pass started touched its ownership identity. That is what
+// stops a superseded owner (and a loss/restoration that returns the same
+// desired values) from being republished under its previous incarnation.
+//
+// Every candidate's published record is retained as predecessor evidence
+// first, so the next pass compares against what was actually authorized
+// instead of treating a withheld peer as new. The returned set is exactly what
+// this pass published; it is empty (with an error) when the decision could not
+// be made at all, in which case the pass fails closed and withdraws what it
+// would otherwise have authorized.
+func (s *peerSynchronizer) publishDesired(ctx context.Context, candidates map[string]desiredPeer, baseline database.PeerAuthorityBaseline) (map[string]struct{}, error) {
+	keys := sortedKeysOf(candidates)
+	owners := make([]ingress.PeerOwnership, 0, len(keys))
+	for _, key := range keys {
 		if owner, tracked := s.resolver.PeekOwnership(key); tracked {
 			s.retain(owner)
-			s.resolver.Remove(key)
-			continue
 		}
-		// The key may not be the one currently published on the address
-		// (an address swap, or a key the pass never got to publish).
-		for _, owner := range s.resolver.FilterIPs([]netip.Addr{want.owner.IP}) {
-			s.retain(owner)
-			s.resolver.Remove(owner.PeerPublicKey)
+		owners = append(owners, candidates[key].owner)
+	}
+
+	var withheld []string
+	if s.prePublishHook != nil {
+		s.prePublishHook()
+	}
+	publishErr := s.resolver.ReplaceFenced(owners, func() ([]int, error) {
+		release := s.db.LockPeerAuthorityRead()
+		defer release()
+		current, _, err := s.readDesired(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("re-read durable ownership before publication: %w", err)
+		}
+		keep := make([]int, 0, len(owners))
+		for i, key := range keys {
+			want := candidates[key]
+			now, stillDesired := current[key]
+			if !stillDesired || now.peer.AllowedIP != want.peer.AllowedIP || !ownershipAgrees(now.owner, want.owner) {
+				withheld = append(withheld, key)
+				continue
+			}
+			ownerIdentity := database.PeerAuthorityKey{UserID: want.owner.UserID, ConnectionID: want.owner.ConnectionID}
+			if s.db.PeerAuthoritySuperseded(baseline, ownerIdentity) {
+				withheld = append(withheld, key)
+				continue
+			}
+			keep = append(keep, i)
+		}
+		return keep, nil
+	})
+	if publishErr != nil {
+		// The decision could not be made, so nothing this pass would have
+		// published is justified. The published map itself is untouched by
+		// an aborted decision, so withdraw explicitly (fail closed).
+		s.withdrawOwners(candidates)
+		return nil, publishErr
+	}
+
+	published := make(map[string]struct{}, len(keys))
+	held := make(map[string]struct{}, len(withheld))
+	for _, key := range withheld {
+		held[key] = struct{}{}
+	}
+	for _, key := range keys {
+		if _, ok := held[key]; !ok {
+			published[key] = struct{}{}
 		}
 	}
+	if len(withheld) == 0 {
+		return published, nil
+	}
+	redacted := make([]string, 0, len(withheld))
+	for _, key := range withheld {
+		redacted = append(redacted, ingress.RedactKey(key))
+	}
+	return published, fmt.Errorf("durable ownership of %s changed during reconciliation; publication deferred", strings.Join(redacted, ", "))
+}
+
+// withdrawOwners removes every authorization this pass can no longer justify:
+// the candidates it prepared and any record still published for a peer it is
+// not publishing. Predecessor evidence is retained for each.
+func (s *peerSynchronizer) withdrawOwners(candidates map[string]desiredPeer) {
+	for _, owner := range s.resolver.Snapshot() {
+		if _, keep := candidates[owner.PeerPublicKey]; keep {
+			continue
+		}
+		s.retain(owner)
+		s.resolver.Remove(owner.PeerPublicKey)
+	}
+	for key := range candidates {
+		s.resolver.Remove(key)
+	}
+}
+
+// desiredAuthorityKeys names the durable ownership identities a desired map was
+// derived from, so publication can later ask whether any of them changed.
+func desiredAuthorityKeys(desired map[string]desiredPeer) []database.PeerAuthorityKey {
+	keys := make([]database.PeerAuthorityKey, 0, len(desired))
+	for _, want := range desired {
+		keys = append(keys, database.PeerAuthorityKey{
+			UserID:       want.owner.UserID,
+			ConnectionID: want.owner.ConnectionID,
+		})
+	}
+	return keys
+}
+
+// retryDurableSessionCloses retries every session row whose durable deletion a
+// failed teardown left owed (issue #408 F408-02B). A failure is reported, never
+// swallowed: the row stays visible to the active-session and backend consumers
+// that read it even though its runtime session is gone.
+func (s *peerSynchronizer) retryDurableSessionCloses(ctx context.Context) []error {
+	if s.retrySessionCloses == nil {
+		return nil
+	}
+	return s.retrySessionCloses(ctx)
 }
 
 // ownershipAgrees reports whether a resolver record and a desired owner are
