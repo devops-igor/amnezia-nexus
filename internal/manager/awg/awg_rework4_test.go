@@ -274,10 +274,11 @@ func TestRework4RetryPreservesInstalledState(t *testing.T) {
 				}
 				parsed, _, _ := ParseServerConfig(before)
 				// The preserved path refreshes the record the server already
-				// carries instead of rebuilding it from the configuration, so a
-				// record seeded without the nested parameter maps keeps its flat
-				// shape. Every container the record does carry must still
-				// describe the installation on disk.
+				// carries instead of rebuilding it from the configuration: the
+				// record keeps its own entries and gains the nested parameter
+				// container when it did not have one. Every container the
+				// record ends up carrying must describe the installation on
+				// disk.
 				for _, wire := range awgStoredParameterContainers(meta) {
 					for k, v := range parsed {
 						if _, ok := wire[k]; ok && wire[k] != v {

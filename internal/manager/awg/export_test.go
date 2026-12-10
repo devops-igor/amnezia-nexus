@@ -3,6 +3,7 @@ package awg
 import (
 	"context"
 	"sync"
+	"testing"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
@@ -39,4 +40,32 @@ func NewAWGManagerWithServerLocks(pool SSHProvider, r *ServerLockRegistry) *AWGM
 // SetInstallHookForTest registers an interception hook called with the generated AWGParams during Install.
 func (m *AWGManager) SetInstallHookForTest(h func(*AWGParams)) {
 	m.installHook = h
+}
+
+// The preserved-adoption host fixture that models a container's disk is declared
+// in this package's internal test files. A case that also needs a real database
+// round trip cannot live there: internal/database imports this package, so an
+// internal test importing it is a cycle. These wrappers expose the same fixture
+// to the external test package instead.
+
+// NewRework4HostForTest returns the command-modelling host fixture in the given
+// container state.
+func NewRework4HostForTest(t *testing.T, status string) ssh.SSHClient {
+	t.Helper()
+	return newRework4Host(t, status)
+}
+
+// Rework4HostConfig returns the saved configuration the fixture currently holds
+// on the container's disk.
+func Rework4HostConfig(client ssh.SSHClient) string {
+	h, ok := client.(*rework4Host)
+	if !ok {
+		return ""
+	}
+	return h.config
+}
+
+// NewPreservedAdoptionManagerForTest returns a manager over the given fixture.
+func NewPreservedAdoptionManagerForTest(client ssh.SSHClient) *AWGManager {
+	return NewAWGManager(&testAWGSSHProvider{client: client})
 }

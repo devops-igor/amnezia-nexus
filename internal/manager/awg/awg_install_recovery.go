@@ -713,7 +713,10 @@ func (m *AWGManager) verifyPublishedAWGPort(ctx context.Context, client ssh.SSHC
 // A record that is present is refreshed from the verified remote installation
 // rather than kept as it stands: its parameters may describe an installation
 // that no longer exists on the host, and this record is what the install handler
-// persists as the installed server.
+// persists as the installed server. A present record can also lack the nested
+// parameter container every backend consumer reads (a flat status marker), so
+// the container is created from the record's own entries before the refresh and
+// the client-only material stays readable through it.
 func keepAWGMetadataForInstallation(server *models.Server, existing *awgExistingInstallation) {
 	meta, ok := server.Protocols["awg"].(map[string]any)
 	if !ok || len(meta) == 0 {
@@ -722,6 +725,7 @@ func keepAWGMetadataForInstallation(server *models.Server, existing *awgExisting
 		return
 	}
 	meta["public_key"] = existing.PublicKey
+	ensureAWGParameterContainer(meta)
 	refreshVerifiedAWGParameters(meta, existing)
 	server.Protocols["awg"] = meta
 }

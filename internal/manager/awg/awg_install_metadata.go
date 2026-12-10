@@ -72,6 +72,48 @@ func awgMetadataContainers(meta map[string]any) []map[string]any {
 	return containers
 }
 
+// ensureAWGParameterContainer returns the nested parameter map the record's
+// consumers read, creating it from the record's own entries when the record does
+// not carry one.
+//
+// A record can be present, nonempty and still have no parameter container: the
+// server-status writer persists an installed marker with the identity it
+// discovered, and when its separate saved-configuration read fails it writes the
+// flat marker alone. Records written before the nested maps existed are flat in
+// the same way.
+//
+// Backend attachment, device rendering, client content-padding and
+// reachability select awg_params and nothing else (vpn.resolveServerAWGParams,
+// vpn.restoreBackendDevices and vpn.resolveBackendCredentials), while health
+// and the orchestrator probe fall back to the flat record. Refreshing only the
+// containers a record already has therefore leaves the verified wire settings
+// where the device never looks: the install reports success, and the resumed
+// device is rendered with default headers and no header-protection key.
+//
+// The container is seeded from the record's own entries, so the client-only
+// material no saved configuration can carry (the I1-I5 mimicry blobs, content
+// padding and client addressing) stays readable through the same map, and the
+// refresh that follows replaces every verified wire parameter in it. A record
+// that carries only the legacy params container gets that container under the
+// canonical key too, so no consumer is left reading a map the others do not.
+func ensureAWGParameterContainer(meta map[string]any) map[string]any {
+	for _, key := range []string{"awg_params", "params"} {
+		if nested, ok := meta[key].(map[string]any); ok && nested != nil {
+			meta["awg_params"] = nested
+			return nested
+		}
+	}
+	nested := make(map[string]any, len(meta)+1)
+	for key, value := range meta {
+		if key == "awg_params" || key == "params" {
+			continue
+		}
+		nested[key] = value
+	}
+	meta["awg_params"] = nested
+	return nested
+}
+
 // refreshVerifiedAWGParameters makes the stored record describe the installation
 // that was just verified: every parameter the saved configuration proves takes
 // the value it proves, and a parameter the configuration does not carry is
