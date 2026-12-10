@@ -675,12 +675,102 @@ func (m *AWGManager) verifyPublishedAWGPort(ctx context.Context, client ssh.SSHC
 	}
 }
 
+// awgVerifiedParameter is one parameter the saved server configuration proves,
+// together with every metadata spelling the panel stores it under.
+type awgVerifiedParameter struct {
+	value     string
+	spellings []string
+}
+
+// awgVerifiedServerParameters returns the parameters the verified remote
+// configuration proves and the metadata spellings each of them is stored under.
+//
+// The saved server configuration is the installation's own statement of what it
+// serves: the interface MTU and listen port, the obfuscation packet sizes and
+// magic headers, and the AWG 3.x header protection key, random-trailer and
+// cookie settings. Each is read back from that file, so a stored record that
+// disagrees with it describes an installation nobody is serving — while the
+// install handler persists that record as the installed server and backend
+// attachment and reachability checks read it back.
+//
+// The fields this list omits cannot come from the remote at all, so they are
+// preserved from the stored record rather than refreshed:
+//
+//   - i1-i5 and content_padding_addition are client-only: RenderServerConfig
+//     never writes them into the server configuration and ParseServerConfig
+//     never reads them back, so the panel's copy is their only source.
+//   - subnet_address, subnet_cidr, subnet_ip, dns1 and dns2 describe the
+//     client addressing the panel allocates, not what the container serves.
+//
+// Port and public_key are the installation's identity and are handled
+// separately by the caller.
+func awgVerifiedServerParameters(params *AWGParams, port string) []awgVerifiedParameter {
+	return []awgVerifiedParameter{
+		{port, []string{"port"}},
+		{params.MTU, []string{"mtu"}},
+		{params.JunkPacketCount, []string{"junk_packet_count", "Jc"}},
+		{params.JunkPacketMinSize, []string{"junk_packet_min_size", "Jmin"}},
+		{params.JunkPacketMaxSize, []string{"junk_packet_max_size", "Jmax"}},
+		{params.InitPacketJunkSize, []string{"init_packet_junk_size", "S1"}},
+		{params.ResponsePacketJunkSize, []string{"response_packet_junk_size", "S2"}},
+		{params.CookieReplyPacketJunkSize, []string{"cookie_reply_packet_junk_size"}},
+		{params.TransportPacketJunkSize, []string{"transport_packet_junk_size"}},
+		{params.InitPacketMagicHeader, []string{"init_packet_magic_header", "H1"}},
+		{params.ResponsePacketMagicHeader, []string{"response_packet_magic_header", "H2"}},
+		{params.UnderloadPacketMagicHeader, []string{"underload_packet_magic_header", "H3"}},
+		{params.TransportPacketMagicHeader, []string{"transport_packet_magic_header", "H4"}},
+		{params.HeaderProtectionKey, []string{"header_protection_key", "HeaderProtectionKey"}},
+		{params.RandomTrailers, []string{"random_trailers"}},
+		{params.DisableCookies, []string{"disable_cookies"}},
+	}
+}
+
+// awgMetadataContainers returns the maps an AWG record carries parameters in:
+// the record itself and the two nested parameter maps consumers read. A
+// container the record does not have stays absent rather than being invented.
+func awgMetadataContainers(meta map[string]any) []map[string]any {
+	containers := make([]map[string]any, 0, 3)
+	containers = append(containers, meta)
+	for _, key := range []string{"awg_params", "params"} {
+		if nested, ok := meta[key].(map[string]any); ok && nested != nil {
+			containers = append(containers, nested)
+		}
+	}
+	return containers
+}
+
+// refreshVerifiedAWGParameters makes the stored record describe the installation
+// that was just verified: every parameter the saved configuration proves takes
+// the value it proves, and a parameter the configuration does not carry is
+// removed instead of being left behind by an earlier installation. Everything
+// outside that set — the client-only CPS blobs and client addressing listed on
+// awgVerifiedServerParameters — is untouched.
+func refreshVerifiedAWGParameters(meta map[string]any, existing *awgExistingInstallation) {
+	containers := awgMetadataContainers(meta)
+	for _, param := range awgVerifiedServerParameters(existing.Params, existing.Port) {
+		for _, key := range param.spellings {
+			for _, container := range containers {
+				if param.value != "" {
+					container[key] = param.value
+					continue
+				}
+				delete(container, key)
+			}
+		}
+	}
+}
+
 // keepAWGMetadataForInstallation makes the panel's stored AWG metadata agree
 // with the installation that was just verified, without re-deriving it. The
 // saved configuration cannot carry the client-side obfuscation blobs (I1-I5) an
 // operator may rely on, so rewriting the record from the configuration would
 // discard live client material; only a record that is absent (for example after
 // a metadata write that never landed) is derived from the installation.
+//
+// A record that is present is refreshed from the verified remote installation
+// rather than kept as it stands: its parameters may describe an installation
+// that no longer exists on the host, and this record is what the install handler
+// persists as the installed server.
 func keepAWGMetadataForInstallation(server *models.Server, existing *awgExistingInstallation) {
 	meta, ok := server.Protocols["awg"].(map[string]any)
 	if !ok || len(meta) == 0 {
@@ -688,12 +778,8 @@ func keepAWGMetadataForInstallation(server *models.Server, existing *awgExisting
 		populateAWGServerProtocols(server, existing.PublicKey, existing.Params.Port, existing.Params)
 		return
 	}
-	if fmt.Sprint(meta["public_key"]) != existing.PublicKey {
-		meta["public_key"] = existing.PublicKey
-	}
-	if stored, err := canonicalAWGListenPort(fmt.Sprint(meta["port"])); err != nil || stored != existing.Port {
-		meta["port"] = existing.Port
-	}
+	meta["public_key"] = existing.PublicKey
+	refreshVerifiedAWGParameters(meta, existing)
 	server.Protocols["awg"] = meta
 }
 
