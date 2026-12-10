@@ -221,14 +221,6 @@ func udpPortBound(ssOut, port string) bool {
 }
 
 func (m *AWGManager) initializeServerKeysAndConfig(ctx context.Context, client ssh.SSHClient, port string, awgParams *AWGParams, opts ...any) error {
-	cName := m.resolveContainerName(ctx, client)
-	if !IsValidContainerName(cName) {
-		cName = m.containerName()
-	}
-	if !IsValidContainerName(cName) {
-		cName = "amnezia-awg2"
-	}
-
 	var extraParams map[string]any
 	var server *models.Server
 	for _, opt := range opts {
@@ -238,6 +230,22 @@ func (m *AWGManager) initializeServerKeysAndConfig(ctx context.Context, client s
 		case *models.Server:
 			server = v
 		}
+	}
+	// The fresh installation is verified against the endpoint this server
+	// advertises before any metadata is published or success is reported, so a
+	// caller that cannot name the server is refused here, before any remote
+	// work: it has no address to check and would otherwise report an
+	// unverified installation.
+	if server == nil {
+		return errors.New("cannot verify the installed AWG endpoint without the server it belongs to")
+	}
+
+	cName := m.resolveContainerName(ctx, client)
+	if !IsValidContainerName(cName) {
+		cName = m.containerName()
+	}
+	if !IsValidContainerName(cName) {
+		cName = "amnezia-awg2"
 	}
 
 	var serverPrivKey, serverPubKey string
@@ -359,11 +367,7 @@ iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || iptabl
 	// reconciliation runs for an identical repeat, so a fresh installation
 	// cannot report success for an endpoint clients cannot reach. It runs
 	// before the metadata this caller publishes and before success is reported.
-	advertised := ""
-	if server != nil {
-		advertised = server.Host
-	}
-	if err := m.verifyPublishedAWGPort(ctx, client, cName, port, advertised); err != nil {
+	if err := m.verifyPublishedAWGPort(ctx, client, cName, port, server.Host); err != nil {
 		return err
 	}
 	populateAWGServerProtocols(server, serverPubKey, port, awgParams)

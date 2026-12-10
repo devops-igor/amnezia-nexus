@@ -389,3 +389,24 @@ func TestFreshAWGInstallRequiresCoveringPublication(t *testing.T) {
 		})
 	}
 }
+
+// The publication is verified against the address the server advertises, so a
+// caller that cannot name the server cannot establish that its installation is
+// reachable. That is a refusal, not an unverified success: the alternative is
+// the defect this check exists to prevent, reported by a caller that simply had
+// no address to check.
+func TestFreshAWGInstallRequiresTheServerItVerifies(t *testing.T) {
+	h := newRework4Host(t, "missing")
+	mgr := NewAWGManager(&testAWGSSHProvider{client: h})
+
+	err := mgr.initializeServerKeysAndConfig(context.Background(), h, "51820", &AWGParams{MTU: "1280"})
+	if err == nil {
+		t.Fatal("an installation that cannot name its server reported success")
+	}
+	if !strings.Contains(err.Error(), "without the server it belongs to") {
+		t.Fatalf("error %q does not report the missing server", err)
+	}
+	if len(h.commands) != 0 {
+		t.Fatalf("the refused installation issued remote commands: %v", h.commands)
+	}
+}
