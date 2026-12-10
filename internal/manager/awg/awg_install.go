@@ -220,17 +220,26 @@ func udpPortBound(ssOut, port string) bool {
 	return false
 }
 
-func (m *AWGManager) initializeServerKeysAndConfig(ctx context.Context, client ssh.SSHClient, port string, awgParams *AWGParams, opts ...any) error {
-	var extraParams map[string]any
+// awgInstallOptions splits the optional values an install request carries into
+// the parameter map and the server the installation belongs to. The caller
+// supplies both through one variadic argument list, so reading them in one place
+// keeps the install body about the installation rather than about its arguments.
+func awgInstallOptions(opts []any) (map[string]any, *models.Server) {
+	var params map[string]any
 	var server *models.Server
 	for _, opt := range opts {
 		switch v := opt.(type) {
 		case map[string]any:
-			extraParams = v
+			params = v
 		case *models.Server:
 			server = v
 		}
 	}
+	return params, server
+}
+
+func (m *AWGManager) initializeServerKeysAndConfig(ctx context.Context, client ssh.SSHClient, port string, awgParams *AWGParams, opts ...any) error {
+	extraParams, server := awgInstallOptions(opts)
 	// The fresh installation is verified against the endpoint this server
 	// advertises before any metadata is published or success is reported, so a
 	// caller that cannot name the server is refused here, before any remote
