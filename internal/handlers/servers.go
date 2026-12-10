@@ -403,7 +403,7 @@ func (h *Handlers) ClearServerHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The clear is a host-wide teardown; see acquireHostTeardownLock for the
-	// resource it takes and the no-effect guarantee of a refusal.
+	// resources it takes, their fixed order and the no-effect guarantee of a refusal.
 	unlock, ok := h.acquireHostTeardownLock(ctx, w, client, serverID)
 	if !ok {
 		return

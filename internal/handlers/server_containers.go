@@ -70,6 +70,12 @@ func (h *Handlers) teardownServerContainers(ctx context.Context, client ssh.SSHC
 	return nil
 }
 
+// serverMutationLockResource names the per-server remote lock resource that the
+// container protocol managers serialize their mutations on.
+func serverMutationLockResource(serverID int64) string {
+	return fmt.Sprintf("server_%d", serverID)
+}
+
 // remoteMutationLockResource names the remote lock resource that serializes
 // mutations of protocol on this host. AWG anchors its lock to the physical interface
 // it manages, while the container protocols share the per-server resource their
@@ -79,7 +85,7 @@ func (h *Handlers) remoteMutationLockResource(ctx context.Context, client ssh.SS
 	if models.NormalizeProtocol(protocol) == models.ProtocolAWG && h.awgMgr != nil {
 		return h.awgMgr.ResolveLockResource(ctx, client, serverID)
 	}
-	return fmt.Sprintf("server_%d", serverID)
+	return serverMutationLockResource(serverID)
 }
 
 // acquireRemoteMutationLock takes the panel's existing checked remote lock for a
@@ -101,19 +107,56 @@ func (h *Handlers) acquireRemoteMutationLock(ctx context.Context, w http.Respons
 	return unlock, true
 }
 
-// acquireHostTeardownLock takes the checked remote lock a host-wide teardown needs
-// and reports whether it is held.
+// acquireHostTeardownLock takes the checked remote locks a host-wide teardown needs
+// and reports whether both are held.
 //
 // The administrative clear stops and removes every protocol container and then
-// deletes the configuration directories and the panel's records, so it owns this
-// server's per-server resource - the same key the container protocol managers
-// serialize on. A host whose exclusive kernel file lock cannot be established is
-// refused as a whole: no container is stopped or removed, no directory is deleted
-// and no record is changed. AWG anchors its own operations to the physical interface
-// resource (see remoteMutationLockResource); this is the host-wide resource for a
-// teardown that touches every protocol at once.
+// deletes the configuration directories and the panel's records, so it has to exclude
+// two independent remote resources for its whole duration:
+//
+//   - the per-server resource ("server_<id>") every container-protocol manager
+//     serializes its mutations on, and
+//   - the AWG interface resource ("iface_<name>") AWG configuration and peer
+//     operations serialize on, because this teardown removes the AWG installation
+//     those operations modify.
+//
+// The acquisition order is fixed: the per-server resource first, the AWG interface
+// resource second. It cannot form a cycle with any existing holder because no other
+// acquisition in the panel takes both resources. AWG configuration and peer writers
+// take their manager mutexes and then the interface resource and never the per-server
+// one; the Xray and Naive managers take their own mutex and then the per-server
+// resource and never the interface one; the Docker bootstrap takes the per-server
+// resource alone; the container toggle takes exactly one of the two depending on the
+// protocol. A deadlock needs a party that holds one resource and waits for the other,
+// so the single per-server -> interface direction introduced here closes no cycle.
+// This call also takes no manager mutex while it holds either remote lock, which
+// keeps the cycle round 4 removed from AWG uninstall - a manager mutex acquired under
+// the interface lock - from reappearing on this path.
+//
+// A host whose exclusive kernel file lock cannot be established, or whose lock is not
+// released within the acquisition budget, is refused as a whole: no container is
+// stopped or removed, no directory is deleted and no record is changed. When the
+// second acquisition fails the first is released before the refusal is returned, so a
+// refused teardown leaves no lock behind. A refusal is never reported as success.
 func (h *Handlers) acquireHostTeardownLock(ctx context.Context, w http.ResponseWriter, client ssh.SSHClient, serverID int64) (func(), bool) {
-	return h.acquireRemoteMutationLock(ctx, w, client, serverID, fmt.Sprintf("server_%d", serverID))
+	serverUnlock, ok := h.acquireRemoteMutationLock(ctx, w, client, serverID, serverMutationLockResource(serverID))
+	if !ok {
+		return nil, false
+	}
+	// Without an AWG manager this panel cannot run an AWG configuration or peer
+	// operation on the host, so only the per-server resource applies.
+	if h.awgMgr == nil {
+		return serverUnlock, true
+	}
+	ifaceUnlock, ok := h.acquireRemoteMutationLock(ctx, w, client, serverID, h.awgMgr.ResolveLockResource(ctx, client, serverID))
+	if !ok {
+		serverUnlock()
+		return nil, false
+	}
+	return func() {
+		ifaceUnlock()
+		serverUnlock()
+	}, true
 }
 
 // ToggleContainerHandler starts, stops, or restarts a protocol container.
