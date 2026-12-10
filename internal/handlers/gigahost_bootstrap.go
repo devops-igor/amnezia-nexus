@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
@@ -47,6 +48,19 @@ func (h *Handlers) ensureHostDockerPrerequisite(ctx context.Context, server *mod
 	if code == 0 && strings.Contains(strings.ToLower(out), "docker") {
 		return nil
 	}
+
+	// Installing Docker is a host mutation: a package update/install followed by a
+	// service enable and start. The panel's existing checked remote lock is taken
+	// before it, so a target whose exclusive kernel file lock cannot be established
+	// is refused while the host software is still untouched instead of after the
+	// bootstrap. The protocol's own install re-establishes the same boundary under
+	// its attempt-long acquisition; the release here is required because that
+	// acquisition is not reentrant.
+	unlock, err := awg.AcquireRemoteServerLock(ctx, client, fmt.Sprintf("server_%d", server.ID))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if _, errOut, dCode, err := client.RunSudoScript(ctx, dockerBootstrapScript); err != nil || dCode != 0 {
 		return fmt.Errorf("failed to bootstrap Docker prerequisite on host (code %d): %s, %w", dCode, errOut, err)

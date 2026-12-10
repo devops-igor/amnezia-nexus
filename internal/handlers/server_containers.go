@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
@@ -67,6 +68,95 @@ func (h *Handlers) teardownServerContainers(ctx context.Context, client ssh.SSHC
 		}
 	}
 	return nil
+}
+
+// serverMutationLockResource names the per-server remote lock resource that the
+// container protocol managers serialize their mutations on.
+func serverMutationLockResource(serverID int64) string {
+	return fmt.Sprintf("server_%d", serverID)
+}
+
+// remoteMutationLockResource names the remote lock resource that serializes
+// mutations of protocol on this host. AWG anchors its lock to the physical interface
+// it manages, while the container protocols share the per-server resource their
+// managers already take, so a container-control path takes the same checked boundary
+// the protocol's own operations take instead of a separate fence.
+func (h *Handlers) remoteMutationLockResource(ctx context.Context, client ssh.SSHClient, serverID int64, protocol string) string {
+	if models.NormalizeProtocol(protocol) == models.ProtocolAWG && h.awgMgr != nil {
+		return h.awgMgr.ResolveLockResource(ctx, client, serverID)
+	}
+	return serverMutationLockResource(serverID)
+}
+
+// acquireRemoteMutationLock takes the panel's existing checked remote lock for a
+// destructive handler before it runs its first remote command, and returns the
+// release function with true when the lock is held.
+//
+// On failure it writes the response itself - the typed capability or quiesce
+// instruction, or a generic failure - and returns false. Keeping the refusal in one
+// function is deliberate: a caller that inspected the error and chose to continue
+// would perform the very mutation the refusal exists to prevent.
+func (h *Handlers) acquireRemoteMutationLock(ctx context.Context, w http.ResponseWriter, client ssh.SSHClient, serverID int64, resource string) (func(), bool) {
+	unlock, err := awg.AcquireRemoteServerLock(ctx, client, resource)
+	if err != nil {
+		if !h.writeRemoteLockRefusalError(w, serverID, err) {
+			h.JSONError(w, http.StatusInternalServerError, "operation_failed", "Failed to acquire the remote lock for this operation")
+		}
+		return nil, false
+	}
+	return unlock, true
+}
+
+// acquireHostTeardownLock takes the checked remote locks a host-wide teardown needs
+// and reports whether both are held.
+//
+// The administrative clear stops and removes every protocol container and then
+// deletes the configuration directories and the panel's records, so it has to exclude
+// two independent remote resources for its whole duration:
+//
+//   - the per-server resource ("server_<id>") every container-protocol manager
+//     serializes its mutations on, and
+//   - the AWG interface resource ("iface_<name>") AWG configuration and peer
+//     operations serialize on, because this teardown removes the AWG installation
+//     those operations modify.
+//
+// The acquisition order is fixed: the per-server resource first, the AWG interface
+// resource second. It cannot form a cycle with any existing holder because no other
+// acquisition in the panel takes both resources. AWG configuration and peer writers
+// take their manager mutexes and then the interface resource and never the per-server
+// one; the Xray and Naive managers take their own mutex and then the per-server
+// resource and never the interface one; the Docker bootstrap takes the per-server
+// resource alone; the container toggle takes exactly one of the two depending on the
+// protocol. A deadlock needs a party that holds one resource and waits for the other,
+// so the single per-server -> interface direction introduced here closes no cycle.
+// This call also takes no manager mutex while it holds either remote lock, which
+// keeps the cycle round 4 removed from AWG uninstall - a manager mutex acquired under
+// the interface lock - from reappearing on this path.
+//
+// A host whose exclusive kernel file lock cannot be established, or whose lock is not
+// released within the acquisition budget, is refused as a whole: no container is
+// stopped or removed, no directory is deleted and no record is changed. When the
+// second acquisition fails the first is released before the refusal is returned, so a
+// refused teardown leaves no lock behind. A refusal is never reported as success.
+func (h *Handlers) acquireHostTeardownLock(ctx context.Context, w http.ResponseWriter, client ssh.SSHClient, serverID int64) (func(), bool) {
+	serverUnlock, ok := h.acquireRemoteMutationLock(ctx, w, client, serverID, serverMutationLockResource(serverID))
+	if !ok {
+		return nil, false
+	}
+	// Without an AWG manager this panel cannot run an AWG configuration or peer
+	// operation on the host, so only the per-server resource applies.
+	if h.awgMgr == nil {
+		return serverUnlock, true
+	}
+	ifaceUnlock, ok := h.acquireRemoteMutationLock(ctx, w, client, serverID, h.awgMgr.ResolveLockResource(ctx, client, serverID))
+	if !ok {
+		serverUnlock()
+		return nil, false
+	}
+	return func() {
+		ifaceUnlock()
+		serverUnlock()
+	}, true
 }
 
 // ToggleContainerHandler starts, stops, or restarts a protocol container.
@@ -126,6 +216,17 @@ func (h *Handlers) ToggleContainerHandler(w http.ResponseWriter, r *http.Request
 		h.JSONError(w, http.StatusBadRequest, "connection_failed", "SSH connection failed")
 		return
 	}
+
+	// Starting, stopping or restarting a protocol container is a remote mutation, so
+	// it takes the same checked remote lock the protocol's own operations take. A
+	// target whose exclusive kernel file lock cannot be established is refused before
+	// any docker command runs, and the operator gets the typed prerequisite
+	// instruction instead of a docker exit status.
+	unlock, ok := h.acquireRemoteMutationLock(ctx, w, client, serverID, h.remoteMutationLockResource(ctx, client, serverID, req.Protocol))
+	if !ok {
+		return
+	}
+	defer unlock()
 
 	var runOut, runStderr string
 	var runCode int

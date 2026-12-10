@@ -34,6 +34,9 @@ func scratchLock(t *testing.T) (res, lockPath string) {
 		for _, staged := range mustGlob(t, remoteLockLegacyGatePath(res)+".reclaimed.*") {
 			_ = os.RemoveAll(staged)
 		}
+		for _, probe := range mustGlob(t, remoteLockGuardPath(res)+".probe.*") {
+			_ = os.RemoveAll(probe)
+		}
 	})
 	return res, lockPath
 }

@@ -168,9 +168,10 @@ func (h *Handlers) SaveServerConfigHandler(w http.ResponseWriter, r *http.Reques
 }
 
 // writeXrayOrNaiveSaveError maps a NaiveProxy or Xray save failure to its response: the fixed
-// quiesce instruction first, then the invalid-configuration detail, then the generic failure.
+// remote lock refusal instruction first, then the invalid-configuration detail, then the
+// generic failure.
 func (h *Handlers) writeXrayOrNaiveSaveError(w http.ResponseWriter, serverID int64, saveErr error) {
-	if h.writeRemoteLockQuiesceError(w, serverID, saveErr) {
+	if h.writeRemoteLockRefusalError(w, serverID, saveErr) {
 		return
 	}
 	if errors.Is(saveErr, xray.ErrInvalidConfiguration) || errors.Is(saveErr, naive.ErrInvalidConfiguration) {
@@ -180,10 +181,11 @@ func (h *Handlers) writeXrayOrNaiveSaveError(w http.ResponseWriter, serverID int
 	h.JSONError(w, http.StatusInternalServerError, "apply_failed", "Failed to apply config")
 }
 
-// writeInstallError maps a protocol install failure to its response: the fixed quiesce
-// instruction first, then the pre-flight DNS validation detail, then the generic failure.
+// writeInstallError maps a protocol install failure to its response: the fixed remote lock
+// refusal instruction first, then the pre-flight DNS validation detail, then the generic
+// failure.
 func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err error) {
-	if h.writeRemoteLockQuiesceError(w, serverID, err) {
+	if h.writeRemoteLockRefusalError(w, serverID, err) {
 		return
 	}
 	if errors.Is(err, naive.ErrDNSValidation) || strings.Contains(err.Error(), "pre-flight DNS validation failed") {
@@ -193,11 +195,21 @@ func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err 
 	h.JSONError(w, http.StatusInternalServerError, "install_failed", "Failed to install protocol")
 }
 
+// writeUninstallError maps a protocol uninstall failure to its response: the fixed
+// remote lock refusal first, then the generic failure. A refusal is returned before the
+// manager's first stop or removal, so its caller must not clean up records either.
+func (h *Handlers) writeUninstallError(w http.ResponseWriter, serverID int64, err error) {
+	if h.writeRemoteLockRefusalError(w, serverID, err) {
+		return
+	}
+	h.JSONError(w, http.StatusInternalServerError, "uninstall_failed", fmt.Sprintf("Failed to remove protocol container: %v", err))
+}
+
 // writeAWGSaveError maps an AWG configuration-save failure to its response: a remote-lock
 // quiesce refusal first, then the quarantine the remote rollback failure requires, then the
 // existing post-apply and generic outcomes.
 func (h *Handlers) writeAWGSaveError(w http.ResponseWriter, ctx context.Context, server *models.Server, saveErr error) {
-	if h.writeRemoteLockQuiesceError(w, server.ID, saveErr) {
+	if h.writeRemoteLockRefusalError(w, server.ID, saveErr) {
 		return
 	}
 	if errors.Is(saveErr, awg.ErrConfigurationRollbackFailed) && h.vpnSvc != nil {
@@ -222,15 +234,28 @@ func (h *Handlers) writeAWGSaveError(w http.ResponseWriter, ctx context.Context,
 // remote command output to an operator.
 const remoteLockQuiesceDetail = "The server still has an unfinished operation from an older panel version. Let those remote operations finish, or clear the leftover lock gate directory on the server once no older panel is running, then try again."
 
-// writeRemoteLockQuiesceError writes the fixed operator response for a quiesce refusal and
-// reports whether it handled the error. Every other failure keeps its existing handling.
-func (h *Handlers) writeRemoteLockQuiesceError(w http.ResponseWriter, serverID int64, err error) bool {
-	if !errors.Is(err, awg.ErrRemoteLockLegacyGateUnproven) {
-		return false
+// remoteLockCapabilityDetail is the fixed, safe instruction returned when the target host
+// cannot establish the kernel file lock remote locking depends on. It names the prerequisite
+// and the administrator action, and states that nothing was changed, because that refusal
+// happens before any protected work. Being a constant it cannot carry remote command output.
+const remoteLockCapabilityDetail = "The server cannot provide the kernel file lock Nexus requires before it changes anything remotely. Install util-linux (the flock command) and make sure the lock directory is writable on a local filesystem that supports POSIX advisory file locking, then try again. Nothing on the server was changed."
+
+// writeRemoteLockRefusalError writes the fixed operator response for a remote lock refusal and
+// reports whether it handled the error: the quiesce instruction for an unfinished older-panel
+// operation, and the capability instruction for a host that cannot enforce the kernel lock.
+// Every other failure keeps its existing handling.
+func (h *Handlers) writeRemoteLockRefusalError(w http.ResponseWriter, serverID int64, err error) bool {
+	switch {
+	case errors.Is(err, awg.ErrRemoteLockLegacyGateUnproven):
+		slog.Warn("remote lock quiesce refusal reported to the operator", "server_id", serverID, "error", err)
+		h.JSONError(w, http.StatusConflict, "remote_lock_quiesce_required", remoteLockQuiesceDetail)
+		return true
+	case errors.Is(err, awg.ErrRemoteLockCapabilityUnsupported):
+		slog.Warn("remote lock capability refusal reported to the operator", "server_id", serverID, "error", err)
+		h.JSONError(w, http.StatusConflict, "remote_lock_unsupported", remoteLockCapabilityDetail)
+		return true
 	}
-	slog.Warn("remote lock quiesce refusal reported to the operator", "server_id", serverID, "error", err)
-	h.JSONError(w, http.StatusConflict, "remote_lock_quiesce_required", remoteLockQuiesceDetail)
-	return true
+	return false
 }
 
 func (h *Handlers) saveRawServerConfig(
