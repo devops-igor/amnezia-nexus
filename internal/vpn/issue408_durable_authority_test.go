@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -378,6 +379,8 @@ func TestCoalescedInvalidationAdvancesThePublishedIncarnation(t *testing.T) {
 // be able to commit until the map it would supersede is installed, because the
 // swap is a continuation of the same critical section rather than a later step.
 func TestDurableWriterCannotInterleaveWithTheAuthorizedMapSwap(t *testing.T) {
+	t.Run("actual_commit_continuation", durableWriterAtCommitContinuation)
+
 	ctx := t.Context()
 	svc, engine, changed, control := startTwoPeerEngine(t, "swap-window-writer")
 	db := svc.db
@@ -454,5 +457,94 @@ func TestDurableWriterCannotInterleaveWithTheAuthorizedMapSwap(t *testing.T) {
 	}
 	if _, tokenControl1, tracked := engine.Resolver().Authorize(ipControl); !tracked || tokenControl1 != tokenControl0 {
 		t.Fatalf("the unrelated peer was churned: tracked=%v token=%d want %d", tracked, tokenControl1, tokenControl0)
+	}
+}
+
+// durableWriterAtCommitContinuation observes the call AFTER plan's final read,
+// hook and selection. It delegates to the real resolver commit, so an unlock
+// immediately before that call cannot hide behind the earlier hook's exclusion.
+func durableWriterAtCommitContinuation(t *testing.T) {
+	svc, engine, changed, control := startTwoPeerEngine(t, "commit-continuation")
+	conn := portalConnOf(t, svc.db, changed.publicKey)
+	ip := netip.MustParseAddr(changed.assignedIP)
+	ipControl := netip.MustParseAddr(control.assignedIP)
+	_, tokenControl, _ := engine.resolver.Authorize(ipControl)
+	desired, _, err := engine.peerSync.desired(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := sortedKeysOf(desired)
+
+	// Removing only this fixture's map entry makes the real commit observable;
+	// device verification and durable intent remain the production inputs.
+	if _, removed := engine.resolver.Remove(changed.publicKey); !removed {
+		t.Fatal("fixture did not withdraw the owner before the observed commit")
+	}
+	written := make(chan error, 1)
+	var committed atomic.Bool
+	var invoked, early bool
+	err = func() error {
+		engine.peerSync.mu.Lock()
+		defer engine.peerSync.mu.Unlock()
+		owners := engine.peerSync.retainCandidates(desired, keys)
+		fence := &publicationFence{synchronizer: engine.peerSync, ctx: t.Context(), keys: keys, candidates: desired}
+		return engine.resolver.ReplaceFenced(owners, func(commit func(ingress.Publication) error) error {
+			return fence.plan(func(pub ingress.Publication) error {
+				invoked = true
+				started := make(chan struct{})
+				go func() {
+					close(started)
+					ok, err := svc.db.UpdateUser(t.Context(), conn.UserID, map[string]any{"enabled": false})
+					if err == nil && !ok {
+						err = errors.New("the access change did not commit")
+					}
+					if !committed.Load() {
+						err = errors.Join(err, errors.New("durable writer completed before the real map commit"))
+					}
+					written <- err
+				}()
+				<-started
+				select {
+				case writerErr := <-written:
+					early = true
+					t.Errorf("durable writer completed before the real map commit: %v", writerErr)
+				case <-time.After(300 * time.Millisecond):
+				}
+				if err := commit(pub); err != nil {
+					return err
+				}
+				owner, _, tracked := engine.resolver.Authorize(ip)
+				if !tracked || owner.ConnectionID != conn.ID {
+					t.Errorf("the real commit did not install its selected owner: tracked=%v owner=%+v", tracked, owner)
+				}
+				committed.Store(true)
+				return nil
+			})
+		})
+	}()
+	if err != nil {
+		t.Fatalf("fenced publication: %v", err)
+	}
+	if !invoked || !committed.Load() {
+		t.Fatal("the production plan did not invoke and complete the real map commit")
+	}
+	if !early {
+		select {
+		case err := <-written:
+			if err != nil {
+				t.Fatalf("the access change did not follow the real map commit: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the access change never committed after publication")
+		}
+	}
+	if err := engine.peerSync.reconcileNow(t.Context()); err != nil {
+		t.Fatalf("follow-up pass: %v", err)
+	}
+	if owner, _, tracked := engine.resolver.Authorize(ip); tracked {
+		t.Fatalf("the disabled peer is still authorized: %+v", owner)
+	}
+	if _, token, tracked := engine.resolver.Authorize(ipControl); !tracked || token != tokenControl {
+		t.Fatalf("the unrelated peer was churned: tracked=%v token=%d want %d", tracked, token, tokenControl)
 	}
 }
