@@ -364,6 +364,12 @@ func (m *AWGManager) inspectExistingAWGInstallation(ctx context.Context, client 
 // recoverAWGInstallation runs before random parameter/key generation. The remote
 // interface lock serializes it with peer/config changes, without holding m.mu
 // during SSH I/O. Never infer "fresh" from an unsuccessful inspect or read.
+//
+// The installation this adopts was left by an earlier attempt, and that attempt
+// may have been refused for the endpoint its container does not publish. Adoption
+// therefore takes the same publication proof the fresh path and the ordinary
+// repeat take, before any metadata is promoted: a retry cannot turn a refused
+// binding into an installed server by repeating the same request.
 func (m *AWGManager) recoverAWGInstallation(ctx context.Context, client ssh.SSHClient, server *models.Server) (bool, error) {
 	existing, err := m.inspectExistingAWGInstallation(ctx, client, server)
 	if err != nil {
@@ -378,6 +384,14 @@ func (m *AWGManager) recoverAWGInstallation(ctx context.Context, client ssh.SSHC
 		}
 	}
 	if err := m.verifyInstalledAWGRuntime(ctx, client, existing.Container, existing.Config); err != nil {
+		return false, err
+	}
+	// Saved configuration and the running interface agreeing only proves what
+	// the container serves. Docker publication is what makes that endpoint
+	// reachable, and it is the check a fresh attempt can have been refused for,
+	// so the same evidence is required here before this record is reported as
+	// installed.
+	if err := m.verifyPublishedAWGPort(ctx, client, existing.Container, existing.Port, server.Host); err != nil {
 		return false, err
 	}
 	// Replace only AWG metadata, so stale optional fields (e.g. a prior HP key)

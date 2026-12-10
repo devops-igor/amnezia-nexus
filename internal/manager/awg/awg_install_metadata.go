@@ -1,14 +1,16 @@
 package awg
 
+import "github.com/devops-igor/amnezia-nexus/internal/manager/awg/health"
+
 // awgVerifiedParameter is one parameter the saved server configuration proves,
-// together with every metadata spelling the panel stores it under.
+// named by the canonical key health.AWGParameters defines for it.
 type awgVerifiedParameter struct {
 	value     string
-	spellings []string
+	parameter string
 }
 
 // awgVerifiedServerParameters returns the parameters the verified remote
-// configuration proves and the metadata spellings each of them is stored under.
+// configuration proves.
 //
 // The saved server configuration is the installation's own statement of what it
 // serves: the interface MTU and listen port, the obfuscation packet sizes and
@@ -17,6 +19,11 @@ type awgVerifiedParameter struct {
 // disagrees with it describes an installation nobody is serving — while the
 // install handler persists that record as the installed server and backend
 // attachment and reachability checks read it back.
+//
+// Each parameter is named by its canonical key in the shared parameter table
+// rather than by a hand-written list of spellings: health.AWGParameterKeys
+// returns every spelling the panel's readers resolve that parameter from, so a
+// refresh cannot update one spelling while a reader still resolves another.
 //
 // The fields this list omits cannot come from the remote at all, so they are
 // preserved from the stored record rather than refreshed:
@@ -32,22 +39,22 @@ type awgVerifiedParameter struct {
 // caller writes the public key separately.
 func awgVerifiedServerParameters(params *AWGParams, port string) []awgVerifiedParameter {
 	return []awgVerifiedParameter{
-		{port, []string{"port"}},
-		{params.MTU, []string{"mtu"}},
-		{params.JunkPacketCount, []string{"junk_packet_count", "Jc"}},
-		{params.JunkPacketMinSize, []string{"junk_packet_min_size", "Jmin"}},
-		{params.JunkPacketMaxSize, []string{"junk_packet_max_size", "Jmax"}},
-		{params.InitPacketJunkSize, []string{"init_packet_junk_size", "S1"}},
-		{params.ResponsePacketJunkSize, []string{"response_packet_junk_size", "S2"}},
-		{params.CookieReplyPacketJunkSize, []string{"cookie_reply_packet_junk_size"}},
-		{params.TransportPacketJunkSize, []string{"transport_packet_junk_size"}},
-		{params.InitPacketMagicHeader, []string{"init_packet_magic_header", "H1"}},
-		{params.ResponsePacketMagicHeader, []string{"response_packet_magic_header", "H2"}},
-		{params.UnderloadPacketMagicHeader, []string{"underload_packet_magic_header", "H3"}},
-		{params.TransportPacketMagicHeader, []string{"transport_packet_magic_header", "H4"}},
-		{params.HeaderProtectionKey, []string{"header_protection_key", "HeaderProtectionKey"}},
-		{params.RandomTrailers, []string{"random_trailers"}},
-		{params.DisableCookies, []string{"disable_cookies"}},
+		{port, health.AWGParamPort},
+		{params.MTU, health.AWGParamMTU},
+		{params.JunkPacketCount, health.AWGParamJunkPacketCount},
+		{params.JunkPacketMinSize, health.AWGParamJunkPacketMinSize},
+		{params.JunkPacketMaxSize, health.AWGParamJunkPacketMaxSize},
+		{params.InitPacketJunkSize, health.AWGParamInitPacketJunkSize},
+		{params.ResponsePacketJunkSize, health.AWGParamResponsePacketJunkSize},
+		{params.CookieReplyPacketJunkSize, health.AWGParamCookieReplyJunkSize},
+		{params.TransportPacketJunkSize, health.AWGParamTransportJunkSize},
+		{params.InitPacketMagicHeader, health.AWGParamInitMagicHeader},
+		{params.ResponsePacketMagicHeader, health.AWGParamResponseMagicHeader},
+		{params.UnderloadPacketMagicHeader, health.AWGParamUnderloadMagicHeader},
+		{params.TransportPacketMagicHeader, health.AWGParamTransportMagicHeader},
+		{params.HeaderProtectionKey, health.AWGParamHeaderProtectionKey},
+		{params.RandomTrailers, health.AWGParamRandomTrailers},
+		{params.DisableCookies, health.AWGParamDisableCookies},
 	}
 }
 
@@ -74,14 +81,39 @@ func awgMetadataContainers(meta map[string]any) []map[string]any {
 func refreshVerifiedAWGParameters(meta map[string]any, existing *awgExistingInstallation) {
 	containers := awgMetadataContainers(meta)
 	for _, param := range awgVerifiedServerParameters(existing.Params, existing.Port) {
-		for _, key := range param.spellings {
-			for _, container := range containers {
-				if param.value != "" {
-					container[key] = param.value
-					continue
-				}
-				delete(container, key)
+		refreshVerifiedAWGParameter(containers, param)
+	}
+}
+
+// refreshVerifiedAWGParameter makes every stored spelling of one verified
+// parameter agree with the value the saved configuration proves, or removes them
+// all when that configuration does not carry the parameter.
+//
+// The spellings are the ones the panel's readers resolve, taken from
+// health.AWGParameterKeys, and a stored key is matched after normalization: a
+// record cannot keep a legacy alias (hpkey, listenport, randomtrailers) that a
+// reader still resolves while the refresh updated only the spelling this
+// producer writes. The canonical spelling is written whenever the parameter is
+// present, because some readers look it up by that exact key.
+func refreshVerifiedAWGParameter(containers []map[string]any, param awgVerifiedParameter) {
+	spellings := health.AWGParameterKeys(param.parameter)
+	owned := make(map[string]struct{}, len(spellings))
+	for _, spelling := range spellings {
+		owned[health.NormalizeAWGParameterKey(spelling)] = struct{}{}
+	}
+	for _, container := range containers {
+		for key := range container {
+			if _, agreed := owned[health.NormalizeAWGParameterKey(key)]; !agreed {
+				continue
 			}
+			if param.value == "" {
+				delete(container, key)
+				continue
+			}
+			container[key] = param.value
+		}
+		if param.value != "" {
+			container[param.parameter] = param.value
 		}
 	}
 }
