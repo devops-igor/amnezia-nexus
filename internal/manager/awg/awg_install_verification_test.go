@@ -2,6 +2,7 @@ package awg
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -312,6 +313,79 @@ func TestFreshAWGInstallReadbackMismatchIsNotSuccess(t *testing.T) {
 			// Verification is a readback only: every mutating step ran once
 			// and was not repeated to chase a passing state.
 			assertOnlyStepsIssued(t, h, freshInstallRequiredSteps)
+		})
+	}
+}
+
+// A fresh installation is published by the container this call creates, so the
+// publication rule that an identical repeat applies must gate the fresh path's
+// success too: a container whose effective binding does not cover the address
+// this server advertises serves nothing a client can reach, and reporting it as
+// installed publishes metadata for an endpoint that is not there.
+//
+// The wildcard binding is the control: the panel's own `-p port:port/udp` asks
+// Docker for every address, and that installation still succeeds.
+func TestFreshAWGInstallRequiresCoveringPublication(t *testing.T) {
+	cases := []struct {
+		name    string
+		hostIP  string
+		wantErr bool
+	}{
+		{name: "wildcard_binding_covers_advertised_address", hostIP: "0.0.0.0"},
+		{name: "restricted_binding_does_not_cover_advertised_address", hostIP: "127.0.0.1", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRework4Host(t, "missing")
+			h.publishedHostIP = tc.hostIP
+
+			server, err := installWithFreshProvisioning(t, h)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("a fresh installation publishing its address was refused: %v", err)
+				}
+				if _, ok := server.Protocols["awg"]; !ok {
+					t.Fatal("successful fresh install published no AWG metadata")
+				}
+				// The verification is a readback: the required steps still ran
+				// exactly once and nothing was retried.
+				assertOnlyStepsIssued(t, h, freshInstallRequiredSteps)
+				return
+			}
+			if err == nil {
+				t.Fatal("a fresh install whose publication does not cover the advertised address reported success")
+			}
+			if !errors.Is(err, ErrAWGInstallAddressNotPublished) {
+				t.Fatalf("failure is not typed as an unpublished address: %v", err)
+			}
+			if errors.Is(err, ErrAWGInstallPortNotPublished) {
+				t.Errorf("an address-only mismatch was reported as an unpublished port: %v", err)
+			}
+			for _, want := range []string{"51820", "does not cover the address this server advertises"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name %q", err, want)
+				}
+			}
+			assertNoMetadataPublished(t, server)
+			assertOnlyStepsIssued(t, h, freshInstallRequiredSteps)
+			// The refusal is the last observation of the attempt: nothing is
+			// reissued, reinitialized or retried to reach a passing state.
+			refusedAt := -1
+			for i, cmd := range h.commands {
+				if strings.Contains(cmd, "NetworkSettings.Ports") {
+					refusedAt = i
+				}
+			}
+			if refusedAt < 0 {
+				t.Fatal("the fresh install never inspected the container's publication")
+			}
+			for _, cmd := range h.commands[refusedAt+1:] {
+				for _, marker := range []string{"docker rm", "docker run", "docker pull", "docker build", "docker restart", "_amnz_awg0.conf", "_amnz_start.sh"} {
+					if strings.Contains(cmd, marker) {
+						t.Errorf("the refused installation was retried or reinitialized: %s", cmd)
+					}
+				}
+			}
 		})
 	}
 }

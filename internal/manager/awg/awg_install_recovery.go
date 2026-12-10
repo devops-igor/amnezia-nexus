@@ -652,6 +652,14 @@ func awgCheckUDPPublication(raw, port, advertised string) (awgPublicationStatus,
 // hostname the check cannot resolve is reported as unverified rather than
 // assumed reachable through whichever family happened to be published.
 func (m *AWGManager) verifyPublishedAWGPort(ctx context.Context, client ssh.SSHClient, name, port, advertised string) error {
+	// The container serves the port its configuration names, and Docker keys
+	// its port map by that number: a request may spell it with leading zeros
+	// while the container publishes the canonical value, so compare numbers.
+	canonicalPort, err := canonicalAWGListenPort(port)
+	if err != nil {
+		return err
+	}
+	port = canonicalPort
 	out, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("docker inspect -f '{{json .NetworkSettings.Ports}}' %s", ssh.EscapeShellArg(name)))
 	if err != nil || code != 0 {
 		return errors.New("cannot read the published AWG port mapping")

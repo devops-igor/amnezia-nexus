@@ -2,6 +2,7 @@ package awg
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -181,6 +182,19 @@ func (m *mockAWGSSHClient) defaultRunSudo(cmd string) (string, string, int, erro
 	}
 	if strings.Contains(cmd, "wireguard_psk.key") {
 		return "serverPSK1234567890123456789012345678901234=", "", 0, nil
+	}
+	if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, "NetworkSettings.Ports") {
+		// Model Docker's publication of the panel's own `docker run -p
+		// port:port/udp`: the host port of the same number forwards to the
+		// container port on every IPv4 address. The container port is read
+		// from the configuration this fake has stored, which the provisioning
+		// copy step has already replaced with the requested installation.
+		values, _, _ := ParseServerConfig(string(m.files["/opt/amnezia/awg/awg0.conf"]))
+		listenPort := strings.TrimSpace(values["port"])
+		if listenPort == "" {
+			return "{}", "", 0, nil
+		}
+		return fmt.Sprintf(`{"%s/udp":[{"HostIp":"0.0.0.0","HostPort":"%s"}]}`, listenPort, listenPort), "", 0, nil
 	}
 	if strings.Contains(cmd, "showconf awg0") {
 		// Model the running interface: the refreshed entrypoint applies the

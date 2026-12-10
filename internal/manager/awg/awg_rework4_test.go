@@ -112,6 +112,16 @@ func awgDockerRunPublishedPort(cmd string) (host, container string, ok bool) {
 	return m[1], m[2], true
 }
 
+// awgPublishedPortKey spells a requested port the way Docker keys its port map:
+// as the number the container serves, so a request that spells the port with
+// leading zeros publishes the same entry as the engine renders it.
+func awgPublishedPortKey(raw string) string {
+	if canonical, err := canonicalAWGListenPort(raw); err == nil {
+		return canonical
+	}
+	return raw
+}
+
 func (h *rework4Host) requiredStepFailure() (string, string, int, error) {
 	if h.transportUnknown {
 		if h.stepTransportErr != nil {
@@ -218,7 +228,7 @@ func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, s
 	case strings.Contains(cmd, "docker run -d"):
 		h.status = "running"
 		if host, container, ok := awgDockerRunPublishedPort(cmd); ok {
-			h.published = map[string]string{container: host}
+			h.published = map[string]string{awgPublishedPortKey(container): awgPublishedPortKey(host)}
 		}
 	}
 	return h.mockAWGSSHClient.defaultRunSudo(cmd)

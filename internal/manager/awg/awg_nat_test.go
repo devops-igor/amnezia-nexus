@@ -17,12 +17,15 @@ import (
 )
 
 // startScriptRenderedForTest runs initializeServerKeysAndConfig against the
-// mock SSH client and returns the uploaded start.sh contents.
+// mock SSH client and returns the uploaded start.sh contents. The advertised
+// address is the one a fresh installation is verified against, so the fixture
+// supplies the literal address such an installation publishes on.
 func startScriptRenderedForTest(t *testing.T) string {
 	t.Helper()
 	ctx := context.Background()
 	client := newMockAWGSSHClient()
-	if err := initializeServerKeysAndConfig(ctx, client, "55424", &AWGParams{MTU: "1280"}); err != nil {
+	server := &models.Server{ID: 900, Host: "198.51.100.90"}
+	if err := initializeServerKeysAndConfig(ctx, client, "55424", &AWGParams{MTU: "1280"}, server); err != nil {
 		t.Fatalf("initializeServerKeysAndConfig failed: %v", err)
 	}
 	script, ok := client.files["/tmp/_amnz_start.sh"]

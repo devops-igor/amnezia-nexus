@@ -355,6 +355,17 @@ iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || iptabl
 	if err := m.verifyFreshAWGInstallation(ctx, client, cName, serverConfig); err != nil {
 		return err
 	}
+	// One publication verification serves both paths: this is the same check
+	// reconciliation runs for an identical repeat, so a fresh installation
+	// cannot report success for an endpoint clients cannot reach. It runs
+	// before the metadata this caller publishes and before success is reported.
+	advertised := ""
+	if server != nil {
+		advertised = server.Host
+	}
+	if err := m.verifyPublishedAWGPort(ctx, client, cName, port, advertised); err != nil {
+		return err
+	}
 	populateAWGServerProtocols(server, serverPubKey, port, awgParams)
 	return nil
 }
@@ -494,8 +505,8 @@ func populateAWGServerProtocols(server *models.Server, serverPubKey, port string
 	server.Protocols["awg"] = awgMeta
 }
 
-func initializeServerKeysAndConfig(ctx context.Context, client ssh.SSHClient, port string, awgParams *AWGParams) error {
-	return (&AWGManager{}).initializeServerKeysAndConfig(ctx, client, port, awgParams)
+func initializeServerKeysAndConfig(ctx context.Context, client ssh.SSHClient, port string, awgParams *AWGParams, server *models.Server) error {
+	return (&AWGManager{}).initializeServerKeysAndConfig(ctx, client, port, awgParams, server)
 }
 
 // normalizeAWGProfile maps a requested profile name onto the one
