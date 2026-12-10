@@ -104,13 +104,17 @@ func (s *Service) DisconnectUser(ctx context.Context, userID string) error {
 			s.preDisconnectCloseHookForTest(sess.PeerPublicKey, sess.ID)
 		}
 		retirement, err := s.closeAndRetireSession(ctx, sess, "disconnected", true)
-		if err != nil {
-			// This session is still live and still owns its route, affinity
-			// and count; the user's remaining sessions are disconnected anyway.
-			errs = append(errs, err)
-			continue
-		}
+		// The retirement handle is collected BEFORE the error is examined
+		// (issue #408 F408-07). closeAndRetireSession has already retired this
+		// session's forwarder route generation, and a durable row deletion
+		// failure does not undo that: returning without the handle would let
+		// the bulk disconnect report completion while an admitted write of the
+		// retired generation is still in flight, which no later path joins. A
+		// not-found close returns the zero handle, whose Wait is a no-op.
 		retirements = append(retirements, retirement)
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	return errors.Join(errs...)

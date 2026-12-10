@@ -112,10 +112,10 @@ type repairOutcome struct {
 // may be re-authorized, quiesces (revokes and removes) every non-stable peer,
 // re-adds what the durable set wants and verifies the result. It never
 // publishes: the caller publishes only what this pass independently proved.
-func (s *peerSynchronizer) repairRuntime(ctx context.Context, desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus) repairOutcome {
+func (s *peerSynchronizer) repairRuntime(ctx context.Context, desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus, principals map[string]string) repairOutcome {
 	// Classify the upstream peer set, then withdraw the ownership of every
 	// address in transition BEFORE any of it is re-authorized.
-	refused := s.crossPrincipalRefusals(desired)
+	refused := s.crossPrincipalRefusals(desired, principals)
 	stableActual, retireKeys, handoffKeys := s.classifyActual(actual, desired, refused)
 	out := repairOutcome{removed: s.withdrawTransitionOwnership(retireKeys, desired, stableActual), stable: stableActual, refused: refused}
 

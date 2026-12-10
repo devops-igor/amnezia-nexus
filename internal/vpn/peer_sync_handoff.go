@@ -95,6 +95,14 @@ func (s *peerSynchronizer) predecessorOwnership(key string) (ingress.PeerOwnersh
 // may be closed because its repair is incomplete, and the next pass must still
 // be able to tell "this key was authorized for that principal" from "this key
 // is new" (issue #408 F408-05).
+//
+// Dropping the evidence here does NOT drop the credential's principal: what is
+// settled is the WRITER-BARRIER evidence of a transition that is over. Which
+// principal the credential was issued to is recorded durably and write-once at
+// the point the pair is first read (peer_credential_principals, see
+// peer_sync_credential.go), and teardown never removes it, so the
+// cross-principal refusal still knows the previous principal after this map has
+// forgotten it (issue #408 F408-06).
 func (s *peerSynchronizer) settleRetained(desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus, published map[string]struct{}) {
 	for key := range s.retainedOwners {
 		if _, ok := published[key]; ok {

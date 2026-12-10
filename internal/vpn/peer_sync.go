@@ -935,7 +935,7 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// may outlive it, so it is not what authorizes publication: the decision
 	// re-reads durable intent under its own exclusion and binds each retained
 	// authorization to the authority it was published under (F408-02A).
-	desired, invalid, err := s.readDesired(ctx)
+	desired, invalid, principals, err := s.readPassIntent(ctx)
 	if err != nil {
 		// A failed durable read cannot justify keeping stale plaintext
 		// ownership, especially just after a committed revocation. It
@@ -988,7 +988,7 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// Repair the runtime to match the desired set. Nothing is published here:
 	// every transition address stays closed until this half has removed and
 	// joined the predecessor writers and the upstream device verifies.
-	repair := s.repairRuntime(ctx, desired, actual)
+	repair := s.repairRuntime(ctx, desired, actual, principals)
 
 	// Re-evaluate the divergence from the POST-REPAIR counts (issue #424
 	// round 6, finding 1). The evaluation above ran from the counts read

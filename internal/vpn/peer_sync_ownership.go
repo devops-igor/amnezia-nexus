@@ -438,14 +438,18 @@ func (s *peerSynchronizer) failClosedWithoutStatus(ctx context.Context, desired 
 // until a DIFFERENT credential is issued; only the same principal (a connection
 // replacement or reopen) keeps the writer barrier and is re-authorized.
 //
-// The predecessor principal is read from the resolver's published record or the
-// retained evidence, i.e. from what this engine actually authorized before —
-// never inferred from the absence of a record.
-func (s *peerSynchronizer) crossPrincipalRefusals(desired map[string]desiredPeer) map[string]error {
+// The predecessor principal is read from the durable credential-principal
+// record, the resolver's published record and the retained evidence — i.e. from
+// what this installation actually issued the credential to, never inferred from
+// the absence of a record (issue #408 F408-06). The durable record is what
+// answers after the temporary teardown evidence has been settled, so a
+// credential released by one principal is still refused for another long after
+// its peer, session and connection rows are gone.
+func (s *peerSynchronizer) crossPrincipalRefusals(desired map[string]desiredPeer, principals map[string]string) map[string]error {
 	refused := make(map[string]error)
 	for key, want := range desired {
 		prev, known := s.predecessorOwnership(key)
-		if !known || prev.UserID == want.owner.UserID {
+		if !credentialConflictsPrincipal(key, want.owner.UserID, principals, prev, known) {
 			continue
 		}
 		refused[key] = fmt.Errorf(
