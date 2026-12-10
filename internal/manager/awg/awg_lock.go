@@ -74,6 +74,11 @@ const (
 	// distinct from every other refusal and from a timeout so callers can recognize the
 	// condition without parsing remote output.
 	remoteLockExitLegacyGateUnproven = 3
+	// remoteLockExitCapabilityUnsupported is the exit status acquisition and release use when
+	// the target cannot establish the exclusive kernel file lock they are built on. It is
+	// distinct from a timeout (1) and from the legacy-gate refusal (3), so a caller turns it
+	// into a specific operator instruction instead of parsing remote output.
+	remoteLockExitCapabilityUnsupported = 4
 	// remoteLockReleaseGuardSeconds bounds how long a release waits for the acquisition
 	// guard before giving up. A release that cannot take the guard leaves the canonical
 	// lock in place rather than removing it while a contender is inside its own critical
@@ -300,6 +305,37 @@ func remoteLockGuardPath(resource any) string {
 	return remoteLockPath(resource) + remoteLockGuardSuffix
 }
 
+// remoteLockCapabilityProbeShell returns the shell that establishes, before anything on the
+// target is touched, that its filesystem enforces the exclusive kernel file lock the
+// acquisition and release guards are built on.
+//
+// `command -v flock` can only prove that something named flock is reachable. A program that
+// reports success without asking the kernel for a lock looks exactly like a working one from
+// outside, and would let two participants into the critical section while every later step
+// still reported success. The probe therefore asks the kernel directly, on a private file
+// beside the guard: it takes an exclusive lock, then asks for a second exclusive lock through
+// a second open file description. A filesystem that enforces advisory locks refuses the
+// second; one that does not grants both. Either answer is definite for this host, and neither
+// depends on a distribution name, a version string or a timeout.
+//
+// The probe file is private to this invocation, so it cannot be contended, and it is removed
+// on every path. The probe is not part of the lock protocol: nothing on the host is read,
+// written or removed because of it apart from the probe file itself. It runs before the legacy
+// gate sweep, so a target whose lock support is unproven is not even asked to give up a
+// provably stale legacy gate directory.
+func remoteLockCapabilityProbeShell(action string) string {
+	return `cap_probe="$gate_path.probe.$$"; cap_rc=0; ` +
+		`( exec 8>>"$cap_probe" 2>/dev/null || exit 11; ` +
+		`flock -x -n 8 2>/dev/null || exit 12; ` +
+		`exec 7>>"$cap_probe" 2>/dev/null || exit 13; ` +
+		`if flock -x -n 7 2>/dev/null; then flock -u 7 2>/dev/null; exit 14; fi; ` +
+		`flock -u 7 2>/dev/null; exec 7>&- 2>/dev/null; ` +
+		`flock -u 8 2>/dev/null; exec 8>&- 2>/dev/null; exit 0 ) || cap_rc=$?; ` +
+		`rm -f "$cap_probe" 2>/dev/null; ` +
+		fmt.Sprintf(`if [ "$cap_rc" -ne 0 ]; then echo "remote lock refused: this target cannot enforce the kernel file lock required for safe remote locking (capability probe failed with status $cap_rc); refusing to %s remote lock on $flock_path" >&2; exit %d; fi; `,
+			action, remoteLockExitCapabilityUnsupported)
+}
+
 // remoteLockLegacyGatePath returns the path of the directory the pre-#222 shell protocol
 // used as its acquisition gate for a resource.
 func remoteLockLegacyGatePath(resource any) string {
@@ -367,7 +403,8 @@ func remoteLockAcquireCmd(resource any, token string) string {
 	escapedToken := ssh.EscapeShellArg(token)
 	return fmt.Sprintf(
 		`flock_path=%s; gate_path=%s; timeout=%d; `+
-			`command -v flock >/dev/null 2>&1 || { echo "flock is not available on this host; refusing to acquire remote lock on $flock_path" >&2; exit 1; }; `+
+			`command -v flock >/dev/null 2>&1 || { echo "flock is not available on this host; refusing to acquire remote lock on $flock_path" >&2; exit %d; }; `+
+			`%s`+
 			`%s`+
 			`start=$(date +%%s); `+
 			`exec 9>>"$gate_path" || { echo "cannot open remote lock guard $gate_path; refusing to acquire" >&2; exit 1; }; `+
@@ -388,6 +425,8 @@ func remoteLockAcquireCmd(resource any, token string) string {
 		ssh.EscapeShellArg(lockDir),
 		ssh.EscapeShellArg(remoteLockGuardPath(resource)),
 		remoteLockAcquireTimeoutSeconds,
+		remoteLockExitCapabilityUnsupported,
+		remoteLockCapabilityProbeShell("acquire"),
 		remoteLockLegacyGateSweepShell(),
 		remoteLockCanonicalClaimShell(),
 		escapedToken,
@@ -407,7 +446,8 @@ func remoteLockReleaseCmd(resource any, token string) string {
 	escapedToken := ssh.EscapeShellArg(token)
 	return fmt.Sprintf(
 		`flock_path=%s; gate_path=%s; guard_wait=%d; `+
-			`command -v flock >/dev/null 2>&1 || { echo "flock is not available on this host; refusing to release remote lock on $flock_path" >&2; exit 1; }; `+
+			`command -v flock >/dev/null 2>&1 || { echo "flock is not available on this host; refusing to release remote lock on $flock_path" >&2; exit %d; }; `+
+			`%s`+
 			`exec 9>>"$gate_path" || { echo "cannot open remote lock guard $gate_path; refusing to release" >&2; exit 1; }; `+
 			`if ! flock -x -w "$guard_wait" 9; then echo "timed out waiting for remote lock guard $gate_path; refusing to release" >&2; exit 1; fi; `+
 			`cur_owner=$(cat "$flock_path/owner" 2>/dev/null); `+
@@ -416,6 +456,8 @@ func remoteLockReleaseCmd(resource any, token string) string {
 		ssh.EscapeShellArg(lockDir),
 		ssh.EscapeShellArg(remoteLockGuardPath(resource)),
 		remoteLockReleaseGuardSeconds,
+		remoteLockExitCapabilityUnsupported,
+		remoteLockCapabilityProbeShell("release"),
 		escapedToken,
 		escapedToken,
 		escapedToken,
@@ -465,14 +507,22 @@ func (m *AWGManager) ResolveLockResource(ctx context.Context, client ssh.SSHClie
 }
 
 // remoteLockAcquireError turns a failed acquisition into the error a caller receives: the
-// recognizable quiesce refusal when the command used its dedicated status, otherwise the
-// existing detailed failure. The remote detail is logged in both cases and only ever reaches
-// an operator through a handler's fixed message.
+// recognizable quiesce refusal when the command used its dedicated status, the recognizable
+// capability refusal when it could not establish the kernel lock it requires, and otherwise
+// the existing detailed failure. The remote detail is logged in both recognizable cases and
+// only ever reaches an operator through a handler's fixed message.
 func remoteLockAcquireError(resource any, errOut string, code int, transportErr error) error {
-	if transportErr == nil && code == remoteLockExitLegacyGateUnproven {
-		slog.Warn("remote lock acquisition refused: the target host has an unfinished operation from an older panel version",
-			"resource", resource, "detail", strings.TrimSpace(errOut))
-		return fmt.Errorf("%w (resource %v)", ErrRemoteLockLegacyGateUnproven, resource)
+	if transportErr == nil {
+		switch code {
+		case remoteLockExitLegacyGateUnproven:
+			slog.Warn("remote lock acquisition refused: the target host has an unfinished operation from an older panel version",
+				"resource", resource, "detail", strings.TrimSpace(errOut))
+			return fmt.Errorf("%w (resource %v)", ErrRemoteLockLegacyGateUnproven, resource)
+		case remoteLockExitCapabilityUnsupported:
+			slog.Warn("remote lock acquisition refused: the target host cannot establish the kernel file lock required for safe remote locking",
+				"resource", resource, "detail", strings.TrimSpace(errOut))
+			return fmt.Errorf("%w (resource %v)", ErrRemoteLockCapabilityUnsupported, resource)
+		}
 	}
 	return fmt.Errorf("failed to acquire remote server lock on resource %v (exit code %d): %s: %w", resource, code, strings.TrimSpace(errOut), transportErr)
 }
@@ -485,6 +535,17 @@ func remoteLockAcquireError(resource any, errOut string, code int, transportErr 
 // runs. The error deliberately carries no remote command output, so a handler cannot leak one
 // by rendering it, and every other acquisition failure keeps its existing handling.
 var ErrRemoteLockLegacyGateUnproven = errors.New("remote lock refused: the target host still has an unfinished operation from an older panel version")
+
+// ErrRemoteLockCapabilityUnsupported reports that acquisition was refused because the target
+// host could not establish that it enforces the exclusive kernel file lock the panel's remote
+// locking is built on: the lock program is missing, cannot take a lock, or the filesystem does
+// not keep two exclusive locks apart.
+//
+// Nothing on that host was changed before the refusal: no canonical lock, no configuration
+// write, no container restart and no lock removal. Like ErrRemoteLockLegacyGateUnproven it
+// carries no remote command output, so a handler cannot leak one by rendering it, and every
+// other acquisition failure keeps its existing handling.
+var ErrRemoteLockCapabilityUnsupported = errors.New("remote lock refused: the target host cannot enforce the kernel file lock the panel requires")
 
 // AcquireRemoteServerLock acquires a remote shell lock for the given resource on the target host.
 func AcquireRemoteServerLock(ctx context.Context, client ssh.SSHClient, resource any) (func(), error) {
