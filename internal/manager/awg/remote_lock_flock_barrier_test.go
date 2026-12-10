@@ -111,7 +111,7 @@ func TestRemoteLock_GuardRequiresFlock(t *testing.T) {
 	restricted.Env = append(os.Environ(), "PATH="+binDir)
 	out, err := restricted.CombinedOutput()
 	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != remoteLockExitCapabilityUnsupported {
 		t.Fatalf("acquisition without flock did not fail closed: err=%v out=%s", err, out)
 	}
 	if !strings.Contains(string(out), "flock is not available on this host") {
@@ -132,7 +132,7 @@ func TestRemoteLock_GuardRequiresFlock(t *testing.T) {
 	restrictedRelease.Env = append(os.Environ(), "PATH="+binDir)
 	relOut, relErr := restrictedRelease.CombinedOutput()
 	var relExit *exec.ExitError
-	if !errors.As(relErr, &relExit) || relExit.ExitCode() != 1 {
+	if !errors.As(relErr, &relExit) || relExit.ExitCode() != remoteLockExitCapabilityUnsupported {
 		t.Fatalf("release without flock did not fail closed: err=%v out=%s", relErr, relOut)
 	}
 	if !strings.Contains(string(relOut), "refusing to release") {
