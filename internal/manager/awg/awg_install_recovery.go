@@ -394,10 +394,16 @@ func (m *AWGManager) recoverAWGInstallation(ctx context.Context, client ssh.SSHC
 	if err := m.verifyPublishedAWGPort(ctx, client, existing.Container, existing.Port, server.Host); err != nil {
 		return false, err
 	}
-	// Replace only AWG metadata, so stale optional fields (e.g. a prior HP key)
-	// cannot survive when the actual saved installation uses AWG 2.x semantics.
-	delete(server.Protocols, "awg")
-	populateAWGServerProtocols(server, existing.PublicKey, existing.Params.Port, existing.Params)
+	// Refresh the record in place. The saved configuration cannot carry the
+	// client-only material a fresh install generated (the I1-I5 mimicry blobs and
+	// the content padding addition), so replacing the record with one derived
+	// from the installation would silently discard live client settings on a
+	// retry that still reports success. keepAWGMetadataForInstallation refreshes
+	// every verified parameter — including removing a stale optional spelling
+	// such as a prior header-protection key when the saved installation uses
+	// AWG 2.x semantics — and leaves the client-only and unrelated fields alone;
+	// only a record that is absent is derived from the installation.
+	keepAWGMetadataForInstallation(server, existing)
 	m.setCachedContainerForClient(client, existing.Container)
 	return true, nil
 }

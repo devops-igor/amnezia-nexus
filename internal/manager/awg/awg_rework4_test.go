@@ -234,6 +234,21 @@ func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, s
 	return h.mockAWGSSHClient.defaultRunSudo(cmd)
 }
 
+// awgStoredParameterContainers returns the maps an AWG record carries its
+// parameters in — the record itself and whichever nested parameter maps it has.
+// A record written by this package carries both; a record that predates them is
+// read through its own flat entries, so an assertion about the stored parameters
+// must ask the record rather than assume a shape.
+func awgStoredParameterContainers(meta map[string]any) []map[string]any {
+	containers := []map[string]any{meta}
+	for _, key := range []string{"awg_params", "params"} {
+		if nested, ok := meta[key].(map[string]any); ok && nested != nil {
+			containers = append(containers, nested)
+		}
+	}
+	return containers
+}
+
 func TestRework4RetryPreservesInstalledState(t *testing.T) {
 	for _, state := range []string{"running", "exited", "created"} {
 		t.Run(state, func(t *testing.T) {
@@ -258,10 +273,16 @@ func TestRework4RetryPreservesInstalledState(t *testing.T) {
 					t.Fatal("metadata did not use actual saved identity/port")
 				}
 				parsed, _, _ := ParseServerConfig(before)
-				wire := meta["awg_params"].(map[string]any)
-				for k, v := range parsed {
-					if _, ok := wire[k]; ok && wire[k] != v {
-						t.Errorf("metadata %s differs from disk", k)
+				// The preserved path refreshes the record the server already
+				// carries instead of rebuilding it from the configuration, so a
+				// record seeded without the nested parameter maps keeps its flat
+				// shape. Every container the record does carry must still
+				// describe the installation on disk.
+				for _, wire := range awgStoredParameterContainers(meta) {
+					for k, v := range parsed {
+						if _, ok := wire[k]; ok && wire[k] != v {
+							t.Errorf("metadata %s differs from disk", k)
+						}
 					}
 				}
 				if s.Protocols["other"] != "retained" {
@@ -306,9 +327,18 @@ func TestRework4LegacyAndShowconfSemantics(t *testing.T) {
 	if _, ok := meta["HeaderProtectionKey"]; ok {
 		t.Fatal("stale HP key survived legacy recovery")
 	}
-	wire := meta["awg_params"].(map[string]any)
-	if wire["cookie_reply_packet_junk_size"] != "" || wire["transport_packet_junk_size"] != "" {
-		t.Fatal("legacy absent S3/S4 replaced by new-install defaults")
+	// The saved configuration of this legacy installation carries no S3/S4, so
+	// the adoption must not invent one for the record it keeps: those spellings
+	// may be absent or empty, never a generated default. (This fixture seeds a
+	// record that predates the nested parameter maps, and the preserved path
+	// refreshes a record in place instead of rebuilding it from the
+	// configuration.)
+	for _, wire := range awgStoredParameterContainers(meta) {
+		for _, key := range []string{"cookie_reply_packet_junk_size", "transport_packet_junk_size", "underload_packet_junk_size", "S3", "S4"} {
+			if got, present := wire[key]; present && got != "" {
+				t.Fatalf("legacy absent S3/S4 replaced by a default: %q = %v", key, got)
+			}
+		}
 	}
 }
 
