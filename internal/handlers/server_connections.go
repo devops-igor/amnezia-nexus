@@ -787,6 +787,14 @@ func (h *Handlers) handleClientConfigError(w http.ResponseWriter, err error) {
 		h.JSONError(w, http.StatusNotFound, "not_found", msg)
 		return
 	}
+	// A credential durably bound to another principal is a forbidden request,
+	// not a server fault (issue #408). The service refuses it by
+	// wrapping ErrAccessDenied, whose text does not contain the "forbidden"
+	// token the substring check below looks for.
+	if errors.Is(err, vpn.ErrAccessDenied) {
+		h.JSONError(w, http.StatusForbidden, "forbidden", "Access denied")
+		return
+	}
 	msgLower := strings.ToLower(err.Error())
 	if strings.Contains(msgLower, "unauthorized") || strings.Contains(msgLower, "forbidden") {
 		h.JSONError(w, http.StatusForbidden, "forbidden", err.Error())

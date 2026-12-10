@@ -11,10 +11,17 @@ package ingress
 //   - publication LATENCY: how long the window is, and how it scales with the
 //     number of published addresses (the fence set, not the candidate count),
 //     plus how much of that window the durable read occupies.
-//   - QUEUE GROWTH: what happens to admissions on addresses that are not part
-//     of the change while the window is open — they queue on their address
-//     fences for the duration of the window, which is bounded work, not lost
-//     work and not unbounded memory.
+//   - FENCE CONTENTION: what happens to admissions on addresses that are not
+//     part of the change while the window is open — they wait on their
+//     address fences for the duration of the window, which is bounded work,
+//     not lost work.
+//
+// This is NOT a packet-queue measurement. The number below is how long
+// unrelated ADMISSIONS wait on the resolver's address fence; it says nothing
+// about the portal's bounded VirtualTUN packet queue. That queue's backlog
+// observables are OutboundDepth / OutboundPeak and the queue-full drop
+// counter, which this fixture does not drive. Earlier wording called this
+// "queue growth" and was wrong; it is fence contention (issue #408 F408-08).
 //
 // Nothing here changes production behaviour: these are measurements, and the
 // assertions are the structural ones (every admission is served, none is
@@ -170,12 +177,13 @@ func seedDurableRows(tb testing.TB, ctx context.Context, db *database.DB, rows i
 	}
 }
 
-// TestPublicationWindowQueuesUnrelatedAdmissions measures the two effects
+// TestPublicationWindowBlocksUnrelatedAdmissions measures the two effects
 // separately: how long a real publication window lasts (timed end to end, no
-// artificial hold), and what that window does to admissions on addresses that
-// are not part of the change (held open deliberately so the coupling is
-// observable, then released).
-func TestPublicationWindowQueuesUnrelatedAdmissions(t *testing.T) {
+// artificial hold), and how long unrelated ADMISSIONS contend on their address
+// fences while the window is held open. It is a fence-contention measurement,
+// not packet-queue growth: no VirtualTUN writer, receive loop, queue depth or
+// queue-full drop counter is observed here (issue #408 F408-08).
+func TestPublicationWindowBlocksUnrelatedAdmissions(t *testing.T) {
 	const fleet = 256
 	const admissions = 64
 	const timedPublications = 50
@@ -203,9 +211,10 @@ func TestPublicationWindowQueuesUnrelatedAdmissions(t *testing.T) {
 	t.Logf("publication latency: median %s, p95 %s for one changed candidate with %d published addresses",
 		samples[len(samples)/2], samples[len(samples)*95/100], fleet)
 
-	// Part 2: what that window does to unrelated admissions. The window is
-	// held open here only so the blocking is observable; its duration is the
-	// quantity admissions wait for.
+	// Part 2: how long unrelated ADMISSIONS contend on their address fences
+	// while the window is held open. The hold exists only so the blocking is
+	// observable; its duration is the quantity admissions wait for. This is
+	// fence contention, NOT packet-queue backlog.
 	windowOpened := make(chan struct{})
 	windowRelease := make(chan struct{})
 	windowErr := make(chan error, 1)
@@ -267,6 +276,6 @@ func TestPublicationWindowQueuesUnrelatedAdmissions(t *testing.T) {
 			max = wait
 		}
 	}
-	t.Logf("queue growth: %d admissions on UNRELATED addresses blocked for a held window of %s; mean wait %s, max wait %s (bounded by the window; every one served, none lost or reordered)",
+	t.Logf("fence contention: %d admissions on UNRELATED addresses waited behind a held publication window of %s; mean wait %s, max wait %s (bounded by the window; every one served, none lost). This is address-fence admission contention, not packet-queue depth, backlog growth or queue-full loss.",
 		admissions, held, total/time.Duration(admissions), max)
 }

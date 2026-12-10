@@ -44,19 +44,17 @@ func TestDifferentKeySuccessorWaitsForThePredecessorsOwedDurableClose(t *testing
 	db := setupTestDB(t)
 	svc := newIngressEngineService(t, db)
 	pre, _ := newEnginePeer(t, svc, db, "owedclose-predecessor")
-	donor, _ := newEnginePeer(t, svc, db, "owedclose-donor")
 	unrelated, _ := newEnginePeer(t, svc, db, "owedclose-unrelated")
 	ipPre := netip.MustParseAddr(pre.assignedIP)
 	ipUnrelated := netip.MustParseAddr(unrelated.assignedIP)
 
-	// The donor exists only to supply a REAL, freshly issued keypair; its own
-	// lease is retired before the engine starts, so the durable registry the
-	// engine is constructed against is exactly the predecessor and the
-	// unrelated peer.
-	donorConn := portalConnOf(t, db, donor.publicKey)
-	if _, err := db.ExecContext(ctx, "DELETE FROM user_connections WHERE id = ?", donorConn.ID); err != nil {
-		t.Fatalf("retire the donor's own connection: %v", err)
-	}
+	// The successor's credential is a REAL, freshly minted keypair that was
+	// never issued to another principal. It deliberately does NOT reuse a
+	// credential minted for a different user: that transfer is exactly what the
+	// credential-principal policy refuses (issue #408), while this
+	// fixture is about the owed-close withholding that follows a legitimate
+	// rotation. Every assertion below is unchanged.
+	successorPriv, successorKey := engineKeys(t)
 
 	engine := startEngine(t, svc, "owedclose-portal", []clientawg.Peer{
 		{PublicKey: pre.publicKey, AllowedIP: netip.PrefixFrom(ipPre, 32)},
@@ -75,11 +73,19 @@ func TestDifferentKeySuccessorWaitsForThePredecessorsOwedDurableClose(t *testing
 	}
 
 	// The lease moves to a DIFFERENT credential at the SAME address: the
-	// donor's keypair is real, and it is the only desired owner of this
-	// address from here on.
+	// successor keypair is real and freshly minted, and it is the only desired
+	// owner of this address from here on.
 	preConn := portalConnOf(t, db, pre.publicKey)
-	if _, err := db.ExecContext(ctx, "UPDATE user_connections SET client_id = ? WHERE id = ?", donor.publicKey, preConn.ID); err != nil {
-		t.Fatalf("issue the new credential at the predecessor's address: %v", err)
+	rotatedParams := make(map[string]any, len(preConn.ClientParams))
+	for k, v := range preConn.ClientParams {
+		rotatedParams[k] = v
+	}
+	rotatedParams["client_private_key"] = successorPriv
+	if ok, err := db.UpdateConnection(ctx, preConn.ID, map[string]any{
+		"client_id":     successorKey,
+		"client_params": rotatedParams,
+	}); !ok || err != nil {
+		t.Fatalf("issue the new credential at the predecessor's address: ok=%v err=%v", ok, err)
 	}
 
 	if _, err := db.ExecContext(ctx, durableDeleteFailureTrigger); err != nil {
@@ -133,7 +139,7 @@ func TestDifferentKeySuccessorWaitsForThePredecessorsOwedDurableClose(t *testing
 		t.Fatalf("the predecessor row survived a successful retry: %d rows", got)
 	}
 	owner, tokenPre1, tracked := engine.Resolver().Authorize(ipPre)
-	if !tracked || owner.PeerPublicKey != donor.publicKey {
+	if !tracked || owner.PeerPublicKey != successorKey {
 		t.Fatalf("recovery did not publish the different-key successor: tracked=%v owner=%+v", tracked, owner)
 	}
 	if tokenPre1 == tokenPre0 {

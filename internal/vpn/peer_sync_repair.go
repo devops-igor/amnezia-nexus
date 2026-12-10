@@ -148,7 +148,7 @@ func (s *peerSynchronizer) repairRuntime(ctx context.Context, desired map[string
 
 	// Verify the upstream device against the desired set (finding 1,
 	// steps 5-6): only after verification may ownership be published.
-	verify := s.verifyPeers(desired)
+	verify := s.verifyPeers(desired, refused)
 	out.verifyFailures, out.countsRefreshed, out.present = verify.failures, verify.refreshed, verify.present
 	out.failures = append(out.failures, out.verifyFailures...)
 	return out
@@ -173,7 +173,14 @@ type verifyOutcome struct {
 
 // verifyPeers re-reads the upstream device after the repair and compares it
 // against the durable desired set.
-func (s *peerSynchronizer) verifyPeers(desired map[string]desiredPeer) verifyOutcome {
+//
+// A credential this pass deliberately refused is EXCLUDED from the comparison:
+// it is never installed, so requiring the device to hold it would turn one
+// known per-peer quarantine into a whole-pass verification failure — which is
+// what made a single refused peer fatal to startup (issue #408). A
+// refused peer that is nonetheless still present is reported, because that
+// means its removal did not take effect.
+func (s *peerSynchronizer) verifyPeers(desired map[string]desiredPeer, refused map[string]error) verifyOutcome {
 	after, err := s.portal.Status()
 	if err != nil {
 		return verifyOutcome{failures: []error{err}}
@@ -184,10 +191,14 @@ func (s *peerSynchronizer) verifyPeers(desired map[string]desiredPeer) verifyOut
 		present[peer.PublicKey] = peer
 	}
 	var failures []error
-	if len(after.Peers) != len(desired) {
+	if len(after.Peers) != len(desired)-len(refused) {
 		failures = append(failures, errors.New("upstream peer count differs from durable state"))
 	}
 	for _, peer := range after.Peers {
+		if _, denied := refused[peer.PublicKey]; denied {
+			failures = append(failures, errors.New("refused peer still present upstream after removal"))
+			break
+		}
 		want, ok := desired[peer.PublicKey]
 		if !ok || want.peer.AllowedIP != peer.AllowedIP {
 			failures = append(failures, errors.New("upstream peer assignment differs from durable state"))

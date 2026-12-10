@@ -26,6 +26,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -54,6 +55,38 @@ func (d *DB) GetPeerCredentialPrincipals(ctx context.Context) (map[string]string
 		}
 	}
 	return bindings, rows.Err()
+}
+
+// GetPeerCredentialPrincipal returns the principal one credential was first
+// authorized for, and whether a record exists at all.
+//
+// A single-key read exists because the ordinary config-issuance boundary asks
+// this question about ONE credential it is about to hand out (issue #408).
+// It answers exactly what the full-map read answers: an absent
+// record means "this credential has no recorded principal in this
+// installation", never "it belongs to nobody", because credentials issued
+// before the record existed cannot be reconstructed.
+func (d *DB) GetPeerCredentialPrincipal(ctx context.Context, peerPublicKey string) (string, bool, error) {
+	if peerPublicKey == "" {
+		return "", false, nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	var userID string
+	err := d.sqlDB.QueryRowContext(ctx,
+		`SELECT user_id FROM peer_credential_principals WHERE peer_public_key = ?`,
+		peerPublicKey).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("failed to read credential principal: %w", err)
+	}
+	if userID == "" {
+		return "", false, nil
+	}
+	return userID, true, nil
 }
 
 // RecordPeerCredentialPrincipals records the principal each credential was

@@ -197,7 +197,7 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 	// defect). Running it here — after the worker is live, before the
 	// listener is attached — installs the durable peer set synchronously
 	// and keeps a failure fatal to construction.
-	if err := peerSync.reconcileNow(ctx); err != nil {
+	if err := startInitialPeerReconcile(ctx, peerSync); err != nil {
 		unsubscribe()
 		abortWorker()
 		_ = portal.Close()
@@ -236,6 +236,28 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 	s.forwarder.SetReturnRejectClassifier(e.classifyForwarderReject)
 	e.router = ingress.NewRouterWithReturnPath(resolver, serviceIngressAdmission{svc: s, returnPath: e.returnPath}, s.forwarder, liveness, e.returnPath)
 	return e, nil
+}
+
+// startInitialPeerReconcile runs the synchronous initial reconciliation and
+// classifies its outcome.
+//
+// A pass that established state and then refused ONE known credential is a
+// quarantine, not a startup failure: the verified peers were published before
+// the pass returned, the refused credential stays closed and stays visible in
+// the pass status, and the panel must still start. Before this distinction a
+// single durably recorded refusal aborted construction for everyone (issue
+// #408). Every other error — an unreadable authority store, a failed
+// device read, a failed removal — is still returned and still aborts.
+func startInitialPeerReconcile(ctx context.Context, peerSync *peerSynchronizer) error {
+	err := peerSync.reconcileNow(ctx)
+	if err == nil {
+		return nil
+	}
+	if !onlyPeerQuarantines(err) {
+		return err
+	}
+	log.Printf("[vpn/ingress] starting with quarantined peer credentials: %v", err)
+	return nil
 }
 
 // Start launches the receive loop: ClientAWGDevice.ReceiveOutbound ->

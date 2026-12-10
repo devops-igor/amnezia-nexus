@@ -30,6 +30,7 @@ package vpn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
@@ -87,6 +88,58 @@ func (s *peerSynchronizer) recordCredentialPrincipals(ctx context.Context, desir
 	return nil
 }
 
+// errPeerCredentialQuarantined marks a deliberate per-peer refusal: a credential
+// this installation issued to one principal is being asked to authorize a
+// different one. It is a security DECISION the pass reached from durable
+// evidence, not an uncertain failure to establish state, so a startup path can
+// tell it apart from a failure that must abort.
+var errPeerCredentialQuarantined = errors.New("peer credential quarantined")
+
+// peerQuarantineError is one peer's refusal carrying that marker. Its message
+// stays the operator-facing refusal text (the existing diagnosis); Is reports
+// the marker so a caller can classify it without matching strings.
+type peerQuarantineError struct{ err error }
+
+func (e peerQuarantineError) Error() string { return e.err.Error() }
+func (e peerQuarantineError) Unwrap() error { return e.err }
+func (e peerQuarantineError) Is(target error) bool {
+	return target == errPeerCredentialQuarantined
+}
+
+// onlyPeerQuarantines reports whether every leaf of err is a peer quarantine,
+// i.e. the pass failed for no reason other than deliberate per-peer refusals.
+// A joined error that mixes a refusal with any real failure is NOT
+// quarantine-only: the real failure still aborts. It returns false for a nil
+// error rather than treating "no failure" as "quarantine".
+func onlyPeerQuarantines(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		leaves := joined.Unwrap()
+		if len(leaves) == 0 {
+			return false
+		}
+		for _, leaf := range leaves {
+			if !onlyPeerQuarantines(leaf) {
+				return false
+			}
+		}
+		return true
+	}
+	var quarantine peerQuarantineError
+	return errors.As(err, &quarantine)
+}
+
+// principalConflicts reports whether a recorded principal positively names a
+// DIFFERENT principal than userID. The decision is derived from one predicate
+// here so the reconciler's refusal and the config-issuance refusal cannot
+// disagree (issue #408). An absent record is not a conflict: there is
+// no known principal to compare.
+func principalConflicts(recorded string, known bool, userID string) bool {
+	return known && recorded != userID
+}
+
 // credentialConflictsPrincipal reports whether this credential is known to have
 // been authorized for a principal OTHER than userID.
 //
@@ -96,7 +149,7 @@ func (s *peerSynchronizer) recordCredentialPrincipals(ctx context.Context, desir
 // key yet. A credential neither source knows is genuinely new to this engine,
 // which is the first-install case.
 func credentialConflictsPrincipal(key, userID string, principals map[string]string, previous ingress.PeerOwnership, hasPrevious bool) bool {
-	if recorded, known := principals[key]; known && recorded != userID {
+	if recorded, known := principals[key]; principalConflicts(recorded, known, userID) {
 		return true
 	}
 	return hasPrevious && previous.UserID != userID

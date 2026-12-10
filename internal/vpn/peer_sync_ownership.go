@@ -460,7 +460,9 @@ func (s *peerSynchronizer) crossPrincipalRefusals(desired map[string]desiredPeer
 	return refused
 }
 
-// refusalErrors flattens the refusals into a deterministic error list.
+// refusalErrors flattens the refusals into a deterministic error list, each
+// carrying the quarantine marker so a startup path can tell a deliberate
+// per-peer denial from an uncertain failure (issue #408).
 func refusalErrors(refused map[string]error) []error {
 	keys := make([]string, 0, len(refused))
 	for key := range refused {
@@ -469,7 +471,7 @@ func refusalErrors(refused map[string]error) []error {
 	sort.Strings(keys)
 	out := make([]error, 0, len(keys))
 	for _, key := range keys {
-		out = append(out, refused[key])
+		out = append(out, peerQuarantineError{err: refused[key]})
 	}
 	return out
 }

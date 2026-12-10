@@ -86,6 +86,35 @@ func TestPeerCredentialPrincipalsAreWriteOnceAndOutliveEveryTeardownRow(t *testi
 	}
 }
 
+func TestPeerCredentialPrincipalSingleReadMatchesTheMap(t *testing.T) {
+	db, _ := setupTestDB(t)
+	ctx := context.Background()
+	ownerA, credential := credentialFixture(t, db, "single-read-owner")
+
+	// An unrecorded credential and a blank key are both "not known", never a
+	// conflict.
+	if _, ok, err := db.GetPeerCredentialPrincipal(ctx, credential); err != nil || ok {
+		t.Fatalf("unrecorded credential: found=%v err=%v", ok, err)
+	}
+	if _, ok, err := db.GetPeerCredentialPrincipal(ctx, ""); err != nil || ok {
+		t.Fatalf("blank credential: found=%v err=%v", ok, err)
+	}
+
+	if err := db.RecordPeerCredentialPrincipals(ctx, map[string]string{credential: ownerA}); err != nil {
+		t.Fatalf("record credential principal: %v", err)
+	}
+	got, ok, err := db.GetPeerCredentialPrincipal(ctx, credential)
+	if err != nil || !ok || got != ownerA {
+		t.Fatalf("single read = %q (found=%v err=%v), want %q", got, ok, err, ownerA)
+	}
+	// It must answer exactly what the map read answers, so the config-issuance
+	// consumer and the reconciler cannot drift.
+	viaMap, mapFound, err := bindingsFor(t, db, credential)
+	if err != nil || !mapFound || viaMap != got {
+		t.Fatalf("single read %q disagrees with map read %q (found=%v err=%v)", got, viaMap, mapFound, err)
+	}
+}
+
 func TestPeerCredentialPrincipalsReportUnusableStorage(t *testing.T) {
 	db, _ := setupTestDB(t)
 	ctx := context.Background()
@@ -100,6 +129,9 @@ func TestPeerCredentialPrincipalsReportUnusableStorage(t *testing.T) {
 	}
 	if _, err := db.GetPeerCredentialPrincipals(ctx); err == nil {
 		t.Fatal("reading a missing table reported success")
+	}
+	if _, _, err := db.GetPeerCredentialPrincipal(ctx, "credential-x"); err == nil {
+		t.Fatal("single-key read of a missing table reported success")
 	}
 }
 

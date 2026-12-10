@@ -153,6 +153,12 @@ type clientConfigParameters struct {
 	mha        *awg.TimingRange
 	pk         *awg.TimingRange
 	cpAdd      *string
+	// freshKey reports that resolveClientConfigParameters MINTED this keypair
+	// rather than adopting one the connection row already stored. Only a
+	// freshly minted credential may be recorded to the requesting principal at
+	// issuance; an adopted key's principal was decided when it was minted
+	// (issue #408).
+	freshKey bool
 }
 
 func resolveClientConfigParameters(awgConn *models.UserConnection, cpEnabled bool, cpVal string) (*clientConfigParameters, error) {
@@ -232,9 +238,33 @@ func resolveClientConfigParameters(awgConn *models.UserConnection, cpEnabled boo
 		}
 		res.clientPub = pub
 		res.clientPriv = priv
+		res.freshKey = true
 	}
 
 	return res, nil
+}
+
+// refuseForeignCredential fails closed when the credential about to be rendered
+// is durably bound to a principal other than the requesting user (issue #408).
+//
+// The check is a POSITIVE durable fact: a recorded principal that disagrees.
+// An absent record is not a refusal — credentials issued before the record
+// existed cannot be reconstructed, and refusing every unknown key would deny
+// configuration to every legacy user. Every config consumer reaches this
+// renderer, so the secret-release boundary and the reconciler's admission
+// boundary decide from the same recorded principal.
+func refuseForeignCredential(ctx context.Context, db *database.DB, clientPub, userID string) error {
+	if db == nil || clientPub == "" {
+		return nil
+	}
+	recorded, known, err := db.GetPeerCredentialPrincipal(ctx, clientPub)
+	if err != nil {
+		return fmt.Errorf("read credential principal: %w", err)
+	}
+	if !principalConflicts(recorded, known, userID) {
+		return nil
+	}
+	return fmt.Errorf("%w: this client credential is bound to a different account; issue a new client credential", ErrAccessDenied)
 }
 
 // GenerateClientConfigForConnection generates or retrieves client configuration for a specific connection ID.
@@ -378,6 +408,15 @@ func (s *Service) renderClientConfigForConnection(
 	}
 	awgConn = refreshedConn
 
+	// The credential about to be rendered must belong to the requesting
+	// principal. A same-row owner transfer leaves the row's client_params (and
+	// therefore its private key) intact, so the current row owner is NOT a
+	// sufficient check: the durable principal record decides (issue #408).
+	// This is the common boundary every config consumer reaches.
+	if err := refuseForeignCredential(ctx, db, p.clientPub, user.ID); err != nil {
+		return "", "", err
+	}
+
 	clientParams := buildClientParams(awgConn, p)
 	i1, err := resolvePortalI1(ctx, cfg, clientParams)
 	if err != nil {
@@ -393,6 +432,17 @@ func (s *Service) renderClientConfigForConnection(
 	delete(clientParams, "quarantined_ip_collision")
 	clientParams["assigned_ip"] = assignedIP
 
+	// A keypair this render just minted belongs to the requesting principal
+	// from this instant. Record it durably BEFORE the configuration can be
+	// returned, so a later owner change of this row cannot re-issue it: the
+	// attribute is recorded at the write that creates it, never inferred from
+	// a scoped query's omission (issue #408). An adopted key is not
+	// recorded here; its principal was decided when it was minted.
+	if p.freshKey && db != nil {
+		if err := db.RecordPeerCredentialPrincipals(ctx, map[string]string{p.clientPub: user.ID}); err != nil {
+			return "", "", fmt.Errorf("record client credential principal: %w", err)
+		}
+	}
 	if connectionNeedsUpdate(awgConn, keysAlreadyPersisted, assignedIP, i1) {
 		if err := s.persistRenderedConnection(ctx, db, user, awgConn, isExplicit, p.clientPub, clientParams, hadLease); err != nil {
 			return "", "", err
@@ -462,6 +512,10 @@ func refreshAndAdoptPersistedConnection(
 				if awgConn.ClientID == "" || getStringParam(awgConn.ClientParams, "client_private_key") == "" {
 					p.clientPub = freshConn.ClientID
 					p.clientPriv = priv
+					// This key already belonged to the row: its principal was
+					// decided when it was minted, so it is never re-recorded for
+					// the current requester (issue #408).
+					p.freshKey = false
 					adoptTimingParams(p, freshConn.ClientParams)
 				}
 			}
