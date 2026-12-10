@@ -297,6 +297,17 @@ func (s *Service) retryDurableSessionCloses(ctx context.Context) []error {
 	return s.sessionMgr.RetryDurableCloses(ctx, "")
 }
 
+// owedDurableCloseAddresses reports the portal addresses whose predecessor
+// session row a failed teardown still owes a durable delete (issue #408
+// F408-02B). The reconciler publishes nothing for them, whichever peer key
+// holds the lease now, until the row is verifiably absent.
+func (s *Service) owedDurableCloseAddresses() []string {
+	if s == nil || s.sessionMgr == nil {
+		return nil
+	}
+	return s.sessionMgr.OwedCloseAddresses()
+}
+
 // SetPreRevokeCloseHookForTest sets a test hook called under s.mu in RevokeUpstreamPeerSession
 // immediately after GetSession and before CloseSession to deterministically test eviction races.
 func (s *Service) SetPreRevokeCloseHookForTest(fn func(peerKey, sessionID string)) {

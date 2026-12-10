@@ -376,7 +376,7 @@ func (r *Resolver) Update(o PeerOwnership) error {
 	// stamped under it. Any other change to who owns the address — another
 	// peer, another connection, another user at the same key and address —
 	// is a new incarnation.
-	r.tokenByIP[o.IP] = r.incarnationLocked(o.IP, o)
+	r.tokenByIP[o.IP] = r.incarnationLocked(o.IP, o, false)
 	r.byIP[o.IP] = o
 	r.byPeer[o.PeerPublicKey] = o.IP
 	return nil
@@ -419,17 +419,22 @@ func (r *Resolver) dropMovedAddressLocked(o PeerOwnership) {
 
 // incarnationLocked returns the authorization token to publish for owner at ip:
 // the token already published there when the address keeps exactly the same
-// authorization, and a fresh one from the monotonic allocator otherwise. A
-// retired token is never reissued, so an address that is withdrawn and later
-// authorized again for the same key, connection, user and address still gets a
-// new incarnation.
+// authorization AND that authorization is still the one in service, and a fresh
+// one from the monotonic allocator otherwise. refresh says the authorization
+// previously served for this address has been invalidated since it was
+// published (issue #408 F408-02A), so even an unchanged ownership must not
+// continue under the old incarnation. A retired token is never reissued, so an
+// address that is withdrawn and later authorized again for the same key,
+// connection, user and address still gets a new incarnation.
 //
 // Caller holds the write lock, and must call this BEFORE installing the new
 // record (it compares against the currently published one).
-func (r *Resolver) incarnationLocked(ip netip.Addr, owner PeerOwnership) virtualtun.AuthorizationToken {
-	if current, ok := r.byIP[ip]; ok && sameOwnership(current, owner) {
-		if token := r.tokenByIP[ip]; token != 0 {
-			return token
+func (r *Resolver) incarnationLocked(ip netip.Addr, owner PeerOwnership, refresh bool) virtualtun.AuthorizationToken {
+	if !refresh {
+		if current, ok := r.byIP[ip]; ok && sameOwnership(current, owner) {
+			if token := r.tokenByIP[ip]; token != 0 {
+				return token
+			}
 		}
 	}
 	r.tokenSeq++
@@ -555,27 +560,49 @@ func (r *Resolver) Replace(owners []PeerOwnership) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.swapLocked(nextByIP, nextByPeer)
+	r.swapLocked(nextByIP, nextByPeer, nil)
 	return nil
 }
 
-// ReplaceFenced installs the subset of candidates that decide selects.
+// Publication is one fenced publication's decision: the candidate indexes this
+// pass may authorize, and the subset that must be minted a FRESH incarnation
+// even though its ownership is unchanged (issue #408 F408-02A).
 //
-// decide runs with the EXCLUSIVE admission fence held on every address this
-// publication can touch — everything currently published plus every candidate.
-// An admission in flight on one of them therefore completes before decide
-// starts, and no admission can start until the map swap or the abort is done.
-// That is what makes a publication decision binding rather than advisory: a
-// caller may perform its final durable-authority re-read inside decide and no
-// admission can interleave between that read and the swap (issue #408 F408-02A,
-// F408-04).
+// Refresh exists for the invalidation a value comparison cannot see. A DISABLE
+// and a RE-ENABLE that returns the same desired values, coalesced into a single
+// later pass, leave the ownership byte-identical, so preserving the token would
+// keep authorizing packets stamped while the address was ineligible. The fresh
+// durable read taken under the publication exclusion is what licenses the
+// ownership again; Refresh says the incarnation serving that address is not the
+// authorization that was in service at the read.
+type Publication struct {
+	Selected []int
+	Refresh  []int
+}
+
+// ReplaceFenced installs exactly the subset of candidates the plan commits.
 //
-// decide returns the indexes of the candidates that may be published, in
-// strictly increasing order. Any error — or any index that does not name a
-// candidate — aborts the publication and leaves the published map UNCHANGED;
-// callers that must fail closed withdraw explicitly.
-func (r *Resolver) ReplaceFenced(candidates []PeerOwnership, decide func() ([]int, error)) error {
-	if decide == nil {
+// plan runs with the EXCLUSIVE admission fence held on every address this
+// publication can touch — everything currently published plus every candidate —
+// so an admission in flight on one of them completes before plan starts and no
+// admission can start until the map swap or the abort is done.
+//
+// plan must perform the WHOLE decision and hand it to commit before returning;
+// commit performs the map swap. Inverting control this way is what makes a
+// publication and its evidence inseparable (issue #408 F408-02A): a caller that
+// holds its own exclusion across plan — the durable-authority read lock — still
+// holds it when the map is installed, because the swap is a continuation of that
+// critical section rather than a later, separately synchronized step. There is
+// no interval in which a committed authorization change can separate the
+// evidence from the map it authorizes, so no writer can be "after the read and
+// before the swap".
+//
+// A plan that returns without committing, commits twice, or names a
+// non-increasing, out-of-range, or unselected (for Refresh) index is refused and
+// leaves the published map UNCHANGED. Callers that must fail closed withdraw
+// explicitly.
+func (r *Resolver) ReplaceFenced(candidates []PeerOwnership, plan func(commit func(Publication) error) error) error {
+	if plan == nil {
 		return fmt.Errorf("ingress: fenced publication requires a decision")
 	}
 	if _, err := desiredResolver(candidates); err != nil {
@@ -588,27 +615,60 @@ func (r *Resolver) ReplaceFenced(candidates []PeerOwnership, decide func() ([]in
 	release := r.lockAddresses(r.affectedAddresses(candidateIPs))
 	defer release()
 
-	selected, err := decide()
-	if err != nil {
+	committed := false
+	commit := func(pub Publication) error {
+		if committed {
+			return fmt.Errorf("ingress: fenced publication commits exactly once")
+		}
+		nextByIP, nextByPeer, refresh, err := selectPublication(candidates, pub)
+		if err != nil {
+			return err
+		}
+		r.mu.Lock()
+		r.swapLocked(nextByIP, nextByPeer, refresh)
+		r.mu.Unlock()
+		committed = true
+		return nil
+	}
+	if err := plan(commit); err != nil {
 		return err
 	}
-	nextByIP := make(map[netip.Addr]PeerOwnership, len(selected))
-	nextByPeer := make(map[string]netip.Addr, len(selected))
+	if !committed {
+		return fmt.Errorf("ingress: fenced publication decision did not commit")
+	}
+	return nil
+}
+
+// selectPublication validates one decision and resolves it into the maps the
+// swap installs, plus the addresses whose incarnation must not be preserved.
+func selectPublication(candidates []PeerOwnership, pub Publication) (map[netip.Addr]PeerOwnership, map[string]netip.Addr, map[netip.Addr]bool, error) {
+	nextByIP := make(map[netip.Addr]PeerOwnership, len(pub.Selected))
+	nextByPeer := make(map[string]netip.Addr, len(pub.Selected))
+	selected := make(map[int]struct{}, len(pub.Selected))
 	last := -1
-	for _, index := range selected {
+	for _, index := range pub.Selected {
 		if index <= last || index >= len(candidates) {
-			return fmt.Errorf("ingress: fenced publication decision must name a strictly increasing subset of its candidates")
+			return nil, nil, nil, fmt.Errorf("ingress: fenced publication decision must name a strictly increasing subset of its candidates")
 		}
 		last = index
+		selected[index] = struct{}{}
 		owner := candidates[index]
 		nextByIP[owner.IP] = owner
 		nextByPeer[owner.PeerPublicKey] = owner.IP
 	}
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.swapLocked(nextByIP, nextByPeer)
-	return nil
+	refresh := make(map[netip.Addr]bool, len(pub.Refresh))
+	last = -1
+	for _, index := range pub.Refresh {
+		if index <= last || index >= len(candidates) {
+			return nil, nil, nil, fmt.Errorf("ingress: fenced publication refresh must name a strictly increasing subset of its candidates")
+		}
+		last = index
+		if _, ok := selected[index]; !ok {
+			return nil, nil, nil, fmt.Errorf("ingress: fenced publication cannot refresh a candidate it did not select")
+		}
+		refresh[candidates[index].IP] = true
+	}
+	return nextByIP, nextByPeer, refresh, nil
 }
 
 // desiredResolver validates one desired ownership set into a resolver-shaped
@@ -638,13 +698,13 @@ func (r *Resolver) affectedAddresses(next []netip.Addr) []netip.Addr {
 	return append(addresses, next...)
 }
 
-// swapLocked installs the new maps, minting or preserving each address's
-// incarnation against the map being replaced. Caller holds the map write lock
-// and every affected address's exclusive fence.
-func (r *Resolver) swapLocked(nextByIP map[netip.Addr]PeerOwnership, nextByPeer map[string]netip.Addr) {
+// swapLocked installs the new maps, minting, preserving or refreshing each
+// address's incarnation against the map being replaced. Caller holds the map
+// write lock and every affected address's exclusive fence.
+func (r *Resolver) swapLocked(nextByIP map[netip.Addr]PeerOwnership, nextByPeer map[string]netip.Addr, refresh map[netip.Addr]bool) {
 	tokens := make(map[netip.Addr]virtualtun.AuthorizationToken, len(nextByIP))
 	for ip, owner := range nextByIP {
-		tokens[ip] = r.incarnationLocked(ip, owner)
+		tokens[ip] = r.incarnationLocked(ip, owner, refresh[ip])
 	}
 	r.byIP, r.byPeer, r.tokenByIP = nextByIP, nextByPeer, tokens
 }

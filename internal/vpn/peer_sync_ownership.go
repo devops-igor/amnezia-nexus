@@ -9,6 +9,7 @@ package vpn
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 
@@ -43,6 +44,16 @@ func (s *peerSynchronizer) publishCandidates(desired map[string]desiredPeer, rep
 			withheld = append(withheld, key)
 			continue
 		}
+		if _, owed := repair.owedAddresses[want.owner.IP]; owed {
+			// The predecessor session row at this address still owes a
+			// durable delete. The obligation follows the ADDRESS, not the
+			// key that was retired (issue #408 F408-02B): once the lease
+			// moves to a different credential the successor would
+			// otherwise be published while the old row still reads
+			// connected to every durable consumer.
+			withheld = append(withheld, key)
+			continue
+		}
 		if _, stable := repair.stable[key]; stable {
 			publishable[key] = want
 			continue
@@ -60,37 +71,43 @@ func (s *peerSynchronizer) publishCandidates(desired map[string]desiredPeer, rep
 // publishDesired installs the candidates this pass proved, with the durable
 // authority check at the actual mutation boundary.
 //
-// The resolver holds every affected address's admission fence while the final
-// durable re-read runs, and the database's authority read lock excludes any
-// commit that could supersede that read, so no admission and no access change
-// can interleave between the last durable read and the map swap. A candidate is
-// withheld — and therefore closed, because the installed set does not contain
-// it — when durable intent no longer matches it, or when an authoritative
-// commit since this pass started touched its ownership identity. That is what
-// stops a superseded owner (and a loss/restoration that returns the same
-// desired values) from being republished under its previous incarnation.
+// The resolver holds every affected address's admission fence while the
+// publication decision runs, and the decision holds the database's authority
+// read lock across BOTH its final durable read and the map swap (the plan
+// commits the swap before returning, so the swap is a continuation of that
+// critical section). No admission and no access change can therefore interleave
+// between the last durable read and the map it authorizes. A candidate is
+// withheld — and therefore closed, because the installed set does not contain it
+// — when durable intent no longer matches it.
 //
-// Every candidate's published record is retained as predecessor evidence
-// first, so the next pass compares against what was actually authorized
-// instead of treating a withheld peer as new. The returned set is exactly what
-// this pass published; it is empty (with an error) when the decision could not
-// be made at all, in which case the pass fails closed and withdraws what it
-// would otherwise have authorized.
-func (s *peerSynchronizer) publishDesired(ctx context.Context, candidates map[string]desiredPeer, baseline database.PeerAuthorityBaseline) (map[string]struct{}, error) {
+// The incarnation a candidate continues under is bound to the authority of the
+// publication that installed it, not to the pass that happens to run next: an
+// authoritative commit since that publication forces a FRESH incarnation even
+// when the durable values are identical again, so a disable/restore coalesced
+// into a later pass cannot keep a token that was live across the invalidation.
+//
+// Every candidate's published record is retained as predecessor evidence first,
+// so the next pass compares against what was actually authorized instead of
+// treating a withheld peer as new. The returned set is exactly what this pass
+// published; it is empty (with an error) when the decision could not be made at
+// all, in which case the pass fails closed and withdraws what it would otherwise
+// have authorized.
+func (s *peerSynchronizer) publishDesired(ctx context.Context, candidates map[string]desiredPeer) (map[string]struct{}, error) {
 	keys := sortedKeysOf(candidates)
 	owners := s.retainCandidates(candidates, keys)
 
-	fence := &publicationFence{synchronizer: s, ctx: ctx, keys: keys, candidates: candidates, baseline: baseline}
+	fence := &publicationFence{synchronizer: s, ctx: ctx, keys: keys, candidates: candidates}
 	if s.prePublishHook != nil {
 		s.prePublishHook()
 	}
-	if publishErr := s.resolver.ReplaceFenced(owners, fence.decide); publishErr != nil {
+	if publishErr := s.resolver.ReplaceFenced(owners, fence.plan); publishErr != nil {
 		// The decision could not be made, so nothing this pass would have
 		// published is justified. The published map itself is untouched by
 		// an aborted decision, so withdraw explicitly (fail closed).
 		s.withdrawOwners(candidates)
 		return nil, publishErr
 	}
+	s.recordPublishedAuthority(fence)
 	return publicationResult(keys, fence.withheld)
 }
 
@@ -131,48 +148,102 @@ func publicationResult(keys, withheld []string) (map[string]struct{}, error) {
 }
 
 // publicationFence is one fenced publication decision: the candidates, the
-// durable-authority baseline the pass started from, and the candidates the
-// final read withdrew.
+// durable-authority state observed under the publication exclusion, and the
+// candidates the final read withdrew.
 type publicationFence struct {
 	synchronizer *peerSynchronizer
 	ctx          context.Context
 	keys         []string
 	candidates   map[string]desiredPeer
-	baseline     database.PeerAuthorityBaseline
 	withheld     []string
+	// authorityNow is the ledger as of this publication, captured under the
+	// same exclusion that still covers the map swap.
+	authorityNow database.PeerAuthorityBaseline
+	// selected is what this publication installed, recorded for the
+	// per-identity binding the next pass compares against.
+	selected []int
 }
 
-// decide runs inside the resolver's address fences: it re-reads durable intent
-// under the database's authority read lock and reports which candidates may
-// still be published, recording the rest as withheld.
-func (f *publicationFence) decide() ([]int, error) {
+// plan is the publication decision. It runs inside the resolver's address
+// fences AND holds the database's authority read lock from its final durable
+// read until commit has installed the map, so the evidence and the map it
+// authorizes are one critical section (issue #408 F408-02A).
+func (f *publicationFence) plan(commit func(ingress.Publication) error) error {
 	release := f.synchronizer.db.LockPeerAuthorityRead()
 	defer release()
 	current, _, err := f.synchronizer.readDesired(f.ctx)
 	if err != nil {
-		return nil, fmt.Errorf("re-read durable ownership before publication: %w", err)
+		return fmt.Errorf("re-read durable ownership before publication: %w", err)
 	}
-	keep := make([]int, 0, len(f.keys))
+	f.authorityNow = f.synchronizer.db.PeerAuthorityBaseline(desiredAuthorityKeys(f.candidates))
+	if f.synchronizer.preSwapHook != nil {
+		f.synchronizer.preSwapHook()
+	}
+	var selected, refresh []int
 	for i, key := range f.keys {
-		if f.stillAuthorized(current, key) {
-			keep = append(keep, i)
+		if !f.stillAuthorized(current, key) {
+			f.withheld = append(f.withheld, key)
 			continue
 		}
-		f.withheld = append(f.withheld, key)
+		selected = append(selected, i)
+		if f.invalidatedSincePublication(key) {
+			refresh = append(refresh, i)
+		}
 	}
-	return keep, nil
+	if err := commit(ingress.Publication{Selected: selected, Refresh: refresh}); err != nil {
+		return err
+	}
+	f.selected = selected
+	return nil
 }
 
-// stillAuthorized reports whether this candidate matches durable intent and no
-// authoritative commit since the pass's baseline touched its ownership.
+// stillAuthorized reports whether this candidate still matches the durable
+// intent read under the publication exclusion.
 func (f *publicationFence) stillAuthorized(current map[string]desiredPeer, key string) bool {
 	want := f.candidates[key]
 	now, stillDesired := current[key]
-	if !stillDesired || now.peer.AllowedIP != want.peer.AllowedIP || !ownershipAgrees(now.owner, want.owner) {
+	return stillDesired && now.peer.AllowedIP == want.peer.AllowedIP && ownershipAgrees(now.owner, want.owner)
+}
+
+// invalidatedSincePublication reports whether an authoritative commit touched
+// this candidate's ownership identity SINCE the publication that installed the
+// authorization now in service.
+//
+// This, not a baseline captured at the start of the pass, is what binds a
+// retained authorization to its own authority (issue #408 F408-02A). A pass
+// baseline is captured after any earlier commit has already happened, so a
+// disable/restore coalesced into this pass leaves the baseline holding the
+// post-restore revision: value and revision both "match" the snapshot, and the
+// incarnation that was live across the invalidation would be preserved. A
+// baseline retained from the publication itself still carries the pre-loss
+// revision, so the same comparison sees the invalidation.
+//
+// A candidate this engine has never published has no served incarnation to
+// preserve — its token was minted when it was first installed in this lifetime
+// (startup load) or is about to be — so there is nothing to invalidate.
+func (f *publicationFence) invalidatedSincePublication(key string) bool {
+	want := f.candidates[key]
+	identity := database.PeerAuthorityKey{UserID: want.owner.UserID, ConnectionID: want.owner.ConnectionID}
+	published, ok := f.synchronizer.publishedAuthority[identity]
+	if !ok {
 		return false
 	}
-	identity := database.PeerAuthorityKey{UserID: want.owner.UserID, ConnectionID: want.owner.ConnectionID}
-	return !f.synchronizer.db.PeerAuthoritySuperseded(f.baseline, identity)
+	return f.synchronizer.db.PeerAuthoritySuperseded(published, identity)
+}
+
+// recordPublishedAuthority binds every identity this publication installed to
+// the authority state it was installed under, so the NEXT publication can ask
+// whether anything invalidated the authorization in service since (issue #408
+// F408-02A). The set is exactly this pass's published identities: anything else
+// is no longer installed, so it has no incarnation to carry forward.
+func (s *peerSynchronizer) recordPublishedAuthority(f *publicationFence) {
+	published := make(map[database.PeerAuthorityKey]database.PeerAuthorityBaseline, len(f.selected))
+	for _, i := range f.selected {
+		want := f.candidates[f.keys[i]]
+		identity := database.PeerAuthorityKey{UserID: want.owner.UserID, ConnectionID: want.owner.ConnectionID}
+		published[identity] = f.authorityNow
+	}
+	s.publishedAuthority = published
 }
 
 // withdrawOwners removes every authorization this pass can no longer justify:
@@ -213,6 +284,28 @@ func (s *peerSynchronizer) retryDurableSessionCloses(ctx context.Context) []erro
 		return nil
 	}
 	return s.retrySessionCloses(ctx)
+}
+
+// owedCloseAddresses reports the addresses a failed durable session delete
+// still holds (issue #408 F408-02B).
+//
+// The obligation is recorded against the ADDRESS as well as the row, because a
+// lease can move to a different credential while the row that cannot be deleted
+// still belongs to the retired key. Excluding only the retired KEY would then
+// publish the successor at that address while the predecessor row still reads
+// connected to every durable consumer. Excluding the address keeps exactly that
+// address withheld — and nothing else — until the retry proves the row absent.
+func (s *peerSynchronizer) owedCloseAddresses() map[netip.Addr]struct{} {
+	if s.closeOwedAddresses == nil {
+		return nil
+	}
+	owed := make(map[netip.Addr]struct{})
+	for _, text := range s.closeOwedAddresses() {
+		if ip, err := netip.ParseAddr(text); err == nil && ip.Is4() {
+			owed[ip] = struct{}{}
+		}
+	}
+	return owed
 }
 
 // ownershipAgrees reports whether a resolver record and a desired owner are

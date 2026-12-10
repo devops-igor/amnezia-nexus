@@ -155,6 +155,10 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 	// before the worker starts, so no pass can observe a half-initialized
 	// synchronizer.
 	peerSync.retrySessionCloses = s.retryDurableSessionCloses
+	// The address-scoped projection of that obligation: an address whose
+	// predecessor session row cannot be deleted stays unauthorized even when
+	// the lease has moved to a different peer key (issue #408 F408-02B).
+	peerSync.closeOwedAddresses = s.owedDurableCloseAddresses
 	// The async post-commit reconcile worker, and with it the non-blocking
 	// enqueue path, must exist BEFORE the DB listener is attached: every
 	// later notification is a non-blocking enqueue onto this worker (issue

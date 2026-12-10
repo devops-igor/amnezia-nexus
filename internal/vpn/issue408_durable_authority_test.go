@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
@@ -223,10 +224,12 @@ func TestPublicationFailsClosedWhenTheDecisionCannotBeMade(t *testing.T) {
 	}
 }
 
-// TestInvalidationAndRestorationCannotPreserveTheIncarnation is the ABA case: a
-// disable and a re-enable inside the publication window leave the desired
-// values byte-identical, so only a recorded invalidation can withhold the
-// stale incarnation.
+// TestInvalidationAndRestorationCannotPreserveTheIncarnation is the ABA case
+// INSIDE the publication window: a disable and a re-enable leave the desired
+// values byte-identical, so only the recorded invalidation can keep the
+// invalidated incarnation out of service. The pass must republish the current
+// intent under a NEW incarnation rather than continue the one that was live
+// across the loss.
 func TestInvalidationAndRestorationCannotPreserveTheIncarnation(t *testing.T) {
 	ctx := t.Context()
 	svc, engine, changed, control := startTwoPeerEngine(t, "aba-commit")
@@ -259,37 +262,197 @@ func TestInvalidationAndRestorationCannotPreserveTheIncarnation(t *testing.T) {
 
 	select {
 	case err := <-result:
-		if err == nil {
-			t.Fatal("reconcile published an incarnation invalidated inside its own window")
-		}
-		if !strings.Contains(err.Error(), "publication deferred") {
-			t.Fatalf("supersession error = %v, want a deferred-publication failure", err)
+		if err != nil {
+			t.Fatalf("the pass did not republish the restored intent: %v", err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the pass never returned after the fence was released")
 	}
 
-	if owner, _, tracked := engine.Resolver().Authorize(ipChanged); tracked {
-		t.Fatalf("the invalidated incarnation was preserved: %+v", owner)
+	// The ownership is authorized again, but NOT under the incarnation that
+	// was live across the invalidation, and a packet still carrying that
+	// stamp is refused instead of being routed.
+	owner, tokenChanged1, tracked := engine.Resolver().Authorize(ipChanged)
+	if !tracked || owner.ConnectionID != conn.ID {
+		t.Fatalf("the restored intent was not republished: tracked=%v owner=%+v", tracked, owner)
 	}
+	if tokenChanged1 == tokenChanged0 {
+		t.Fatalf("reconcile kept the incarnation that was live across the invalidation (%d)", tokenChanged1)
+	}
+	stale := virtualtun.OutboundPacket{
+		Payload: engineUDPPacket(ipChanged, netip.MustParseAddr("198.51.100.7"), 0x40830001),
+		Token:   tokenChanged0,
+		Stamped: true,
+	}
+	if err := engine.Router().HandlePacket(stale); !errors.Is(err, ingress.ErrDropStaleOwnership) {
+		t.Fatalf("a packet stamped under the invalidated incarnation = %v, want ErrDropStaleOwnership", err)
+	}
+
+	// The unrelated peer was not churned, and an unchanged follow-up pass
+	// does not churn the refreshed incarnation either: the refresh is the
+	// invalidation, not churn on every pass.
 	if _, tokenControl1, tracked := engine.Resolver().Authorize(ipControl); !tracked || tokenControl1 != tokenControl0 {
 		t.Fatalf("the unrelated peer was churned: tracked=%v token=%d want %d", tracked, tokenControl1, tokenControl0)
 	}
-
-	// The next pass republishes the current intent under a FRESH incarnation:
-	// the invalidated token never comes back into service.
 	engine.peerSync.setPrePublishHookForTest(nil)
 	if err := engine.peerSync.reconcileNow(ctx); err != nil {
-		t.Fatalf("recovery pass: %v", err)
+		t.Fatalf("follow-up pass: %v", err)
 	}
+	if _, tokenChanged2, tracked := engine.Resolver().Authorize(ipChanged); !tracked || tokenChanged2 != tokenChanged1 {
+		t.Fatalf("an unchanged pass churned the refreshed incarnation: tracked=%v token=%d want %d", tracked, tokenChanged2, tokenChanged1)
+	}
+	if _, tokenControl2, tracked := engine.Resolver().Authorize(ipControl); !tracked || tokenControl2 != tokenControl0 {
+		t.Fatalf("the follow-up pass churned the unrelated peer: tracked=%v token=%d want %d", tracked, tokenControl2, tokenControl0)
+	}
+}
+
+// TestCoalescedInvalidationAdvancesThePublishedIncarnation is the
+// BETWEEN-publication half of F408-02A: a disable and a re-enable both commit
+// before any pass runs, so no pass ever observes the ineligible state and the
+// pass's own baseline is captured AFTER the loss is already restored. Value and
+// revision both look unchanged from that baseline, yet the incarnation that was
+// live across the invalidation must not keep serving.
+func TestCoalescedInvalidationAdvancesThePublishedIncarnation(t *testing.T) {
+	ctx := t.Context()
+	svc, engine, changed, control := startTwoPeerEngine(t, "coalesced-invalidation")
+	db := svc.db
+	ipChanged := netip.MustParseAddr(changed.assignedIP)
+	ipControl := netip.MustParseAddr(control.assignedIP)
+	_, tokenChanged0, ok := engine.Resolver().Authorize(ipChanged)
+	if !ok {
+		t.Fatal("fixture did not publish the changed peer")
+	}
+	_, tokenControl0, ok := engine.Resolver().Authorize(ipControl)
+	if !ok {
+		t.Fatal("fixture did not publish the control peer")
+	}
+	conn := portalConnOf(t, db, changed.publicKey)
+
+	// Both commits land between publications. Notifications are detached, so
+	// no pass observes the ineligible state in between: the invalidation is
+	// coalesced into the pass below, exactly as a coalescing wake channel
+	// collapses two notifications into one pass.
+	if ok, err := db.UpdateUser(ctx, conn.UserID, map[string]any{"enabled": false}); err != nil || !ok {
+		t.Fatalf("invalidate: ok=%v err=%v", ok, err)
+	}
+	if ok, err := db.UpdateUser(ctx, conn.UserID, map[string]any{"enabled": true}); err != nil || !ok {
+		t.Fatalf("restore: ok=%v err=%v", ok, err)
+	}
+
+	if err := engine.peerSync.reconcileNow(ctx); err != nil {
+		t.Fatalf("reconcile after a coalesced invalidation: %v", err)
+	}
+
 	owner, tokenChanged1, tracked := engine.Resolver().Authorize(ipChanged)
 	if !tracked || owner.ConnectionID != conn.ID {
-		t.Fatalf("recovery did not republish the peer: tracked=%v owner=%+v", tracked, owner)
+		t.Fatalf("the restored intent is not published: tracked=%v owner=%+v", tracked, owner)
 	}
 	if tokenChanged1 == tokenChanged0 {
-		t.Fatalf("recovery resurrected the invalidated incarnation (%d)", tokenChanged1)
+		t.Fatalf("a coalesced invalidation kept the incarnation that was live across it (%d)", tokenChanged1)
+	}
+	stale := virtualtun.OutboundPacket{
+		Payload: engineUDPPacket(ipChanged, netip.MustParseAddr("198.51.100.7"), 0x40830002),
+		Token:   tokenChanged0,
+		Stamped: true,
+	}
+	if err := engine.Router().HandlePacket(stale); !errors.Is(err, ingress.ErrDropStaleOwnership) {
+		t.Fatalf("a packet stamped under the coalesced invalidated incarnation = %v, want ErrDropStaleOwnership", err)
+	}
+	if owner, token, tracked := engine.Resolver().Authorize(ipControl); !tracked || owner.PeerPublicKey != control.publicKey || token != tokenControl0 {
+		t.Fatalf("the unrelated peer was churned: tracked=%v owner=%+v token=%d want %d", tracked, owner, token, tokenControl0)
+	}
+
+	// And the invalidation is not re-applied on every following pass.
+	if err := engine.peerSync.reconcileNow(ctx); err != nil {
+		t.Fatalf("follow-up pass: %v", err)
+	}
+	if _, tokenChanged2, tracked := engine.Resolver().Authorize(ipChanged); !tracked || tokenChanged2 != tokenChanged1 {
+		t.Fatalf("an unchanged pass churned the new incarnation: tracked=%v token=%d want %d", tracked, tokenChanged2, tokenChanged1)
+	}
+}
+
+// TestDurableWriterCannotInterleaveWithTheAuthorizedMapSwap is the F408-04
+// oracle for the boundary itself. It parks the pass INSIDE the publication's
+// durable-authority exclusion — after the decision's final durable read, before
+// the map swap — and starts a REAL durable access change. That change must not
+// be able to commit until the map it would supersede is installed, because the
+// swap is a continuation of the same critical section rather than a later step.
+func TestDurableWriterCannotInterleaveWithTheAuthorizedMapSwap(t *testing.T) {
+	ctx := t.Context()
+	svc, engine, changed, control := startTwoPeerEngine(t, "swap-window-writer")
+	db := svc.db
+	ipChanged := netip.MustParseAddr(changed.assignedIP)
+	ipControl := netip.MustParseAddr(control.assignedIP)
+	_, tokenControl0, ok := engine.Resolver().Authorize(ipControl)
+	if !ok {
+		t.Fatal("fixture did not publish the control peer")
+	}
+	conn := portalConnOf(t, db, changed.publicKey)
+
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	var enterOnce, gateOnce sync.Once
+	releaseGate := func() { gateOnce.Do(func() { close(gate) }) }
+	engine.peerSync.setPreSwapHookForTest(func() {
+		enterOnce.Do(func() { close(entered) })
+		<-gate
+	})
+	t.Cleanup(func() {
+		releaseGate()
+		engine.peerSync.setPreSwapHookForTest(nil)
+	})
+
+	result := make(chan error, 1)
+	go func() { result <- engine.peerSync.reconcileNow(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pass never reached the publication swap")
+	}
+
+	written := make(chan error, 1)
+	go func() {
+		ok, err := db.UpdateUser(ctx, conn.UserID, map[string]any{"enabled": false})
+		if err == nil && !ok {
+			err = errors.New("the access change did not commit")
+		}
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		t.Fatalf("a durable access change committed between the publication's final read and its map swap: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	releaseGate()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("the parked pass failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pass never returned after the swap gate was released")
+	}
+	select {
+	case err := <-written:
+		if err != nil {
+			t.Fatalf("the access change failed after the swap: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the access change never committed after the swap")
+	}
+
+	// The pass published the authorization that was current when it swapped;
+	// the commit is linearized after it, so the NEXT pass withdraws it. The
+	// unrelated peer is untouched.
+	engine.peerSync.setPreSwapHookForTest(nil)
+	if err := engine.peerSync.reconcileNow(ctx); err != nil {
+		t.Fatalf("follow-up pass: %v", err)
+	}
+	if owner, _, tracked := engine.Resolver().Authorize(ipChanged); tracked {
+		t.Fatalf("the disabled peer is still authorized: %+v", owner)
 	}
 	if _, tokenControl1, tracked := engine.Resolver().Authorize(ipControl); !tracked || tokenControl1 != tokenControl0 {
-		t.Fatalf("recovery churned the unrelated peer: tracked=%v token=%d want %d", tracked, tokenControl1, tokenControl0)
+		t.Fatalf("the unrelated peer was churned: tracked=%v token=%d want %d", tracked, tokenControl1, tokenControl0)
 	}
 }

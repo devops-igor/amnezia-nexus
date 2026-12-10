@@ -7,10 +7,12 @@ package ingress
 // could not distinguish the shared admission fence from a sequential check. This
 // one parks a REAL warm dispatch inside the forwarder's submission — after the
 // fence decision, before the enqueue and the liveness refresh — and proves the
-// publication for that address cannot commit until the dispatch has produced
-// all of its effects. Dropping the fence from Replace or ReplaceFenced makes
-// this test fail: the publication would commit first and the pending enqueue
-// would then land under the successor's incarnation.
+// PRODUCTION fenced publication for that address cannot commit until the
+// dispatch has produced all of its effects. Dropping the fence from
+// ReplaceFenced makes this test fail: the publication would commit first and the
+// pending enqueue would then land under the successor's incarnation. Calling the
+// plain Replace path instead would prove nothing about the publisher the
+// reconciler actually uses, which is why it is not used here.
 
 import (
 	"errors"
@@ -83,12 +85,18 @@ func TestSameAddressPublicationCannotOvertakeAWarmDispatch(t *testing.T) {
 	}
 
 	// A same-address publication must not commit while the dispatch that
-	// passed the fence still owes its enqueue and liveness refresh.
+	// passed the fence still owes its enqueue and liveness refresh. This goes
+	// through the PRODUCTION fenced publisher (ReplaceFenced + commit), not
+	// the plain Replace path (issue #408 F408-04): the swap is the
+	// continuation of the decision inside the fences, so a defect that
+	// released the exclusion before the swap would show up here.
 	published := make(chan error, 1)
 	go func() {
-		published <- resolver.Replace([]PeerOwnership{{
+		published <- resolver.ReplaceFenced([]PeerOwnership{{
 			PeerPublicKey: testPeer1, ConnectionID: "conn-1", UserID: "user-2", IP: ip,
-		}})
+		}}, func(commit func(Publication) error) error {
+			return commit(Publication{Selected: []int{0}})
+		})
 	}()
 	select {
 	case err := <-published:

@@ -13,7 +13,6 @@ import (
 	"net/netip"
 	"sort"
 
-	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
 )
 
@@ -38,6 +37,33 @@ func appendConfigDrift(failures []error, drift error) []error {
 		return failures
 	}
 	return append(failures, drift)
+}
+
+// The publication-window seams. They are setters rather than plain field
+// writes because the notify worker may be inside reconcileNow (which holds s.mu
+// for the whole pass) at any moment; each takes effect on the next pass. They
+// live here, beside the pass's mutating half, to keep peer_sync.go from growing
+// past its review ceiling.
+
+// setPrePublishHookForTest installs the seam invoked immediately before the
+// fenced publication (after the pass repaired the device, before the admission
+// and authority fences are taken), so a test can commit a REAL durable change
+// in exactly that window (issue #408 F408-04). Call it before the pass it
+// should govern.
+func (s *peerSynchronizer) setPrePublishHookForTest(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prePublishHook = fn
+}
+
+// setPreSwapHookForTest installs the seam invoked INSIDE the publication's
+// durable-authority exclusion, between the decision's final durable read and
+// the map swap, so a test can prove a writer cannot commit in that interval
+// (issue #408 F408-04). Call it before the pass it should govern.
+func (s *peerSynchronizer) setPreSwapHookForTest(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.preSwapHook = fn
 }
 
 // repairOutcome is what one pass's repair half established, and what the
@@ -69,6 +95,13 @@ type repairOutcome struct {
 	// blocked is the set of addresses whose predecessor writer is not proven
 	// gone; nothing on them may be published.
 	blocked map[netip.Addr]struct{}
+	// owedAddresses is the set of addresses whose predecessor SESSION ROW still
+	// owes a durable delete (issue #408 F408-02B). The obligation is recorded
+	// against the address because the lease can move to a different credential
+	// while the row that cannot be deleted still belongs to the retired key.
+	// Such an address may be installed upstream but must not be published, so
+	// the successor stays unauthorized until the row is verifiably absent.
+	owedAddresses map[netip.Addr]struct{}
 	// refused is the set of credentials this pass refuses to republish for a
 	// different principal.
 	refused map[string]error
@@ -183,7 +216,7 @@ func (s *peerSynchronizer) reconcileDivergenceAfterVerify(countsRefreshed bool) 
 // transition is unresolved stays closed instead of stranding its siblings. The
 // authority fence then re-checks each candidate against durable state at the
 // mutation boundary before it may be installed (issue #408 F408-02A).
-func (s *peerSynchronizer) finishPass(ctx context.Context, desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus, repair repairOutcome, baseline database.PeerAuthorityBaseline, configDrift error) []error {
+func (s *peerSynchronizer) finishPass(ctx context.Context, desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus, repair repairOutcome, configDrift error) []error {
 	failures := append(repair.failures, s.retryPendingRevokes(ctx)...)
 	failures = append(failures, s.retryDurableSessionCloses(ctx)...)
 	s.settleQuiesce(repair.quiesced, actual, desired, repair.present)
@@ -194,8 +227,13 @@ func (s *peerSynchronizer) finishPass(ctx context.Context, desired map[string]de
 	failures = append(failures, s.cleanupOrphanedRouting(ctx, desired, repair.removed)...)
 	failures = appendConfigDrift(failures, configDrift)
 
+	// The owed-close addresses are read AFTER the retry above, so a pass that
+	// finally deleted the predecessor row publishes the successor in the same
+	// pass, and one that did not keeps exactly that address unauthorized
+	// (issue #408 F408-02B).
+	repair.owedAddresses = s.owedCloseAddresses()
 	candidates, withheld := s.publishCandidates(desired, repair)
-	published, publishErr := s.publishDesired(ctx, candidates, baseline)
+	published, publishErr := s.publishDesired(ctx, candidates)
 	if publishErr != nil {
 		failures = append(failures, publishErr)
 	}

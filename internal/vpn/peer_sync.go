@@ -99,6 +99,17 @@ type peerSynchronizer struct {
 	// and read only inside reconcileNow, which holds s.mu.
 	retrySessionCloses func(ctx context.Context) []error
 
+	// closeOwedAddresses reports the addresses whose predecessor session row
+	// still owes a durable delete (issue #408 F408-02B); see
+	// owedCloseAddresses. Nil without a session manager; written once before
+	// the worker starts, read only under s.mu.
+	closeOwedAddresses func() []string
+
+	// publishedAuthority is the durable-authority state each authorization was
+	// PUBLISHED under, keyed by ownership identity (issue #408 F408-02A); see
+	// invalidatedSincePublication. Guarded by s.mu.
+	publishedAuthority map[database.PeerAuthorityKey]database.PeerAuthorityBaseline
+
 	// prePublishHook is a test seam invoked inside a pass immediately before
 	// the fenced publication, i.e. after the pass read durable intent and
 	// repaired the device but before the publication decision takes the
@@ -106,6 +117,11 @@ type peerSynchronizer struct {
 	// change in exactly that window (issue #408 F408-04). Production leaves it
 	// nil. Guarded by s.mu.
 	prePublishHook func()
+
+	// preSwapHook is a test seam invoked INSIDE the publication's
+	// durable-authority exclusion, between the decision's final durable read
+	// and the map swap (issue #408 F408-04). Guarded by s.mu.
+	preSwapHook func()
 
 	// pendingQuiesce remembers, across passes, every peer key whose OLD writer
 	// has not yet been proven gone (issue #408): a key leaves it only in a
@@ -227,6 +243,7 @@ func newPeerSynchronizer(db *database.DB, portal portalPeerDevice, resolver *ing
 		pendingQuiesce:     make(map[string]struct{}),
 		retainedOwners:     make(map[string]ingress.PeerOwnership),
 		pendingRevoke:      make(map[string]struct{}),
+		publishedAuthority: make(map[database.PeerAuthorityKey]database.PeerAuthorityBaseline),
 		nowFn:              func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -606,14 +623,6 @@ func (s *peerSynchronizer) setDesiredReaderForTest(fn func(context.Context) (map
 	s.desiredFn = fn
 }
 
-// setPrePublishHookForTest installs the publication-window test seam under
-// s.mu. Call it before the pass it should govern.
-func (s *peerSynchronizer) setPrePublishHookForTest(fn func()) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.prePublishHook = fn
-}
-
 // readDesired is the pass's single entry point to durable intent (see
 // desiredFn).
 func (s *peerSynchronizer) readDesired(ctx context.Context) (map[string]desiredPeer, int, error) {
@@ -922,21 +931,11 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	}
 	configDrift := s.portalConfigDrift(ctx)
 	s.status.PortalConfigRestartRequired = configDrift != nil
-	// The desired map and the authority baseline that publication will be
-	// bound to are captured under the same exclusion of authoritative
-	// commits (issue #408 F408-02A): a commit that lands after this read is
-	// recorded in the ledger and withholds the identity it touched, even if
-	// the desired values it produces happen to be the ones already captured.
-	var desired map[string]desiredPeer
-	var invalid int
-	var err error
-	var baseline database.PeerAuthorityBaseline
-	releaseAuthority := s.db.LockPeerAuthorityRead()
-	desired, invalid, err = s.readDesired(ctx)
-	if err == nil {
-		baseline = s.db.PeerAuthorityBaseline(desiredAuthorityKeys(desired))
-	}
-	releaseAuthority()
+	// The desired map drives the repair below. It is a SNAPSHOT and the repair
+	// may outlive it, so it is not what authorizes publication: the decision
+	// re-reads durable intent under its own exclusion and binds each retained
+	// authorization to the authority it was published under (F408-02A).
+	desired, invalid, err := s.readDesired(ctx)
 	if err != nil {
 		// A failed durable read cannot justify keeping stale plaintext
 		// ownership, especially just after a committed revocation. It
@@ -1021,7 +1020,7 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// handoff, so it must not be forgotten (issue #408 F408-02). The same
 	// applies to a session row whose durable delete failed: it is retried
 	// until the row is verifiably gone (issue #408 F408-02B).
-	failures := s.finishPass(ctx, desired, actual, repair, baseline, configDrift)
+	failures := s.finishPass(ctx, desired, actual, repair, configDrift)
 	if len(failures) != 0 {
 		return s.fail(errors.Join(failures...))
 	}
