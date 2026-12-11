@@ -32,7 +32,7 @@ func TestProviderAccountStatedReadsTheLifecycleRatherThanTheActor(t *testing.T) 
 			// The actor stays on the row as history; only the lifecycle moved.
 			order: GigahostOrder{
 				ProviderAccountID: account, ProviderAccountStatedBy: "alice",
-				ProviderAccountStatedAt: "2026-11-29T10:00:00Z",
+				ProviderAccountStatedAt:  "2026-11-29T10:00:00Z",
 				ProviderAccountStatement: GigahostAccountStatementNone,
 			},
 			want: false,
@@ -96,13 +96,13 @@ func TestProviderAccountWithdrawnReadsOnlyTheLifecycle(t *testing.T) {
 		{
 			name: "a provider-named owner is not withdrawn",
 			order: GigahostOrder{
-				ProviderAccountID: "5101",
+				ProviderAccountID:        "5101",
 				ProviderAccountStatement: GigahostAccountStatementNone,
 			},
 			want: false,
 		},
 		{
-			name: "a never-stated order is not withdrawn",
+			name:  "a never-stated order is not withdrawn",
 			order: GigahostOrder{},
 			want:  false,
 		},
