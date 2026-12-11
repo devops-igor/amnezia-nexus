@@ -3,9 +3,11 @@ package awg
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -50,6 +52,21 @@ type rework4Host struct {
 	// as while the refreshed entrypoint is still bringing the interface up.
 	runtimePendingAttempts int
 	showconfCalls          int
+	// published models Docker's effective UDP port publication for the container:
+	// container-side port -> host-side port. It is the container's deployment, not
+	// its saved configuration, so a test can move the saved and live listen port
+	// while the binding stays where the container was created with it.
+	published map[string]string
+	// publishedHostIP is the host address Docker binds the publication to. The
+	// panel's own `docker run -p port:port/udp` binds every address, which Docker
+	// reports as 0.0.0.0; a test lowers it to model a host whose Docker daemon
+	// restricts the default publication address.
+	publishedHostIP string
+	// publishedHostIPs, when set, replaces publishedHostIP with one binding per
+	// address so a test can model a dual-stack publication, which Docker reports
+	// as an entry per address family.
+	publishedHostIPs []string
+	publishedErr     bool
 }
 
 func newRework4Host(t *testing.T, status string) *rework4Host {
@@ -72,7 +89,37 @@ func newRework4Host(t *testing.T, status string) *rework4Host {
 	}
 	conf := RenderServerConfig(key, "192.0.2.1", "24", "51999", "1320", p, []AWGPeer{{PublicKey: pub, PresharedKey: psk, AllowedIPs: "192.0.2.2/32"}})
 	conf += "# retained operator comment\n"
-	return &rework4Host{mockAWGSSHClient: newMockAWGSSHClient(), status: status, config: conf, runtime: conf}
+	values, _, _ := ParseServerConfig(conf)
+	port := values["port"]
+	return &rework4Host{
+		mockAWGSSHClient: newMockAWGSSHClient(),
+		status:           status,
+		config:           conf,
+		runtime:          conf,
+		published:        map[string]string{port: port},
+		publishedHostIP:  "0.0.0.0",
+	}
+}
+
+// awgDockerRunPublishedPort reads the host and container UDP port out of the
+// panel's own `docker run ... -p 'host':'container'/udp` command, so a fresh
+// installation publishes exactly the port the real command publishes.
+func awgDockerRunPublishedPort(cmd string) (host, container string, ok bool) {
+	m := regexp.MustCompile(`-p '([0-9]+)':'([0-9]+)'/udp`).FindStringSubmatch(cmd)
+	if m == nil {
+		return "", "", false
+	}
+	return m[1], m[2], true
+}
+
+// awgPublishedPortKey spells a requested port the way Docker keys its port map:
+// as the number the container serves, so a request that spells the port with
+// leading zeros publishes the same entry as the engine renders it.
+func awgPublishedPortKey(raw string) string {
+	if canonical, err := canonicalAWGListenPort(raw); err == nil {
+		return canonical
+	}
+	return raw
 }
 
 func (h *rework4Host) requiredStepFailure() (string, string, int, error) {
@@ -131,6 +178,27 @@ func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, s
 			return "", "", 0, nil
 		}
 		return "amnezia-awg2\n", "", 0, nil
+	case strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, "NetworkSettings.Ports"):
+		if h.publishedErr {
+			return "", "no such object", 1, nil
+		}
+		bindings := make(map[string][]map[string]string, len(h.published))
+		hostIPs := h.publishedHostIPs
+		if len(hostIPs) == 0 {
+			hostIPs = []string{h.publishedHostIP}
+		}
+		for containerPort, hostPort := range h.published {
+			entries := make([]map[string]string, 0, len(hostIPs))
+			for _, hostIP := range hostIPs {
+				entries = append(entries, map[string]string{"HostIp": hostIP, "HostPort": hostPort})
+			}
+			bindings[containerPort+"/udp"] = entries
+		}
+		raw, err := json.Marshal(bindings)
+		if err != nil {
+			return "", "marshal failed", 1, nil
+		}
+		return string(raw), "", 0, nil
 	case strings.Contains(cmd, "docker inspect"):
 		if h.inspectErr {
 			return "running", "", 1, nil
@@ -159,8 +227,26 @@ func (h *rework4Host) RunSudoCommand(ctx context.Context, cmd string) (string, s
 		return h.runtime, "", 0, nil
 	case strings.Contains(cmd, "docker run -d"):
 		h.status = "running"
+		if host, container, ok := awgDockerRunPublishedPort(cmd); ok {
+			h.published = map[string]string{awgPublishedPortKey(container): awgPublishedPortKey(host)}
+		}
 	}
 	return h.mockAWGSSHClient.defaultRunSudo(cmd)
+}
+
+// awgStoredParameterContainers returns the maps an AWG record carries its
+// parameters in — the record itself and whichever nested parameter maps it has.
+// A record written by this package carries both; a record that predates them is
+// read through its own flat entries, so an assertion about the stored parameters
+// must ask the record rather than assume a shape.
+func awgStoredParameterContainers(meta map[string]any) []map[string]any {
+	containers := []map[string]any{meta}
+	for _, key := range []string{"awg_params", "params"} {
+		if nested, ok := meta[key].(map[string]any); ok && nested != nil {
+			containers = append(containers, nested)
+		}
+	}
+	return containers
 }
 
 func TestRework4RetryPreservesInstalledState(t *testing.T) {
@@ -187,10 +273,17 @@ func TestRework4RetryPreservesInstalledState(t *testing.T) {
 					t.Fatal("metadata did not use actual saved identity/port")
 				}
 				parsed, _, _ := ParseServerConfig(before)
-				wire := meta["awg_params"].(map[string]any)
-				for k, v := range parsed {
-					if _, ok := wire[k]; ok && wire[k] != v {
-						t.Errorf("metadata %s differs from disk", k)
+				// The preserved path refreshes the record the server already
+				// carries instead of rebuilding it from the configuration: the
+				// record keeps its own entries and gains the nested parameter
+				// container when it did not have one. Every container the
+				// record ends up carrying must describe the installation on
+				// disk.
+				for _, wire := range awgStoredParameterContainers(meta) {
+					for k, v := range parsed {
+						if _, ok := wire[k]; ok && wire[k] != v {
+							t.Errorf("metadata %s differs from disk", k)
+						}
 					}
 				}
 				if s.Protocols["other"] != "retained" {
@@ -235,9 +328,18 @@ func TestRework4LegacyAndShowconfSemantics(t *testing.T) {
 	if _, ok := meta["HeaderProtectionKey"]; ok {
 		t.Fatal("stale HP key survived legacy recovery")
 	}
-	wire := meta["awg_params"].(map[string]any)
-	if wire["cookie_reply_packet_junk_size"] != "" || wire["transport_packet_junk_size"] != "" {
-		t.Fatal("legacy absent S3/S4 replaced by new-install defaults")
+	// The saved configuration of this legacy installation carries no S3/S4, so
+	// the adoption must not invent one for the record it keeps: those spellings
+	// may be absent or empty, never a generated default. (This fixture seeds a
+	// record that predates the nested parameter maps, and the preserved path
+	// refreshes a record in place instead of rebuilding it from the
+	// configuration.)
+	for _, wire := range awgStoredParameterContainers(meta) {
+		for _, key := range []string{"cookie_reply_packet_junk_size", "transport_packet_junk_size", "underload_packet_junk_size", "S3", "S4"} {
+			if got, present := wire[key]; present && got != "" {
+				t.Fatalf("legacy absent S3/S4 replaced by a default: %q = %v", key, got)
+			}
+		}
 	}
 }
 

@@ -58,6 +58,12 @@ func TestInstallProtocolHandler_WriteDeadlineAndContextTimeout(t *testing.T) {
 		if out, errOut, code, err, handled := mockSSH.handleAWGProvisioning(cmd); handled {
 			return out, errOut, code, err
 		}
+		if strings.Contains(cmd, "NetworkSettings.Ports") {
+			// The install verifies Docker's publication of the port it just
+			// configured; this fixture models the panel's own
+			// `docker run -p port:port/udp` for that port.
+			return awgPublishedPortMap(mockSSH.uploadedFiles["/opt/amnezia/awg/awg0.conf"]), "", 0, nil
+		}
 		if strings.Contains(cmd, "ss -lun") || strings.Contains(cmd, "docker ps") {
 			return "", "", 0, nil
 		}

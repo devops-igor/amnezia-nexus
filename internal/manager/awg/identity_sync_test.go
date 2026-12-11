@@ -377,7 +377,8 @@ func TestProvisioningStillWritesIdentityArtifacts(t *testing.T) {
 	}
 
 	mgr := NewAWGManager(&mockAWGSSHProvider{client: c})
-	if err := initializeServerKeysAndConfig(ctx, c, "55424", &AWGParams{}); err != nil {
+	server := &models.Server{ID: 901, Host: "198.51.100.91"}
+	if err := initializeServerKeysAndConfig(ctx, c, "55424", &AWGParams{}, server); err != nil {
 		t.Fatalf("initializeServerKeysAndConfig failed: %v", err)
 	}
 

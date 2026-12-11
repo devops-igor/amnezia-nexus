@@ -217,6 +217,12 @@ func TestRework2_AWGRetryPreservesIdentity(t *testing.T) {
 			if strings.Contains(cmd, "docker ps -a") {
 				return "amnezia-awg2", "", 0, nil
 			}
+			if strings.Contains(cmd, "NetworkSettings.Ports") {
+				// The preserved retry adopts an installation only after Docker is
+				// shown to publish the port it serves, so this fixture models the
+				// panel's own `docker run -p port:port/udp` publication.
+				return `{"51820/udp":[{"HostIp":"0.0.0.0","HostPort":"51820"}]}`, "", 0, nil
+			}
 			if strings.Contains(cmd, "docker inspect") {
 				return "running", "", 0, nil
 			}
