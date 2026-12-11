@@ -208,12 +208,19 @@ type peerSynchronizer struct {
 	// marker.
 	runOwner  uint64
 	armedFlag atomic.Bool
-	notifySeq atomic.Int64 // notifications accepted (armed or rejected)
-	doneSeq   atomic.Int64 // notifications whose enforcement has finished
-	// convergeErr is the outcome of the most recently completed
-	// enforcement pass, published together with doneSeq under lcMu so a
-	// convergence waiter never reads a sequence and an error from
-	// different passes.
+	// doneRev is the coverage watermark whose enforcement has finished: every
+	// authoritative access commit at or below it has been through a
+	// reconciliation pass, and convergeErr is that pass's outcome. It is a
+	// DURABLE-ORDERING revision, not a notification counter, because a commit
+	// records its revision inside the same critical section that runs its
+	// durable statement (database.PeerAuthorityRevision). That is what makes
+	// coverage an attributable fact rather than a guess about what a later
+	// durable read might include (issue #408 F408-06D).
+	doneRev atomic.Uint64
+	// convergeErr is the outcome of the enforcement pass that published the
+	// current doneRev, published together with it under lcMu so a
+	// convergence waiter never reads a revision and an error from different
+	// passes.
 	convergeErr error
 	// convergeCh is the convergence broadcast channel, guarded by lcMu.
 	// Each publication closes it and installs a fresh one, so a waiter
@@ -380,13 +387,17 @@ func (s *peerSynchronizer) runNotifyWorker(gen uint64, wake chan struct{}, stopC
 // serveNotifyPass runs one claimed reconcile and re-arms the wake token if
 // more notifications queued behind it. It serves exactly one token; counts
 // whose kick coalesced into it are re-armed afterwards so the backlog always
-// drains. The sequence is snapshotted before the pass and published with its
-// outcome, so the pass covers every notification accepted before it started.
+// drains. The pass snapshots its durable coverage watermark before it reads
+// intent and publishes that watermark with its outcome, so its acknowledgement
+// is attributable to exactly the access commits it covered (issue #408
+// F408-06D).
 func (s *peerSynchronizer) serveNotifyPass(gen uint64, wake chan<- struct{}) {
-	covered := s.notifySeq.Load()
+	outcome := s.reconcilePass(context.Background(), reportingPass)
 	// ack, not pass: a standing refusal of ANOTHER row is not this change's
-	// failure (issue #408 F408-06C).
-	s.endNotifyPass(gen, covered, s.reconcilePass(context.Background(), reportingPass).ack)
+	// failure (issue #408 F408-06C), and a refusal the pass did not cover is
+	// never recorded (see recordQuarantines), so the pass that covers it must
+	// report it instead of treating it as standing (issue #408 F408-06D).
+	s.endNotifyPass(gen, outcome.covered, outcome.ack)
 	if s.pending.Load() > 0 {
 		select {
 		case wake <- struct{}{}:
@@ -448,7 +459,7 @@ func (s *peerSynchronizer) beginNotifyPass(gen uint64) bool {
 // retired worker finishing after a restart must not clear the live
 // generation's marker, which would let quiesceNotifyWorker report a
 // convergence for a pass that is still running (issue #729).
-func (s *peerSynchronizer) endNotifyPass(gen uint64, covered int64, err error) {
+func (s *peerSynchronizer) endNotifyPass(gen uint64, covered uint64, err error) {
 	s.lcMu.Lock()
 	if s.runOwner == gen {
 		s.runOwner = 0
@@ -490,7 +501,6 @@ var peerSyncConvergeTimeout = 10 * time.Second
 // therefore recorded as a visible failure, both in the enqueue telemetry and
 // as the outcome of a convergence wait, so a caller is told the truth.
 func (s *peerSynchronizer) enqueuePeerReconcile() {
-	seq := s.notifySeq.Add(1)
 	// Acceptance and the queued-count increment are ONE critical section
 	// (issue #729). Reading the armed state and incrementing separately left
 	// a window in which the stop transition could retire the worker between
@@ -513,8 +523,10 @@ func (s *peerSynchronizer) enqueuePeerReconcile() {
 		s.recordEnqueueFailure(reason)
 		// The notification is accounted for as FAILED, not merely
 		// dropped: a convergence waiter must not block until its timeout
-		// on a notification that will never be served.
-		s.publishConvergence(seq, errPeerSyncNotEnqueued(reason))
+		// on a notification that will never be served. The failure is
+		// published at the current durable revision, which is at or above
+		// every commit accepted so far, so no waiter is left below it.
+		s.publishConvergence(s.authorityRevision(), errPeerSyncNotEnqueued(reason))
 		return
 	}
 	// kick is the non-blocking coalescing wake, so it never blocks and
@@ -529,20 +541,6 @@ func (s *peerSynchronizer) enqueuePeerReconcile() {
 // the caller through the same runtime_sync_failed envelope.
 func errPeerSyncNotEnqueued(reason string) error {
 	return fmt.Errorf("%w: %s", database.ErrPeerRuntimeSync, reason)
-}
-
-// publishConvergence records the outcome of one enforcement pass and wakes
-// every convergence waiter. The sequence watermark and the error are published
-// together under lcMu so a waiter can never observe a watermark from one pass
-// with an error from another.
-func (s *peerSynchronizer) publishConvergence(covered int64, err error) {
-	s.lcMu.Lock()
-	defer s.lcMu.Unlock()
-	if covered > s.doneSeq.Load() {
-		s.convergeErr = err
-		s.doneSeq.Store(covered)
-	}
-	s.signalConvergenceLocked()
 }
 
 // noteDivergenceState maintains DivergenceSince from the counts that were just
@@ -577,30 +575,6 @@ func (s *peerSynchronizer) noteDivergenceState(now time.Time) {
 	default:
 		// Ongoing divergence: keep the original start.
 	}
-}
-
-// failOutstandingConvergence fails every notification that no pass will ever
-// cover, because the worker is stopping. Waiters are released immediately
-// with the stop reason instead of waiting out their timeout.
-func (s *peerSynchronizer) failOutstandingConvergence() {
-	s.lcMu.Lock()
-	defer s.lcMu.Unlock()
-	if outstanding := s.notifySeq.Load(); outstanding > s.doneSeq.Load() {
-		s.convergeErr = errPeerSyncNotEnqueued("peer sync notify worker stopped before enforcement completed")
-		s.doneSeq.Store(outstanding)
-	}
-	s.signalConvergenceLocked()
-}
-
-// signalConvergenceLocked wakes blocked convergence waiters. The broadcast
-// channel is closed and replaced under lcMu, so a waiter always selects on a
-// channel that the next publication closes.
-func (s *peerSynchronizer) signalConvergenceLocked() {
-	if s.convergeCh == nil {
-		return
-	}
-	close(s.convergeCh)
-	s.convergeCh = make(chan struct{})
 }
 
 func (s *peerSynchronizer) recordEnqueueFailure(reason string) {
@@ -714,18 +688,18 @@ func (s *peerSynchronizer) AwaitPeerRuntimeSyncWithin(ctx context.Context, timeo
 	if timeout <= 0 {
 		timeout = peerSyncConvergeTimeout
 	}
-	target := s.notifySeq.Load()
+	target := s.authorityRevision()
 	// GLOBAL WATERMARK (reviewed and accepted for round 4b): the target is
-	// every notification accepted so far, not strictly this caller's own.
-	// A caller therefore confirms enforcement of all commits that preceded
-	// its own call, and may be told about a CONCURRENT change's enforcement
-	// failure as if it were its own. That is deliberate and conservative: it
-	// can only ever cause a handler to report a failure that genuinely
-	// happened, never to swallow one. A notification accepted after this
-	// snapshot belongs to a later change and is not waited for.
+	// every durable access commit recorded so far, not strictly this
+	// caller's own. A caller therefore confirms enforcement of all commits
+	// that preceded its own call, and may be told about a CONCURRENT
+	// change's enforcement failure as if it were its own. That is deliberate
+	// and conservative: it can only ever cause a handler to report a failure
+	// that genuinely happened, never to swallow one. A commit recorded after
+	// this read belongs to a later change and is not waited for.
 	//
 	// A standing refusal of another row is not carried here; see OUTCOME SCOPE.
-	if s.doneSeq.Load() >= target {
+	if s.doneRev.Load() >= target {
 		return s.convergenceOutcome()
 	}
 	deadline := time.NewTimer(timeout)
@@ -737,7 +711,7 @@ func (s *peerSynchronizer) AwaitPeerRuntimeSyncWithin(ctx context.Context, timeo
 			ch = make(chan struct{})
 			s.convergeCh = ch
 		}
-		done := s.doneSeq.Load()
+		done := s.doneRev.Load()
 		s.lcMu.Unlock()
 		if done >= target {
 			return s.convergenceOutcome()
@@ -755,7 +729,7 @@ func (s *peerSynchronizer) AwaitPeerRuntimeSyncWithin(ctx context.Context, timeo
 }
 
 // convergenceOutcome reads the published outcome of the pass that covered the
-// caller's notification.
+// caller's watermark.
 func (s *peerSynchronizer) convergenceOutcome() error {
 	s.lcMu.Lock()
 	defer s.lcMu.Unlock()
@@ -917,13 +891,22 @@ func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quaran
 	// read only under s.mu, because setPortalDeviceForTest may swap it while
 	// the notify worker is mid-reconcile.
 	if !s.ready() {
-		return failedPass(errors.New("peer synchronizer is not initialized"))
+		return failedPass(0, errors.New("peer synchronizer is not initialized"))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.portal == nil {
-		return failedPass(errors.New("peer synchronizer is not initialized"))
+		return failedPass(0, errors.New("peer synchronizer is not initialized"))
 	}
+	// COVERAGE WATERMARK (issue #408 F408-06D). This is the durable access
+	// revision the pass covers, read after it owns s.mu and BEFORE the
+	// durable read below. Every commit at or below it is already durable and
+	// is reflected by that read; a commit landing between this line and the
+	// read is strictly above it and is therefore NOT covered, even though the
+	// read observes its row. The refusal bookkeeping and the acknowledgement
+	// both use this value, so neither can consume a change the pass did not
+	// cover (see recordQuarantines).
+	covered := s.authorityRevision()
 	configDrift := s.portalConfigDrift(ctx)
 	s.status.PortalConfigRestartRequired = configDrift != nil
 	// The desired map drives the repair below. It is a SNAPSHOT and the repair
@@ -943,7 +926,7 @@ func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quaran
 		// F408-02).
 		s.retainOwners(s.resolver.Snapshot())
 		_ = s.resolver.Replace(nil)
-		return failedPass(s.fail(err))
+		return failedPass(covered, s.fail(err))
 	}
 	s.noteInvalidRows(invalid)
 	s.status.DesiredPeers, s.status.InvalidRows = len(desired), invalid
@@ -963,7 +946,7 @@ func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quaran
 		// actually read it.
 		failures := s.failClosedWithoutStatus(ctx, desired)
 		failures = append(failures, err)
-		return failedPass(s.fail(errors.Join(failures...)))
+		return failedPass(covered, s.fail(errors.Join(failures...)))
 	}
 	actual := make(map[string]clientawg.PeerStatus, len(current.Peers))
 	for _, peer := range current.Peers {
@@ -1016,7 +999,7 @@ func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quaran
 	// applies to a session row whose durable delete failed: it is retried
 	// until the row is verifiably gone (issue #408 F408-02B).
 	failures := s.finishPass(ctx, desired, actual, repair, configDrift)
-	return s.settlePass(desired, repair, failures, bookkeeping)
+	return s.settlePass(covered, desired, repair, failures, bookkeeping)
 }
 
 func (s *peerSynchronizer) portalConfigDrift(ctx context.Context) error {

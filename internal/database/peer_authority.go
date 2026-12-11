@@ -79,6 +79,51 @@ func (d *DB) LockPeerAuthorityRead() func() {
 	return d.authority.mu.RUnlock
 }
 
+// PeerAuthorityRevision returns the revision of the last recorded authoritative
+// portal-access commit, or zero when no access change has committed yet.
+//
+// It is the durable ordering a reconciliation COVERAGE WATERMARK is measured
+// against (issue #408 F408-06D). A commit records its revision under the same
+// write lock that runs its durable statement, so:
+//
+//   - every commit at or below a revision read here is already durable, and is
+//     therefore reflected by any durable read taken afterwards;
+//   - every commit that lands after it is strictly above it, even when the
+//     reading pass's durable read happens to observe that commit's row.
+//
+// A pass therefore knows which changes its coverage includes without having to
+// guess from the notification counter, which advances after the commit instead
+// of inside it.
+func (d *DB) PeerAuthorityRevision() uint64 {
+	state := &d.authority
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	return state.rev
+}
+
+// PeerAuthorityRevisions reports, for each key, the latest revision that touched
+// either of its ownership identities — the later of the user and connection
+// revision — or zero for an identity no authoritative commit has touched yet.
+//
+// It answers "when did the durable state that decides this peer's eligibility
+// and owner last change?", which is the cause attribution a reconciliation pass
+// needs: a refusal whose cause is above the pass's coverage watermark belongs to
+// a commit the pass did not cover and must not consume (issue #408 F408-06D).
+func (d *DB) PeerAuthorityRevisions(keys []PeerAuthorityKey) map[PeerAuthorityKey]uint64 {
+	state := &d.authority
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	revisions := make(map[PeerAuthorityKey]uint64, len(keys))
+	for _, key := range keys {
+		revision := state.userRev[key.UserID]
+		if conn := state.connRev[key.ConnectionID]; conn > revision {
+			revision = conn
+		}
+		revisions[key] = revision
+	}
+	return revisions
+}
+
 // PeerAuthorityBaseline captures the current revision of each key. Callers MUST
 // hold LockPeerAuthorityRead across both this call and the publication it
 // guards; outside that window the answer is only advisory.

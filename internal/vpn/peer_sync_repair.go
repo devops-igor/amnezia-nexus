@@ -14,6 +14,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
 )
 
@@ -287,62 +288,75 @@ const (
 )
 
 // passOutcome is what one reconciliation pass owes its two audiences (issue
-// #408 F408-06C).
+// #408 F408-06C, F408-06D).
+//
+// covered is the durable access revision the pass covered (see reconcilePass).
+// It is published with the outcome so a waiter knows which changes the outcome
+// is attributable to.
 //
 // pass is everything the pass failed to establish: the pass-level report that
 // telemetry, the startup classifier and the operator log read. ack is what the
 // caller whose committed change this pass covers is told.
 //
 // The two differ in exactly one case: a per-peer credential refusal that is
-// ALREADY standing when the pass begins. That is a settled property of another
-// durable row, re-derived on every pass until a different credential is issued
-// for it — not an outcome of the caller's change. Reporting it to that caller
-// as runtime_sync_failed loses management isolation between rows: the
-// independent change this pass installed, verified and published was saved
-// correctly, and the add handler answered HTTP 500 before handing out a config
-// that does work.
+// ALREADY standing when the pass begins, or whose causing commit this pass did
+// not cover. A standing refusal is a settled property of another durable row,
+// re-derived on every pass until a different credential is issued for it — not
+// an outcome of the caller's change. Reporting it to that caller as
+// runtime_sync_failed loses management isolation between rows: the independent
+// change this pass installed, verified and published was saved correctly, and
+// the add handler answered HTTP 500 before handing out a config that does work.
+// A refusal whose cause is ABOVE the pass's coverage is not this pass's
+// attribution at all: recording it would let this pass consume a later change's
+// denial before that change's own pass could report it (F408-06D), so it stays
+// unrecorded and the covering pass reports it.
 //
-// A refusal NEW to this pass stays in ack, because the change that made a
-// credential un-publishable is exactly the change its caller must be told
-// about. A real enforcement failure is in both, so it always fails closed.
+// A refusal NEW to this pass and within its coverage stays in ack, because the
+// change that made a credential un-publishable is exactly the change its caller
+// must be told about. A real enforcement failure is in both, so it always fails
+// closed.
 //
 // Both outcomes are decided in the SAME pass from the refusal set that pass
-// computed, so a pass running in between can never re-label one pass's
-// refusals as another's.
+// computed and the coverage it recorded, so a pass running in between can never
+// re-label one pass's refusals as another's.
 type passOutcome struct {
-	pass error
-	ack  error
+	covered uint64
+	pass    error
+	ack     error
 }
 
 // failedPass is the outcome of a pass that established nothing it could report:
 // the caller is told exactly what the pass-level report says.
-func failedPass(err error) passOutcome { return passOutcome{pass: err, ack: err} }
+func failedPass(covered uint64, err error) passOutcome {
+	return passOutcome{covered: covered, pass: err, ack: err}
+}
 
 // settlePass records this pass's quarantine ledger and returns the two outcomes
-// it owes. Callers hold s.mu.
-func (s *peerSynchronizer) settlePass(desired map[string]desiredPeer, repair repairOutcome, failures []error, bookkeeping quarantineBookkeeping) passOutcome {
+// it owes, published at the coverage watermark it captured. Callers hold s.mu.
+func (s *peerSynchronizer) settlePass(covered uint64, desired map[string]desiredPeer, repair repairOutcome, failures []error, bookkeeping quarantineBookkeeping) passOutcome {
 	var newlyRefused []error
 	if bookkeeping == reportingPass {
-		newlyRefused = s.recordQuarantines(desired, repair.refused)
+		newlyRefused = s.recordQuarantines(covered, desired, repair.refused)
 	}
 	if len(failures) != 0 {
 		// A real failure fails the pass closed on both surfaces. The refusals
 		// are included in the pass-level detail because the pass did not
 		// complete, which keeps the startup classifier's mixture rule exact.
-		return failedPass(s.fail(errors.Join(append(failures, repair.refusals...)...)))
+		return failedPass(covered, s.fail(errors.Join(append(failures, repair.refusals...)...)))
 	}
 	if len(repair.refusals) != 0 {
 		// The pass established everything it could; what remains are
 		// deliberate per-row refusals. They stay in the pass-level report so
 		// the quarantine keeps being visible and keeps being retried.
 		return passOutcome{
-			pass: s.fail(errors.Join(repair.refusals...)),
-			ack:  errors.Join(newlyRefused...),
+			covered: covered,
+			pass:    s.fail(errors.Join(repair.refusals...)),
+			ack:     errors.Join(newlyRefused...),
 		}
 	}
 	s.status.LastSuccessfulReconcile = time.Now().UTC()
 	s.status.LastError = ""
-	return passOutcome{}
+	return passOutcome{covered: covered}
 }
 
 // reconcileRetryPass runs one background pass whose outcome nobody awaits (the
@@ -354,32 +368,83 @@ func (s *peerSynchronizer) reconcileRetryPass(ctx context.Context) error {
 }
 
 // recordQuarantines replaces the standing quarantine ledger with this pass's
-// refusals and returns the refusals that are NEW to the pass.
+// refusals and returns the refusals this pass may report to its callers.
 //
 // A refusal is recorded against the peer key AND the principal it is refused
 // FOR: the same credential refused for a different successor is a new transfer,
 // not a continuation, so the caller that made that transfer is told.
 //
-// The ledger is what makes the distinction possible at all. A refusal is not a
-// per-pass event: the same durable row is refused on every pass while it stays
-// desired, so the only cheap way to tell "this pass reached a new denial" from
-// "this pass re-observed an old one" is to remember what was already denied.
-// It lives with the pass's other cross-pass memory (pendingQuiesce,
-// retainedOwners) and, like them, is guarded by s.mu and rebuilt from durable
-// evidence on every pass, so it cannot authorize anything on its own.
-func (s *peerSynchronizer) recordQuarantines(desired map[string]desiredPeer, refused map[string]error) []error {
+// COVERAGE ATTRIBUTION (issue #408 F408-06D). A refusal is only recorded, and
+// therefore only reported, when the durable commit that caused it is at or
+// below the pass's coverage watermark. The cause is read from the durable
+// authority ledger (database.PeerAuthorityRevisions): the revision of the last
+// access commit that touched the refused peer's user or connection identity.
+// Because a commit records its revision inside the same critical section that
+// runs its durable statement, a commit that landed after the pass captured its
+// watermark has a cause strictly above it — even though the pass's later
+// durable read observes the row. Such a refusal is left OUT of the ledger
+// entirely, so the pass that does cover its cause still sees it as new and
+// reports it, instead of finding it already "standing" and answering success
+// for an access change that was never enabled. A refusal that is already in the
+// ledger for the same principal stays in it and stays suppressed, which is what
+// keeps an unrelated change (F408-06C) from failing on another row's standing
+// refusal.
+//
+// The ledger is what makes the standing distinction possible at all. A refusal
+// is not a per-pass event: the same durable row is refused on every pass while
+// it stays desired, so the only cheap way to tell "this pass reached a new
+// denial" from "this pass re-observed an old one" is to remember what was
+// already denied. It lives with the pass's other cross-pass memory
+// (pendingQuiesce, retainedOwners) and, like them, is guarded by s.mu and
+// rebuilt from durable evidence on every pass, so it cannot authorize anything
+// on its own.
+func (s *peerSynchronizer) recordQuarantines(covered uint64, desired map[string]desiredPeer, refused map[string]error) []error {
+	causes := s.refusalCauses(desired, refused)
 	previous := s.quarantined
 	current := make(map[string]string, len(refused))
 	var newly []error
 	for _, key := range sortedKeysOf(refused) {
 		userID := desired[key].owner.UserID
-		current[key] = userID
-		if previous[key] != userID {
-			newly = append(newly, peerQuarantineError{err: refused[key]})
+		if previous[key] == userID {
+			// Already standing: keep suppressing it for unrelated
+			// callers (issue #408 F408-06C).
+			current[key] = userID
+			continue
 		}
+		if causes[key] > covered {
+			// Caused by a commit this pass did not cover. Recording it
+			// here would let this pass consume that change's denial; the
+			// pass that covers the cause must report it instead.
+			continue
+		}
+		current[key] = userID
+		newly = append(newly, peerQuarantineError{err: refused[key]})
 	}
 	s.quarantined = current
 	return newly
+}
+
+// refusalCauses reports, for each refused peer key, the durable access revision
+// of the commit that most recently changed its ownership identity. It is the
+// attribution recordQuarantines compares with the pass's coverage watermark.
+// A peer whose identity no authoritative commit has touched reports zero, i.e.
+// its state predates every recorded change and is covered by any pass.
+func (s *peerSynchronizer) refusalCauses(desired map[string]desiredPeer, refused map[string]error) map[string]uint64 {
+	causes := make(map[string]uint64, len(refused))
+	if s.db == nil || len(refused) == 0 {
+		return causes
+	}
+	keys := make([]database.PeerAuthorityKey, 0, len(refused))
+	for _, key := range sortedKeysOf(refused) {
+		owner := desired[key].owner
+		keys = append(keys, database.PeerAuthorityKey{UserID: owner.UserID, ConnectionID: owner.ConnectionID})
+	}
+	revisions := s.db.PeerAuthorityRevisions(keys)
+	for _, key := range sortedKeysOf(refused) {
+		owner := desired[key].owner
+		causes[key] = revisions[database.PeerAuthorityKey{UserID: owner.UserID, ConnectionID: owner.ConnectionID}]
+	}
+	return causes
 }
 
 // The methods below live here rather than in peer_sync.go, which is at its
@@ -390,6 +455,88 @@ func (s *peerSynchronizer) recordQuarantines(desired map[string]desiredPeer, ref
 // the caller-facing acknowledgement use reconcilePass (issue #408 F408-06C).
 func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	return s.reconcilePass(ctx, reportingPass).pass
+}
+
+// claimCoveredRevision records that every access commit at or below revision is
+// already accounted for by this engine's synchronous initial reconciliation.
+//
+// A fresh engine installs the durable state it starts with before construction
+// returns, and a real initial failure aborts construction (issue #408
+// F408-06B), so no caller can observe the engine while pre-start commits are
+// still outstanding. Publishing that base watermark keeps a caller that only
+// waits for pre-start changes from waiting for a notification that predates the
+// listener subscription — which would never arrive — while commits made after
+// the subscription still carry their own notification and remain awaited.
+func (s *peerSynchronizer) claimCoveredRevision(revision uint64) {
+	s.lcMu.Lock()
+	defer s.lcMu.Unlock()
+	if revision > s.doneRev.Load() {
+		s.doneRev.Store(revision)
+	}
+	s.signalConvergenceLocked()
+}
+
+// The convergence-watermark helpers below live here rather than in
+// peer_sync.go, which is at its SG1 size ceiling; the move is mechanical.
+
+// authorityRevision is the durable access-commit revision this synchronizer
+// measures coverage against (see database.PeerAuthorityRevision). A
+// synchronizer built without a database has no durable access commits to
+// order, so it reports zero.
+func (s *peerSynchronizer) authorityRevision() uint64 {
+	if s == nil || s.db == nil {
+		return 0
+	}
+	return s.db.PeerAuthorityRevision()
+}
+
+// publishConvergence records the outcome of one enforcement pass and wakes
+// every convergence waiter. The coverage watermark and the error are published
+// together under lcMu so a waiter can never observe a watermark from one pass
+// with an error from another.
+//
+// The watermark is a durable access revision, and a pass may only publish at
+// one it actually covered (see reconcilePass). A publication at or below the
+// current one changes nothing: the existing outcome was published for a
+// coverage that includes it, so a later pass cannot overwrite an error with a
+// success at the same coverage.
+func (s *peerSynchronizer) publishConvergence(covered uint64, err error) {
+	s.lcMu.Lock()
+	defer s.lcMu.Unlock()
+	if covered > s.doneRev.Load() {
+		s.convergeErr = err
+		s.doneRev.Store(covered)
+	}
+	s.signalConvergenceLocked()
+}
+
+// failOutstandingConvergence fails every change that no pass will ever cover,
+// because the worker is stopping. Waiters are released immediately with the
+// stop reason instead of waiting out their timeout. The stop claims the current
+// durable revision, so a waiter whose target is at or below it is released
+// rather than left to time out.
+func (s *peerSynchronizer) failOutstandingConvergence() {
+	// Read the durable revision BEFORE taking lcMu: it has its own lock and
+	// ordering the read first keeps the two locks from nesting.
+	outstanding := s.authorityRevision()
+	s.lcMu.Lock()
+	defer s.lcMu.Unlock()
+	if outstanding > s.doneRev.Load() {
+		s.convergeErr = errPeerSyncNotEnqueued("peer sync notify worker stopped before enforcement completed")
+		s.doneRev.Store(outstanding)
+	}
+	s.signalConvergenceLocked()
+}
+
+// signalConvergenceLocked wakes blocked convergence waiters. The broadcast
+// channel is closed and replaced under lcMu, so a waiter always selects on a
+// channel that the next publication closes.
+func (s *peerSynchronizer) signalConvergenceLocked() {
+	if s.convergeCh == nil {
+		return
+	}
+	close(s.convergeCh)
+	s.convergeCh = make(chan struct{})
 }
 
 // quiesceNotifyWorker waits until every notification enqueued so far has

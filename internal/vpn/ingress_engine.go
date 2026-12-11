@@ -189,6 +189,12 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 		_ = portal.Close()
 		return nil, fmt.Errorf("ingress engine: subscribe peer changes: %w", err)
 	}
+	// Every access commit already recorded predates this subscription and will
+	// be installed by the synchronous initial reconciliation below. Claiming
+	// that durable revision as the coverage base keeps a caller whose watermark
+	// lies inside it from waiting for a notification that was never delivered,
+	// while every commit made after this point still notifies the worker.
+	peerSync.claimCoveredRevision(peerSync.authorityRevision())
 	// The initial reconciliation runs DIRECTLY through reconcileNow, never
 	// through the PeerChangeListener entry point: the enqueue path is armed
 	// and the worker is running, so ReconcilePeers would only enqueue and

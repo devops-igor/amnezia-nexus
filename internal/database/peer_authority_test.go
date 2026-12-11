@@ -124,6 +124,54 @@ func TestPeerAuthorityPeerWideDeleteSupersedesEveryOwner(t *testing.T) {
 	}
 }
 
+func TestPeerAuthorityRevisionTracksTheLatestCommitPerIdentity(t *testing.T) {
+	db, _ := setupTestDB(t)
+	ctx := context.Background()
+	userID, connectionID := authorityFixture(t, db, "authority-revision")
+	otherUser, otherConn := authorityFixture(t, db, "authority-revision-other")
+	key := PeerAuthorityKey{UserID: userID, ConnectionID: connectionID}
+	otherKey := PeerAuthorityKey{UserID: otherUser, ConnectionID: otherConn}
+
+	// This is the durable ordering a reconciliation coverage watermark is
+	// measured against: an unchanged identity keeps its revision, and a
+	// committed access change moves its owner past every earlier revision.
+	base := db.PeerAuthorityRevision()
+	revisions := db.PeerAuthorityRevisions([]PeerAuthorityKey{key, otherKey})
+	if revisions[key] > base || revisions[otherKey] > base {
+		t.Fatalf("a key revision (%d/%d) exceeds the global revision %d",
+			revisions[key], revisions[otherKey], base)
+	}
+
+	if ok, err := db.UpdateUser(ctx, userID, map[string]any{"enabled": false}); err != nil || !ok {
+		t.Fatalf("commit an eligibility change: ok=%v err=%v", ok, err)
+	}
+	afterUser := db.PeerAuthorityRevision()
+	if afterUser <= base {
+		t.Fatalf("a committed access change did not advance the revision: %d -> %d", base, afterUser)
+	}
+	updated := db.PeerAuthorityRevisions([]PeerAuthorityKey{key, otherKey})
+	if updated[key] != afterUser {
+		t.Fatalf("the changed key reports revision %d, want the commit's %d", updated[key], afterUser)
+	}
+	if updated[otherKey] >= afterUser {
+		t.Fatalf("an unrelated key reports the changed key's revision: %d", updated[otherKey])
+	}
+
+	// A connection-level change moves that connection identity, and the key
+	// reports the later of its two identities.
+	params := map[string]any{"assigned_ip": "10.0.0.2"}
+	if ok, err := db.UpdateConnection(ctx, connectionID, map[string]any{"client_params": params}); err != nil || !ok {
+		t.Fatalf("commit a connection change: ok=%v err=%v", ok, err)
+	}
+	afterConn := db.PeerAuthorityRevision()
+	if afterConn <= afterUser {
+		t.Fatalf("the connection change did not advance the revision: %d -> %d", afterUser, afterConn)
+	}
+	if got := db.PeerAuthorityRevisions([]PeerAuthorityKey{key})[key]; got != afterConn {
+		t.Fatalf("the key reports revision %d, want its connection's %d", got, afterConn)
+	}
+}
+
 func TestPeerAuthorityResetAndBumpPathsAreTracked(t *testing.T) {
 	db, _ := setupTestDB(t)
 	ctx := context.Background()
