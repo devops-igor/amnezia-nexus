@@ -17,7 +17,15 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/version"
 )
 
-func ensureDockerInstalled(ctx context.Context, client ssh.SSHClient) error {
+// SetDockerBootstrapFence supplies the observation fence for the shared Docker
+// daemon. Install snapshots it before taking the remote lock.
+func (m *AWGManager) SetDockerBootstrapFence(begin func(*models.Server) func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.beginDockerBootstrap = begin
+}
+
+func ensureDockerInstalled(ctx context.Context, client ssh.SSHClient, server *models.Server, begin func(*models.Server) func()) error {
 	out, _, code, _ := client.RunCommand(ctx, "docker --version")
 	if code == 0 && strings.Contains(strings.ToLower(out), "docker") {
 		return nil
@@ -31,6 +39,9 @@ if [ "$dist" = "debian" ]; then export DEBIAN_FRONTEND=noninteractive; fi;
 if ! command -v docker > /dev/null 2>&1; then $pm $check_pkgs && $pm $silent_inst $docker_pkg && systemctl enable --now docker; fi;
 systemctl start docker; docker --version
 `
+	if begin != nil {
+		defer begin(server)()
+	}
 	if _, errOut, dCode, err := client.RunSudoScript(ctx, dockerScript); err != nil || dCode != 0 {
 		return fmt.Errorf("failed to install Docker (code %d): %s, %w", dCode, errOut, err)
 	}
@@ -594,6 +605,7 @@ func (m *AWGManager) Install(ctx context.Context, server *models.Server, params 
 
 	m.mu.Lock()
 	installHook := m.installHook
+	beginDockerBootstrap := m.beginDockerBootstrap
 	m.mu.Unlock()
 
 	// The checked remote lock has to be established before the first mutation of
@@ -609,7 +621,7 @@ func (m *AWGManager) Install(ctx context.Context, server *models.Server, params 
 	}
 	defer unlock()
 
-	if err := ensureDockerInstalled(ctx, client); err != nil {
+	if err := ensureDockerInstalled(ctx, client, server, beginDockerBootstrap); err != nil {
 		return err
 	}
 

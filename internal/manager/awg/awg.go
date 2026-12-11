@@ -75,10 +75,10 @@ type AWGManager struct {
 	serverLocks             *ServerLockRegistry
 	lockHeartbeatIntervalNs atomic.Int64
 	lockHeartbeatTimeoutNs  atomic.Int64
-	// tcCleaned guards the one-shot legacy tc-state sweep: server IDs that
-	// have already been swept by this manager instance. Guarded by mu.
-	tcCleaned   map[int64]bool
-	installHook func(*AWGParams)
+	// tcCleaned records the servers already swept for legacy tc state (under mu).
+	tcCleaned            map[int64]bool
+	installHook          func(*AWGParams)
+	beginDockerBootstrap func(*models.Server) func()
 }
 
 // NewAWGManager creates a new AWGManager instance.

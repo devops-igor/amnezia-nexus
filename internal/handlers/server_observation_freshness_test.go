@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
@@ -261,6 +262,96 @@ func TestVLESSObservationFreshnessAfterRebootDispatch(t *testing.T) {
 			}
 			assertNoRetiredVLESSObservation(t, h, server, host)
 			assertStoredVLESS(t, h, server.ID, true)
+		})
+	}
+}
+
+type awgBootstrapStatusHost struct {
+	*freshnessHost
+	dockerAvailable bool
+	bootstraps      int
+	inspectAttempts int
+}
+
+func (h *awgBootstrapStatusHost) RunCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	if cmd == "docker --version" {
+		if h.dockerAvailable {
+			return "Docker version 27.0", "", 0, nil
+		}
+		return "", "docker not available", 127, nil
+	}
+	return h.freshnessHost.RunCommand(ctx, cmd)
+}
+
+func (h *awgBootstrapStatusHost) RunSudoScript(ctx context.Context, script string) (string, string, int, error) {
+	if strings.Contains(script, "systemctl start docker; docker --version") {
+		h.bootstraps++
+		h.dockerAvailable = true
+		h.mu.Lock()
+		h.state = probeRunning // Daemon startup restores the VLESS container.
+		h.mu.Unlock()
+		return "", "", -1, errors.New("ssh: missing Docker bootstrap exit status")
+	}
+	return h.freshnessHost.RunSudoScript(ctx, script)
+}
+
+func (h *awgBootstrapStatusHost) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.HasPrefix(cmd, "docker ps -a --filter name=amnezia-awg ") {
+		h.inspectAttempts++
+		return "", "", -1, errors.New("ssh: AWG inspection unavailable")
+	}
+	return h.freshnessHost.RunSudoCommand(ctx, cmd)
+}
+
+func TestVLESSObservationFreshnessAfterAWGDockerBootstrap(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		dockerAvailable bool
+	}{
+		{name: "lost_reply_after_daemon_start"},
+		{name: "version_preflight_only", dockerAvailable: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture, server, vlessHost := newFreshnessHandlers(t)
+			host := &awgBootstrapStatusHost{freshnessHost: vlessHost, dockerAvailable: tt.dockerAvailable}
+			pool := &capabilityBoundaryPool{client: host}
+			h := NewHandlers(Dependencies{
+				DB:          fixture.db,
+				SSHPool:     pool,
+				AWGManager:  awg.NewAWGManager(pool),
+				XrayManager: xray.NewXrayManager(pool),
+			})
+			warmStoppedVLESSObservation(t, h, server)
+			w := httptest.NewRecorder()
+			req := capabilityBoundaryRequest(t, http.MethodPost, "/", fmt.Sprint(server.ID), `{"protocol":"awg","port":"51820"}`)
+			h.InstallProtocolHandler(w, req)
+			if w.Code != http.StatusInternalServerError {
+				t.Fatalf("AWG install HTTP %d, want failure: %s", w.Code, w.Body.String())
+			}
+			assertStoredVLESS(t, h, server.ID, true)
+			stored, err := h.db.GetServer(t.Context(), server.ID)
+			if err != nil || stored == nil {
+				t.Fatalf("reload server after AWG install failure: %v", err)
+			}
+			if _, exists := stored.Protocols[models.ProtocolAWG]; exists {
+				t.Fatal("unacknowledged AWG install persisted metadata")
+			}
+			if !tt.dockerAvailable {
+				if host.bootstraps != 1 || host.inspectAttempts != 0 || host.state != probeRunning {
+					t.Fatalf("daemon startup must take effect once before the reply fails: bootstraps=%d inspections=%d state=%s", host.bootstraps, host.inspectAttempts, host.state)
+				}
+				assertNoRetiredVLESSObservation(t, h, server, vlessHost)
+				assertCheckRendersRunning(t, h, server.ID, vlessHost)
+				return
+			}
+			if host.bootstraps != 0 || host.inspectAttempts == 0 {
+				t.Fatalf("a successful preflight must reach AWG inspection without bootstrap: bootstraps=%d inspections=%d", host.bootstraps, host.inspectAttempts)
+			}
+			before := host.count(runningListPrefix)
+			status, err := h.xrayMgr.GetServerStatus(t.Context(), server)
+			if err != nil || status["container_state"] != "stopped" || host.count(runningListPrefix) != before {
+				t.Errorf("preflight-only AWG install retired unrelated VLESS evidence: status=%v, err=%v", status, err)
+			}
 		})
 	}
 }

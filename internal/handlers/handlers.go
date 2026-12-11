@@ -200,6 +200,9 @@ func NewHandlers(deps Dependencies) *Handlers {
 	}
 	if h.awgMgr != nil {
 		h.registry.Register(h.awgMgr)
+		if h.xrayMgr != nil {
+			h.awgMgr.SetDockerBootstrapFence(h.xrayMgr.BeginServerStatusMutation)
+		}
 	}
 	if h.mtproxylMgr != nil {
 		h.registry.Register(h.mtproxylMgr)
