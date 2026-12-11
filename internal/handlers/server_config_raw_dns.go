@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -65,11 +66,11 @@ func (s *rawConfigSave) applyDNS() error {
 // requested text. A saved host file matching the request does not prove that, so
 // a container rebuilt from its image is repaired rather than reported applied.
 func (s *rawConfigSave) appliedTextMatches() (bool, error) {
-	out, stderr, code, err := s.execInDNSContainer(s.ctx, "cat "+ssh.EscapeShellArg(rawConfigDNSContainerPath))
-	if err != nil || code != 0 {
-		return false, commandFailure("docker exec cat", code, stderr, err)
+	content, err := s.readDNSContainerText(s.ctx, rawConfigDNSContainerPath)
+	if err != nil {
+		return false, err
 	}
-	return out == string(s.text), nil
+	return bytes.Equal(content, s.text), nil
 }
 
 // stageDNSConfig puts the candidate inside the container and runs the protocol's
@@ -165,14 +166,23 @@ func (s *rawConfigSave) verifyDNSRunning(ctx context.Context) error {
 	return nil
 }
 
+// readDNSContainerText reads the file the container starts from byte-for-byte.
+// The command transport trims stdout, so the read is encoded; a plain `cat`
+// would drop the terminal newline an ordinary configuration ends with and make
+// an exact comparison impossible.
+func (s *rawConfigSave) readDNSContainerText(ctx context.Context, path string) ([]byte, error) {
+	command := fmt.Sprintf("docker exec %s base64 %s", ssh.EscapeShellArg(dns.DNSContainerName), ssh.EscapeShellArg(path))
+	return readRawConfigText(ctx, s.client, command)
+}
+
 // verifyDNSContainerText reads the applied file from inside the container, which
 // is the copy the service starts from.
 func (s *rawConfigSave) verifyDNSContainerText(ctx context.Context) error {
-	out, stderr, code, err := s.execInDNSContainer(ctx, "cat "+ssh.EscapeShellArg(rawConfigDNSContainerPath))
-	if err != nil || code != 0 {
-		return commandFailure("docker exec cat", code, stderr, err)
+	content, err := s.readDNSContainerText(ctx, rawConfigDNSContainerPath)
+	if err != nil {
+		return err
 	}
-	if out != string(s.text) {
+	if !bytes.Equal(content, s.text) {
 		return errors.New("the container configuration does not match the requested text")
 	}
 	return nil

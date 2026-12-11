@@ -74,14 +74,22 @@ func (h *Handlers) GetServerConfigHandler(w http.ResponseWriter, r *http.Request
 		h.JSON(w, http.StatusOK, map[string]any{"status": "ok", "config": out})
 		return
 	}
-	out, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("cat %s 2>/dev/null", ssh.EscapeShellArg(configPath)))
-	if err != nil || code != 0 {
-		out = "# Configuration not found or empty"
+	// Read the file byte-for-byte: the command transport trims stdout, and a
+	// trimmed read would drop the terminal newline that a saved configuration
+	// carries, so the editor's text could not be saved back unchanged (and an
+	// MTProxyL settings file would lose the final assignment).
+	configText := "# Configuration not found or empty"
+	if req.Protocol == "dns" || req.Protocol == "telemt" {
+		if content, readErr := readRawConfigText(ctx, client, rawConfigReadCommand(configPath)); readErr == nil {
+			configText = string(content)
+		}
+	} else if out, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("cat %s 2>/dev/null", ssh.EscapeShellArg(configPath))); err == nil && code == 0 {
+		configText = out
 	}
 
 	h.JSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
-		"config": out,
+		"config": configText,
 	})
 }
 

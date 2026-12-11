@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -110,14 +111,15 @@ func (h *Handlers) saveRawServerConfig(
 
 // newRawConfigSave reads the applied state a save starts from.
 func newRawConfigSave(ctx context.Context, client ssh.SSHClient, configPath string, req models.ServerConfigSaveRequest) (*rawConfigSave, error) {
-	previous, existed, err := readRawConfigFile(ctx, client, configPath)
+	protocol := models.NormalizeProtocol(req.Protocol)
+	previous, existed, err := readRawConfigFile(ctx, client, configPath, protocol == "dns" || protocol == "telemt")
 	if err != nil {
 		return nil, err
 	}
 	return &rawConfigSave{
 		ctx:      ctx,
 		client:   client,
-		protocol: models.NormalizeProtocol(req.Protocol),
+		protocol: protocol,
 		path:     configPath,
 		previous: previous,
 		existed:  existed,
@@ -201,7 +203,7 @@ func (s *rawConfigSave) appliedDigest() string {
 // appliedRecordMatches reports whether the last verified save applied exactly
 // the requested text.
 func (s *rawConfigSave) appliedRecordMatches() (bool, error) {
-	content, exists, err := readRawConfigFile(s.ctx, s.client, s.appliedRecordPath())
+	content, exists, err := readRawConfigFile(s.ctx, s.client, s.appliedRecordPath(), true)
 	if err != nil || !exists {
 		return false, err
 	}
@@ -225,9 +227,33 @@ func (s *rawConfigSave) recordApplied() {
 	}
 }
 
+// readRawConfigText reads the exact bytes of a remote file. A plain `cat`
+// through the command transport loses leading and trailing whitespace (the
+// session trims stdout), so an ordinary configuration ending in a newline would
+// never compare equal to the text that was uploaded. The bytes are therefore
+// read through base64, whose output survives trimming unchanged; the command
+// itself is built by the caller so the same read works on the host and inside a
+// container. The global command-output contract is unchanged.
+func readRawConfigText(ctx context.Context, client ssh.SSHClient, command string) ([]byte, error) {
+	out, stderr, code, err := client.RunSudoCommand(ctx, command)
+	if err != nil || code != 0 {
+		return nil, commandFailure("read configuration bytes", code, stderr, err)
+	}
+	content, decodeErr := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(out), ""))
+	if decodeErr != nil {
+		return nil, fmt.Errorf("decode the configuration bytes read back from the server: %w", decodeErr)
+	}
+	return content, nil
+}
+
+// rawConfigReadCommand is the byte-preserving read of a path on the host.
+func rawConfigReadCommand(path string) string {
+	return "base64 " + ssh.EscapeShellArg(path)
+}
+
 // readRawConfigFile returns the applied configuration text, or an absent marker
 // when the path does not exist yet.
-func readRawConfigFile(ctx context.Context, client ssh.SSHClient, path string) ([]byte, bool, error) {
+func readRawConfigFile(ctx context.Context, client ssh.SSHClient, path string, exact bool) ([]byte, bool, error) {
 	exists, err := client.FileExists(ctx, path)
 	if err != nil {
 		return nil, false, err
@@ -235,11 +261,13 @@ func readRawConfigFile(ctx context.Context, client ssh.SSHClient, path string) (
 	if !exists {
 		return nil, false, nil
 	}
-	content, err := client.DownloadSudoFile(ctx, path)
-	if err != nil {
-		return nil, false, err
+	var content []byte
+	if exact {
+		content, err = readRawConfigText(ctx, client, rawConfigReadCommand(path))
+	} else {
+		content, err = client.DownloadSudoFile(ctx, path)
 	}
-	return content, true, nil
+	return content, err == nil, err
 }
 
 // applyFileOnly writes the file and verifies the saved bytes; it performs no
@@ -272,7 +300,7 @@ func (s *rawConfigSave) restoreSavedFile(ctx context.Context) error {
 
 // verifySavedText proves the stored file holds exactly the requested text.
 func (s *rawConfigSave) verifySavedText(ctx context.Context) error {
-	content, existed, err := readRawConfigFile(ctx, s.client, s.path)
+	content, existed, err := readRawConfigFile(ctx, s.client, s.path, s.reloadsService())
 	if err != nil {
 		return fmt.Errorf("read the saved configuration back: %w", err)
 	}

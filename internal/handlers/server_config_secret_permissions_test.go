@@ -38,6 +38,16 @@ func TestSaveServerConfigHandlerSecretPermissions(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.protocol, func(t *testing.T) {
+			if tt.protocol == "dns" {
+				// Exercise the full DNS transaction with a real predecessor in
+				// the remote model, rather than acknowledging arbitrary reads.
+				host := newRawConfigHost()
+				host.files[rawConfigTestDNSContainerKey] = []byte("server:\n  verbosity: 1\n")
+				mockSSH.cmdFunc = host.run
+				mockSSH.fileExistsFn = host.client.fileExistsFn
+				mockSSH.downloadFn = host.client.downloadFn
+				mockSSH.uploadFn = host.client.uploadFn
+			}
 			body, err := json.Marshal(models.ServerConfigSaveRequest{Protocol: tt.protocol, Config: testRawConfigForProtocol(tt.protocol)})
 			if err != nil {
 				t.Fatalf("Marshal: %v", err)

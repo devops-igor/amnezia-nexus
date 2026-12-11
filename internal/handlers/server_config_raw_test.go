@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -107,13 +108,20 @@ func (h *rawConfigHost) run(_ context.Context, cmd string) (string, string, int,
 			return "", "unbound-checkconf: error", 1, nil
 		}
 		return "", "", 0, nil
-	case strings.Contains(cmd, "docker exec") && strings.Contains(cmd, " cat "):
-		h.events = append(h.events, "cat")
-		content, ok := h.files[rawConfigTestUnquote(fields[len(fields)-1])]
+	case strings.HasPrefix(cmd, "cat ") || strings.HasPrefix(cmd, "base64 ") ||
+		(strings.HasPrefix(cmd, "docker exec ") && len(fields) >= 5 && (fields[3] == "cat" || fields[3] == "base64")):
+		command, path := fields[0], fields[1]
+		if fields[0] == "docker" {
+			command, path = fields[3], fields[4]
+		}
+		content, ok := h.files[rawConfigTestUnquote(path)]
 		if !ok {
 			return "", "no such file", 1, nil
 		}
-		return string(content), "", 0, nil
+		if command == "base64" {
+			return base64.StdEncoding.EncodeToString(content), "", 0, nil
+		}
+		return strings.TrimSpace(string(content)), "", 0, nil // real RunSession formatting
 	case strings.Contains(cmd, "docker exec") && strings.Contains(cmd, "rm -f"):
 		h.events = append(h.events, "rm")
 		delete(h.files, rawConfigTestUnquote(fields[len(fields)-1]))
