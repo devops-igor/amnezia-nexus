@@ -79,6 +79,53 @@ def _wait_for_scroll_settled(page: Page) -> None:
     )
 
 
+def _wait_for_focus_scroll(page: Page, before: float) -> None:
+    """Block until the engine's own scroll for the returned link has finished.
+
+    The browser brings a keyboard-focused element into view on a later frame than
+    the focus change, and the page asks for a smooth scroll (the sub-navigation
+    turns it on unless the reader prefers reduced motion), so the first frames
+    after Shift+Tab still show the position the landing left behind. On the phone
+    that position is the one measured here: the rail link sits 63.6 px above the
+    heading, so a landing that puts the heading at its 76 px clearance leaves the
+    link at 12.4 px while the shell bar ends at 60.
+
+    A predicate that only samples the scroll position for stability cannot tell
+    that window apart from a finished scroll - three unchanged frames are
+    satisfied before the animation's first movement - so it reported the landing
+    position as settled and the ring was measured from behind the bar. Waiting on
+    the scroll itself closes it: the position has to LEAVE where the return
+    started before stability counts, and `before` is read before Shift+Tab is
+    dispatched, so a scroll that has already finished also counts as movement.
+
+    This is a readiness signal and not a longer wait: a page that never scrolls
+    exhausts the bound with the position unchanged and the geometry assertions
+    below fail on their own numbers, which is what they are for.
+    """
+    page.evaluate(
+        """(before) => new Promise(resolve => {
+            let last = window.scrollY;
+            let moved = last !== before;
+            let stable = 0;
+            const deadline = performance.now() + 3000;
+            const step = () => {
+                if (window.scrollY !== last) {
+                    moved = true;
+                    stable = 0;
+                    last = window.scrollY;
+                } else if (moved) {
+                    stable += 1;
+                    if (stable >= 3) { resolve(true); return; }
+                }
+                if (performance.now() > deadline) { resolve(false); return; }
+                requestAnimationFrame(step);
+            };
+            requestAnimationFrame(step);
+        })""",
+        before,
+    )
+
+
 def _bottom(locator) -> float:
     box = locator.bounding_box()
     assert box is not None, "a folded surface has no box"
@@ -348,8 +395,11 @@ def test_vpn_rail_link_focus_returns_clear_of_the_shell_bar(
         "() => document.activeElement && document.activeElement.id === 'overview'"
     )
 
+    # Where the return starts, read before the keypress: the scroll this step waits
+    # for is the browser's own, and "it moved" is decided against this position.
+    before_return = page.evaluate("() => window.scrollY")
     page.keyboard.press("Shift+Tab")
-    _wait_for_scroll_settled(page)
+    _wait_for_focus_scroll(page, before_return)
     returned = _focused_rail_link_geometry(page)
 
     assert returned["href"] == "#diagnostics", (
