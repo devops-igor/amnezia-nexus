@@ -4,6 +4,11 @@ The panel-only hosted runner owns this file: the whole feature is served by the
 panel binary and its temporary SQLite database. No Gotify server is contacted;
 the test proves the card loads, the token is masked, mutations are blocked until
 the read settles, and unsafe destinations are refused by the real API.
+
+History records real events: an upstream update discovered during a run is a
+correct state, not a failure. The card tests therefore pin each history state at
+the browser boundary with a controlled response, so they assert what the card
+must show instead of relying on a pristine history they cannot control.
 """
 
 import json
@@ -15,10 +20,30 @@ from tests.e2e import contrast
 from tests.e2e.conftest import api_get, api_post
 from tests.e2e.rendered_pixels import dominant_colour
 
+HISTORY_ROUTE = "**/api/notifications/history*"
+
+
+def _stub_history(page: Page, events: list) -> None:
+    """Serve the notification history this test pins.
+
+    The card renders whatever the panel recorded, and a real recorded event is a
+    correct state. Fixing the response keeps the asserted state under the test's
+    control instead of depending on nothing happening to be recorded.
+    """
+    page.route(
+        HISTORY_ROUTE,
+        lambda route: route.fulfill(
+            status=200, content_type="application/json", body=json.dumps({"events": events})
+        ),
+    )
+
 
 @pytest.mark.e2e
 def test_notification_card_loads_for_admin(authenticated_page: Page, base_url: str) -> None:
     page = authenticated_page
+    # This test is about the card's controls; the empty history is the controlled
+    # precondition for its history assertion.
+    _stub_history(page, [])
     page.goto(f"{base_url}/settings")
     page.wait_for_load_state("networkidle")
 
@@ -36,6 +61,136 @@ def test_notification_card_loads_for_admin(authenticated_page: Page, base_url: s
     expect(page.locator("#notificationSaveBtn")).to_be_enabled()
     # History is rendered by the shipped module after its read settles.
     expect(page.locator("#notificationHistory")).to_contain_text("No notifications yet")
+    # The hint is the whole state: a phantom row beside it is not an empty card.
+    expect(page.locator("#notificationHistory > div")).to_have_count(0)
+
+
+# Events in the shape the durable outbox serves, newest first as the endpoint
+# returns them: the real update notification that broke a run when a newer
+# upstream image tag existed, and a different event with its own summary,
+# severity/category, delivery outcome and no failure reason. Two distinct events
+# are what make the oracle below row-aware; the earlier singleton fixture could
+# not tell a truncating renderer from a correct one.
+RECORDED_EVENT = {
+    "event": {
+        "id": "e2e-recorded-update",
+        "event_key": "updates:docker-base-image:2026-12-11T09:00:00Z",
+        "incident_id": "",
+        "category": "updates",
+        "severity": "warning",
+        "type": "update_available",
+        "entity_type": "image",
+        "entity_id": "docker-base-image",
+        "transition": "available",
+        "summary": "Update available for docker-base-image",
+        "detail": "A newer upstream image tag exists.",
+        "evidence": "",
+        "recovery": False,
+        "occurred_at": "2026-12-11T09:00:00Z",
+    },
+    "delivery": {
+        "id": 1,
+        "event_id": "e2e-recorded-update",
+        "status": "suppressed",
+        "attempts": 0,
+        "max_attempts": 6,
+        "next_attempt_at": "2026-12-11T09:00:00Z",
+        "last_error": "updates category is disabled",
+        "created_at": "2026-12-11T09:00:00Z",
+        "updated_at": "2026-12-11T09:00:00Z",
+    },
+}
+
+
+RECORDED_RECOVERY_EVENT = {
+    "event": {
+        "id": "e2e-recorded-recovery",
+        "event_key": "server_health:edge-2:2026-12-11T08:30:00Z",
+        "incident_id": "",
+        "category": "server_health",
+        "severity": "info",
+        "type": "backend_recovered",
+        "entity_type": "server",
+        "entity_id": "edge-2",
+        "transition": "recovered",
+        "summary": "VPN backend health recovered on edge-2",
+        "detail": "Health checks pass again.",
+        "evidence": "",
+        "recovery": True,
+        "occurred_at": "2026-12-11T08:30:00Z",
+    },
+    "delivery": {
+        "id": 2,
+        "event_id": "e2e-recorded-recovery",
+        "status": "sent",
+        "attempts": 1,
+        "max_attempts": 6,
+        "next_attempt_at": "",
+        "last_error": "",
+        "created_at": "2026-12-11T08:30:00Z",
+        "updated_at": "2026-12-11T08:30:01Z",
+    },
+}
+
+RECORDED_HISTORY = [RECORDED_EVENT, RECORDED_RECOVERY_EVENT]
+
+# The word the card shows for each delivery state (web/translations/en.json).
+DELIVERY_LABELS = {
+    "pending": "Pending",
+    "sent": "Sent",
+    "failed": "Failed",
+    "suppressed": "Suppressed",
+}
+
+
+def _assert_history_rows(page: Page, items: list) -> None:
+    """Assert one rendered row per event, each carrying that event's own fields.
+
+    The row count and the row-to-event association are part of the oracle, not
+    just the presence of text somewhere in the card: a renderer that keeps only
+    the first event leaves fewer rows than events, a row appended without a status
+    has no `.badge` of its own, and a status moved out of its event's row leaves
+    that row without one.
+    """
+    rows = page.locator("#notificationHistory > div")
+    expect(rows).to_have_count(len(items))
+    for index, item in enumerate(items):
+        event = item["event"]
+        delivery = item["delivery"]
+        row = rows.nth(index)
+        expect(row.locator("strong")).to_have_text(event["summary"])
+        expect(row.locator(".badge")).to_have_count(1)
+        expect(row.locator(".badge")).to_have_text(DELIVERY_LABELS[delivery["status"]])
+        expect(row).to_contain_text(f"{event['severity']} · {event['category']}")
+        if delivery["last_error"]:
+            expect(row).to_contain_text(delivery["last_error"])
+        for other in items:
+            if other is item:
+                continue
+            # Another event's text inside this row is a misassociated row.
+            expect(row).not_to_contain_text(other["event"]["summary"])
+            if other["delivery"]["last_error"]:
+                expect(row).not_to_contain_text(other["delivery"]["last_error"])
+
+
+@pytest.mark.e2e
+def test_notification_history_renders_recorded_event(
+    authenticated_page: Page, base_url: str
+) -> None:
+    page = authenticated_page
+    # The state a real run produces when events were recorded: the card must show
+    # every event once, with its own summary, delivery outcome and reason.
+    _stub_history(page, RECORDED_HISTORY)
+    page.goto(f"{base_url}/settings")
+    page.wait_for_load_state("networkidle")
+
+    history = page.locator("#notificationHistory")
+    expect(history).to_be_visible()
+    expect(history).to_contain_text("Update available for docker-base-image")
+    expect(history).to_contain_text("warning · updates")
+    expect(history).to_contain_text("updates category is disabled")
+    expect(history).not_to_contain_text("No notifications yet")
+    _assert_history_rows(page, RECORDED_HISTORY)
 
 
 @pytest.mark.e2e
