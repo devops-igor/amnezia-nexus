@@ -2,7 +2,7 @@ module github.com/devops-igor/amnezia-nexus
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
@@ -19,8 +19,8 @@ require (
 	github.com/sagernet/sing-box v1.14.6
 	github.com/sagernet/sing-vmess v0.2.9-0.20261124075649-4acc92a6f6c6
 	github.com/wenlng/go-captcha/v2 v2.0.5
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.63.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.63.0
