@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -42,6 +43,7 @@ type rawConfigHost struct {
 	failRestarts int
 	failApplies  int
 	reanimator   bool
+	runtimePort  int
 }
 
 // mode is the MTProxyL operating mode the CLI reports.
@@ -151,13 +153,37 @@ func (h *rawConfigHost) run(_ context.Context, cmd string) (string, string, int,
 		if h.reloads <= h.failApplies {
 			return "", "regeneration failed", 1, nil
 		}
+		h.runtimePort = 443
+		port := 443
+		manual := h.superexpert
+		for line := range strings.SplitAfterSeq(string(h.files[mtproxyl.DefaultSettingsPath]), "\n") {
+			if !strings.HasSuffix(line, "\n") {
+				continue
+			}
+			key, value, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+			value = strings.Trim(value, "'\"")
+			switch key {
+			case "PROXY_PORT":
+				port = 443
+				if n, err := strconv.Atoi(value); err == nil && n > 0 && n <= 65535 {
+					port = n
+				}
+			case "MTPROXYL_MODE":
+				h.reanimator = value == "reanimator"
+			case "SUPEREXPERT_ENABLED":
+				manual = value == "true"
+			}
+		}
+		if !h.reanimator && !manual {
+			h.runtimePort = port
+		}
 		return "Конфиг обновлён", "", 0, nil
 	case strings.Contains(cmd, "mtproxyl status"):
 		status := "stopped"
 		if h.running {
 			status = "running"
 		}
-		return fmt.Sprintf(`{"status":%q}`, status), "", 0, nil
+		return fmt.Sprintf(`{"status":%q,"mode":%q,"port":%d}`, status, h.mode(), h.runtimePort), "", 0, nil
 	case strings.HasPrefix(cmd, "rm -f"):
 		h.events = append(h.events, "rm")
 		for _, path := range fields[2:] {

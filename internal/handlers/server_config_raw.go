@@ -47,13 +47,14 @@ func (e *rawConfigStepError) Unwrap() error { return e.err }
 // other save validates, applies, reloads and verifies, and restores the previous
 // configuration when a later step fails.
 type rawConfigSave struct {
-	ctx      context.Context
-	client   ssh.SSHClient
-	protocol string
-	path     string
-	previous []byte
-	existed  bool
-	text     []byte
+	ctx        context.Context
+	client     ssh.SSHClient
+	protocol   string
+	path       string
+	previous   []byte
+	existed    bool
+	text       []byte
+	telemtPort int // candidate port as consumed by the MTProxyL reader
 }
 
 // saveRawServerConfig overwrites a protocol's configuration file through its own
@@ -197,7 +198,13 @@ func (s *rawConfigSave) appliedRecordPath() string { return s.path + rawConfigAp
 
 func (s *rawConfigSave) appliedDigest() string {
 	sum := sha256.Sum256(s.text)
-	return hex.EncodeToString(sum[:])
+	digest := hex.EncodeToString(sum[:])
+	if s.protocol == "telemt" {
+		// An older save could record a digest even when MTProxyL ignored the
+		// requested setting. Do not reuse that record as proof of application.
+		return "telemt-v2:" + digest
+	}
+	return digest
 }
 
 // appliedRecordMatches reports whether the last verified save applied exactly
@@ -327,8 +334,8 @@ func commandFailure(what string, code int, stderr string, err error) error {
 }
 
 // writeRawConfigSaveError maps a raw-save failure to its response: the fixed
-// remote-lock refusal first, then the response for the step that could not be
-// completed. Details are fixed sentences, never remote output.
+// remote-lock refusal first, then the step that could not be completed.
+// Details are fixed sentences, never remote output.
 func (h *Handlers) writeRawConfigSaveError(w http.ResponseWriter, serverID int64, err error) {
 	if h.writeRemoteLockRefusalError(w, serverID, err) {
 		return
