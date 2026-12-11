@@ -125,7 +125,7 @@ func TestRawConfigSaveStalledRestartIsBoundedAndUnknown(t *testing.T) {
 // TestRawConfigStepResponsesAreOneDecisionPerStep pins the response vocabulary
 // structurally: every declared step answers, no two steps share an answer, and a
 // step with no declared entry answers the generic failure instead of a
-// neighbouring step's answer. A copied literal table here would be the drift
+// neighboring step's answer. A copied literal table here would be the drift
 // this assertion exists to catch, so only the properties are asserted.
 func TestRawConfigStepResponsesAreOneDecisionPerStep(t *testing.T) {
 	declared := []string{rawConfigStepValidate, rawConfigStepRefuse, rawConfigStepReload, rawConfigStepVerify}

@@ -383,8 +383,8 @@ type rawConfigStepResponse struct {
 
 // rawConfigStepResponses declares the step vocabulary as data. A step added to
 // the constants above lands here once; a chain of comparisons at the response
-// site would leave the next step falling through to a neighbouring step's
-// answer, and for a terminal step the neighbour is the success-looking one.
+// site would leave the next step falling through to a neighboring step's
+// answer, and for a terminal step the neighbor is the success-looking one.
 // Steps without an entry answer the generic store/apply failure.
 var rawConfigStepResponses = map[string]rawConfigStepResponse{
 	rawConfigStepValidate: {http.StatusBadRequest, "validation_failed"},
