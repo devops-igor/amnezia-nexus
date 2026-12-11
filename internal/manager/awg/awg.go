@@ -1618,13 +1618,7 @@ func (m *AWGManager) ToggleClient(ctx context.Context, server *models.Server, cl
 		return err
 	}
 
-	var target *AWGClient
-	for i := range clients {
-		if clients[i].ClientID == clientID {
-			target = &clients[i]
-			break
-		}
-	}
+	target := findClientByID(clients, clientID)
 	if target == nil {
 		return fmt.Errorf("client %s not found", clientID)
 	}
@@ -1635,14 +1629,14 @@ func (m *AWGManager) ToggleClient(ctx context.Context, server *models.Server, cl
 	}
 
 	// The requested state is compared with the saved configuration rather than
-	// assumed; the shared step then applies exactly what that comparison
-	// decided, including a re-apply of the running interface when an earlier
-	// attempt's copy landed without its apply (see applyPeerState).
+	// assumed; the shared step then establishes it on the running interface
+	// (by the write, or by observing and re-applying an unchanged file), so a
+	// request cannot report success from saved state alone.
 	newConfig, configChanged, err := convergePeerState(confText, clientID, target.UserData.ClientIP, target.UserData.PSK, enable)
 	if err != nil {
 		return err
 	}
-	if err := m.applyPeerState(ctx, client, newConfig, configChanged, target.UserData.Enabled != enable); err != nil {
+	if err := m.applyPeerState(ctx, client, newConfig, clientID, enable, configChanged); err != nil {
 		return err
 	}
 	if target.UserData.Enabled == enable {
@@ -1892,31 +1886,18 @@ func (m *AWGManager) EditClient(ctx context.Context, server *models.Server, clie
 		return err
 	}
 
-	var target *AWGClient
-	for i := range clients {
-		if clients[i].ClientID == clientID {
-			target = &clients[i]
-			break
-		}
-	}
+	target := findClientByID(clients, clientID)
 	if target == nil {
 		return fmt.Errorf("client %s not found in clients table", clientID)
 	}
 
-	if name, ok := parseParamString(params, "name", "clientName", "client_name"); ok {
-		target.UserData.ClientName = name
+	changed, err := m.applyClientEdits(ctx, client, target, params)
+	if err != nil {
+		return err
 	}
-	if mimicry, ok := parseParamString(params, "awg_mimicry", "mimicry"); ok {
-		target.UserData.AWGMimicry = mimicry
+	if !changed {
+		return nil
 	}
-
-	if newEnabled, ok := parseBoolParam(params["enabled"]); ok && newEnabled != target.UserData.Enabled {
-		if err := m.updateServerConfigPeer(ctx, client, clientID, target.UserData.ClientIP, target.UserData.PSK, newEnabled); err != nil {
-			return fmt.Errorf("failed to update server peer config: %w", err)
-		}
-		target.UserData.Enabled = newEnabled
-	}
-
 	return m.saveClientsTable(ctx, client, clients)
 }
 
@@ -1927,15 +1908,14 @@ func (m *AWGManager) updateServerConfigPeer(ctx context.Context, client ssh.SSHC
 	}
 	// Same convergence rule as ToggleClient: the requested state is compared
 	// with the configuration before anything is written. A peer section that is
-	// already live is adopted as-is, so an edit cannot append a duplicate.
+	// already live is adopted as-is, so an edit cannot append a duplicate, and
+	// the commit point observes the running interface before a no-op is
+	// reported (an explicit request is not satisfied by the stored flag alone).
 	newConfig, changed, err := convergePeerState(confText, clientID, clientIP, psk, enable)
 	if err != nil {
 		return err
 	}
-	// Callers reach this setter only because the recorded enabled flag
-	// disagrees with the request, so an unfinished apply is always possible
-	// here even when the saved bytes already carry the requested state.
-	return m.applyPeerState(ctx, client, newConfig, changed, true)
+	return m.applyPeerState(ctx, client, newConfig, clientID, enable, changed)
 }
 
 // RotateMimicry rotates a client's mimicry profile strictly between verified DPI-passing UDP protocols (SIP <-> DNS),

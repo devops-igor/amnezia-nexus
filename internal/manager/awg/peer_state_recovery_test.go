@@ -15,11 +15,16 @@ import (
 // running interface changes only when a sync is accepted. failSync models an
 // interrupted apply — the copy lands, the checked sync exits nonzero twice (the
 // write path retries once after checking the link), and the link itself is up,
-// so the interface-down recovery cannot mask the fault.
+// so the interface-down recovery cannot mask the fault. runtime is the
+// configuration the running interface actually holds: it moves only on an
+// accepted sync, which is what makes an observation distinguishable from a
+// saved-file read.
 type applyFailHost struct {
 	client       *mockAWGSSHClient
+	runtime      string
 	peerActive   bool
 	failSync     bool
+	failObserve  bool
 	copies       int
 	syncAttempts int
 }
@@ -29,9 +34,11 @@ func newApplyFailHost(t *testing.T, initialPeers string, enabled, failSync bool)
 	clients := defaultLegacyClients()
 	clients[0].UserData.Enabled = enabled
 	client, mgr, server := newLegacyServerMock(initialPeers, clients)
+	saved := string(client.files[legacyConfigPath])
 	host := &applyFailHost{
 		client:     client,
-		peerActive: strings.Contains(initialPeers, testLegacyPeerPubKey),
+		runtime:    saved,
+		peerActive: strings.Contains(saved, testLegacyPeerPubKey),
 		failSync:   failSync,
 	}
 	client.sudoCmdHandler = host.handle
@@ -47,7 +54,13 @@ func (h *applyFailHost) handle(cmd string) (string, string, int, error) {
 		if h.failSync {
 			return "", "fixture: transient apply failure", 1, nil
 		}
-		h.peerActive = strings.Contains(string(h.client.files[legacyConfigPath]), testLegacyPeerPubKey)
+		h.runtime = string(h.client.files[legacyConfigPath])
+		h.peerActive = strings.Contains(h.runtime, testLegacyPeerPubKey)
+	case strings.Contains(cmd, "showconf awg0"):
+		if h.failObserve {
+			return "", "fixture: running interface unreadable", 1, nil
+		}
+		return h.runtime, "", 0, nil
 	case strings.Contains(cmd, "ip link show"):
 		// The link is up; the failure is the apply itself.
 		return "state UP", "", 0, nil

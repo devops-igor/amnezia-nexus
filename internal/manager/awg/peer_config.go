@@ -82,90 +82,172 @@ func parseSizeHuman(s string) int64 {
 	return int64(val * float64(mult))
 }
 
-// upsertPeerInConfig replaces the [Peer] section whose PublicKey matches
-// peerSection's PublicKey, or appends the section when no such peer exists.
-// [Peer] blocks whose PublicKey is listed in removePubKeys are dropped (stale
-// identity that was re-keyed under the same client name). Duplicate blocks for
-// the same PublicKey are collapsed. Non-peer content is preserved as-is.
+// peerBlock is one [Peer] section of a configuration, located by
+// scanPeerBlocks. start is the header's line index and end the exclusive index
+// of the line that begins the next section.
+type peerBlock struct {
+	start  int
+	end    int
+	key    string
+	hasKey bool
+}
+
+// scanPeerBlocks locates every [Peer] section under the pinned parser's section
+// identity (see sectionName). A bracketed line that is neither a supported
+// header is rejected by the pinned parser, so this scan refuses it with an
+// error instead of guessing which block it terminates; callers report that
+// error rather than acting on a configuration the tools would not apply.
+func scanPeerBlocks(confText string) ([]peerBlock, error) {
+	lines := strings.Split(confText, "\n")
+	var blocks []peerBlock
+	open := -1
+	closeBlock := func(end int) {
+		if open < 0 {
+			return
+		}
+		key, ok := effectivePeerKey(lines[open+1 : end])
+		blocks = append(blocks, peerBlock{start: open, end: end, key: key, hasKey: ok})
+		open = -1
+	}
+	for i, line := range lines {
+		name, bracketed, ok := sectionName(line)
+		if bracketed && !ok {
+			return nil, fmt.Errorf("refusing to interpret configuration section %q", strings.TrimSpace(line))
+		}
+		if !ok {
+			continue
+		}
+		if open >= 0 {
+			closeBlock(i)
+		}
+		if name == "peer" {
+			open = i
+		}
+	}
+	closeBlock(len(lines))
+	return blocks, nil
+}
+
+// effectivePeerKey returns the public key the pinned parser assigns to a peer
+// block: the LAST non-empty PublicKey= assignment in it, because each
+// assignment overwrites the previous value. Both the comment and all whitespace
+// are removed first, exactly as the command does, so a padded key is the same
+// peer here as it is there. ok is false when the block makes no assignment.
+func effectivePeerKey(lines []string) (string, bool) {
+	var key string
+	var found bool
+	for _, line := range lines {
+		value, isAssignment := peerKeyFromLine(line)
+		if !isAssignment || value == "" {
+			continue
+		}
+		key, found = value, true
+	}
+	return key, found
+}
+
+// managedPeerKeyError refuses a key that cannot be written into the
+// configuration under the identity the pinned parser will read back. That
+// parser drops '#' comments and every whitespace character from a directive, so
+// such a key would be stored as a different peer than the client record names;
+// an empty key identifies no peer at all.
+func managedPeerKeyError(key string) error {
+	if key == "" {
+		return errors.New("peer public key is empty")
+	}
+	if configLineIdentity(key) != key {
+		return fmt.Errorf("peer public key %q is not representable in the configuration grammar", key)
+	}
+	return nil
+}
+
+// upsertPeerInConfig replaces the [Peer] section whose effective PublicKey
+// matches peerSection's effective PublicKey, or appends the section when no
+// such peer exists. [Peer] blocks whose effective PublicKey is listed in
+// removePubKeys are dropped (stale identity that was re-keyed under the same
+// client name). Duplicate blocks for the same effective key are collapsed.
+// Every other line, including unrelated peers and their comments, is preserved
+// byte-for-byte.
 func upsertPeerInConfig(confText, peerSection string, removePubKeys ...string) (string, error) {
 	confText = EnsureInterfaceTableOff(confText)
 	peerLines := strings.Split(strings.TrimSpace(peerSection), "\n")
-	newPub := peerPublicKeyInBlock(peerLines)
-	if newPub == "" {
+	newPub, ok := effectivePeerKey(peerLines)
+	if !ok {
 		return "", errors.New("peer section is missing a PublicKey line")
 	}
+	if err := managedPeerKeyError(newPub); err != nil {
+		return "", err
+	}
 
-	lines := strings.Split(strings.TrimRight(confText, "\n"), "\n")
+	blocks, err := scanPeerBlocks(confText)
+	if err != nil {
+		return "", err
+	}
+	lines := strings.Split(confText, "\n")
 	var out []string
-	replaced := false
-	for i := 0; i < len(lines); i++ {
-		if !isSection(lines[i], "peer") {
-			line := lines[i]
-			if strings.TrimSpace(line) == "" && len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
-				continue
-			}
-			out = append(out, line)
-			continue
+	written := false
+	prev := 0
+	for _, block := range blocks {
+		out = append(out, lines[prev:block.start]...)
+		prev = block.end
+		if !block.hasKey {
+			return "", fmt.Errorf("configuration [Peer] section at line %d has no PublicKey", block.start+1)
 		}
-		// Collect the whole [Peer] block (up to the next section header).
-		j := i + 1
-		for j < len(lines) && !isSectionBoundary(lines[j]) {
-			j++
-		}
-		block := lines[i:j]
-		blockPub := peerPublicKeyInBlock(block)
 		stale := false
 		for _, rk := range removePubKeys {
-			if rk != "" && rk != newPub && rk == blockPub {
+			if rk != "" && rk != newPub && rk == block.key {
 				stale = true
 				break
 			}
 		}
 		switch {
-		case stale:
-			if !replaced {
+		case stale, block.key == newPub:
+			if !written {
 				out = append(out, peerLines...)
-				replaced = true
+				written = true
 			}
-		case blockPub == newPub:
-			if !replaced {
-				out = append(out, peerLines...)
-				replaced = true
-			}
-			// Duplicate legacy block for the same key: drop it.
+			// Duplicate block for the same key: drop it.
 		default:
-			out = append(out, block...)
+			out = append(out, lines[block.start:block.end]...)
 		}
-		i = j - 1
 	}
-	if !replaced {
+	out = append(out, lines[prev:]...)
+	if !written {
 		// Blank separator line before the appended peer, mirroring the
 		// formatting awg-quick conf files get from the portal.
-		var withSep []string
-		if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
-			withSep = append(withSep, "")
+		for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+			out = out[:len(out)-1]
 		}
-		withSep = append(withSep, peerLines...)
-		out = append(out, withSep...)
+		if len(out) > 0 {
+			out = append(out, "")
+		}
+		out = append(out, peerLines...)
 	}
-	return strings.Join(out, "\n") + "\n", nil
+	return strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n", nil
 }
 
-// peerSectionPresent reports whether confText already declares a [Peer] block
-// whose PublicKey is pubKey. Peer identity is the public key, so presence is
-// the entire "enabled" state: every other field of that block belongs to the
-// peer as it stands, including fields this panel never renders itself.
-func peerSectionPresent(confText, pubKey string) bool {
-	_, peers, err := ParseServerConfig(confText)
-	if err != nil {
-		return false
+// peerSectionPresent reports whether confText already declares a peer whose
+// EFFECTIVE public key is pubKey — the key the pinned parser will use, not the
+// first assignment that happens to appear. Peer identity is the public key, so
+// presence is the entire "enabled" state: every other field of that block
+// belongs to the peer as it stands, including fields this panel never renders.
+func peerSectionPresent(confText, pubKey string) (bool, error) {
+	if err := managedPeerKeyError(pubKey); err != nil {
+		return false, err
 	}
-	for _, peer := range peers {
-		if peer.PublicKey == pubKey {
-			return true
+	blocks, err := scanPeerBlocks(confText)
+	if err != nil {
+		return false, err
+	}
+	for _, block := range blocks {
+		if !block.hasKey {
+			return false, fmt.Errorf("configuration [Peer] section at line %d has no PublicKey", block.start+1)
+		}
+		if block.key == pubKey {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // convergePeerState returns confText with the peer for pubKey present (enable)
@@ -176,15 +258,21 @@ func peerSectionPresent(confText, pubKey string) bool {
 //     untouched, so a repeated enable cannot append a duplicate section and the
 //     peer-only fields of that block survive;
 //   - disabling removes every [Peer] block for that public key through the
-//     shared removal helper.
+//     shared removal helper, and leaves the input untouched when the peer is
+//     genuinely absent.
 //
-// Callers must skip the remote write when changed is false. A peer that is
-// genuinely absent (enable) or genuinely present (disable) is still applied.
+// Callers must skip the configuration write when changed is false, but they
+// must still establish the running interface's membership before reporting
+// success: see applyPeerState.
 func convergePeerState(confText, pubKey, clientIP, psk string, enable bool) (newConfig string, changed bool, err error) {
+	present, err := peerSectionPresent(confText, pubKey)
+	if err != nil {
+		return confText, false, err
+	}
+	if enable == present {
+		return confText, false, nil
+	}
 	if enable {
-		if peerSectionPresent(confText, pubKey) {
-			return confText, false, nil
-		}
 		newConfig, err = upsertPeerInConfig(confText, peerSectionFor(false, pubKey, psk, clientIP, ""))
 		if err != nil {
 			return confText, false, err
@@ -208,115 +296,91 @@ func peerSectionFor(isProbePeer bool, clientPubKey, psk, clientIP, allowedIPs st
 	return fmt.Sprintf("\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n", clientPubKey, psk, clientIP)
 }
 
+// blockMatchesIP reports whether any AllowedIPs directive of the block names
+// target. It is the legacy fallback used only when a public key is not supplied.
+func blockMatchesIP(block []string, target net.IP) bool {
+	for _, line := range block {
+		rawIPs, ok := directiveValue(line, "AllowedIPs")
+		if !ok {
+			continue
+		}
+		for _, part := range strings.Split(rawIPs, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			parsedIP, _, err := net.ParseCIDR(part)
+			if err != nil {
+				parsedIP = net.ParseIP(part)
+			}
+			if parsedIP != nil && parsedIP.Equal(target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// extractPeerSection returns the text of the [Peer] block whose effective public
+// key is pubKey, or the legacy fallback block whose AllowedIPs names ip. It uses
+// the same block and key identity as every other peer path.
 func extractPeerSection(confText, pubKey, ip string) string {
-	lines := strings.Split(strings.TrimRight(confText, "\n"), "\n")
+	blocks, err := scanPeerBlocks(confText)
+	if err != nil {
+		return ""
+	}
 	var targetIP net.IP
 	if ip != "" {
 		targetIP = net.ParseIP(strings.TrimSpace(ip))
 	}
-
-	for i := 0; i < len(lines); i++ {
-		if !isSection(lines[i], "peer") {
-			continue
-		}
-		j := i + 1
-		for j < len(lines) && !isSectionBoundary(lines[j]) {
-			j++
-		}
-		block := lines[i:j]
-		match := false
-
-		if pubKey != "" && peerPublicKeyInBlock(block) == pubKey {
-			match = true
-		}
+	lines := strings.Split(confText, "\n")
+	for _, block := range blocks {
+		match := pubKey != "" && block.hasKey && block.key == pubKey
 		if !match && targetIP != nil {
-			for _, bl := range block {
-				rawIPs, ok := directiveValue(bl, "AllowedIPs")
-				if !ok {
-					continue
-				}
-				for _, part := range strings.Split(rawIPs, ",") {
-					part = strings.TrimSpace(part)
-					if part == "" {
-						continue
-					}
-					parsedIP, _, err := net.ParseCIDR(part)
-					if err != nil {
-						parsedIP = net.ParseIP(part)
-					}
-					if parsedIP != nil && parsedIP.Equal(targetIP) {
-						match = true
-						break
-					}
-				}
-				if match {
-					break
-				}
-			}
+			match = blockMatchesIP(lines[block.start+1:block.end], targetIP)
 		}
-
 		if match {
-			return strings.Join(block, "\n")
+			return strings.Join(lines[block.start:block.end], "\n")
 		}
-		i = j - 1
 	}
 	return ""
 }
 
+// removePeerFromConfig removes every [Peer] block whose effective public key is
+// pubKey (or, when no key is supplied, whose AllowedIPs names ip). A genuinely
+// absent peer leaves the input bytes untouched — including trailing blank lines
+// — so a settled disable cannot turn into a formatting rewrite. Unrelated lines
+// and peers are preserved byte-for-byte.
 func removePeerFromConfig(confText, pubKey, ip string) string {
-	confText = EnsureInterfaceTableOff(confText)
-	lines := strings.Split(strings.TrimRight(confText, "\n"), "\n")
-	var out []string
-
+	blocks, err := scanPeerBlocks(confText)
+	if err != nil {
+		return confText
+	}
 	var targetIP net.IP
 	if ip != "" {
 		targetIP = net.ParseIP(strings.TrimSpace(ip))
 	}
-
-	for i := 0; i < len(lines); i++ {
-		if !isSection(lines[i], "peer") {
-			out = append(out, lines[i])
+	lines := strings.Split(confText, "\n")
+	var out []string
+	prev := 0
+	removed := false
+	for _, block := range blocks {
+		match := false
+		if pubKey != "" {
+			match = block.hasKey && block.key == pubKey
+		} else if targetIP != nil {
+			match = blockMatchesIP(lines[block.start+1:block.end], targetIP)
+		}
+		if !match {
 			continue
 		}
-		j := i + 1
-		for j < len(lines) && !isSectionBoundary(lines[j]) {
-			j++
-		}
-		block := lines[i:j]
-		match := false
-
-		if pubKey != "" {
-			match = peerPublicKeyInBlock(block) == pubKey
-		} else if targetIP != nil {
-			for _, bl := range block {
-				rawIPs, ok := directiveValue(bl, "AllowedIPs")
-				if !ok {
-					continue
-				}
-				for _, part := range strings.Split(rawIPs, ",") {
-					part = strings.TrimSpace(part)
-					if part == "" {
-						continue
-					}
-					parsedIP, _, err := net.ParseCIDR(part)
-					if err != nil {
-						parsedIP = net.ParseIP(part)
-					}
-					if parsedIP != nil && parsedIP.Equal(targetIP) {
-						match = true
-						break
-					}
-				}
-				if match {
-					break
-				}
-			}
-		}
-
-		if !match {
-			out = append(out, block...)
-		}
-		i = j - 1
+		out = append(out, lines[prev:block.start]...)
+		prev = block.end
+		removed = true
 	}
-	return strings.Join(out, "\n") + "\n"
+	if !removed {
+		return confText
+	}
+	out = append(out, lines[prev:]...)
+	return EnsureInterfaceTableOff(strings.Join(out, "\n"))
 }
