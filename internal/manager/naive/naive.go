@@ -199,6 +199,13 @@ func (m *NaiveManager) lockServer(ctx context.Context, client ssh.SSHClient, ser
 }
 
 // GetServerStatus returns the runtime status of the caddy container.
+//
+// A probe that cannot be completed is reported as an error, never as an absent
+// container: "docker ps failed" means the panel does not know the container's
+// state, while `container_running: false` asserts that it is not running, and
+// the callers act on that assertion. Reconciliation would delete a protocol it
+// believes absent and the server check surfaces the value to the UI, so an
+// unanswerable probe must not be turned into that answer.
 func (m *NaiveManager) GetServerStatus(ctx context.Context, server *models.Server) (map[string]any, error) {
 	client, err := m.getSSHClient(ctx, server)
 	if err != nil {
@@ -206,9 +213,12 @@ func (m *NaiveManager) GetServerStatus(ctx context.Context, server *models.Serve
 	}
 
 	cmd := fmt.Sprintf("docker ps --filter name=^%s$ --format '{{.Names}}'", ssh.EscapeShellArg(NaiveContainerName))
-	out, _, code, err := client.RunSudoCommand(ctx, cmd)
-	if err != nil || code != 0 {
-		return map[string]any{"container_running": false}, nil
+	out, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("check %s container state: %w", NaiveContainerName, err)
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("check %s container state (docker ps exit %d): %s", NaiveContainerName, code, strings.TrimSpace(errOut))
 	}
 
 	isRunning := strings.Contains(strings.TrimSpace(out), NaiveContainerName)

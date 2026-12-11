@@ -226,6 +226,14 @@ func (m *XrayManager) lockServer(ctx context.Context, client ssh.SSHClient, serv
 }
 
 // GetServerStatus returns the runtime status of the xray container.
+//
+// A probe that cannot be completed is reported as an error, never as an absent
+// container. "docker ps failed" means the panel does not know the container's
+// state, while `container_running: false` asserts that it is not running, and
+// the callers act on that assertion: reconciliation deletes a protocol it
+// believes absent, and the server check surfaces the value to the UI. The
+// failed observation is therefore not cached either, so the unknown cannot
+// outlive the request as a guessed false.
 func (m *XrayManager) GetServerStatus(ctx context.Context, server *models.Server) (map[string]any, error) {
 	client, err := m.getSSHClient(ctx, server)
 	if err != nil {
@@ -238,10 +246,12 @@ func (m *XrayManager) GetServerStatus(ctx context.Context, server *models.Server
 	}
 
 	cmd := fmt.Sprintf("docker ps --filter name=^%s$ --format '{{.Names}}'", ssh.EscapeShellArg(XrayContainerName))
-	out, _, code, err := client.RunSudoCommand(ctx, cmd)
-	if err != nil || code != 0 {
-		m.containerCache.set(cacheKey, false)
-		return map[string]any{"container_running": false}, nil
+	out, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("check %s container state: %w", XrayContainerName, err)
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("check %s container state (docker ps exit %d): %s", XrayContainerName, code, strings.TrimSpace(errOut))
 	}
 
 	isRunning := strings.Contains(strings.TrimSpace(out), XrayContainerName)
@@ -253,34 +263,60 @@ func (m *XrayManager) GetServerStatus(ctx context.Context, server *models.Server
 		return status, nil
 	}
 
+	applyXrayConfigStatus(ctx, client, status)
+	applyXrayEngineStatus(ctx, client, status)
+
+	return status, nil
+}
+
+// applyXrayConfigStatus fills the configuration-derived fields of a running
+// container's status from the deployed config.json.
+//
+// The container state is already known, so an unreadable or unparsable
+// configuration only omits these descriptive fields; it never turns a
+// known-running container into an error status.
+func applyXrayConfigStatus(ctx context.Context, client ssh.SSHClient, status map[string]any) {
 	cfgBytes, err := client.DownloadFile(ctx, XrayConfigPath)
-	if err == nil {
-		if cfg, err := ParseXrayConfig(cfgBytes); err == nil && len(cfg.Inbounds) > 0 {
-			status["port"] = cfg.Inbounds[0].Port
-			status["clients_count"] = len(cfg.Inbounds[0].Settings.Clients)
-			if len(cfg.Inbounds[0].StreamSettings.RealitySettings.ServerNames) > 0 {
-				status["server_name"] = cfg.Inbounds[0].StreamSettings.RealitySettings.ServerNames[0]
-			}
-			if len(cfg.Inbounds[0].StreamSettings.RealitySettings.ShortIDs) > 0 {
-				status["short_id"] = cfg.Inbounds[0].StreamSettings.RealitySettings.ShortIDs[0]
-			}
-			if pubKey, err := DerivePublicKey(cfg.Inbounds[0].StreamSettings.RealitySettings.PrivateKey); err == nil {
-				status["public_key"] = pubKey
-			}
+	if err != nil {
+		return
+	}
+	cfg, err := ParseXrayConfig(cfgBytes)
+	if err != nil || len(cfg.Inbounds) == 0 {
+		return
+	}
+
+	inbound := cfg.Inbounds[0]
+	status["port"] = inbound.Port
+	status["clients_count"] = len(inbound.Settings.Clients)
+	if names := inbound.StreamSettings.RealitySettings.ServerNames; len(names) > 0 {
+		status["server_name"] = names[0]
+	}
+	if shortIDs := inbound.StreamSettings.RealitySettings.ShortIDs; len(shortIDs) > 0 {
+		status["short_id"] = shortIDs[0]
+	}
+	if pubKey, err := DerivePublicKey(inbound.StreamSettings.RealitySettings.PrivateKey); err == nil {
+		status["public_key"] = pubKey
+	}
+}
+
+// applyXrayEngineStatus fills the engine fields of a running container's status
+// from the container's image and the engine's own version output.
+//
+// Both reads are best-effort for the same reason as the configuration fields:
+// the container state is already known, so a missing detail is omitted rather
+// than reported as a failure.
+func applyXrayEngineStatus(ctx context.Context, client ssh.SSHClient, status map[string]any) {
+	imgCmd := fmt.Sprintf("docker inspect -f '{{.Config.Image}}' %s 2>/dev/null", ssh.EscapeShellArg(XrayContainerName))
+	if imgOut, _, code, err := client.RunSudoCommand(ctx, imgCmd); err == nil && code == 0 {
+		if image := strings.TrimSpace(imgOut); image != "" {
+			status["engine_image"] = image
 		}
 	}
 
-	// Inspect engine image and running version
-	imgCmd := fmt.Sprintf("docker inspect -f '{{.Config.Image}}' %s 2>/dev/null", ssh.EscapeShellArg(XrayContainerName))
-	if imgOut, _, iCode, iErr := client.RunSudoCommand(ctx, imgCmd); iErr == nil && iCode == 0 && strings.TrimSpace(imgOut) != "" {
-		status["engine_image"] = strings.TrimSpace(imgOut)
-	}
 	verCmd := fmt.Sprintf("docker exec %s xray version 2>/dev/null", ssh.EscapeShellArg(XrayContainerName))
-	if verOut, _, vCode, vErr := client.RunSudoCommand(ctx, verCmd); vErr == nil && vCode == 0 && strings.TrimSpace(verOut) != "" {
-		if fields := strings.Fields(strings.TrimSpace(verOut)); len(fields) >= 2 && strings.EqualFold(fields[0], "Xray") {
+	if verOut, _, code, err := client.RunSudoCommand(ctx, verCmd); err == nil && code == 0 {
+		if fields := strings.Fields(verOut); len(fields) >= 2 && strings.EqualFold(fields[0], "Xray") {
 			status["running_engine_version"] = fields[1]
 		}
 	}
-
-	return status, nil
 }
