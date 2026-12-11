@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
@@ -28,6 +29,25 @@ const (
 	rawConfigStepRefuse   = "refuse"
 	rawConfigStepRollback = "rollback"
 )
+
+// Raw-save budgets. The router's response deadline is what a caller can wait
+// for, so the foreground apply/verify work gives up early enough to run bounded
+// recovery, staging cleanup and the response itself inside it. Recovery and
+// cleanup derive their context with WithoutCancel, so they still run after the
+// foreground deadline has passed.
+const (
+	rawConfigResponseBudget = 300 * time.Second
+	rawConfigRecoveryBudget = 30 * time.Second
+	rawConfigCleanupBudget  = 15 * time.Second
+	rawConfigResponseMargin = 15 * time.Second
+)
+
+// rawConfigForegroundBudget is the time one foreground apply/verify phase gets
+// before it gives up and leaves the bounded recovery to run. It is a variable so
+// a test can exercise a stalled remote operation without waiting out the real
+// budget.
+var rawConfigForegroundBudget = rawConfigResponseBudget - rawConfigRecoveryBudget -
+	rawConfigCleanupBudget - rawConfigResponseMargin
 
 // rawConfigStepError names the raw-save step that could not be completed. detail
 // is a fixed operator-facing sentence; remote command output is only logged, so
@@ -75,7 +95,16 @@ func (h *Handlers) saveRawServerConfig(
 		return
 	}
 
-	unlock, err := awg.AcquireRemoteServerLock(ctx, client, serverMutationLockResource(server.ID))
+	// The foreground phase runs under its own deadline: a stalled restart or
+	// Docker operation must not outlive the response budget while holding the
+	// remote lock, and the caller must get a bounded outcome instead of an
+	// abandoned request. Recovery and cleanup derive from WithoutCancel, so they
+	// still run once this deadline has passed, and the lock release is
+	// independent of it.
+	opCtx, cancel := context.WithTimeout(ctx, rawConfigForegroundBudget)
+	defer cancel()
+
+	unlock, err := awg.AcquireRemoteServerLock(opCtx, client, serverMutationLockResource(server.ID))
 	if err != nil {
 		if !h.writeRemoteLockRefusalError(w, server.ID, err) {
 			h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to acquire the remote lock for this configuration save")
@@ -84,7 +113,7 @@ func (h *Handlers) saveRawServerConfig(
 	}
 	defer unlock()
 
-	save, err := newRawConfigSave(ctx, client, configPath, req)
+	save, err := newRawConfigSave(opCtx, client, configPath, req)
 	if err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "read_failed", "Failed to read the current configuration before saving")
 		return
@@ -333,30 +362,68 @@ func commandFailure(what string, code int, stderr string, err error) error {
 	return errors.Join(failures...)
 }
 
+// rawConfigOutcomeUnknown reports whether a failed save left the remote state
+// unknown instead of definitively unchanged. A foreground deadline that fired, a
+// caller that went away and a command the transport gave up on all mean the
+// mutation may still be running, so reporting the step as a definite failure
+// would tell the operator nothing changed when it may have. ssh.ErrCommandTimeout
+// carries the deadline with %v rather than %w, so the context cause is checked
+// separately.
+func rawConfigOutcomeUnknown(err error) bool {
+	return errors.Is(err, ssh.ErrCommandTimeout) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled)
+}
+
+// rawConfigStepResponse is the answer a failed raw-save step produces.
+type rawConfigStepResponse struct {
+	status int
+	code   string
+}
+
+// rawConfigStepResponses declares the step vocabulary as data. A step added to
+// the constants above lands here once; a chain of comparisons at the response
+// site would leave the next step falling through to a neighbouring step's
+// answer, and for a terminal step the neighbour is the success-looking one.
+// Steps without an entry answer the generic store/apply failure.
+var rawConfigStepResponses = map[string]rawConfigStepResponse{
+	rawConfigStepValidate: {http.StatusBadRequest, "validation_failed"},
+	rawConfigStepRefuse:   {http.StatusConflict, "apply_refused"},
+	rawConfigStepReload:   {http.StatusInternalServerError, "reload_failed"},
+	rawConfigStepVerify:   {http.StatusInternalServerError, "verify_failed"},
+}
+
+// rawConfigStepFailedResponse returns the declared answer for a step.
+func rawConfigStepFailedResponse(step string) rawConfigStepResponse {
+	if response, ok := rawConfigStepResponses[step]; ok {
+		return response
+	}
+	return rawConfigStepResponse{http.StatusInternalServerError, "save_failed"}
+}
+
 // writeRawConfigSaveError maps a raw-save failure to its response: the fixed
-// remote-lock refusal first, then the step that could not be completed.
-// Details are fixed sentences, never remote output.
+// remote-lock refusal first, then an interrupted save, then the step that could
+// not be completed. Details are fixed sentences, never remote output.
 func (h *Handlers) writeRawConfigSaveError(w http.ResponseWriter, serverID int64, err error) {
 	if h.writeRemoteLockRefusalError(w, serverID, err) {
 		return
 	}
 	var stepErr *rawConfigStepError
+	if rawConfigOutcomeUnknown(err) {
+		detail := "The configuration save was interrupted before its outcome was known, so the server may still be applying it. Check the server before saving again."
+		if errors.As(err, &stepErr) && stepErr.step == rawConfigStepRollback {
+			detail = "The configuration save was interrupted before its outcome was known and the previous configuration could not be confirmed. Check the server before saving again."
+		}
+		slog.Warn("raw configuration save ended with an unknown outcome", "server_id", serverID, "error", err)
+		h.JSONError(w, http.StatusGatewayTimeout, "apply_timeout", detail)
+		return
+	}
 	if !errors.As(err, &stepErr) {
 		slog.Error("raw configuration save failed", "server_id", serverID, "error", err)
 		h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
 		return
 	}
 	slog.Warn("raw configuration save refused", "server_id", serverID, "step", stepErr.step, "error", err)
-	switch stepErr.step {
-	case rawConfigStepValidate:
-		h.JSONError(w, http.StatusBadRequest, "validation_failed", stepErr.detail)
-	case rawConfigStepRefuse:
-		h.JSONError(w, http.StatusConflict, "apply_refused", stepErr.detail)
-	case rawConfigStepReload:
-		h.JSONError(w, http.StatusInternalServerError, "reload_failed", stepErr.detail)
-	case rawConfigStepVerify:
-		h.JSONError(w, http.StatusInternalServerError, "verify_failed", stepErr.detail)
-	default:
-		h.JSONError(w, http.StatusInternalServerError, "save_failed", stepErr.detail)
-	}
+	response := rawConfigStepFailedResponse(stepErr.step)
+	h.JSONError(w, response.status, response.code, stepErr.detail)
 }

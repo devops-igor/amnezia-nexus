@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/dns"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
@@ -112,7 +111,7 @@ func (s *rawConfigSave) stageDNSConfig(pendingPath string) error {
 // candidate and the captured container copy are kept when that cannot be
 // established, because they are what recovery needs.
 func (s *rawConfigSave) recoverDNSStoreFailure(pendingPath, backupPath, savedBackup string, storeErr error) error {
-	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 30*time.Second)
+	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), rawConfigRecoveryBudget)
 	defer cancel()
 	// Restore even if the bytes already match: the failed upload may have
 	// replaced the inode but not finished setting its mode or ownership.
@@ -149,7 +148,7 @@ func (s *rawConfigSave) restoreDNSHostFile(ctx context.Context, pendingPath, sav
 // then restores the saved file, restarting only when a changed container file
 // could be in effect.
 func (s *rawConfigSave) rollbackDNS(pendingPath, backupPath, savedBackup string, applyErr error) error {
-	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 30*time.Second)
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), rawConfigRecoveryBudget)
 	defer cancel()
 	var rollbackErrs []error
 	if err := s.dockerCopyToDNSContainer(rbCtx, backupPath, rawConfigDNSContainerPath); err != nil {
@@ -249,7 +248,7 @@ func (s *rawConfigSave) verifyDNSContainerText(ctx context.Context) error {
 // cleanupDNSFiles removes the staged candidate, the captured backup and the
 // container's temporary copy; leftover files are harmless, so a failure only logs.
 func (s *rawConfigSave) cleanupDNSFiles(paths ...string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), rawConfigCleanupBudget)
 	defer cancel()
 	args := make([]string, 0, len(paths))
 	for _, path := range paths {

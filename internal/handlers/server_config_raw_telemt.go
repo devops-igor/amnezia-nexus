@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 )
@@ -104,7 +103,7 @@ func (s *rawConfigSave) verifyMTProxyLApplied(ctx context.Context) error {
 
 // rollbackTelemt restores the previous settings file and restarts the engine.
 func (s *rawConfigSave) rollbackTelemt(applyErr error) error {
-	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 30*time.Second)
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), rawConfigRecoveryBudget)
 	defer cancel()
 	var rollbackErrs []error
 	if err := s.restoreSavedFile(rbCtx); err != nil {
