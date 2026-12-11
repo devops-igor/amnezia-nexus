@@ -359,7 +359,10 @@ func (e *IngressEngine) peerSyncLoop(stop <-chan struct{}, done chan<- struct{})
 		case <-stop:
 			return
 		case <-ticker.C:
-			_ = e.peerSync.reconcileNow(context.Background())
+			// A background retry pass: nobody awaits this outcome, so it must
+			// not consume the quarantine attribution a waiting caller needs
+			// (issue #408 F408-06C).
+			_ = e.peerSync.reconcileRetryPass(context.Background())
 		}
 	}
 }

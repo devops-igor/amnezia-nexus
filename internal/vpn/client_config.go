@@ -440,6 +440,15 @@ func (s *Service) renderClientConfigForConnection(
 	// recorded here; its principal was decided when it was minted.
 	if p.freshKey && db != nil {
 		if err := db.RecordPeerCredentialPrincipals(ctx, map[string]string{p.clientPub: user.ID}); err != nil {
+			// Nothing durable names this client: the binding write is what
+			// would have recorded it, and it failed. The lease the allocation
+			// step took for this key is therefore capacity this attempt alone
+			// consumed, and it must be released with the discarded key — a
+			// later attempt mints a different key, so no durable path ever
+			// sweeps it (issue #408 F408-10). An address this engine already
+			// leased BEFORE the attempt (hadLease) is an existing allocation
+			// and is preserved.
+			s.releaseUnpersistedLease(p.clientPub, hadLease)
 			return "", "", fmt.Errorf("record client credential principal: %w", err)
 		}
 	}
@@ -591,9 +600,7 @@ func (s *Service) persistRenderedConnection(
 		}
 		updated, err := db.UpdateConnection(ctx, awgConn.ID, updates)
 		if err != nil || !updated {
-			if !hadLease {
-				_ = s.ipam.Release(clientPub)
-			}
+			s.releaseUnpersistedLease(clientPub, hadLease)
 			if err == nil {
 				err = errors.New("connection was removed")
 			}
@@ -605,9 +612,7 @@ func (s *Service) persistRenderedConnection(
 	}
 
 	if err := saveOrUpdateAWGConnection(ctx, db, user, awgConn, clientPub, clientParams); err != nil {
-		if !hadLease {
-			_ = s.ipam.Release(clientPub)
-		}
+		s.releaseUnpersistedLease(clientPub, hadLease)
 		return fmt.Errorf("failed to persist client configuration: %w", err)
 	}
 	if awgConn != nil {
@@ -615,6 +620,23 @@ func (s *Service) persistRenderedConnection(
 		awgConn.ClientParams = clientParams
 	}
 	return nil
+}
+
+// releaseUnpersistedLease frees the address this render attempt acquired for a
+// key whose configuration was never persisted, and nothing when this engine
+// already leased that key an address before the attempt (issue #408 F408-10).
+//
+// Every failure exit AFTER the allocation step routes through this one
+// decision, so a new failure path cannot silently strand capacity: a lease held
+// by no client and no durable row is invisible to reservePersistedClientIPs
+// (which restores persisted claims), and because a retry mints a different key
+// it is never reclaimed. Existing allocations, which hadLease records, are
+// preserved.
+func (s *Service) releaseUnpersistedLease(clientPub string, hadLease bool) {
+	if s.ipam == nil || hadLease {
+		return
+	}
+	_ = s.ipam.Release(clientPub)
 }
 
 func resolveClientMTU(awgConn *models.UserConnection, awgParams *awg.AWGParams) string {

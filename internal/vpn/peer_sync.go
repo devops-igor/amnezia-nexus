@@ -152,6 +152,10 @@ type peerSynchronizer struct {
 	// retries it (issue #408 F408-02). Guarded by s.mu.
 	pendingRevoke map[string]struct{}
 
+	// quarantined is the standing per-peer refusal ledger (peer key -> the
+	// principal it is refused for); see recordQuarantines. Guarded by s.mu.
+	quarantined map[string]string
+
 	// desiredFn is the durable-intent reader. Nil means the real database
 	// (s.desired). Tests set it to inject a transient durable-read failure or
 	// a superseding commit inside one pass; production never sets it.
@@ -243,6 +247,7 @@ func newPeerSynchronizer(db *database.DB, portal portalPeerDevice, resolver *ing
 		pendingQuiesce:     make(map[string]struct{}),
 		retainedOwners:     make(map[string]ingress.PeerOwnership),
 		pendingRevoke:      make(map[string]struct{}),
+		quarantined:        make(map[string]string),
 		publishedAuthority: make(map[database.PeerAuthorityKey]database.PeerAuthorityBaseline),
 		nowFn:              func() time.Time { return time.Now().UTC() },
 	}
@@ -379,8 +384,9 @@ func (s *peerSynchronizer) runNotifyWorker(gen uint64, wake chan struct{}, stopC
 // outcome, so the pass covers every notification accepted before it started.
 func (s *peerSynchronizer) serveNotifyPass(gen uint64, wake chan<- struct{}) {
 	covered := s.notifySeq.Load()
-	err := s.reconcileNow(context.Background())
-	s.endNotifyPass(gen, covered, err)
+	// ack, not pass: a standing refusal of ANOTHER row is not this change's
+	// failure (issue #408 F408-06C).
+	s.endNotifyPass(gen, covered, s.reconcilePass(context.Background(), reportingPass).ack)
 	if s.pending.Load() > 0 {
 		select {
 		case wake <- struct{}{}:
@@ -641,19 +647,6 @@ func (s *peerSynchronizer) EnqueueFailures() (uint64, string) {
 	return s.enqueueFails.Load(), reason
 }
 
-// quiesceNotifyWorker waits until every notification enqueued so far has
-// been executed to completion: pending is drained and no reconcile is
-// running. Pending counts queued-not-yet-started reconciles only; the
-// running flag covers the in-flight one, so the conjunction is exact. It is
-// a deterministic test seam for the asynchronous post-commit enforcement:
-// call it after a durable change instead of sleeping. Never call it from a
-// goroutine that holds peerSync.mu or Service.mu.
-func (s *peerSynchronizer) quiesceNotifyWorker() {
-	for s.pending.Load() > 0 || s.running.Load() {
-		time.Sleep(time.Millisecond)
-	}
-}
-
 func (s *peerSynchronizer) Status() PeerSyncStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -710,6 +703,10 @@ func (s *peerSynchronizer) AwaitPeerRuntimeSync(ctx context.Context) error {
 // a non-positive timeout selects peerSyncConvergeTimeout. It exists so the
 // engine can delegate without re-deciding the deadline, and so tests can pin a
 // short bound.
+//
+// OUTCOME SCOPE (issue #408 F408-06C): a refusal that was already standing
+// when the pass began is another row's settled state, not this caller's
+// outcome; see settlePass for what a published outcome carries.
 func (s *peerSynchronizer) AwaitPeerRuntimeSyncWithin(ctx context.Context, timeout time.Duration) error {
 	if s == nil {
 		return nil
@@ -726,6 +723,8 @@ func (s *peerSynchronizer) AwaitPeerRuntimeSyncWithin(ctx context.Context, timeo
 	// can only ever cause a handler to report a failure that genuinely
 	// happened, never to swallow one. A notification accepted after this
 	// snapshot belongs to a later change and is not waited for.
+	//
+	// A standing refusal of another row is not carried here; see OUTCOME SCOPE.
 	if s.doneSeq.Load() >= target {
 		return s.convergenceOutcome()
 	}
@@ -769,10 +768,6 @@ func (s *peerSynchronizer) convergenceOutcome() error {
 	}
 	return fmt.Errorf("%w: %v", database.ErrPeerRuntimeSync, err)
 }
-
-// ConvergeTimeouts reports how many caller-visible convergence waits hit their
-// bound without the enforcement completing. Never silently zero when nonzero.
-func (s *peerSynchronizer) ConvergeTimeouts() uint64 { return s.timeouts.Load() }
 
 // ValidatePortalConfig requires a controlled stop/restart for changes to
 // upstream listener parameters. Ordinary LB and queue setting changes remain
@@ -900,7 +895,7 @@ func isIPv4Broadcast(block netip.Prefix, ip netip.Addr) bool {
 	return w == v|mask
 }
 
-// reconcileNow runs one full reconciliation synchronously. It takes
+// reconcilePass runs one full reconciliation synchronously. It takes
 // peerSync.mu and, through the revokeSession callback, Service.mu; it must
 // therefore never run while Service.mu is held (issue #391 round 4a,
 // finding 2).
@@ -917,17 +912,17 @@ func isIPv4Broadcast(block netip.Prefix, ip netip.Addr) bool {
 // unaffected clients). On a failed durable read ownership is still fully
 // withdrawn. The upstream device's Status is the only source used for actual
 // peer state.
-func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
+func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quarantineBookkeeping) passOutcome {
 	// The immutable collaborators are checked before locking; s.portal is
 	// read only under s.mu, because setPortalDeviceForTest may swap it while
 	// the notify worker is mid-reconcile.
 	if !s.ready() {
-		return errors.New("peer synchronizer is not initialized")
+		return failedPass(errors.New("peer synchronizer is not initialized"))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.portal == nil {
-		return errors.New("peer synchronizer is not initialized")
+		return failedPass(errors.New("peer synchronizer is not initialized"))
 	}
 	configDrift := s.portalConfigDrift(ctx)
 	s.status.PortalConfigRestartRequired = configDrift != nil
@@ -948,7 +943,7 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 		// F408-02).
 		s.retainOwners(s.resolver.Snapshot())
 		_ = s.resolver.Replace(nil)
-		return s.fail(err)
+		return failedPass(s.fail(err))
 	}
 	s.noteInvalidRows(invalid)
 	s.status.DesiredPeers, s.status.InvalidRows = len(desired), invalid
@@ -968,7 +963,7 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 		// actually read it.
 		failures := s.failClosedWithoutStatus(ctx, desired)
 		failures = append(failures, err)
-		return s.fail(errors.Join(failures...))
+		return failedPass(s.fail(errors.Join(failures...)))
 	}
 	actual := make(map[string]clientawg.PeerStatus, len(current.Peers))
 	for _, peer := range current.Peers {
@@ -1021,12 +1016,7 @@ func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
 	// applies to a session row whose durable delete failed: it is retried
 	// until the row is verifiably gone (issue #408 F408-02B).
 	failures := s.finishPass(ctx, desired, actual, repair, configDrift)
-	if len(failures) != 0 {
-		return s.fail(errors.Join(failures...))
-	}
-	s.status.LastSuccessfulReconcile = time.Now().UTC()
-	s.status.LastError = ""
-	return nil
+	return s.settlePass(desired, repair, failures, bookkeeping)
 }
 
 func (s *peerSynchronizer) portalConfigDrift(ctx context.Context) error {

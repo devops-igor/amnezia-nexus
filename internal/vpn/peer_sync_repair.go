@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/netip"
 	"sort"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
 )
@@ -80,9 +81,18 @@ type repairOutcome struct {
 	// countsRefreshed reports whether the verification re-read actually
 	// succeeded (it decides whether the divergence clock may be re-armed).
 	countsRefreshed bool
-	// failures collects every repair-side error, including credential
-	// refusals, so the publication decision cannot miss one.
+	// failures collects every repair-side error that means the pass could not
+	// establish the state it attempted, INCLUDING a refusal of the pass's own
+	// operation. Per-peer credential refusals are kept separately in refusals:
+	// they are settled decisions about ONE durable row, not failures of the
+	// pass, and the acknowledgement a caller receives must not report another
+	// row's standing refusal as its own change's failure (issue #408 F408-06C).
 	failures []error
+	// refusals is the deterministic per-peer refusal list this pass reached.
+	// They stay in the pass-level report (a refused credential is never
+	// installed or published, and the operator must see why) but they are not
+	// a failure the pass owes to an unrelated caller.
+	refusals []error
 	// stable is every upstream peer whose published ownership already
 	// matched durable intent (no transition this pass), and present is the
 	// post-repair upstream set when the verification read succeeded. They
@@ -141,7 +151,7 @@ func (s *peerSynchronizer) repairRuntime(ctx context.Context, desired map[string
 	sort.Strings(quiesceKeys)
 	removalFailures, quiesced := s.removeDriftedPeers(ctx, quiesceKeys, desired)
 	out.quiesced = quiesced
-	out.failures = refusalErrors(refused)
+	out.refusals = refusalErrors(refused)
 	out.failures = append(out.failures, removalFailures...)
 	out.blocked = s.blockedAddresses(quiesceKeys, actual, desired, quiesced)
 	out.failures = append(out.failures, s.addMissingPeers(actual, desired, quiesced, out.blocked, refused)...)
@@ -249,10 +259,152 @@ func (s *peerSynchronizer) finishPass(ctx context.Context, desired map[string]de
 		failures = append(failures, publishErr)
 	}
 	s.settleRetained(desired, actual, published)
-	if len(withheld) != 0 && len(failures) == 0 {
+	if len(withheld) != 0 && len(failures) == 0 && len(repair.refusals) == 0 {
 		// A peer was withheld without any repair error explaining it: report
-		// that rather than a success that silently left an address closed.
+		// that rather than a success that silently left an address closed. A
+		// peer withheld BECAUSE its credential is refused is already explained
+		// by that refusal and must not add a synthetic failure of its own.
 		failures = append(failures, fmt.Errorf("publication withheld for peers without independent verification: %v", withheld))
 	}
 	return failures
 }
+
+// quarantineBookkeeping selects whether a pass may ADVANCE the standing
+// quarantine ledger (issue #408 F408-06C). A refusal this pass newly reached is
+// attributed to the change whose notification the pass is serving, so ONLY a
+// pass whose outcome somebody reads may consume that attribution. A background
+// retry pass that merely re-derives state must not, or it would answer "new
+// denial" for a refusal the waiting caller still needs to hear about.
+type quarantineBookkeeping int
+
+const (
+	// silentPass is a background pass whose outcome is discarded. It reports
+	// its own state but never advances the ledger.
+	silentPass quarantineBookkeeping = iota
+	// reportingPass advances the ledger: its outcome is read by the caller
+	// whose committed change it covers (or by the startup classifier).
+	reportingPass
+)
+
+// passOutcome is what one reconciliation pass owes its two audiences (issue
+// #408 F408-06C).
+//
+// pass is everything the pass failed to establish: the pass-level report that
+// telemetry, the startup classifier and the operator log read. ack is what the
+// caller whose committed change this pass covers is told.
+//
+// The two differ in exactly one case: a per-peer credential refusal that is
+// ALREADY standing when the pass begins. That is a settled property of another
+// durable row, re-derived on every pass until a different credential is issued
+// for it — not an outcome of the caller's change. Reporting it to that caller
+// as runtime_sync_failed loses management isolation between rows: the
+// independent change this pass installed, verified and published was saved
+// correctly, and the add handler answered HTTP 500 before handing out a config
+// that does work.
+//
+// A refusal NEW to this pass stays in ack, because the change that made a
+// credential un-publishable is exactly the change its caller must be told
+// about. A real enforcement failure is in both, so it always fails closed.
+//
+// Both outcomes are decided in the SAME pass from the refusal set that pass
+// computed, so a pass running in between can never re-label one pass's
+// refusals as another's.
+type passOutcome struct {
+	pass error
+	ack  error
+}
+
+// failedPass is the outcome of a pass that established nothing it could report:
+// the caller is told exactly what the pass-level report says.
+func failedPass(err error) passOutcome { return passOutcome{pass: err, ack: err} }
+
+// settlePass records this pass's quarantine ledger and returns the two outcomes
+// it owes. Callers hold s.mu.
+func (s *peerSynchronizer) settlePass(desired map[string]desiredPeer, repair repairOutcome, failures []error, bookkeeping quarantineBookkeeping) passOutcome {
+	var newlyRefused []error
+	if bookkeeping == reportingPass {
+		newlyRefused = s.recordQuarantines(desired, repair.refused)
+	}
+	if len(failures) != 0 {
+		// A real failure fails the pass closed on both surfaces. The refusals
+		// are included in the pass-level detail because the pass did not
+		// complete, which keeps the startup classifier's mixture rule exact.
+		return failedPass(s.fail(errors.Join(append(failures, repair.refusals...)...)))
+	}
+	if len(repair.refusals) != 0 {
+		// The pass established everything it could; what remains are
+		// deliberate per-row refusals. They stay in the pass-level report so
+		// the quarantine keeps being visible and keeps being retried.
+		return passOutcome{
+			pass: s.fail(errors.Join(repair.refusals...)),
+			ack:  errors.Join(newlyRefused...),
+		}
+	}
+	s.status.LastSuccessfulReconcile = time.Now().UTC()
+	s.status.LastError = ""
+	return passOutcome{}
+}
+
+// reconcileRetryPass runs one background pass whose outcome nobody awaits (the
+// peer sync loop's periodic repair). It must not consume the "new refusal"
+// attribution a waiting caller still needs, so it leaves the quarantine ledger
+// alone (issue #408 F408-06C).
+func (s *peerSynchronizer) reconcileRetryPass(ctx context.Context) error {
+	return s.reconcilePass(ctx, silentPass).pass
+}
+
+// recordQuarantines replaces the standing quarantine ledger with this pass's
+// refusals and returns the refusals that are NEW to the pass.
+//
+// A refusal is recorded against the peer key AND the principal it is refused
+// FOR: the same credential refused for a different successor is a new transfer,
+// not a continuation, so the caller that made that transfer is told.
+//
+// The ledger is what makes the distinction possible at all. A refusal is not a
+// per-pass event: the same durable row is refused on every pass while it stays
+// desired, so the only cheap way to tell "this pass reached a new denial" from
+// "this pass re-observed an old one" is to remember what was already denied.
+// It lives with the pass's other cross-pass memory (pendingQuiesce,
+// retainedOwners) and, like them, is guarded by s.mu and rebuilt from durable
+// evidence on every pass, so it cannot authorize anything on its own.
+func (s *peerSynchronizer) recordQuarantines(desired map[string]desiredPeer, refused map[string]error) []error {
+	previous := s.quarantined
+	current := make(map[string]string, len(refused))
+	var newly []error
+	for _, key := range sortedKeysOf(refused) {
+		userID := desired[key].owner.UserID
+		current[key] = userID
+		if previous[key] != userID {
+			newly = append(newly, peerQuarantineError{err: refused[key]})
+		}
+	}
+	s.quarantined = current
+	return newly
+}
+
+// The methods below live here rather than in peer_sync.go, which is at its
+// SG1 size ceiling, and are unchanged by that move.
+
+// reconcileNow runs one full reconciliation synchronously and returns its
+// pass-level report: everything the pass failed to establish. Callers that need
+// the caller-facing acknowledgement use reconcilePass (issue #408 F408-06C).
+func (s *peerSynchronizer) reconcileNow(ctx context.Context) error {
+	return s.reconcilePass(ctx, reportingPass).pass
+}
+
+// quiesceNotifyWorker waits until every notification enqueued so far has
+// been executed to completion: pending is drained and no reconcile is
+// running. Pending counts queued-not-yet-started reconciles only; the
+// running flag covers the in-flight one, so the conjunction is exact. It is
+// a deterministic test seam for the asynchronous post-commit enforcement:
+// call it after a durable change instead of sleeping. Never call it from a
+// goroutine that holds peerSync.mu or Service.mu.
+func (s *peerSynchronizer) quiesceNotifyWorker() {
+	for s.pending.Load() > 0 || s.running.Load() {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// ConvergeTimeouts reports how many caller-visible convergence waits hit their
+// bound without the enforcement completing. Never silently zero when nonzero.
+func (s *peerSynchronizer) ConvergeTimeouts() uint64 { return s.timeouts.Load() }
