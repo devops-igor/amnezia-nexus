@@ -1,6 +1,10 @@
 package handlers
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/devops-igor/amnezia-nexus/internal/manager/awg/health"
+)
 
 // BackupFormatVersion identifies the JSON backup payload contract.
 //
@@ -17,20 +21,48 @@ const BackupFormatVersion = 2
 // backupSecretFieldNames are the settings field names that can carry a
 // credential. Matching is by exact leaf name — dotted legacy keys such as
 // "gigahost.api_key" are reduced to their last segment.
+//
+// The AWG header-protection key is deliberately absent here: it is recognized by
+// isBackupAWGHeaderProtectionKey, which derives its names from the table the
+// panel's AWG readers resolve that parameter through.
 var backupSecretFieldNames = map[string]bool{
-	"key_text":              true, // ssl.key_text: TLS private key
-	"private_key":           true, // generic request/legacy shape
-	"server_private_key":    true, // vpn_config: portal Curve25519 private key
-	"header_protection_key": true, // vpn_config + AWG backend metadata
-	"headerprotectionkey":   true, // AWG metadata alias (HeaderProtectionKey)
-	"hpkey":                 true, // AWG metadata alias
-	"api_key":               true, // gigahost.api_key
-	"bot_token":             true, // telegram.bot_token
-	"token":                 true, // telegram.token and other bearer tokens
-	"share_token":           true,
-	"password":              true,
-	"password_hash":         true,
-	"secret":                true,
+	"key_text":           true, // ssl.key_text: TLS private key
+	"private_key":        true, // generic request/legacy shape
+	"server_private_key": true, // vpn_config: portal Curve25519 private key
+	"api_key":            true, // gigahost.api_key
+	"bot_token":          true, // telegram.bot_token
+	"token":              true, // telegram.token and other bearer tokens
+	"share_token":        true,
+	"password":           true,
+	"password_hash":      true,
+	"secret":             true,
+}
+
+// backupAWGHeaderProtectionSpellings holds the normalized key names the panel's
+// AWG readers resolve the header-protection key from.
+//
+// The export scrub cannot keep its own list of names for this parameter. The
+// install reconciliation writes the verified key into every stored spelling
+// those readers accept — including separator variants such as
+// "header-protection-key" that a restored or imported protocol map carries — so
+// a scrub that knows a different set of names discloses the live symmetric key
+// in an artifact this file marks credential-free. Deriving the set from the
+// readers' own table means a spelling the panel can write is a spelling the
+// export removes.
+var backupAWGHeaderProtectionSpellings = func() map[string]bool {
+	spellings := make(map[string]bool)
+	for _, key := range health.AWGParameterKeys(health.AWGParamHeaderProtectionKey) {
+		spellings[health.NormalizeAWGParameterKey(key)] = true
+	}
+	return spellings
+}()
+
+// isBackupAWGHeaderProtectionKey reports whether a settings key names the AWG
+// header-protection key under any spelling the panel's readers resolve.
+// Over-matching is safe here for the same reason the scrub is exclusive: a
+// removed field is unambiguous, an exported key is not.
+func isBackupAWGHeaderProtectionKey(key string) bool {
+	return backupAWGHeaderProtectionSpellings[health.NormalizeAWGParameterKey(key)]
 }
 
 // backupSecretSuffixes catch future field names built from the same vocabulary
@@ -54,6 +86,9 @@ func isBackupSecretField(key string) bool {
 		leaf = leaf[i+1:]
 	}
 	if backupSecretFieldNames[leaf] {
+		return true
+	}
+	if isBackupAWGHeaderProtectionKey(leaf) {
 		return true
 	}
 	for _, suffix := range backupSecretSuffixes {

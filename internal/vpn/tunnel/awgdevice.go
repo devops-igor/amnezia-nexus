@@ -19,6 +19,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager/awg/health"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
@@ -180,9 +181,12 @@ func (d *AWGClientDevice) DeviceIPC() (string, error) {
 	return d.dev.IpcGet()
 }
 
-// NormalizeAWGKey normalizes an AWG parameter key by stripping dashes and underscores and converting to lowercase.
+// NormalizeAWGKey normalizes an AWG parameter key by stripping dashes and
+// underscores and converting to lowercase. It delegates to the shared parameter
+// table's normalizer, so a key this renderer matches and a key the install
+// refresh replaces or removes are compared by the same rule.
 func NormalizeAWGKey(s string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(s, "_", ""), "-", ""))
+	return health.NormalizeAWGParameterKey(s)
 }
 
 func lookupAWGParamStr(awgParams map[string]any, keys ...string) (string, bool) {
@@ -239,28 +243,28 @@ func lookupAWGParamInt(awgParams map[string]any, def int, keys ...string) int {
 }
 
 func renderAWGObfuscationParams(b *strings.Builder, awgParams map[string]any) {
-	jc := lookupAWGParamInt(awgParams, 1, "junk_packet_count", "jc")
-	jmin := lookupAWGParamInt(awgParams, 0, "junk_packet_min_size", "jmin")
-	jmax := lookupAWGParamInt(awgParams, 0, "junk_packet_max_size", "jmax")
-	s1 := lookupAWGParamInt(awgParams, 0, "init_packet_junk_size", "s1")
-	s2 := lookupAWGParamInt(awgParams, 0, "response_packet_junk_size", "s2")
-	s3 := lookupAWGParamInt(awgParams, 0, "cookie_reply_packet_junk_size", "underload_packet_junk_size", "s3")
-	s4 := lookupAWGParamInt(awgParams, 0, "transport_packet_junk_size", "s4")
+	jc := lookupAWGParamInt(awgParams, 1, health.AWGParameterKeys(health.AWGParamJunkPacketCount)...)
+	jmin := lookupAWGParamInt(awgParams, 0, health.AWGParameterKeys(health.AWGParamJunkPacketMinSize)...)
+	jmax := lookupAWGParamInt(awgParams, 0, health.AWGParameterKeys(health.AWGParamJunkPacketMaxSize)...)
+	s1 := lookupAWGParamInt(awgParams, 0, health.AWGParameterKeys(health.AWGParamInitPacketJunkSize)...)
+	s2 := lookupAWGParamInt(awgParams, 0, health.AWGParameterKeys(health.AWGParamResponsePacketJunkSize)...)
+	s3 := lookupAWGParamInt(awgParams, 0, health.AWGParameterKeys(health.AWGParamCookieReplyJunkSize)...)
+	s4 := lookupAWGParamInt(awgParams, 0, health.AWGParameterKeys(health.AWGParamTransportJunkSize)...)
 
 	h1 := "1"
-	if val, ok := lookupAWGParamStr(awgParams, "init_packet_magic_header", "h1"); ok {
+	if val, ok := lookupAWGParamStr(awgParams, health.AWGParameterKeys(health.AWGParamInitMagicHeader)...); ok {
 		h1 = val
 	}
 	h2 := "2"
-	if val, ok := lookupAWGParamStr(awgParams, "response_packet_magic_header", "h2"); ok {
+	if val, ok := lookupAWGParamStr(awgParams, health.AWGParameterKeys(health.AWGParamResponseMagicHeader)...); ok {
 		h2 = val
 	}
 	h3 := "3"
-	if val, ok := lookupAWGParamStr(awgParams, "underload_packet_magic_header", "cookie_reply_packet_magic_header", "h3"); ok {
+	if val, ok := lookupAWGParamStr(awgParams, health.AWGParameterKeys(health.AWGParamUnderloadMagicHeader)...); ok {
 		h3 = val
 	}
 	h4 := "4"
-	if val, ok := lookupAWGParamStr(awgParams, "transport_packet_magic_header", "h4"); ok {
+	if val, ok := lookupAWGParamStr(awgParams, health.AWGParameterKeys(health.AWGParamTransportMagicHeader)...); ok {
 		h4 = val
 	}
 
@@ -270,15 +274,15 @@ func renderAWGObfuscationParams(b *strings.Builder, awgParams map[string]any) {
 }
 
 func renderAWGDeviceOptions(b *strings.Builder, awgParams map[string]any) {
-	if hpKey, ok := lookupAWGParamStr(awgParams, "header_protection_key", "hpkey", "HeaderProtectionKey"); ok {
+	if hpKey, ok := lookupAWGParamStr(awgParams, health.AWGParameterKeys(health.AWGParamHeaderProtectionKey)...); ok {
 		if hpKeyHex, err := base64ToHex(hpKey); err == nil && hpKeyHex != "" {
 			fmt.Fprintf(b, "header_protection_key=%s\n", hpKeyHex)
 		}
 	}
-	if lookupAWGParamBool(awgParams, "random_trailers", "randomtrailers") {
+	if lookupAWGParamBool(awgParams, health.AWGParameterKeys(health.AWGParamRandomTrailers)...) {
 		b.WriteString("random_trailers=true\n")
 	}
-	if lookupAWGParamBool(awgParams, "disable_cookies", "disablecookies") {
+	if lookupAWGParamBool(awgParams, health.AWGParameterKeys(health.AWGParamDisableCookies)...) {
 		b.WriteString("disable_cookies=true\n")
 	}
 	if cpa, ok := lookupAWGParamStr(awgParams, "content_padding_addition", "contentpaddingaddition"); ok {
@@ -298,7 +302,12 @@ func renderAWGDeviceOptions(b *strings.Builder, awgParams map[string]any) {
 
 func renderAWGPeerConfig(b *strings.Builder, publicKeyHex, endpoint string, awgParams map[string]any) {
 	fmt.Fprintf(b, "public_key=%s\n", publicKeyHex)
-	if pskVal, ok := lookupAWGParamStr(awgParams, "preshared_key", "psk", "presharedkey"); ok {
+	// The peer credential is resolved through the shared spelling set, which the
+	// metadata normalizer also uses to keep it out of the effective parameter
+	// map: a peer this panel manages has no preshared key, and a stored key the
+	// renderer would still pick up here is one the normalizer would have had to
+	// exclude.
+	if pskVal, ok := lookupAWGParamStr(awgParams, health.AWGPeerPresharedKeySpellings()...); ok {
 		if pskHex, err := base64ToHex(pskVal); err == nil && pskHex != "" {
 			fmt.Fprintf(b, "preshared_key=%s\n", pskHex)
 		}
