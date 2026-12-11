@@ -164,7 +164,7 @@ func (h *Handlers) SaveServerConfigHandler(w http.ResponseWriter, r *http.Reques
 	if h.saveXrayOrNaiveConfig(w, r, server, req) {
 		return
 	}
-	h.saveRawServerConfig(w, r, client, req)
+	h.saveRawServerConfig(w, r, client, server, req)
 }
 
 // writeXrayOrNaiveSaveError maps a NaiveProxy or Xray save failure to its response: the fixed
@@ -291,23 +291,6 @@ func (h *Handlers) writeRemoteLockRefusalError(w http.ResponseWriter, serverID i
 		return true
 	}
 	return false
-}
-
-func (h *Handlers) saveRawServerConfig(
-	w http.ResponseWriter,
-	r *http.Request,
-	client ssh.SSHClient,
-	req models.ServerConfigSaveRequest,
-) {
-	configPath, _ := models.ConfigPathForProtocol(req.Protocol)
-	if err := client.UploadSudoFile(r.Context(), configPath, []byte(req.Config), rawConfigMode(req.Protocol)); err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
-		return
-	}
-
-	serverID, _ := parseServerID(r)
-	h.audit(r, "server.config_save", map[string]any{"server_id": serverID, "protocol": req.Protocol})
-	h.JSONOK(w)
 }
 
 func (h *Handlers) saveXrayOrNaiveConfig(

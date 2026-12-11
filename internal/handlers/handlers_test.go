@@ -218,6 +218,55 @@ func awgPublishedPortMap(conf []byte) string {
 	return "{}"
 }
 
+// handleRawConfigApply models the Docker and MTProxyL operations a raw
+// configuration save drives, so fixtures that save dns or telemt configuration
+// do not have to model Docker copies, the container check and the CLI.
+func (m *testMockSSHClient) handleRawConfigApply(cmd string) (string, string, int, error, bool) {
+	if m.uploadedFiles == nil {
+		m.uploadedFiles = make(map[string][]byte)
+	}
+	fields := strings.Fields(cmd)
+	configKey := func(token string) string {
+		return strings.TrimPrefix(strings.Trim(token, "'"), dns.DNSContainerName+":")
+	}
+	switch {
+	case strings.Contains(cmd, "docker cp") && (strings.Contains(cmd, dns.DNSContainerName) || strings.Contains(cmd, "nexus-")):
+		if len(fields) != 4 {
+			return "", "unsupported docker cp", 1, nil, true
+		}
+		content := m.uploadedFiles[configKey(fields[2])]
+		m.uploadedFiles[configKey(fields[3])] = append([]byte(nil), content...)
+		return "", "", 0, nil, true
+	case strings.Contains(cmd, "docker exec") && strings.Contains(cmd, dns.DNSContainerName) && strings.Contains(cmd, "unbound-checkconf"):
+		return "", "", 0, nil, true
+	case strings.Contains(cmd, "docker exec") && strings.Contains(cmd, dns.DNSContainerName) && strings.Contains(cmd, " cat "):
+		content, ok := m.uploadedFiles[configKey(fields[len(fields)-1])]
+		if !ok {
+			return "", "no such file", 1, nil, true
+		}
+		return string(content), "", 0, nil, true
+	case strings.Contains(cmd, "docker exec") && strings.Contains(cmd, dns.DNSContainerName) && strings.Contains(cmd, "rm -f"):
+		delete(m.uploadedFiles, configKey(fields[len(fields)-1]))
+		return "", "", 0, nil, true
+	case strings.HasPrefix(cmd, "docker restart amnezia-dns"):
+		return dns.DNSContainerName, "", 0, nil, true
+	case strings.Contains(cmd, "mtproxyl superexpert status"):
+		return `{"enabled":false,"active":false}`, "", 0, nil, true
+	case strings.Contains(cmd, "mtproxyl mode --json"):
+		return `{"mode":"manager"}`, "", 0, nil, true
+	case strings.Contains(cmd, "mtproxyl restart"):
+		return "ok", "", 0, nil, true
+	case strings.Contains(cmd, "mtproxyl status"):
+		return `{"status":"running"}`, "", 0, nil, true
+	case strings.HasPrefix(cmd, "rm -f") && strings.Contains(cmd, ".nexus-"):
+		for _, token := range fields[2:] {
+			delete(m.uploadedFiles, configKey(token))
+		}
+		return "", "", 0, nil, true
+	}
+	return "", "", 0, nil, false
+}
+
 func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string, string, int, error) {
 	if m.cmdFunc != nil {
 		out, errOut, code, err := m.cmdFunc(ctx, cmd)
@@ -261,6 +310,9 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 	}
 	if strings.Contains(cmd, "docker inspect") {
 		return "true false 123\n", "", 0, nil
+	}
+	if out, errOut, code, err, handled := m.handleRawConfigApply(cmd); handled {
+		return out, errOut, code, err
 	}
 	if strings.Contains(cmd, "clientsTable") {
 		return `[{"clientId":"client-1","client_id":"client-1","userData":{"clientName":"Test Client","clientPrivateKey":"c29tZXByaXZhdGVrZXk="},"config":"[Interface]\nAddress = 10.8.0.2/24\n"}]`, "", 0, nil

@@ -20,6 +20,12 @@ import (
 
 const testXrayConfig = `{"log":{"loglevel":"none"},"inbounds":[],"outbounds":[]}`
 
+// testDNSConfig and testTelemtSettings are minimal bodies of the two files the
+// raw configuration save applies, in each service's own format.
+const testDNSConfig = "server:\n  interface: 0.0.0.0@53\n"
+
+const testTelemtSettings = "PROXY_PORT='443'\n"
+
 const testNaiveConfig = `{
     admin 127.0.0.1:2019
 }
@@ -38,6 +44,10 @@ func testRawConfigForProtocol(protocol string) string {
 		return testXrayConfig
 	case models.ProtocolNaive:
 		return testNaiveConfig
+	case "dns":
+		return testDNSConfig
+	case "telemt":
+		return testTelemtSettings
 	default:
 		return "raw config"
 	}

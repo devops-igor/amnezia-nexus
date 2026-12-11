@@ -1,0 +1,327 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
+	"github.com/devops-igor/amnezia-nexus/internal/models"
+)
+
+// Raw-save steps, named in the error the operator receives. A step that cannot
+// be completed refuses the save instead of answering OK.
+const (
+	rawConfigStepValidate = "validate"
+	rawConfigStepStore    = "store"
+	rawConfigStepApply    = "apply"
+	rawConfigStepReload   = "reload"
+	rawConfigStepVerify   = "verify"
+	rawConfigStepRefuse   = "refuse"
+	rawConfigStepRollback = "rollback"
+)
+
+// rawConfigStepError names the raw-save step that could not be completed. detail
+// is a fixed operator-facing sentence; remote command output is only logged, so
+// the response cannot carry text observed on the node.
+type rawConfigStepError struct {
+	step   string
+	detail string
+	err    error
+}
+
+func (e *rawConfigStepError) Error() string { return e.step + ": " + e.detail }
+
+func (e *rawConfigStepError) Unwrap() error { return e.err }
+
+// rawConfigSave is one raw configuration save against an exclusive remote lock.
+// The save is a no-op when the requested text is already the applied file; any
+// other save validates, applies, reloads and verifies, and restores the previous
+// configuration when a later step fails.
+type rawConfigSave struct {
+	ctx      context.Context
+	client   ssh.SSHClient
+	protocol string
+	path     string
+	previous []byte
+	existed  bool
+	text     []byte
+}
+
+// saveRawServerConfig overwrites a protocol's configuration file through its own
+// apply path. The raw path is reached for dns and telemt (and for a protocol
+// whose manager is absent), so a save the service cannot apply is refused rather
+// than answered OK, and repeating the applied text causes no write or reload.
+func (h *Handlers) saveRawServerConfig(
+	w http.ResponseWriter,
+	r *http.Request,
+	client ssh.SSHClient,
+	server *models.Server,
+	req models.ServerConfigSaveRequest,
+) {
+	ctx := r.Context()
+	configPath, ok := models.ConfigPathForProtocol(req.Protocol)
+	if !ok {
+		h.JSONError(w, http.StatusBadRequest, "invalid_protocol", "Unknown protocol")
+		return
+	}
+
+	unlock, err := awg.AcquireRemoteServerLock(ctx, client, serverMutationLockResource(server.ID))
+	if err != nil {
+		if !h.writeRemoteLockRefusalError(w, server.ID, err) {
+			h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to acquire the remote lock for this configuration save")
+		}
+		return
+	}
+	defer unlock()
+
+	save, err := newRawConfigSave(ctx, client, configPath, req)
+	if err != nil {
+		h.JSONError(w, http.StatusInternalServerError, "read_failed", "Failed to read the current configuration before saving")
+		return
+	}
+	converged, err := save.alreadyApplied()
+	if err != nil {
+		h.JSONError(w, http.StatusInternalServerError, "read_failed", "Failed to read the configuration the DNS service currently applies")
+		return
+	}
+	if converged {
+		// The requested state is already applied: no write and no reload, so a
+		// repeated save cannot interrupt the service.
+		h.audit(r, "server.config_save", map[string]any{"server_id": server.ID, "protocol": req.Protocol, "applied": false})
+		h.JSONOK(w)
+		return
+	}
+	if err := save.apply(); err != nil {
+		h.writeRawConfigSaveError(w, server.ID, err)
+		return
+	}
+
+	h.audit(r, "server.config_save", map[string]any{"server_id": server.ID, "protocol": req.Protocol, "applied": true})
+	h.JSONOK(w)
+}
+
+// newRawConfigSave reads the applied state a save starts from.
+func newRawConfigSave(ctx context.Context, client ssh.SSHClient, configPath string, req models.ServerConfigSaveRequest) (*rawConfigSave, error) {
+	previous, existed, err := readRawConfigFile(ctx, client, configPath)
+	if err != nil {
+		return nil, err
+	}
+	return &rawConfigSave{
+		ctx:      ctx,
+		client:   client,
+		protocol: models.NormalizeProtocol(req.Protocol),
+		path:     configPath,
+		previous: previous,
+		existed:  existed,
+		text:     []byte(req.Config),
+	}, nil
+}
+
+// alreadyApplied reports whether a save would change nothing. A saved file that
+// matches the request is not proof for a service that has to be reloaded: an
+// earlier panel wrote this file without applying it, and a failed apply whose
+// restore also failed leaves it holding text the service never read. A repeat is
+// therefore a no-op only when a completed, verified save recorded this exact
+// text; DNS additionally needs the container copy, because a rebuilt container
+// starts from its image until the file is copied in again.
+func (s *rawConfigSave) alreadyApplied() (bool, error) {
+	if !s.existed || !bytes.Equal(s.previous, s.text) {
+		return false, nil
+	}
+	if !s.reloadsService() {
+		return true, nil
+	}
+	if recorded, err := s.appliedRecordMatches(); err != nil || !recorded {
+		return false, err
+	}
+	if s.protocol == "dns" {
+		return s.appliedTextMatches()
+	}
+	return true, nil
+}
+
+// apply runs the protocol-specific validate/apply/reload/verify transaction. For
+// a reloaded service the record of the last verified save is withdrawn before
+// anything live changes and written again only after verification, so every
+// interrupted or failed attempt leaves a repeat that applies again.
+func (s *rawConfigSave) apply() error {
+	if !s.reloadsService() {
+		// A raw save for a protocol whose manager is not wired keeps its previous
+		// behavior: write the file and prove the write landed.
+		return s.applyFileOnly()
+	}
+	if s.protocol == "telemt" {
+		// Refusals that need no remote write come first, so a rejected save
+		// leaves the host exactly as it was.
+		if err := s.precheckTelemt(); err != nil {
+			return err
+		}
+	}
+	if err := s.withdrawAppliedRecord(); err != nil {
+		return &rawConfigStepError{rawConfigStepStore, "Failed to prepare the configuration save on the server.", err}
+	}
+	var err error
+	if s.protocol == "dns" {
+		err = s.applyDNS()
+	} else {
+		err = s.applyTelemt()
+	}
+	if err != nil {
+		return err
+	}
+	s.recordApplied()
+	return nil
+}
+
+// reloadsService reports whether the raw save must apply the text to a running
+// service rather than only store it.
+func (s *rawConfigSave) reloadsService() bool {
+	return s.protocol == "dns" || s.protocol == "telemt"
+}
+
+// rawConfigAppliedSuffix names the record of the last verified save, kept beside
+// the configuration file. It holds the SHA-256 of the text that save applied.
+const rawConfigAppliedSuffix = ".nexus-applied"
+
+func (s *rawConfigSave) appliedRecordPath() string { return s.path + rawConfigAppliedSuffix }
+
+func (s *rawConfigSave) appliedDigest() string {
+	sum := sha256.Sum256(s.text)
+	return hex.EncodeToString(sum[:])
+}
+
+// appliedRecordMatches reports whether the last verified save applied exactly
+// the requested text.
+func (s *rawConfigSave) appliedRecordMatches() (bool, error) {
+	content, exists, err := readRawConfigFile(s.ctx, s.client, s.appliedRecordPath())
+	if err != nil || !exists {
+		return false, err
+	}
+	return strings.TrimSpace(string(content)) == s.appliedDigest(), nil
+}
+
+func (s *rawConfigSave) withdrawAppliedRecord() error {
+	_, stderr, code, err := s.client.RunSudoCommand(s.ctx, "rm -f "+ssh.EscapeShellArg(s.appliedRecordPath()))
+	if err != nil || code != 0 {
+		return commandFailure("rm", code, stderr, err)
+	}
+	return nil
+}
+
+// recordApplied stores the record after a verified save. The configuration is
+// already applied when this runs, so a failure only costs one more apply on the
+// next identical save and is logged rather than reported as a failed save.
+func (s *rawConfigSave) recordApplied() {
+	if err := s.client.UploadSudoFile(s.ctx, s.appliedRecordPath(), []byte(s.appliedDigest()+"\n"), 0644); err != nil {
+		slog.Warn("failed to record the verified raw configuration save; the next identical save will apply again", "path", s.appliedRecordPath(), "error", err)
+	}
+}
+
+// readRawConfigFile returns the applied configuration text, or an absent marker
+// when the path does not exist yet.
+func readRawConfigFile(ctx context.Context, client ssh.SSHClient, path string) ([]byte, bool, error) {
+	exists, err := client.FileExists(ctx, path)
+	if err != nil {
+		return nil, false, err
+	}
+	if !exists {
+		return nil, false, nil
+	}
+	content, err := client.DownloadSudoFile(ctx, path)
+	if err != nil {
+		return nil, false, err
+	}
+	return content, true, nil
+}
+
+// applyFileOnly writes the file and verifies the saved bytes; it performs no
+// service reload because no manager owns this protocol's activation.
+func (s *rawConfigSave) applyFileOnly() error {
+	if err := s.client.UploadSudoFile(s.ctx, s.path, s.text, rawConfigMode(s.protocol)); err != nil {
+		return &rawConfigStepError{rawConfigStepStore, "Failed to store the configuration on the server.", err}
+	}
+	if err := s.verifySavedText(s.ctx); err != nil {
+		return &rawConfigStepError{rawConfigStepVerify, "The saved configuration could not be read back from the server.", err}
+	}
+	return nil
+}
+
+// restoreSavedFile puts the pre-save bytes back, or removes the file when it did
+// not exist before, so the stored state matches what the service reads.
+func (s *rawConfigSave) restoreSavedFile(ctx context.Context) error {
+	if s.existed {
+		if err := s.client.UploadSudoFile(ctx, s.path, s.previous, rawConfigMode(s.protocol)); err != nil {
+			return fmt.Errorf("restore the saved configuration file: %w", err)
+		}
+		return nil
+	}
+	_, stderr, code, err := s.client.RunSudoCommand(ctx, "rm -f "+ssh.EscapeShellArg(s.path))
+	if err != nil || code != 0 {
+		return fmt.Errorf("remove the saved configuration file: %w", commandFailure("rm", code, stderr, err))
+	}
+	return nil
+}
+
+// verifySavedText proves the stored file holds exactly the requested text.
+func (s *rawConfigSave) verifySavedText(ctx context.Context) error {
+	content, existed, err := readRawConfigFile(ctx, s.client, s.path)
+	if err != nil {
+		return fmt.Errorf("read the saved configuration back: %w", err)
+	}
+	if !existed {
+		return errors.New("the saved configuration file is missing after the save")
+	}
+	if !bytes.Equal(content, s.text) {
+		return errors.New("the saved configuration does not match the requested text")
+	}
+	return nil
+}
+
+// commandFailure reports a failed remote command without carrying its output to
+// the operator; the output is part of the logged error instead.
+func commandFailure(what string, code int, stderr string, err error) error {
+	failures := []error{fmt.Errorf("%s exited with code %d", what, code)}
+	if message := strings.TrimSpace(stderr); message != "" {
+		failures = append(failures, errors.New(message))
+	}
+	if err != nil {
+		failures = append(failures, err)
+	}
+	return errors.Join(failures...)
+}
+
+// writeRawConfigSaveError maps a raw-save failure to its response: the fixed
+// remote-lock refusal first, then the response for the step that could not be
+// completed. Details are fixed sentences, never remote output.
+func (h *Handlers) writeRawConfigSaveError(w http.ResponseWriter, serverID int64, err error) {
+	if h.writeRemoteLockRefusalError(w, serverID, err) {
+		return
+	}
+	var stepErr *rawConfigStepError
+	if !errors.As(err, &stepErr) {
+		slog.Error("raw configuration save failed", "server_id", serverID, "error", err)
+		h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
+		return
+	}
+	slog.Warn("raw configuration save refused", "server_id", serverID, "step", stepErr.step, "error", err)
+	switch stepErr.step {
+	case rawConfigStepValidate:
+		h.JSONError(w, http.StatusBadRequest, "validation_failed", stepErr.detail)
+	case rawConfigStepRefuse:
+		h.JSONError(w, http.StatusConflict, "apply_refused", stepErr.detail)
+	case rawConfigStepReload:
+		h.JSONError(w, http.StatusInternalServerError, "reload_failed", stepErr.detail)
+	case rawConfigStepVerify:
+		h.JSONError(w, http.StatusInternalServerError, "verify_failed", stepErr.detail)
+	default:
+		h.JSONError(w, http.StatusInternalServerError, "save_failed", stepErr.detail)
+	}
+}

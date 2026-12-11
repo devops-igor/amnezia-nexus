@@ -15,14 +15,20 @@ import (
 )
 
 // saveTestConfig returns a config body the save handler accepts for protocol p:
-// AWG saves are parsed and reconciled, so they need a real [Interface] key.
+// a valid AWG configuration for awg, and the text each raw-editable service
+// reads for dns and telemt.
 func saveTestConfig(t *testing.T, p string) string {
 	t.Helper()
-	if p != "awg" {
-		return "dummy-config"
+	switch p {
+	case "awg":
+		key, _ := deriveTestKey(t, 121)
+		return "[Interface]\nPrivateKey = " + key + "\nListenPort = 51820\n"
+	case "dns":
+		return testDNSConfig
+	case "telemt":
+		return testTelemtSettings
 	}
-	key, _ := deriveTestKey(t, 121)
-	return "[Interface]\nPrivateKey = " + key + "\nListenPort = 51820\n"
+	return "dummy-config"
 }
 
 func TestAWGConfigAdapterUsesContainerAndRestoresFailedSave(t *testing.T) {
