@@ -44,6 +44,18 @@ type rawConfigHost struct {
 	failApplies  int
 	reanimator   bool
 	runtimePort  int
+	// engineConfig is the generated engine configuration the CLI prints for
+	// `mtproxyl config`: the renderer's output, composed from the applied
+	// settings and then overwritten last by the declared expert overrides. It is
+	// the file the engine is started with, so it is what a save must prove.
+	engineConfig string
+	// expertPort models an expert override on the listener: when set, the final
+	// render carries this port while the settings file and the CLI's status port
+	// keep reporting the requested one.
+	expertPort int
+	// explicitListeners models a render that names its listeners in
+	// [[server.listeners]] blocks instead of the legacy [server] fields.
+	explicitListeners bool
 }
 
 // mode is the MTProxyL operating mode the CLI reports.
@@ -168,12 +180,14 @@ func (h *rawConfigHost) run(_ context.Context, cmd string) (string, string, int,
 		h.runtimePort = 443
 		port := 443
 		manual := h.superexpert
+		settings := make(map[string]string)
 		for line := range strings.SplitAfterSeq(string(h.files[mtproxyl.DefaultSettingsPath]), "\n") {
 			if !strings.HasSuffix(line, "\n") {
 				continue
 			}
 			key, value, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
 			value = strings.Trim(value, "'\"")
+			settings[key] = value
 			switch key {
 			case "PROXY_PORT":
 				port = 443
@@ -189,7 +203,13 @@ func (h *rawConfigHost) run(_ context.Context, cmd string) (string, string, int,
 		if !h.reanimator && !manual {
 			h.runtimePort = port
 		}
+		// The renderer composes the engine configuration from the settings and
+		// applies the declared expert override last, which is exactly how a
+		// listener can end up somewhere other than the settings port.
+		h.engineConfig = rawConfigFixtureEngineConfig(settings, port, h.expertPort, h.explicitListeners)
 		return "Конфиг обновлён", "", 0, nil
+	case strings.Contains(cmd, "mtproxyl config"):
+		return h.engineConfig, "", 0, nil
 	case strings.Contains(cmd, "mtproxyl status"):
 		status := "stopped"
 		if h.running {
@@ -204,6 +224,57 @@ func (h *rawConfigHost) run(_ context.Context, cmd string) (string, string, int,
 		return "", "", 0, nil
 	}
 	return "", "", 0, nil
+}
+
+// rawConfigFixtureEngineConfig renders the engine configuration the upstream
+// generator writes, in the shape `mtproxyl config` prints: the settings-derived
+// values with the expert override applied last. The normalisations below are the
+// retained upstream reader's own rules (`PROXY_PROTOCOL` and the boolean
+// switches read only the literal `true`), which is what lets a test drive a
+// candidate whose text and effect differ.
+func rawConfigFixtureEngineConfig(settings map[string]string, port, expertPort int, explicitListeners bool) string {
+	boolean := func(key string, fallback bool) string {
+		value, present := settings[key]
+		if !present {
+			if fallback {
+				return "true"
+			}
+			return "false"
+		}
+		if value == "true" {
+			return "true"
+		}
+		return "false"
+	}
+	value := func(key, fallback string) string {
+		if setting, present := settings[key]; present && setting != "" {
+			return setting
+		}
+		return fallback
+	}
+	listener := port
+	if expertPort != 0 {
+		listener = expertPort
+	}
+	var b strings.Builder
+	b.WriteString("  # MTProxyL — конфигурация telemt\n")
+	b.WriteString("  [server]\n")
+	if !explicitListeners {
+		fmt.Fprintf(&b, "  port = %d\n", listener)
+	}
+	fmt.Fprintf(&b, "  listen_addr_ipv4 = \"0.0.0.0\"\n  proxy_protocol = %s\n", boolean("PROXY_PROTOCOL", false))
+	fmt.Fprintf(&b, "  metrics_listen = \"127.0.0.1:%s\"\n", value("PROXY_METRICS_PORT", "9090"))
+	if explicitListeners {
+		b.WriteString("  [[server.listeners]]\n  ip = \"0.0.0.0\"\n")
+		fmt.Fprintf(&b, "  port = %d\n  transport = \"mtproxy\"\n", listener)
+	}
+	b.WriteString("  [server.api]\n")
+	fmt.Fprintf(&b, "  listen = \"127.0.0.1:%s\"\n", value("PROXY_API_PORT", "9091"))
+	b.WriteString("  [censorship]\n")
+	fmt.Fprintf(&b, "  tls_domain = \"%s\"\n", value("PROXY_DOMAIN", "cloudflare.com"))
+	fmt.Fprintf(&b, "  mask = %s\n", boolean("MASKING_ENABLED", true))
+	fmt.Fprintf(&b, "  mask_port = %s\n", value("MASKING_PORT", "443"))
+	return b.String()
 }
 
 // rawConfigTestUnquote strips the shell quoting ssh.EscapeShellArg adds and the

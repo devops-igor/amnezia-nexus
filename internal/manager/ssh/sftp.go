@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/pkg/sftp"
 )
@@ -33,6 +34,11 @@ type remoteOutcome[T any] struct {
 	err   error
 }
 
+// remoteRetireBudget bounds the close a retiring owner performs. It is spent
+// only by a resource whose caller is already gone, so it never delays a live
+// call.
+const remoteRetireBudget = 10 * time.Second
+
 // awaitRemote waits for one blocking transport call and stops waiting when the
 // caller's context ends first. pkg/sftp exposes no context-aware Stat, Chmod,
 // Write or Close, so the request itself keeps running on the shared client;
@@ -41,6 +47,16 @@ type remoteOutcome[T any] struct {
 // every call wrapped below reads, creates a directory, or writes a path the
 // caller removes when the save fails.
 func awaitRemote[T any](ctx context.Context, call func() (T, error)) (T, error) {
+	return awaitRemoteOrRetire(ctx, call, nil)
+}
+
+// awaitRemoteOrRetire is awaitRemote for a call that ACQUIRES a resource. When
+// the caller's context ends first the caller cannot receive that resource, so
+// the eventual result is handed to retire, which owns it from that moment and
+// releases it in the background. retire may be nil, which is what a call that
+// acquires nothing uses. Ownership is decided once, at the return of the
+// blocking call, which is why no result can be left without an owner.
+func awaitRemoteOrRetire[T any](ctx context.Context, call func() (T, error), retire func(T)) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
 		return zero, err
@@ -52,6 +68,12 @@ func awaitRemote[T any](ctx context.Context, call func() (T, error)) (T, error) 
 	}()
 	select {
 	case <-ctx.Done():
+		if retire != nil {
+			go func() {
+				result := <-done
+				retire(result.value)
+			}()
+		}
 		return zero, ctx.Err()
 	case result := <-done:
 		return result.value, result.err
@@ -64,38 +86,43 @@ func awaitRemoteError(ctx context.Context, call func() error) error {
 	return err
 }
 
-// openRemoteFile opens a remote file. When the caller's context ends first, the
-// handle is released in the background instead of leaking the open file until
-// the connection closes.
-func openRemoteFile(ctx context.Context, client *sftp.Client, remotePath string, flags int) (*sftp.File, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+// retireRemoteFile closes a handle whose owner is not the caller any more. The
+// budget is independent of the context that ended, so a cancellation cannot
+// turn this close into a no-op.
+func retireRemoteFile(file *sftp.File) {
+	if file == nil {
+		return
 	}
-	type openedFile struct {
-		file *sftp.File
-		err  error
-	}
-	done := make(chan openedFile, 1)
-	go func() {
-		file, err := client.OpenFile(remotePath, flags)
-		done <- openedFile{file: file, err: err}
-	}()
-	select {
-	case <-ctx.Done():
-		go func() {
-			if result := <-done; result.file != nil {
-				_ = result.file.Close()
-			}
-		}()
-		return nil, ctx.Err()
-	case result := <-done:
-		return result.file, result.err
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), remoteRetireBudget)
+	defer cancel()
+	_ = awaitRemoteError(ctx, file.Close)
 }
 
-// closeRemoteFile releases a remote file handle without holding the caller past
-// its deadline: a close is a request and waits for its reply.
+// openRemoteFile opens a remote file. When the caller's context ends first the
+// handle is retired by the background owner instead of leaking the open file
+// until the connection closes.
+func openRemoteFile(ctx context.Context, client *sftp.Client, remotePath string, flags int) (*sftp.File, error) {
+	return awaitRemoteOrRetire(ctx, func() (*sftp.File, error) {
+		return client.OpenFile(remotePath, flags)
+	}, retireRemoteFile)
+}
+
+// closeRemoteFile releases a remote file handle. A live caller still closes
+// inline and without holding the caller past its deadline (a close is a request
+// and waits for its reply). A caller whose context has already ended hands the
+// close to the retiring owner: asking a canceled context for permission is
+// exactly what left the peer holding the handle.
 func closeRemoteFile(ctx context.Context, file *sftp.File) {
+	if file == nil {
+		return
+	}
+	if ctx.Err() != nil {
+		// The caller's context has ended, so the close must NOT inherit it:
+		// inheriting it is the defect that left the peer holding the handle.
+		// #nosec G118 -- retiring the handle needs a context that outlives the canceled caller.
+		go retireRemoteFile(file)
+		return
+	}
 	_ = awaitRemoteError(ctx, file.Close)
 }
 

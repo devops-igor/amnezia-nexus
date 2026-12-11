@@ -20,6 +20,26 @@ var (
 	ErrCommandTimeout = errors.New("command execution timed out")
 )
 
+// CommandOutcomeUnknown reports whether a failed remote command left the remote
+// state unestablished. Two shapes produce that: the caller stopped waiting
+// (context deadline, cancellation, or the transport timeout this package
+// reports for it), or the session ended without the peer's terminal exit status
+// (*ssh.ExitMissingError). A command that DID report an exit status is settled
+// even when that status is a failure, so a caller can tell an observed failure
+// from an outcome nobody read.
+func CommandOutcomeUnknown(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrCommandTimeout) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return true
+	}
+	var exitMissing *gossh.ExitMissingError
+	return errors.As(err, &exitMissing)
+}
+
 // EscapeShellArg safely quotes a string for use as a single argument in a POSIX shell command line.
 // Null bytes (\x00) are stripped to prevent argument truncation attacks.
 func EscapeShellArg(arg string) string {

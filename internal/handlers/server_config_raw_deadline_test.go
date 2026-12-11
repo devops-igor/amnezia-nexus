@@ -114,8 +114,14 @@ func TestRawConfigSaveStalledRestartIsBoundedAndUnknown(t *testing.T) {
 	if strings.Contains(body, "still running") {
 		t.Fatalf("the response disclosed remote command output: %s", body)
 	}
-	if got := string(host.files[mtproxyl.DefaultSettingsPath]); got != previous {
-		t.Fatalf("previous settings were not restored after an interrupted reload: %q", got)
+	// The restart may still be running, so the save must not restore over it:
+	// the candidate stays where it was written and the predecessor is retained
+	// as the material to recover from.
+	if got := string(host.files[mtproxyl.DefaultSettingsPath]); got != "PROXY_PORT='8443'\n" {
+		t.Fatalf("an interrupted reload restored over a mutation it could not confirm: %q", got)
+	}
+	if got := string(host.files[mtproxyl.DefaultSettingsPath+rawConfigBackupSuffix]); got != previous {
+		t.Fatalf("the retained predecessor is %q, want %q", got, previous)
 	}
 	if host.releases != 1 {
 		t.Fatalf("remote lock released %d times, want exactly 1", host.releases)

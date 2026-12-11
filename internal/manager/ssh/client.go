@@ -239,9 +239,39 @@ func (c *Client) buildClientConfig(ctx context.Context) (*gossh.ClientConfig, er
 	}, nil
 }
 
+// retireRemoteSFTPClient closes a subsystem whose owner is not the caller any
+// more. Like retireRemoteFile the budget is independent of the ended context.
+func retireRemoteSFTPClient(client *sftp.Client) {
+	if client == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remoteRetireBudget)
+	defer cancel()
+	_ = awaitRemoteError(ctx, client.Close)
+}
+
+// closeRemoteSFTPClient releases a cached subsystem. A live caller closes
+// inline; a caller whose context already ended hands the close to the retiring
+// owner so the subsystem cannot be left open by the cancellation.
+func closeRemoteSFTPClient(ctx context.Context, client *sftp.Client) {
+	if client == nil {
+		return
+	}
+	if ctx.Err() != nil {
+		// The subsystem finished after its caller left, so the close must NOT
+		// inherit that ended context.
+		// #nosec G118 -- retiring the subsystem needs a context that outlives the canceled caller.
+		go retireRemoteSFTPClient(client)
+		return
+	}
+	_ = awaitRemoteError(ctx, client.Close)
+}
+
 // getSFTP returns a cached SFTP client, creating one when the cached client is
 // unusable. Opening the subsystem and probing the cached client are both round
-// trips, so a caller whose context ends stops waiting for them.
+// trips, so a caller whose context ends stops waiting for them. A subsystem
+// that finishes initializing after its caller stopped waiting is retired by a
+// background owner: it is never installed, so nothing else would close it.
 func (c *Client) getSFTP(ctx context.Context) (*sftp.Client, error) {
 	c.mu.Lock()
 	cached, transport, closed := c.sftpClient, c.sshClient, c.closed
@@ -253,9 +283,11 @@ func (c *Client) getSFTP(ctx context.Context) (*sftp.Client, error) {
 		if _, err := awaitRemote(ctx, func() (string, error) { return cached.Getwd() }); err == nil {
 			return cached, nil
 		}
-		_ = awaitRemoteError(ctx, cached.Close)
+		closeRemoteSFTPClient(ctx, cached)
 	}
-	candidate, err := awaitRemote(ctx, func() (*sftp.Client, error) { return sftp.NewClient(transport) })
+	candidate, err := awaitRemoteOrRetire(ctx, func() (*sftp.Client, error) {
+		return sftp.NewClient(transport)
+	}, retireRemoteSFTPClient)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize sftp client: %w", err)
 	}

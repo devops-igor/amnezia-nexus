@@ -75,6 +75,9 @@ type rawConfigSave struct {
 	existed    bool
 	text       []byte
 	telemtPort int // candidate port as consumed by the MTProxyL reader
+	// telemtSettings is the candidate as the MTProxyL reader consumes it, which
+	// is what the generated engine configuration is compared against.
+	telemtSettings map[string]string
 }
 
 // saveRawServerConfig overwrites a protocol's configuration file through its own
@@ -106,21 +109,24 @@ func (h *Handlers) saveRawServerConfig(
 
 	unlock, err := awg.AcquireRemoteServerLock(opCtx, client, serverMutationLockResource(server.ID))
 	if err != nil {
-		if !h.writeRemoteLockRefusalError(w, server.ID, err) {
-			h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to acquire the remote lock for this configuration save")
-		}
+		h.writeRawConfigBeforeMutationError(w, server.ID, err,
+			"save_failed", "Failed to acquire the remote lock for this configuration save")
 		return
 	}
 	defer unlock()
 
 	save, err := newRawConfigSave(opCtx, client, configPath, req)
 	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "read_failed", "Failed to read the current configuration before saving")
+		h.writeRawConfigBeforeMutationError(w, server.ID, err,
+			"read_failed", "Failed to read the current configuration before saving")
 		return
 	}
 	converged, err := save.alreadyApplied()
 	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "read_failed", "Failed to read the configuration the DNS service currently applies")
+		if !h.writeRawConfigSaveErrorForStep(w, server.ID, err) {
+			h.writeRawConfigBeforeMutationError(w, server.ID, err,
+				"read_failed", "Failed to read the configuration the service currently applies")
+		}
 		return
 	}
 	if converged {
@@ -162,20 +168,43 @@ func newRawConfigSave(ctx context.Context, client ssh.SSHClient, configPath stri
 // earlier panel wrote this file without applying it, and a failed apply whose
 // restore also failed leaves it holding text the service never read. A repeat is
 // therefore a no-op only when a completed, verified save recorded this exact
-// text; DNS additionally needs the container copy, because a rebuilt container
-// starts from its image until the file is copied in again.
+// text and the target still serves it; DNS additionally needs the container
+// copy, because a rebuilt container starts from its image until the file is
+// copied in again.
 func (s *rawConfigSave) alreadyApplied() (bool, error) {
-	if !s.existed || !bytes.Equal(s.previous, s.text) {
+	if !s.existed {
+		return false, nil
+	}
+	if !bytes.Equal(s.previous, s.text) {
 		return false, nil
 	}
 	if !s.reloadsService() {
 		return true, nil
 	}
-	if recorded, err := s.appliedRecordMatches(); err != nil || !recorded {
+	recorded, err := s.appliedRecordMatches()
+	if err != nil {
 		return false, err
+	}
+	if !recorded {
+		return false, nil
 	}
 	if s.protocol == "dns" {
 		return s.appliedTextMatches()
+	}
+	return s.telemtRepeatStillServes()
+}
+
+// telemtRepeatStillServes proves an identical save may be acknowledged without
+// writing: the recorded text is applied AND the target still serves it. The
+// digest records that this text was applied once; it cannot record that the
+// target is still running, so a repeat proves the current target first. Nothing
+// is written or restarted on this path.
+func (s *rawConfigSave) telemtRepeatStillServes() (bool, error) {
+	if err := s.precheckTelemt(); err != nil {
+		return false, err
+	}
+	if err := s.observeMTProxyLRunningTarget(s.ctx); err != nil {
+		return false, &rawConfigStepError{rawConfigStepVerify, "The recorded MTProxyL configuration is no longer confirmed by the running target, so the saved settings are not proven to be applied.", err}
 	}
 	return true, nil
 }
@@ -363,17 +392,41 @@ func commandFailure(what string, code int, stderr string, err error) error {
 }
 
 // rawConfigOutcomeUnknown reports whether a failed save left the remote state
-// unknown instead of definitively unchanged. A foreground deadline that fired, a
-// caller that went away and a command the transport gave up on all mean the
-// mutation may still be running, so reporting the step as a definite failure
-// would tell the operator nothing changed when it may have. ssh.ErrCommandTimeout
-// carries the deadline with %v rather than %w, so the context cause is checked
-// separately.
+// unknown instead of definitively unchanged. The classification itself lives in
+// the transport package, because the same three outcomes are what the remote
+// lock helper must distinguish; this wrapper only adds the save's vocabulary.
 func rawConfigOutcomeUnknown(err error) bool {
-	return errors.Is(err, ssh.ErrCommandTimeout) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, context.Canceled)
+	return ssh.CommandOutcomeUnknown(err)
 }
+
+// rawConfigAttempted names the operation an unconfirmed save was performing, so
+// the operator is told what was attempted rather than only that something
+// failed. It is a fixed vocabulary: no remote output reaches the response.
+var rawConfigAttempted = map[string]string{
+	rawConfigStepStore:  "writing the configuration file",
+	rawConfigStepApply:  "applying the configuration to the service",
+	rawConfigStepReload: "restarting the service with the new configuration",
+	rawConfigStepVerify: "verifying the configuration the service would serve",
+}
+
+// rawConfigAttemptedDetail describes what the save was doing when its outcome
+// became unknown.
+func rawConfigAttemptedDetail(step string) string {
+	switch {
+	case step == rawConfigStepRollback:
+		return "The configuration save was interrupted while restoring the previous configuration, so neither the new nor the old settings could be confirmed. Recovery material was retained; check the server before saving again."
+	case step != "":
+		if action, ok := rawConfigAttempted[step]; ok {
+			return "The save stopped while " + action + " and the server did not confirm what happened, so the configuration may or may not be in effect. Recovery material was retained on the server; check it before saving again."
+		}
+	}
+	return "The configuration save was interrupted before its outcome was known, so the server may still be applying it. Check the server before saving again."
+}
+
+// rawConfigBeforeMutationDetail is the answer for an outcome nobody read before
+// anything was written. The request timed out, but the configuration did not
+// change, and the operator must not be told otherwise.
+const rawConfigBeforeMutationDetail = "The save stopped before changing the configuration: the server did not answer in time. Nothing was written, so retry once the server responds."
 
 // rawConfigStepResponse is the answer a failed raw-save step produces.
 type rawConfigStepResponse struct {
@@ -409,21 +462,51 @@ func (h *Handlers) writeRawConfigSaveError(w http.ResponseWriter, serverID int64
 		return
 	}
 	var stepErr *rawConfigStepError
+	step := ""
+	if errors.As(err, &stepErr) {
+		step = stepErr.step
+	}
 	if rawConfigOutcomeUnknown(err) {
-		detail := "The configuration save was interrupted before its outcome was known, so the server may still be applying it. Check the server before saving again."
-		if errors.As(err, &stepErr) && stepErr.step == rawConfigStepRollback {
-			detail = "The configuration save was interrupted before its outcome was known and the previous configuration could not be confirmed. Check the server before saving again."
-		}
-		slog.Warn("raw configuration save ended with an unknown outcome", "server_id", serverID, "error", err)
-		h.JSONError(w, http.StatusGatewayTimeout, "apply_timeout", detail)
+		slog.Warn("raw configuration save ended with an unknown outcome", "server_id", serverID, "step", step, "error", err)
+		h.JSONError(w, http.StatusGatewayTimeout, "apply_timeout", rawConfigAttemptedDetail(step))
 		return
 	}
-	if !errors.As(err, &stepErr) {
+	if stepErr == nil {
 		slog.Error("raw configuration save failed", "server_id", serverID, "error", err)
 		h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
 		return
 	}
-	slog.Warn("raw configuration save refused", "server_id", serverID, "step", stepErr.step, "error", err)
-	response := rawConfigStepFailedResponse(stepErr.step)
+	slog.Warn("raw configuration save refused", "server_id", serverID, "step", step, "error", err)
+	response := rawConfigStepFailedResponse(step)
 	h.JSONError(w, response.status, response.code, stepErr.detail)
+}
+
+// writeRawConfigSaveErrorForStep answers an error that carries a save step and
+// reports whether it did. A caller that also has a pre-mutation answer keeps it
+// for the errors that carry no step.
+func (h *Handlers) writeRawConfigSaveErrorForStep(w http.ResponseWriter, serverID int64, err error) bool {
+	var stepErr *rawConfigStepError
+	if !errors.As(err, &stepErr) {
+		return false
+	}
+	h.writeRawConfigSaveError(w, serverID, err)
+	return true
+}
+
+// writeRawConfigBeforeMutationError answers a save that stopped before it
+// changed anything: the lock was not acquired, or the state it starts from could
+// not be read. An outcome nobody read is still a bounded timeout, but the answer
+// must not carry the interrupted-save sentence, because no configuration was
+// written.
+func (h *Handlers) writeRawConfigBeforeMutationError(w http.ResponseWriter, serverID int64, err error, code, detail string) {
+	if h.writeRemoteLockRefusalError(w, serverID, err) {
+		return
+	}
+	if rawConfigOutcomeUnknown(err) {
+		slog.Warn("raw configuration save stopped before changing the configuration", "server_id", serverID, "error", err)
+		h.JSONError(w, http.StatusGatewayTimeout, "apply_timeout", rawConfigBeforeMutationDetail)
+		return
+	}
+	slog.Warn("raw configuration save refused", "server_id", serverID, "error", err)
+	h.JSONError(w, http.StatusInternalServerError, code, detail)
 }

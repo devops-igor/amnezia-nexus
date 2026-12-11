@@ -111,6 +111,12 @@ func (s *rawConfigSave) stageDNSConfig(pendingPath string) error {
 // candidate and the captured container copy are kept when that cannot be
 // established, because they are what recovery needs.
 func (s *rawConfigSave) recoverDNSStoreFailure(pendingPath, backupPath, savedBackup string, storeErr error) error {
+	if ssh.CommandOutcomeUnknown(storeErr) {
+		// The upload may still be writing: restoring the predecessor now would
+		// race it, and the staged candidate plus the captured container copy are
+		// exactly what a later recovery needs. They are kept, not cleaned up.
+		return storeErr
+	}
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), rawConfigRecoveryBudget)
 	defer cancel()
 	// Restore even if the bytes already match: the failed upload may have
@@ -148,6 +154,11 @@ func (s *rawConfigSave) restoreDNSHostFile(ctx context.Context, pendingPath, sav
 // then restores the saved file, restarting only when a changed container file
 // could be in effect.
 func (s *rawConfigSave) rollbackDNS(pendingPath, backupPath, savedBackup string, applyErr error) error {
+	if ssh.CommandOutcomeUnknown(applyErr) {
+		// A copy or restart whose outcome nobody read may still be running. The
+		// recovery copies stay on the server for that reason.
+		return applyErr
+	}
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), rawConfigRecoveryBudget)
 	defer cancel()
 	var rollbackErrs []error

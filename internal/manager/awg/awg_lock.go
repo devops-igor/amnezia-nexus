@@ -552,6 +552,29 @@ func AcquireRemoteServerLock(ctx context.Context, client ssh.SSHClient, resource
 	return AcquireRemoteServerLockWithHeartbeat(ctx, client, resource, defaultRemoteLockHeartbeatInterval, defaultRemoteLockHeartbeatTimeout)
 }
 
+// releaseLostAcquisition attempts a token-checked release after an acquisition
+// attempt whose outcome was never read — the caller's deadline fired, or the
+// session ended without the peer's exit status. The attempt may have published
+// the owner record after the caller stopped waiting, and nothing else would ever
+// release it: no heartbeat worker exists for a lock nobody believes it holds.
+// The release command removes the lock only while it still carries this
+// attempt's token, so an attempt that never acquired anything cannot remove a
+// different owner's lock. The budget is independent of the ended context.
+func releaseLostAcquisition(client ssh.SSHClient, resource any, token string, acquireErr error) {
+	releaseCtx, cancel := context.WithTimeout(context.Background(),
+		time.Duration(remoteLockReleaseGuardSeconds+2)*time.Second)
+	defer cancel()
+	_, releaseOut, code, err := client.RunSudoCommand(releaseCtx, remoteLockReleaseCmd(resource, token))
+	if err != nil || code != 0 {
+		slog.Warn("release attempt after an unacknowledged remote lock acquisition failed",
+			"resource", resource, "code", code, "error", err, "stderr", strings.TrimSpace(releaseOut),
+			"acquire_error", acquireErr)
+		return
+	}
+	slog.Warn("released the remote server lock after an unacknowledged acquisition outcome",
+		"resource", resource)
+}
+
 // AcquireRemoteServerLockWithHeartbeat acquires a remote shell lock with custom heartbeat settings.
 func AcquireRemoteServerLockWithHeartbeat(ctx context.Context, client ssh.SSHClient, resource any, interval, timeout time.Duration) (func(), error) {
 	if client == nil {
@@ -561,7 +584,11 @@ func AcquireRemoteServerLockWithHeartbeat(ctx context.Context, client ssh.SSHCli
 	cmd := remoteLockAcquireCmd(resource, token)
 	_, errOut, code, err := client.RunSudoCommand(ctx, cmd)
 	if err != nil || code != 0 {
-		return nil, remoteLockAcquireError(resource, errOut, code, err)
+		acquireErr := remoteLockAcquireError(resource, errOut, code, err)
+		if ssh.CommandOutcomeUnknown(acquireErr) {
+			releaseLostAcquisition(client, resource, token, acquireErr)
+		}
+		return nil, acquireErr
 	}
 
 	if interval <= 0 {
