@@ -4,6 +4,11 @@ The panel-only hosted runner owns this file: the whole feature is served by the
 panel binary and its temporary SQLite database. No Gotify server is contacted;
 the test proves the card loads, the token is masked, mutations are blocked until
 the read settles, and unsafe destinations are refused by the real API.
+
+History records real events: an upstream update discovered during a run is a
+correct state, not a failure. The card tests therefore pin each history state at
+the browser boundary with a controlled response, so they assert what the card
+must show instead of relying on a pristine history they cannot control.
 """
 
 import json
@@ -15,10 +20,30 @@ from tests.e2e import contrast
 from tests.e2e.conftest import api_get, api_post
 from tests.e2e.rendered_pixels import dominant_colour
 
+HISTORY_ROUTE = "**/api/notifications/history*"
+
+
+def _stub_history(page: Page, events: list) -> None:
+    """Serve the notification history this test pins.
+
+    The card renders whatever the panel recorded, and a real recorded event is a
+    correct state. Fixing the response keeps the asserted state under the test's
+    control instead of depending on nothing happening to be recorded.
+    """
+    page.route(
+        HISTORY_ROUTE,
+        lambda route: route.fulfill(
+            status=200, content_type="application/json", body=json.dumps({"events": events})
+        ),
+    )
+
 
 @pytest.mark.e2e
 def test_notification_card_loads_for_admin(authenticated_page: Page, base_url: str) -> None:
     page = authenticated_page
+    # This test is about the card's controls; the empty history is the controlled
+    # precondition for its history assertion.
+    _stub_history(page, [])
     page.goto(f"{base_url}/settings")
     page.wait_for_load_state("networkidle")
 
@@ -36,6 +61,60 @@ def test_notification_card_loads_for_admin(authenticated_page: Page, base_url: s
     expect(page.locator("#notificationSaveBtn")).to_be_enabled()
     # History is rendered by the shipped module after its read settles.
     expect(page.locator("#notificationHistory")).to_contain_text("No notifications yet")
+
+
+# One event in the shape the durable outbox serves: the real update notification
+# that broke a run when a newer upstream image tag existed. Seeding it makes the
+# populated case deterministic while still asserting the card's own rendering.
+RECORDED_EVENT = {
+    "event": {
+        "id": "e2e-recorded-update",
+        "event_key": "updates:docker-base-image:2026-12-11T09:00:00Z",
+        "incident_id": "",
+        "category": "updates",
+        "severity": "warning",
+        "type": "update_available",
+        "entity_type": "image",
+        "entity_id": "docker-base-image",
+        "transition": "available",
+        "summary": "Update available for docker-base-image",
+        "detail": "A newer upstream image tag exists.",
+        "evidence": "",
+        "recovery": False,
+        "occurred_at": "2026-12-11T09:00:00Z",
+    },
+    "delivery": {
+        "id": 1,
+        "event_id": "e2e-recorded-update",
+        "status": "suppressed",
+        "attempts": 0,
+        "max_attempts": 6,
+        "next_attempt_at": "2026-12-11T09:00:00Z",
+        "last_error": "updates category is disabled",
+        "created_at": "2026-12-11T09:00:00Z",
+        "updated_at": "2026-12-11T09:00:00Z",
+    },
+}
+
+
+@pytest.mark.e2e
+def test_notification_history_renders_recorded_event(
+    authenticated_page: Page, base_url: str
+) -> None:
+    page = authenticated_page
+    # The state a real run produces when an update is found: the card must show
+    # that event's summary, its delivery outcome and the reason it was not sent.
+    _stub_history(page, [RECORDED_EVENT])
+    page.goto(f"{base_url}/settings")
+    page.wait_for_load_state("networkidle")
+
+    history = page.locator("#notificationHistory")
+    expect(history).to_be_visible()
+    expect(history).to_contain_text("Update available for docker-base-image")
+    expect(history.locator(".badge")).to_have_text("Suppressed")
+    expect(history).to_contain_text("warning · updates")
+    expect(history).to_contain_text("updates category is disabled")
+    expect(history).not_to_contain_text("No notifications yet")
 
 
 @pytest.mark.e2e
