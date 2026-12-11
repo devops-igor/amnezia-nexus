@@ -96,6 +96,22 @@ func awgMetadataContainers(meta map[string]any) []map[string]any {
 // refresh that follows replaces every verified wire parameter in it. A record
 // that carries only the legacy params container gets that container under the
 // canonical key too, so no consumer is left reading a map the others do not.
+//
+// The record and the effective map do NOT hold the same facts, and the preshared
+// key is where they differ. The record's flat scope is where the status writer
+// keeps the server's preshared key artifact (read from the container's
+// wireguard_psk.key), which client configuration uses; the effective map is what
+// the managed data peer is dialed with, and that peer is registered on the
+// server with a caller-supplied public key and no preshared key. Seeding every
+// flat entry into the map therefore hands the device a credential the peer it
+// registered cannot answer, and the handshake fails on an installation the
+// install just verified. The excluded keys are not a list kept here: they are
+// the spellings the device renderer resolves a peer preshared key from
+// (health.AWGPeerPresharedKeySpellings, matched by the same normalizer the
+// renderer matches with), so a stored spelling the renderer would pick up — a
+// separator or case variant, or a spelling added to that definition later — is
+// a spelling this copy refuses. A stored artifact under a key the renderer does
+// not resolve as that credential cannot break the peer by construction.
 func ensureAWGParameterContainer(meta map[string]any) map[string]any {
 	for _, key := range []string{"awg_params", "params"} {
 		if nested, ok := meta[key].(map[string]any); ok && nested != nil {
@@ -108,10 +124,36 @@ func ensureAWGParameterContainer(meta map[string]any) map[string]any {
 		if key == "awg_params" || key == "params" {
 			continue
 		}
+		if health.IsAWGPeerPresharedKey(key) {
+			continue
+		}
 		nested[key] = value
 	}
 	meta["awg_params"] = nested
 	return nested
+}
+
+// dropPeerPresharedKey removes a peer preshared key from the nested parameter
+// maps the peer consumers read, leaving the record's own scope untouched: the
+// credential stays where the status writer and client configuration keep it, and
+// the managed data peer — registered without one — is not configured with it.
+//
+// A nested map can already carry one: a record persisted by a build that
+// promoted it, a restored legacy protocol map, or a hand-edited settings map.
+// The refresh below owns the effective map, so this is where the peer contract
+// is enforced rather than left to whoever wrote that row.
+func dropPeerPresharedKey(meta map[string]any) {
+	for _, key := range []string{"awg_params", "params"} {
+		nested, ok := meta[key].(map[string]any)
+		if !ok || nested == nil {
+			continue
+		}
+		for stored := range nested {
+			if health.IsAWGPeerPresharedKey(stored) {
+				delete(nested, stored)
+			}
+		}
+	}
 }
 
 // refreshVerifiedAWGParameters makes the stored record describe the installation
@@ -121,6 +163,7 @@ func ensureAWGParameterContainer(meta map[string]any) map[string]any {
 // outside that set — the client-only CPS blobs and client addressing listed on
 // awgVerifiedServerParameters — is untouched.
 func refreshVerifiedAWGParameters(meta map[string]any, existing *awgExistingInstallation) {
+	dropPeerPresharedKey(meta)
 	containers := awgMetadataContainers(meta)
 	for _, param := range awgVerifiedServerParameters(existing.Params, existing.Port) {
 		refreshVerifiedAWGParameter(containers, param)

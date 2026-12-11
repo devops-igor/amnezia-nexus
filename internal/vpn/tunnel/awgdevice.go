@@ -302,7 +302,12 @@ func renderAWGDeviceOptions(b *strings.Builder, awgParams map[string]any) {
 
 func renderAWGPeerConfig(b *strings.Builder, publicKeyHex, endpoint string, awgParams map[string]any) {
 	fmt.Fprintf(b, "public_key=%s\n", publicKeyHex)
-	if pskVal, ok := lookupAWGParamStr(awgParams, "preshared_key", "psk", "presharedkey"); ok {
+	// The peer credential is resolved through the shared spelling set, which the
+	// metadata normalizer also uses to keep it out of the effective parameter
+	// map: a peer this panel manages has no preshared key, and a stored key the
+	// renderer would still pick up here is one the normalizer would have had to
+	// exclude.
+	if pskVal, ok := lookupAWGParamStr(awgParams, health.AWGPeerPresharedKeySpellings()...); ok {
 		if pskHex, err := base64ToHex(pskVal); err == nil && pskHex != "" {
 			fmt.Fprintf(b, "preshared_key=%s\n", pskHex)
 		}

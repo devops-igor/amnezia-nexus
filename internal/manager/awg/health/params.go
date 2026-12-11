@@ -140,3 +140,43 @@ func AWGParameterKeys(canonical string) []string {
 func NormalizeAWGParameterKey(key string) string {
 	return strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(key, "_", ""), "-", ""))
 }
+
+// AWGParamPeerPresharedKey names the preshared key a registered peer uses. It
+// is deliberately not a member of AWGParameters: that table describes the
+// parameters the served interface has, and this one describes a credential one
+// registration does or does not carry. The portal's own managed data peer is
+// registered with a caller-supplied public key and no preshared key, so the
+// device that dials it must resolve no value for it.
+const AWGParamPeerPresharedKey = "preshared_key"
+
+// awgPeerPresharedKeySpellings are the stored spellings of that credential. The
+// device renderer resolves the peer preshared key through this list, and the
+// metadata normalizer refuses to carry any of them into the effective parameter
+// map, so the two cannot disagree about which stored key is that credential.
+var awgPeerPresharedKeySpellings = []string{
+	AWGParamPeerPresharedKey,
+	"psk",
+	"presharedkey",
+}
+
+// AWGPeerPresharedKeySpellings returns every stored spelling the device renderer
+// resolves the peer preshared key from. The slice is copied so a caller cannot
+// rewrite the shared definition.
+func AWGPeerPresharedKeySpellings() []string {
+	return append([]string(nil), awgPeerPresharedKeySpellings...)
+}
+
+// IsAWGPeerPresharedKey reports whether a stored key names the peer preshared
+// key, compared after NormalizeAWGParameterKey. Normalizing both sides is what
+// keeps the exclusion and the renderer's lookup equivalent: the renderer matches
+// a stored key by this same normalizer, so a separator or case variant it would
+// resolve as the credential is a variant this refuses to promote.
+func IsAWGPeerPresharedKey(key string) bool {
+	normalized := NormalizeAWGParameterKey(key)
+	for _, spelling := range awgPeerPresharedKeySpellings {
+		if NormalizeAWGParameterKey(spelling) == normalized {
+			return true
+		}
+	}
+	return false
+}
