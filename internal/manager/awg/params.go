@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg/cps"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/awg/health"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"golang.org/x/crypto/curve25519"
 )
@@ -142,51 +143,48 @@ func AWGParamsFromMap(m map[string]any) *AWGParams {
 	// both snake_case and CamelCase spellings map to the same field. Values
 	// are assigned unconditionally via fmt.Sprint, mirroring the previous
 	// switch-case chain exactly (including empty-string values).
+	//
+	// Client-only material and client addressing never appear in a server
+	// configuration, so their spellings are the panel's own copy and stay
+	// literal here. Every server-derived parameter takes its accepted spellings
+	// from health.AWGParameters, the table the probe extractors and the install
+	// refresh resolve parameters through: decode cannot accept a spelling the
+	// refresh would leave behind stale.
 	stringFields := map[string]*string{
-		"port":                          &p.Port,
-		"listenport":                    &p.Port,
-		"mtu":                           &p.MTU,
-		"subnet_address":                &p.SubnetAddress,
-		"subnet_cidr":                   &p.SubnetCIDR,
-		"subnet_ip":                     &p.SubnetIP,
-		"dns1":                          &p.DNS1,
-		"dns2":                          &p.DNS2,
-		"junk_packet_count":             &p.JunkPacketCount,
-		"jc":                            &p.JunkPacketCount,
-		"junk_packet_min_size":          &p.JunkPacketMinSize,
-		"jmin":                          &p.JunkPacketMinSize,
-		"junk_packet_max_size":          &p.JunkPacketMaxSize,
-		"jmax":                          &p.JunkPacketMaxSize,
-		"init_packet_junk_size":         &p.InitPacketJunkSize,
-		"s1":                            &p.InitPacketJunkSize,
-		"response_packet_junk_size":     &p.ResponsePacketJunkSize,
-		"s2":                            &p.ResponsePacketJunkSize,
-		"cookie_reply_packet_junk_size": &p.CookieReplyPacketJunkSize,
-		"s3":                            &p.CookieReplyPacketJunkSize,
-		"transport_packet_junk_size":    &p.TransportPacketJunkSize,
-		"s4":                            &p.TransportPacketJunkSize,
-		"init_packet_magic_header":      &p.InitPacketMagicHeader,
-		"h1":                            &p.InitPacketMagicHeader,
-		"response_packet_magic_header":  &p.ResponsePacketMagicHeader,
-		"h2":                            &p.ResponsePacketMagicHeader,
-		"underload_packet_magic_header": &p.UnderloadPacketMagicHeader,
-		"h3":                            &p.UnderloadPacketMagicHeader,
-		"transport_packet_magic_header": &p.TransportPacketMagicHeader,
-		"h4":                            &p.TransportPacketMagicHeader,
-		"i1":                            &p.I1,
-		"i2":                            &p.I2,
-		"i3":                            &p.I3,
-		"i4":                            &p.I4,
-		"i5":                            &p.I5,
-		"header_protection_key":         &p.HeaderProtectionKey,
-		"headerprotectionkey":           &p.HeaderProtectionKey,
-		"hpkey":                         &p.HeaderProtectionKey,
-		"random_trailers":               &p.RandomTrailers,
-		"randomtrailers":                &p.RandomTrailers,
-		"disable_cookies":               &p.DisableCookies,
-		"disablecookies":                &p.DisableCookies,
-		"content_padding_addition":      &p.ContentPaddingAddition,
-		"contentpaddingaddition":        &p.ContentPaddingAddition,
+		"subnet_address":           &p.SubnetAddress,
+		"subnet_cidr":              &p.SubnetCIDR,
+		"subnet_ip":                &p.SubnetIP,
+		"dns1":                     &p.DNS1,
+		"dns2":                     &p.DNS2,
+		"i1":                       &p.I1,
+		"i2":                       &p.I2,
+		"i3":                       &p.I3,
+		"i4":                       &p.I4,
+		"i5":                       &p.I5,
+		"content_padding_addition": &p.ContentPaddingAddition,
+		"contentpaddingaddition":   &p.ContentPaddingAddition,
+	}
+	for canonical, field := range map[string]*string{
+		health.AWGParamPort:                   &p.Port,
+		health.AWGParamMTU:                    &p.MTU,
+		health.AWGParamJunkPacketCount:        &p.JunkPacketCount,
+		health.AWGParamJunkPacketMinSize:      &p.JunkPacketMinSize,
+		health.AWGParamJunkPacketMaxSize:      &p.JunkPacketMaxSize,
+		health.AWGParamInitPacketJunkSize:     &p.InitPacketJunkSize,
+		health.AWGParamResponsePacketJunkSize: &p.ResponsePacketJunkSize,
+		health.AWGParamCookieReplyJunkSize:    &p.CookieReplyPacketJunkSize,
+		health.AWGParamTransportJunkSize:      &p.TransportPacketJunkSize,
+		health.AWGParamInitMagicHeader:        &p.InitPacketMagicHeader,
+		health.AWGParamResponseMagicHeader:    &p.ResponsePacketMagicHeader,
+		health.AWGParamUnderloadMagicHeader:   &p.UnderloadPacketMagicHeader,
+		health.AWGParamTransportMagicHeader:   &p.TransportPacketMagicHeader,
+		health.AWGParamHeaderProtectionKey:    &p.HeaderProtectionKey,
+		health.AWGParamRandomTrailers:         &p.RandomTrailers,
+		health.AWGParamDisableCookies:         &p.DisableCookies,
+	} {
+		for _, spelling := range health.AWGParameterKeys(canonical) {
+			stringFields[strings.ToLower(spelling)] = field
+		}
 	}
 	for k, v := range m {
 		if target, ok := stringFields[strings.ToLower(k)]; ok {

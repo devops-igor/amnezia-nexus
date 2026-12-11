@@ -110,6 +110,15 @@ func TestRework3_AWGRetryIdempotentContainerManagement(t *testing.T) {
 						}
 						return "", "No such container", 1, nil
 					}
+					if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, "NetworkSettings.Ports") {
+						// The container this fixture creates is the panel's own
+						// `docker run -p 51820:51820/udp`, so Docker publishes
+						// that host port on every IPv4 address.
+						if !created {
+							return "{}", "", 0, nil
+						}
+						return `{"51820/udp":[{"HostIp":"0.0.0.0","HostPort":"51820"}]}`, "", 0, nil
+					}
 					if strings.Contains(cmd, "docker run -d") {
 						if created {
 							return "", "Conflict. The container name amnezia-awg2 is already in use", 125, nil

@@ -201,6 +201,23 @@ type testMockSSHClient struct {
 	startedContainers map[string]bool
 }
 
+// awgPublishedPortMap renders the port map Docker reports for the AWG container
+// the panel creates: the listen port the installed configuration names,
+// published on every IPv4 address. A configuration that names no port publishes
+// nothing, which is how an installation whose deployment cannot be read looks
+// from here.
+func awgPublishedPortMap(conf []byte) string {
+	for _, line := range strings.Split(string(conf), "\n") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "ListenPort = ")
+		port := strings.TrimSpace(value)
+		if !ok || port == "" {
+			continue
+		}
+		return fmt.Sprintf(`{"%s/udp":[{"HostIp":"0.0.0.0","HostPort":"%s"}]}`, port, port)
+	}
+	return "{}"
+}
+
 func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string, string, int, error) {
 	if m.cmdFunc != nil {
 		out, errOut, code, err := m.cmdFunc(ctx, cmd)
@@ -233,6 +250,14 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 			}
 		}
 		return out, errOut, code, err
+	}
+	if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, "NetworkSettings.Ports") {
+		// Model Docker's publication of the panel's own `docker run -p
+		// port:port/udp`: the host port of the same number forwards to the
+		// container port on every IPv4 address. The container port is the one
+		// the installed configuration names, so this fixture answers for
+		// whatever port the install under test requested.
+		return awgPublishedPortMap(m.uploadedFiles["/opt/amnezia/awg/awg0.conf"]), "", 0, nil
 	}
 	if strings.Contains(cmd, "docker inspect") {
 		return "true false 123\n", "", 0, nil
@@ -268,17 +293,38 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 // the uploaded bytes, and both the saved and live readbacks return what that
 // copy actually applied. It reports whether cmd was one of those steps.
 func (m *testMockSSHClient) handleAWGProvisioning(cmd string) (string, string, int, error, bool) {
+	if strings.Contains(cmd, "docker ps -a --filter name=amnezia-awg ") {
+		// The install asks for the list of every AWG container before it
+		// provisions. These fixtures model a host that holds none, so the list
+		// is empty instead of the generic placeholder a real docker never
+		// returns for a name list.
+		return "", "", 0, nil, true
+	}
+	if strings.Contains(cmd, "find /opt/amnezia") {
+		// No identity artifacts survive from an earlier installation.
+		return "", "", 0, nil, true
+	}
 	if strings.Contains(cmd, "docker cp") && strings.Contains(cmd, "_amnz_awg0.conf") {
 		if content, ok := m.uploadedFiles["/tmp/_amnz_awg0.conf"]; ok {
 			m.uploadedFiles["/opt/amnezia/awg/awg0.conf"] = content
 		}
 		return "ok", "", 0, nil, true
 	}
-	if strings.Contains(cmd, "tar -xOf") || strings.Contains(cmd, "showconf awg0") {
+	if strings.Contains(cmd, "tar -xOf") {
 		if content, ok := m.uploadedFiles["/opt/amnezia/awg/awg0.conf"]; ok {
 			return string(content), "", 0, nil, true
 		}
 		return "", "configuration unavailable", 1, nil, true
+	}
+	if strings.Contains(cmd, "showconf awg0") {
+		// The running interface is read back for peer convergence. These
+		// fixtures model a host whose only configuration source is the
+		// upload below, so an absent upload is an interface holding no
+		// peers rather than an unreadable one.
+		if content, ok := m.uploadedFiles["/opt/amnezia/awg/awg0.conf"]; ok {
+			return string(content), "", 0, nil, true
+		}
+		return "", "", 0, nil, true
 	}
 	return "", "", 0, nil, false
 }

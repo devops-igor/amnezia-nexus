@@ -365,8 +365,13 @@ func TestServerTemplateI18nAndTranslations(t *testing.T) {
 	}
 
 	// 2. Verify server page references required translation tokens
+	//
+	// The install log builds its start line as a DOM node rather than as an HTML
+	// string, so the token is asserted in the form that is actually shipped: the
+	// key still has to be referenced by the page, and item 3 still requires it to
+	// be non-empty in all five locales.
 	requiredTokens := []string{
-		"${_('start_install')}",
+		"_('start_install')",
 		"_('port_telemt_hint')",
 		"${_('config')}",
 	}

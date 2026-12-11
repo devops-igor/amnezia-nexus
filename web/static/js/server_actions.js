@@ -171,6 +171,26 @@ function openInstallModal(proto) {
     openModal('installModal');
 }
 
+/**
+ * Append one line to the install log as text.
+ *
+ * The log carries text the panel did not author: a refusal can describe what the
+ * managed server reported, and the response body is not trusted. Every line is
+ * therefore built as a DOM node whose content is set with textContent, never
+ * assembled into an HTML string, so markup in such text is displayed literally
+ * instead of being parsed into the privileged panel origin.
+ *
+ * @param {HTMLElement} logEl
+ * @param {'info'|'success'|'error'} kind
+ * @param {*} text
+ */
+function appendInstallLogLine(logEl, kind, text) {
+    const line = document.createElement('div');
+    line.className = 'log-line ' + kind;
+    line.textContent = String(text);
+    logEl.appendChild(line);
+}
+
 async function installProtocol() {
     const port = document.getElementById('installPort').value;
     const btn = document.getElementById('installBtn');
@@ -184,7 +204,8 @@ async function installProtocol() {
     progressDiv.classList.remove('hidden');
     const logEl = document.getElementById('installLog');
     const fillEl = document.getElementById('installProgressFill');
-    logEl.innerHTML = `<div class="log-line info">${_('start_install')}</div>`;
+    logEl.textContent = '';
+    appendInstallLogLine(logEl, 'info', _('start_install'));
     fillEl.style.width = '10%';
     fillEl.style.background = '';
     let progressInterval = null;
@@ -198,7 +219,7 @@ async function installProtocol() {
         progressInterval = setInterval(() => {
             if (stepIdx < progressSteps.length) {
                 fillEl.style.width = progressSteps[stepIdx].pct + '%';
-                logEl.innerHTML += `<div class="log-line info">${progressSteps[stepIdx].msg}</div>`;
+                appendInstallLogLine(logEl, 'info', progressSteps[stepIdx].msg);
                 logEl.scrollTop = logEl.scrollHeight;
                 stepIdx++;
             }
@@ -243,7 +264,7 @@ async function installProtocol() {
         fillEl.style.width = '100%';
         if (result.log) {
             result.log.forEach(line => {
-                logEl.innerHTML += `<div class="log-line success">✓ ${line}</div>`;
+                appendInstallLogLine(logEl, 'success', '✓ ' + line);
             });
         }
         logEl.scrollTop = logEl.scrollHeight;
@@ -252,9 +273,10 @@ async function installProtocol() {
     } catch (err) {
         fillEl.style.width = '100%';
         fillEl.style.background = 'linear-gradient(135deg, #ef4444, #dc2626)';
-        logEl.innerHTML += `<div class="log-line error">✕ ${_('error')}: ${err.message}</div>`;
+        const failureText = String((err && err.message) || err);
+        appendInstallLogLine(logEl, 'error', '✕ ' + _('error') + ': ' + failureText);
         logEl.scrollTop = logEl.scrollHeight;
-        UI.toast(_('install_error') + err.message, 'error');
+        UI.toast(_('install_error') + failureText, 'error');
         document.getElementById('installDone').style.display = '';
     } finally {
         if (progressInterval) {
