@@ -947,7 +947,7 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 		return err
 	}
 
-	m.containerCache.set(m.containerCache.keyForServer(server), true)
+	m.containerCache.set(m.containerCache.keyForServer(server), true, true)
 
 	// Determine running engine version from container inspect/exec
 	runningVersion := determineRunningEngineVersion(ctx, client)

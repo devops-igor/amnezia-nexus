@@ -206,6 +206,14 @@ func (m *NaiveManager) lockServer(ctx context.Context, client ssh.SSHClient, ser
 // the callers act on that assertion. Reconciliation would delete a protocol it
 // believes absent and the server check surfaces the value to the UI, so an
 // unanswerable probe must not be turned into that answer.
+//
+// A running-list miss proves only "not running", so it is followed by an
+// all-container existence query and reported as container_state
+// (running/stopped/absent): a stopped installation is offered Start, and only
+// an observed absence is offered Install. The fact is deliberately not
+// reported as `container_exists`, because reconciliation removes a protocol on
+// an explicit existence=false and this status read is not the place that
+// decides to arm that deletion.
 func (m *NaiveManager) GetServerStatus(ctx context.Context, server *models.Server) (map[string]any, error) {
 	client, err := m.getSSHClient(ctx, server)
 	if err != nil {
@@ -221,25 +229,67 @@ func (m *NaiveManager) GetServerStatus(ctx context.Context, server *models.Serve
 		return nil, fmt.Errorf("check %s container state (docker ps exit %d): %s", NaiveContainerName, code, strings.TrimSpace(errOut))
 	}
 
-	isRunning := strings.Contains(strings.TrimSpace(out), NaiveContainerName)
-	status := map[string]any{
-		"container_running": isRunning,
-	}
-	if !isRunning {
-		return status, nil
+	if !strings.Contains(strings.TrimSpace(out), NaiveContainerName) {
+		// Not running. Ask the all-container inventory whether it still exists,
+		// so an ordinary stop is not reported as a missing installation.
+		exists, err := naiveContainerExists(ctx, client)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"container_running": false,
+			"container_state":   models.ContainerStateFor(exists, false),
+		}, nil
 	}
 
-	caddyfileBytes, err := client.DownloadFile(ctx, NaiveCaddyfilePath)
-	if err == nil {
-		domain, port, clients, err := ParseCaddyfile(string(caddyfileBytes))
-		if err == nil {
-			status["port"] = port
-			status["clients_count"] = len(clients)
-			if domain != "" {
-				status["domain"] = domain
-			}
-		}
+	status := map[string]any{
+		"container_running": true,
+		"container_state":   models.ContainerStateRunning,
 	}
+
+	applyNaiveCaddyfileStatus(ctx, client, status)
 
 	return status, nil
+}
+
+// applyNaiveCaddyfileStatus fills the configuration-derived fields of a running
+// container's status from the deployed Caddyfile.
+//
+// The container state is already known, so an unreadable or unparsable
+// configuration only omits these descriptive fields; it never turns a
+// known-running container into an error status or an absent one.
+func applyNaiveCaddyfileStatus(ctx context.Context, client ssh.SSHClient, status map[string]any) {
+	caddyfileBytes, err := client.DownloadFile(ctx, NaiveCaddyfilePath)
+	if err != nil {
+		return
+	}
+	domain, port, clients, err := ParseCaddyfile(string(caddyfileBytes))
+	if err != nil {
+		return
+	}
+	status["port"] = port
+	status["clients_count"] = len(clients)
+	if domain != "" {
+		status["domain"] = domain
+	}
+}
+
+// naiveContainerExists reports whether the named container exists at all,
+// including a stopped one. An unanswerable query is an error: a failed read
+// proves neither existence nor absence.
+func naiveContainerExists(ctx context.Context, client ssh.SSHClient) (bool, error) {
+	cmd := fmt.Sprintf("docker ps -a --filter name=^%s$ --format '{{.Names}}'", ssh.EscapeShellArg(NaiveContainerName))
+	out, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	if err != nil {
+		return false, fmt.Errorf("check %s container existence: %w", NaiveContainerName, err)
+	}
+	if code != 0 {
+		return false, fmt.Errorf("check %s container existence (docker ps -a exit %d): %s", NaiveContainerName, code, strings.TrimSpace(errOut))
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if strings.TrimSpace(line) == NaiveContainerName {
+			return true, nil
+		}
+	}
+	return false, nil
 }

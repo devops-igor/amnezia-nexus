@@ -234,6 +234,15 @@ func (m *XrayManager) lockServer(ctx context.Context, client ssh.SSHClient, serv
 // believes absent, and the server check surfaces the value to the UI. The
 // failed observation is therefore not cached either, so the unknown cannot
 // outlive the request as a guessed false.
+//
+// A running-list miss proves only "not running": the named container may exist
+// and be stopped after ordinary maintenance. The miss is therefore followed by
+// an all-container existence query, and the result is reported as
+// container_state (running/stopped/absent) so the page can offer Start for a
+// stopped installation instead of Install for a missing one. The fact is
+// deliberately not reported as `container_exists`: reconciliation removes a
+// protocol on an explicit existence=false, and this status read is not the
+// place that decides to arm that deletion.
 func (m *XrayManager) GetServerStatus(ctx context.Context, server *models.Server) (map[string]any, error) {
 	client, err := m.getSSHClient(ctx, server)
 	if err != nil {
@@ -241,8 +250,11 @@ func (m *XrayManager) GetServerStatus(ctx context.Context, server *models.Server
 	}
 
 	cacheKey := m.containerCache.keyForServer(server)
-	if isRunning, ok := m.containerCache.get(cacheKey); ok && !isRunning {
-		return map[string]any{"container_running": false}, nil
+	if exists, running, ok := m.containerCache.get(cacheKey); ok && !running {
+		return map[string]any{
+			"container_running": false,
+			"container_state":   models.ContainerStateFor(exists, running),
+		}, nil
 	}
 
 	cmd := fmt.Sprintf("docker ps --filter name=^%s$ --format '{{.Names}}'", ssh.EscapeShellArg(XrayContainerName))
@@ -254,19 +266,50 @@ func (m *XrayManager) GetServerStatus(ctx context.Context, server *models.Server
 		return nil, fmt.Errorf("check %s container state (docker ps exit %d): %s", XrayContainerName, code, strings.TrimSpace(errOut))
 	}
 
-	isRunning := strings.Contains(strings.TrimSpace(out), XrayContainerName)
-	m.containerCache.set(cacheKey, isRunning)
-	status := map[string]any{
-		"container_running": isRunning,
+	if !strings.Contains(strings.TrimSpace(out), XrayContainerName) {
+		// Not running. Ask the all-container inventory whether it still exists,
+		// so an ordinary stop is not reported as a missing installation.
+		exists, err := xrayContainerExists(ctx, client)
+		if err != nil {
+			return nil, err
+		}
+		m.containerCache.set(cacheKey, exists, false)
+		return map[string]any{
+			"container_running": false,
+			"container_state":   models.ContainerStateFor(exists, false),
+		}, nil
 	}
-	if !isRunning {
-		return status, nil
+
+	m.containerCache.set(cacheKey, true, true)
+	status := map[string]any{
+		"container_running": true,
+		"container_state":   models.ContainerStateRunning,
 	}
 
 	applyXrayConfigStatus(ctx, client, status)
 	applyXrayEngineStatus(ctx, client, status)
 
 	return status, nil
+}
+
+// xrayContainerExists reports whether the named container exists at all,
+// including a stopped one. An unanswerable query is an error: a failed read
+// proves neither existence nor absence.
+func xrayContainerExists(ctx context.Context, client ssh.SSHClient) (bool, error) {
+	cmd := fmt.Sprintf("docker ps -a --filter name=^%s$ --format '{{.Names}}'", ssh.EscapeShellArg(XrayContainerName))
+	out, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	if err != nil {
+		return false, fmt.Errorf("check %s container existence: %w", XrayContainerName, err)
+	}
+	if code != 0 {
+		return false, fmt.Errorf("check %s container existence (docker ps -a exit %d): %s", XrayContainerName, code, strings.TrimSpace(errOut))
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if strings.TrimSpace(line) == XrayContainerName {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // applyXrayConfigStatus fills the configuration-derived fields of a running

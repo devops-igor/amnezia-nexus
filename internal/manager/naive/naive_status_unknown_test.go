@@ -10,9 +10,10 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
-// statusProbeAnswer is the reply the faulting fixture gives the container-state
-// probe: the `docker ps` command GetServerStatus uses to decide whether the
-// caddy container is up.
+// statusProbeAnswer is the reply a fixture gives one container-state query:
+// either the running-list probe GetServerStatus uses to decide whether the caddy
+// container is up, or the all-container inventory probe it uses to tell a
+// stopped container from a removed one.
 type statusProbeAnswer struct {
 	out    string
 	errOut string
@@ -20,16 +21,23 @@ type statusProbeAnswer struct {
 	err    error
 }
 
-// statusProbeFaultSSH answers the container-state probe with a fixed result so a
-// test can fail exactly that probe, and delegates every other command to the
+// statusProbeFaultSSH answers the container-state probes with fixed results so a
+// test can fail exactly one of them, and delegates every other command to the
 // package's lifecycle mock.
 type statusProbeFaultSSH struct {
 	*mockNaiveSSHClient
-	answer statusProbeAnswer
-	probes int
+	answer     statusProbeAnswer
+	inventory  statusProbeAnswer
+	probes     int
+	invProbes  int
+	serveInven bool
 }
 
 func (s *statusProbeFaultSSH) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	if isContainerInventoryProbe(cmd) && s.serveInven {
+		s.invProbes++
+		return s.inventory.out, s.inventory.errOut, s.inventory.code, s.inventory.err
+	}
 	if isContainerStateProbe(cmd) {
 		s.probes++
 		return s.answer.out, s.answer.errOut, s.answer.code, s.answer.err
@@ -37,10 +45,16 @@ func (s *statusProbeFaultSSH) RunSudoCommand(ctx context.Context, cmd string) (s
 	return s.mockNaiveSSHClient.RunSudoCommand(ctx, cmd)
 }
 
-// isContainerStateProbe reports whether cmd is the `docker ps` container-state
-// probe rather than the `docker ps -a` inventory other paths use.
+// isContainerStateProbe reports whether cmd is the running-list query
+// GetServerStatus makes, rather than the all-container inventory query.
 func isContainerStateProbe(cmd string) bool {
 	return strings.Contains(cmd, "docker ps --filter name=") && !strings.Contains(cmd, "docker ps -a")
+}
+
+// isContainerInventoryProbe reports whether cmd is the all-container inventory
+// query that distinguishes a stopped container from a removed one.
+func isContainerInventoryProbe(cmd string) bool {
+	return strings.Contains(cmd, "docker ps -a --filter name=")
 }
 
 func newStatusProbeManager(answer statusProbeAnswer) (*NaiveManager, *statusProbeFaultSSH) {
@@ -50,20 +64,25 @@ func newStatusProbeManager(answer statusProbeAnswer) (*NaiveManager, *statusProb
 }
 
 // TestNaiveGetServerStatusDoesNotInventAbsence proves the manager distinguishes
-// "the container is not running" from "the probe could not answer".
+// three facts: the container is running, the container exists but is stopped,
+// and the probe could not answer at all.
 //
 // `container_running: false` is an assertion about the remote host: the server
 // check shows it to the operator and reconciliation treats a protocol it
 // believes absent as deletable. A failed probe knows neither, so it must be
-// reported as an error.
+// reported as an error. A running-list miss alone only proves "not running", so
+// the all-container inventory decides stopped versus absent.
 func TestNaiveGetServerStatusDoesNotInventAbsence(t *testing.T) {
 	server := &models.Server{ID: 7, Host: "192.0.2.7", SSHPort: 22}
 
 	cases := []struct {
-		name        string
-		answer      statusProbeAnswer
-		wantErr     bool
-		wantRunning bool
+		name         string
+		answer       statusProbeAnswer
+		inventory    statusProbeAnswer
+		wantErr      bool
+		wantRunning  bool
+		wantState    string
+		wantInvProbe int
 	}{
 		{
 			name:    "TransportErrorIsUnknownNotAbsence",
@@ -76,23 +95,48 @@ func TestNaiveGetServerStatusDoesNotInventAbsence(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:   "GenuineAbsenceStaysFalse",
-			answer: statusProbeAnswer{out: "", code: 0},
-		},
-		{
 			name:        "RunningReportsTheRealState",
 			answer:      statusProbeAnswer{out: NaiveContainerName + "\n", code: 0},
 			wantRunning: true,
+			wantState:   "running",
+		},
+		{
+			name:         "StoppedContainerIsPresentNotAbsent",
+			answer:       statusProbeAnswer{out: "", code: 0},
+			inventory:    statusProbeAnswer{out: NaiveContainerName + "\n", code: 0},
+			wantState:    "stopped",
+			wantInvProbe: 1,
+		},
+		{
+			// The empty running list is also what a removed container looks like,
+			// so absence is only reportable when the inventory agrees.
+			name:         "GenuineAbsenceStaysAbsent",
+			answer:       statusProbeAnswer{out: "", code: 0},
+			inventory:    statusProbeAnswer{out: "", code: 0},
+			wantState:    "absent",
+			wantInvProbe: 1,
+		},
+		{
+			name:         "ExistenceReadFailureIsUnknownNotAbsence",
+			answer:       statusProbeAnswer{out: "", code: 0},
+			inventory:    statusProbeAnswer{code: -1, err: errors.New("ssh: i/o timeout")},
+			wantErr:      true,
+			wantInvProbe: 1,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr, fixture := newStatusProbeManager(tc.answer)
+			fixture.inventory = tc.inventory
+			fixture.serveInven = tc.wantInvProbe > 0
 			status, err := mgr.GetServerStatus(context.Background(), server)
 
 			if fixture.probes != 1 {
-				t.Fatalf("expected exactly one container-state probe, got %d", fixture.probes)
+				t.Fatalf("expected exactly one running-list probe, got %d", fixture.probes)
+			}
+			if fixture.invProbes != tc.wantInvProbe {
+				t.Errorf("all-container inventory probes = %d, want %d", fixture.invProbes, tc.wantInvProbe)
 			}
 
 			if tc.wantErr {
@@ -114,6 +158,15 @@ func TestNaiveGetServerStatusDoesNotInventAbsence(t *testing.T) {
 			}
 			if running != tc.wantRunning {
 				t.Errorf("container_running = %v, want %v", running, tc.wantRunning)
+			}
+			if state, _ := status["container_state"].(string); state != tc.wantState {
+				t.Errorf("container_state = %q, want %q (status %v)", state, tc.wantState, status)
+			}
+			// The presentation status must not arm phase-2 deletion: reconciliation
+			// removes a protocol on an explicit container_exists=false, and this
+			// slice is not authorised to start deleting stopped or absent records.
+			if _, present := status["container_exists"]; present {
+				t.Errorf("the status must not carry container_exists: reconciliation would act on it (%v)", status)
 			}
 		})
 	}

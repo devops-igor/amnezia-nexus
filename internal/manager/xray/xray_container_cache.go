@@ -11,6 +11,7 @@ import (
 const defaultContainerCacheTTL = 5 * time.Minute
 
 type containerCacheEntry struct {
+	exists    bool
 	running   bool
 	expiresAt time.Time
 }
@@ -26,23 +27,25 @@ func newXrayContainerCache() *xrayContainerCache {
 	}
 }
 
-func (c *xrayContainerCache) get(key string) (bool, bool) {
+// get returns the cached observation: whether the container existed, whether it
+// was running, and whether an unexpired entry was found at all.
+func (c *xrayContainerCache) get(key string) (exists, running, ok bool) {
 	if key == "" {
-		return false, false
+		return false, false, false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.cache == nil {
-		return false, false
+		return false, false, false
 	}
-	entry, ok := c.cache[key]
-	if !ok || time.Now().After(entry.expiresAt) {
-		return false, false
+	entry, hit := c.cache[key]
+	if !hit || time.Now().After(entry.expiresAt) {
+		return false, false, false
 	}
-	return entry.running, true
+	return entry.exists, entry.running, true
 }
 
-func (c *xrayContainerCache) set(key string, running bool) {
+func (c *xrayContainerCache) set(key string, exists, running bool) {
 	if key == "" {
 		return
 	}
@@ -52,6 +55,7 @@ func (c *xrayContainerCache) set(key string, running bool) {
 		c.cache = make(map[string]containerCacheEntry)
 	}
 	c.cache[key] = containerCacheEntry{
+		exists:    exists,
 		running:   running,
 		expiresAt: time.Now().Add(defaultContainerCacheTTL),
 	}

@@ -154,6 +154,13 @@ async function checkServer() {
             html += `<span class="badge badge-warn"><span class="badge-dot"></span> ${_('docker_not_installed')}</span>`;
         }
         if (badges) badges.innerHTML = html;
+        // A protocol whose probe could not answer comes back marked unknown for
+        // that protocol. It is neither running nor absent, so the card is
+        // repainted as unknown and the connection selector must not present the
+        // emptiness as "No protocols".
+        const unknownVPNs = (data && data.protocols)
+            ? ['awg', 'telemt', 'vless', 'naive'].filter(p => data.protocols[p] && data.protocols[p].status_unknown === true)
+            : [];
         if (data && data.protocols) {
             const protoSelect = document.getElementById('connProtoSelect');
             if (protoSelect) {
@@ -173,12 +180,20 @@ async function checkServer() {
                     }
                 }
 
-                if (protoSelect.innerHTML === '') {
-                    const opt = document.createElement('option');
-                    opt.textContent = _('no_protocols');
-                    opt.disabled = true;
-                    protoSelect.appendChild(opt);
-                    hideConnectionsSection();
+                // The selected protocol is not measured any more: do not slide the
+                // operator onto a sibling's connections as if that were the same
+                // context. The answered options stay, so their cards can still open
+                // connections explicitly, but nothing is selected on their behalf.
+                const selectedUnknown = Boolean(currentVal && data.protocols[currentVal] && data.protocols[currentVal].status_unknown === true);
+                if (selectedUnknown) {
+                    protoSelect.value = '';
+                    connectionRequestGen++;
+                    const section = document.getElementById('connectionsSection');
+                    if (section) section.style.display = 'none';
+                } else if (protoSelect.innerHTML === '') {
+                    // "Nothing measured" is a different fact from "nothing installed":
+                    // an unmeasured protocol must not be announced as no protocol.
+                    hideConnectionsSection(unknownVPNs.length > 0 ? _('container_status_unknown') : undefined);
                 } else {
                     if (data.protocols[currentVal] && data.protocols[currentVal].container_running) {
                         protoSelect.value = currentVal;
@@ -195,7 +210,11 @@ async function checkServer() {
         }
         updateStatusCounts((data && data.protocols) || {});
         updateReachability().catch(() => {});
-        UI.toast(_('check_done'), 'success');
+        if (unknownVPNs.length > 0) {
+            UI.toast(_('check_partial_unknown'), 'error');
+        } else {
+            UI.toast(_('check_done'), 'success');
+        }
         return data;
     } catch (err) {
         UI.toast(_('error') + ': ' + (err && err.message ? err.message : String(err)), 'error');
@@ -235,6 +254,20 @@ function updateProtocolCard(proto, info) {
     const infoGrid = document.getElementById(`${protoKey}-info-grid`);
     const actionsEl = document.getElementById(`${protoKey}-actions`);
     const ctrlEl = document.getElementById(`${protoKey}-ctrl`);
+
+    if (info && info.status_unknown === true) {
+        // The measurement failed for this protocol. Say unknown, and offer nothing
+        // that acts on a state nobody observed: no Stop for a container believed
+        // running, no Install for one that may only be stopped, no deletion.
+        if (statusEl) statusEl.innerHTML = `<span class="badge badge-warn"><span class="badge-dot"></span> ${_('container_status_unknown')}</span>`;
+        if (infoEl) infoEl.classList.add('hidden');
+        if (actionsEl) actionsEl.innerHTML = '';
+        if (ctrlEl) {
+            ctrlEl.style.cssText = 'display:none!important;';
+            ctrlEl.innerHTML = '';
+        }
+        return;
+    }
 
     if (info && info.container_running) {
         installedProtocols[proto] = true;
@@ -316,7 +349,10 @@ function updateProtocolCard(proto, info) {
                 `;
             }
         }
-    } else if (info && info.container_exists) {
+    } else if (info && (info.container_exists === true || info.container_state === 'stopped')) {
+        // Present but not running - including a stopped installation, whose
+        // existence the manager now observes explicitly. This is the recovery
+        // path (Start), not a fresh provisioning target.
         installedProtocols[proto] = false;
         if (statusEl) statusEl.innerHTML = `<span class="badge badge-danger"><span class="badge-dot"></span> ${_('stop')}</span>`;
         if (actionsEl) {
@@ -381,7 +417,11 @@ function showConnectionsSection() {
     if (section) section.style.display = 'block';
 }
 
-function hideConnectionsSection() {
+// hideConnectionsSection hides the connection tools and leaves a disabled
+// placeholder in the selector. The placeholder defaults to the genuine
+// "no protocols" state; a caller passing a label is describing a different
+// reason (an unmeasured protocol), which must not be announced as absence.
+function hideConnectionsSection(placeholder) {
     connectionRequestGen++;
     const section = document.getElementById('connectionsSection');
     if (section) section.style.display = 'none';
@@ -389,7 +429,7 @@ function hideConnectionsSection() {
     if (select) {
         select.innerHTML = '';
         const opt = document.createElement('option');
-        opt.textContent = _('no_protocols');
+        opt.textContent = placeholder || _('no_protocols');
         opt.disabled = true;
         select.appendChild(opt);
     }
