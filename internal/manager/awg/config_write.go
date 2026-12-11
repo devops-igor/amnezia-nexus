@@ -144,6 +144,109 @@ func (m *AWGManager) writeServerConfigTracked(ctx context.Context, client ssh.SS
 	return configMutationSucceeded, nil
 }
 
+// applyPeerState commits the requested membership for pubKey after
+// convergePeerState has decided what the saved configuration should contain.
+//
+//   - the saved configuration had to change: write the converged bytes, whose
+//     checked copy+strip+syncconf is the apply and therefore establishes the
+//     running interface's membership; any failure is returned to the caller;
+//   - the saved configuration already held the requested state: saved bytes and
+//     the recorded clients-table flag are NOT proof of live membership. A
+//     peer-only raw save applies disk and interface without rewriting per-client
+//     flags, and an interrupted apply can leave the file converged and the
+//     running interface stale, so the running interface is observed first. When
+//     it already carries the request this is a genuine no-write no-op (no
+//     configuration copy, no table write, no sync). When it does not, the
+//     unchanged saved configuration is re-applied through the same checked
+//     strip+syncconf path and its error is returned instead of a false success.
+//
+// An unreadable observation is reported as an error: not being able to ask is
+// never evidence that the interface is already converged.
+func (m *AWGManager) applyPeerState(ctx context.Context, client ssh.SSHClient, newConfig, pubKey string, enable, configChanged bool) error {
+	if configChanged {
+		return m.saveServerConfigPreservingParams(ctx, client, newConfig)
+	}
+	live, err := m.observeLivePeerMembership(ctx, client)
+	if err != nil {
+		return err
+	}
+	if live[pubKey] == enable {
+		return nil
+	}
+	return m.reapplyInterfaceConfig(ctx, client)
+}
+
+// observeLivePeerMembership returns the public keys the running interface
+// currently holds. `awg showconf` is the authoritative statement of live
+// membership (the same readback the install verification already uses), and it
+// is parsed with the same effective-key rule as saved text, so a key carrying
+// accepted padding is the same peer in both places. A failed or unparsable read
+// is an error; it is never folded into "peer absent".
+func (m *AWGManager) observeLivePeerMembership(ctx context.Context, client ssh.SSHClient) (map[string]bool, error) {
+	cName := m.resolveContainerName(ctx, client)
+	if !IsValidContainerName(cName) {
+		cName = m.containerName()
+	}
+	if !IsValidContainerName(cName) {
+		return nil, errors.New("invalid container name")
+	}
+	// Same readback shape the install verification already uses, so every
+	// transport fixture that models the running interface answers it.
+	cmd := fmt.Sprintf("docker exec %s %s showconf %s",
+		ssh.EscapeShellArg(cName), m.wgBinary(), m.interfaceName())
+	out, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	if err != nil || code != 0 {
+		msg := fmt.Sprintf("failed to observe the running AmneziaWG interface %s in container %s (exit code %d): %s",
+			m.interfaceName(), cName, code, strings.TrimSpace(errOut))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", msg, err)
+		}
+		return nil, errors.New(msg)
+	}
+	blocks, err := scanPeerBlocks(out)
+	if err != nil {
+		return nil, fmt.Errorf("failed to interpret the running AmneziaWG interface %s in container %s: %w", m.interfaceName(), cName, err)
+	}
+	live, err := livePeerKeySet(blocks)
+	if err != nil {
+		return nil, fmt.Errorf("running AmneziaWG interface %s in container %s: %w", m.interfaceName(), cName, err)
+	}
+	return live, nil
+}
+
+// livePeerKeySet turns the peer blocks observed on the running interface into a
+// membership set. A peer block without a public key cannot exist on a running
+// interface, so it is reported instead of being dropped.
+func livePeerKeySet(blocks []peerBlock) (map[string]bool, error) {
+	live := make(map[string]bool, len(blocks))
+	for _, block := range blocks {
+		if !block.hasKey {
+			return nil, errors.New("reports a peer without a public key")
+		}
+		live[block.key] = true
+	}
+	return live, nil
+}
+
+// reapplyInterfaceConfig pushes the configuration already saved in the
+// container onto the running interface without rewriting it. A peer setter
+// calls it when the saved configuration already carries the requested state but
+// observation of the running interface showed it does not: saved bytes alone
+// cannot answer what the interface holds. The configuration write path stays the
+// only writer of the file, and the checked strip+syncconf below is the same
+// apply step it uses, so a failed re-apply is reported to the caller instead of
+// being published as success.
+func (m *AWGManager) reapplyInterfaceConfig(ctx context.Context, client ssh.SSHClient) error {
+	cName := m.resolveContainerName(ctx, client)
+	if !IsValidContainerName(cName) {
+		cName = m.containerName()
+	}
+	if !IsValidContainerName(cName) {
+		return errors.New("invalid container name")
+	}
+	return m.syncInterfaceConfig(ctx, client, cName, m.resolveContainerConfigPath(ctx, client, cName))
+}
+
 // strippedConfigPath returns the in-container path that holds the stripped
 // configuration. It lives next to the real configuration so it inherits the
 // same directory conventions, and it is unique per call so concurrent
