@@ -8,8 +8,11 @@ package xray
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
@@ -97,5 +100,62 @@ func TestXrayInvalidateServerStatusIsScopedToItsServer(t *testing.T) {
 	}
 	if fixture.probes != probesAfterFirst {
 		t.Errorf("invalidating one server forced a probe of another: probes %d -> %d", probesAfterFirst, fixture.probes)
+	}
+}
+
+func TestXrayStatusRemainsUnknownUntilBothMutationScopesClose(t *testing.T) {
+	mgr, host := stoppedThenRunningFixture()
+	server := &models.Server{ID: 7}
+	other := &models.Server{ID: 8}
+	finishFirst := mgr.BeginServerStatusMutation(server)
+	finishSecond := mgr.BeginServerStatusMutation(server)
+	finishFirst()
+	for _, read := range []func(context.Context, *models.Server) (map[string]any, error){mgr.GetFreshServerStatus, mgr.GetServerStatus} {
+		status, err := read(t.Context(), server)
+		if !errors.Is(err, errObservationSuperseded) || status != nil || host.probes != 0 {
+			t.Errorf("while a mutation remains open: status=%v err=%v probes=%d, want unknown with no probe", status, err, host.probes)
+		}
+	}
+	if status, err := mgr.GetFreshServerStatus(t.Context(), other); err != nil || status["container_state"] != "stopped" {
+		t.Errorf("the unrelated server could not be measured: status=%v err=%v", status, err)
+	}
+	finishSecond()
+	if status, err := mgr.GetFreshServerStatus(t.Context(), server); err != nil || status["container_state"] != "stopped" || host.probes != 2 {
+		t.Errorf("after release: status=%v err=%v probes=%d, want one fresh probe for each server", status, err, host.probes)
+	}
+}
+
+// The production Uninstall path has its own mutator, separate from the HTTP
+// toggle and Clear. Lose the reply after removal, not before the effect.
+type lostUninstallReplySSH struct {
+	*statusProbeFaultSSH
+	replyErr error
+}
+
+func (s *lostUninstallReplySSH) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.HasPrefix(cmd, "docker stop ") && strings.Contains(cmd, "&& docker rm ") {
+		s.inventory.out = ""
+		return "", "", -1, s.replyErr
+	}
+	return s.statusProbeFaultSSH.RunSudoCommand(ctx, cmd)
+}
+
+func TestXrayUninstallLostReplyRetiresStatusWithoutRemovingMetadata(t *testing.T) {
+	_, host := stoppedThenRunningFixture()
+	transport := &lostUninstallReplySSH{statusProbeFaultSSH: host, replyErr: errors.New("ssh: missing command exit status")}
+	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: transport}, awg.NewServerLockRegistry())
+	server := &models.Server{ID: 9, Protocols: map[string]any{models.ProtocolVLESS: map[string]any{"installed": true}}}
+	if status, err := mgr.GetServerStatus(t.Context(), server); err != nil || status["container_state"] != "stopped" {
+		t.Fatalf("warmup must report stopped: status=%v err=%v", status, err)
+	}
+	if err := mgr.Uninstall(t.Context(), server); !errors.Is(err, transport.replyErr) || host.inventory.out != "" {
+		t.Fatalf("uninstall did not apply removal with a lost reply: %v", err)
+	}
+	if _, installed := server.Protocols[models.ProtocolVLESS]; !installed {
+		t.Error("unacknowledged uninstall removed protocol metadata")
+	}
+	status, err := mgr.GetServerStatus(t.Context(), server)
+	if err != nil || status["container_state"] != "absent" || host.probes != 2 || host.invProbes != 2 {
+		t.Errorf("post-Uninstall measurement = %v, err=%v, probes=%d/%d, want freshly measured absent", status, err, host.probes, host.invProbes)
 	}
 }

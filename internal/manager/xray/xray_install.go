@@ -856,7 +856,7 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 		return err
 	}
 
-	unlock, err := m.lockServer(ctx, client, server.ID)
+	unlock, err := m.lockServer(ctx, client, server)
 	if err != nil {
 		return err
 	}
@@ -947,8 +947,6 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 		return err
 	}
 
-	m.containerCache.set(m.containerCache.keyForServer(server), true, true)
-
 	// Determine running engine version from container inspect/exec
 	runningVersion := determineRunningEngineVersion(ctx, client)
 
@@ -989,7 +987,7 @@ func (m *XrayManager) Uninstall(ctx context.Context, server *models.Server) erro
 		return err
 	}
 
-	unlock, err := m.lockServer(ctx, client, server.ID)
+	unlock, err := m.lockServer(ctx, client, server)
 	if err != nil {
 		return err
 	}
@@ -1041,8 +1039,6 @@ func (m *XrayManager) Uninstall(ctx context.Context, server *models.Server) erro
 	if _, errOut, code, err := client.RunSudoCommand(ctx, rmDirCmd); err != nil || code != 0 {
 		return fmt.Errorf("failed to remove xray config directory (code %d): %s: %w", code, strings.TrimSpace(errOut), err)
 	}
-
-	m.containerCache.invalidate(m.containerCache.keyForServer(server))
 
 	if server.Protocols != nil {
 		delete(server.Protocols, models.ProtocolVLESS)

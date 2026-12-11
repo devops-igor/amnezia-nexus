@@ -61,6 +61,7 @@ func (h *Handlers) ensureHostDockerPrerequisite(ctx context.Context, server *mod
 		return err
 	}
 	defer unlock()
+	defer h.xrayMgr.BeginServerStatusMutation(server)()
 
 	if _, errOut, dCode, err := client.RunSudoScript(ctx, dockerBootstrapScript); err != nil || dCode != 0 {
 		return fmt.Errorf("failed to bootstrap Docker prerequisite on host (code %d): %s, %w", dCode, errOut, err)

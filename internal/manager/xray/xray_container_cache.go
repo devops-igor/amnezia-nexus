@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -10,67 +11,85 @@ import (
 
 const defaultContainerCacheTTL = 5 * time.Minute
 
-type containerCacheEntry struct {
-	exists    bool
-	running   bool
+var errObservationSuperseded = errors.New("xray container status superseded by a lifecycle operation")
+
+// The epoch belongs to the server, not the cached answer: it survives clearing
+// and expiry, including when a mutation races the very first observation.
+type containerObservation struct {
+	epoch     uint64
+	mutations int
+	negative  string
 	expiresAt time.Time
 }
 
 type xrayContainerCache struct {
 	mu    sync.RWMutex
-	cache map[string]containerCacheEntry
+	cache map[string]containerObservation
 }
 
 func newXrayContainerCache() *xrayContainerCache {
-	return &xrayContainerCache{
-		cache: make(map[string]containerCacheEntry),
-	}
+	return &xrayContainerCache{cache: make(map[string]containerObservation)}
 }
 
-// get returns the cached observation: whether the container existed, whether it
-// was running, and whether an unexpired entry was found at all.
-func (c *xrayContainerCache) get(key string) (exists, running, ok bool) {
-	if key == "" {
-		return false, false, false
-	}
+// read captures the epoch and, for non-explicit reads only, an unexpired
+// negative observation. A read during a mutation cannot measure settled state.
+func (c *xrayContainerCache) read(key string, fresh bool) (uint64, string, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.cache == nil {
-		return false, false, false
+	entry := c.cache[key]
+	if entry.mutations != 0 {
+		return 0, "", errObservationSuperseded
 	}
-	entry, hit := c.cache[key]
-	if !hit || time.Now().After(entry.expiresAt) {
-		return false, false, false
+	if !fresh && time.Now().Before(entry.expiresAt) {
+		return entry.epoch, entry.negative, nil
 	}
-	return entry.exists, entry.running, true
+	return entry.epoch, "", nil
 }
 
-func (c *xrayContainerCache) set(key string, exists, running bool) {
+// publish is also the final validation before returning a host result. A
+// running measurement retires a prior negative instead of caching its details.
+func (c *xrayContainerCache) publish(key string, epoch uint64, state string) error {
 	if key == "" {
-		return
+		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cache == nil {
-		c.cache = make(map[string]containerCacheEntry)
+	entry := c.cache[key]
+	if entry.epoch != epoch || entry.mutations != 0 {
+		return errObservationSuperseded
 	}
-	c.cache[key] = containerCacheEntry{
-		exists:    exists,
-		running:   running,
-		expiresAt: time.Now().Add(defaultContainerCacheTTL),
+	entry.negative, entry.expiresAt = "", time.Time{}
+	if state != models.ContainerStateRunning {
+		entry.negative, entry.expiresAt = state, time.Now().Add(defaultContainerCacheTTL)
 	}
+	c.cache[key] = entry
+	return nil
 }
 
-func (c *xrayContainerCache) invalidate(key string) {
+// beginMutation fences old probes before a command can reach the host, and
+// prevents new observations until the caller releases the returned function.
+// Track overlapping attempts so an earlier completion cannot reopen reads.
+func (c *xrayContainerCache) beginMutation(key string) func() {
 	if key == "" {
-		return
+		return func() {}
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.cache, key)
+	entry := c.cache[key]
+	entry.epoch++
+	entry.mutations++
+	entry.negative, entry.expiresAt = "", time.Time{}
+	c.cache[key] = entry
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		entry := c.cache[key]
+		entry.mutations--
+		c.cache[key] = entry
+	}
 }
 
-func (c *xrayContainerCache) keyForServer(server *models.Server) string {
+func xrayStatusKey(server *models.Server) string {
 	if server == nil {
 		return ""
 	}

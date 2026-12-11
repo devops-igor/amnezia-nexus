@@ -202,7 +202,10 @@ func (m *XrayManager) getSSHClient(ctx context.Context, server *models.Server) (
 	return m.sshPool.Get(ctx, server)
 }
 
-func (m *XrayManager) lockServer(ctx context.Context, client ssh.SSHClient, serverID int64) (func(), error) {
+// lockServer admits every Xray lifecycle writer, including configuration and
+// client changes that restart the container. Retire status only after admission.
+func (m *XrayManager) lockServer(ctx context.Context, client ssh.SSHClient, server *models.Server) (func(), error) {
+	serverID := server.ID
 	var localUnlock func()
 	if m.serverLocks != nil {
 		mu := m.serverLocks.GetLock(serverID)
@@ -219,8 +222,10 @@ func (m *XrayManager) lockServer(ctx context.Context, client ssh.SSHClient, serv
 		return nil, fmt.Errorf("acquire remote lock on server %d: %w", serverID, err)
 	}
 
+	finishStatusMutation := m.BeginServerStatusMutation(server)
 	return func() {
 		defer localUnlock()
+		finishStatusMutation()
 		remoteUnlock()
 	}, nil
 }
@@ -244,65 +249,83 @@ func (m *XrayManager) lockServer(ctx context.Context, client ssh.SSHClient, serv
 // protocol on an explicit existence=false, and this status read is not the
 // place that decides to arm that deletion.
 func (m *XrayManager) GetServerStatus(ctx context.Context, server *models.Server) (map[string]any, error) {
+	return m.getServerStatus(ctx, server, false)
+}
+
+// GetFreshServerStatus measures the host for an explicit check instead of
+// replaying the negative observation allowed for background consumers.
+func (m *XrayManager) GetFreshServerStatus(ctx context.Context, server *models.Server) (map[string]any, error) {
+	return m.getServerStatus(ctx, server, true)
+}
+
+func (m *XrayManager) getServerStatus(ctx context.Context, server *models.Server, fresh bool) (map[string]any, error) {
 	client, err := m.getSSHClient(ctx, server)
 	if err != nil {
 		return nil, err
 	}
-
-	cacheKey := m.containerCache.keyForServer(server)
-	if exists, running, ok := m.containerCache.get(cacheKey); ok && !running {
-		return map[string]any{
-			"container_running": false,
-			"container_state":   models.ContainerStateFor(exists, running),
-		}, nil
-	}
-
-	cmd := fmt.Sprintf("docker ps --filter name=^%s$ --format '{{.Names}}'", ssh.EscapeShellArg(XrayContainerName))
-	out, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	key := xrayStatusKey(server)
+	epoch, cached, err := m.containerCache.read(key, fresh)
 	if err != nil {
-		return nil, fmt.Errorf("check %s container state: %w", XrayContainerName, err)
+		return nil, err
 	}
-	if code != 0 {
-		return nil, fmt.Errorf("check %s container state (docker ps exit %d): %s", XrayContainerName, code, strings.TrimSpace(errOut))
-	}
-
-	if !strings.Contains(strings.TrimSpace(out), XrayContainerName) {
-		// Not running. Ask the all-container inventory whether it still exists,
-		// so an ordinary stop is not reported as a missing installation.
-		exists, err := xrayContainerExists(ctx, client)
-		if err != nil {
-			return nil, err
-		}
-		m.containerCache.set(cacheKey, exists, false)
-		return map[string]any{
-			"container_running": false,
-			"container_state":   models.ContainerStateFor(exists, false),
-		}, nil
+	if cached != "" {
+		return xrayRuntimeStatus(cached), nil
 	}
 
-	m.containerCache.set(cacheKey, true, true)
-	status := map[string]any{
-		"container_running": true,
-		"container_state":   models.ContainerStateRunning,
+	state, err := probeXrayContainerState(ctx, client)
+	if err != nil {
+		return nil, err
 	}
-
-	applyXrayConfigStatus(ctx, client, status)
-	applyXrayEngineStatus(ctx, client, status)
-
+	status := xrayRuntimeStatus(state)
+	if state == models.ContainerStateRunning {
+		applyXrayConfigStatus(ctx, client, status)
+		applyXrayEngineStatus(ctx, client, status)
+	}
+	if err := m.containerCache.publish(key, epoch, state); err != nil {
+		return nil, err
+	}
 	return status, nil
 }
 
-// InvalidateServerStatus drops this server's cached container observation.
-//
-// A start, stop or restart changes exactly the fact that is cached, so the
-// observation must not answer the read that follows the action: the operator
-// would be told the container is still in its previous state and offered the
-// action that was already applied. The next read probes the host again.
-func (m *XrayManager) InvalidateServerStatus(server *models.Server) {
-	if m.containerCache == nil {
-		return
+func xrayRuntimeStatus(state string) map[string]any {
+	return map[string]any{"container_running": state == models.ContainerStateRunning, "container_state": state}
+}
+
+func probeXrayContainerState(ctx context.Context, client ssh.SSHClient) (string, error) {
+	cmd := fmt.Sprintf("docker ps --filter name=^%s$ --format '{{.Names}}'", ssh.EscapeShellArg(XrayContainerName))
+	out, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	if err != nil {
+		return "", fmt.Errorf("check %s container state: %w", XrayContainerName, err)
 	}
-	m.containerCache.invalidate(m.containerCache.keyForServer(server))
+	if code != 0 {
+		return "", fmt.Errorf("check %s container state (docker ps exit %d): %s", XrayContainerName, code, strings.TrimSpace(errOut))
+	}
+	if strings.Contains(strings.TrimSpace(out), XrayContainerName) {
+		return models.ContainerStateRunning, nil
+	}
+	// A running-list miss proves neither absence nor stopped existence.
+	exists, err := xrayContainerExists(ctx, client)
+	if err != nil {
+		return "", err
+	}
+	return models.ContainerStateFor(exists, false), nil
+}
+
+// BeginServerStatusMutation retires earlier measurements and temporarily
+// refuses new ones. Call the returned release once on every outcome, including
+// a failed or missing reply: the host may already have applied the command.
+func (m *XrayManager) BeginServerStatusMutation(server *models.Server) func() {
+	if m == nil || m.containerCache == nil {
+		return func() {}
+	}
+	return m.containerCache.beginMutation(xrayStatusKey(server))
+}
+
+// InvalidateServerStatus retires this server's observation without holding an
+// active mutation open.
+func (m *XrayManager) InvalidateServerStatus(server *models.Server) {
+	finish := m.BeginServerStatusMutation(server)
+	finish()
 }
 
 // xrayContainerExists reports whether the named container exists at all,

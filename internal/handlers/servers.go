@@ -361,9 +361,9 @@ func (h *Handlers) RebootServerHandler(w http.ResponseWriter, r *http.Request) {
 		h.JSONError(w, http.StatusBadRequest, "connection_failed", "SSH connection failed")
 		return
 	}
-
-	if _, _, _, err := client.RunSudoCommand(ctx, "nohup reboot > /dev/null 2>&1 &"); err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "operation_failed", "Failed to execute reboot command: "+err.Error())
+	defer h.xrayMgr.BeginServerStatusMutation(server)()
+	if _, _, code, err := client.RunSudoCommand(ctx, "nohup reboot > /dev/null 2>&1 &"); err != nil || code != 0 {
+		h.JSONError(w, http.StatusInternalServerError, "operation_failed", fmt.Sprintf("Failed to execute reboot command (code %d): %v", code, err))
 		return
 	}
 
@@ -409,6 +409,7 @@ func (h *Handlers) ClearServerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlock()
+	defer h.xrayMgr.BeginServerStatusMutation(server)()
 
 	if err := h.teardownServerContainers(ctx, client); err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "operation_failed", fmt.Sprintf("Failed to teardown server containers: %v", err))

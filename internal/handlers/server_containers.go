@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/devops-igor/amnezia-nexus/internal/manager"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -229,17 +228,13 @@ func (h *Handlers) ToggleContainerHandler(w http.ResponseWriter, r *http.Request
 	}
 	defer unlock()
 
-	var runOut, runStderr string
-	var runCode int
-	var runErr error
-	switch req.Action {
-	case "start":
-		runOut, runStderr, runCode, runErr = client.RunSudoCommand(ctx, fmt.Sprintf("docker start %s", ssh.EscapeShellArg(containerName)))
-	case "stop":
-		runOut, runStderr, runCode, runErr = client.RunSudoCommand(ctx, fmt.Sprintf("docker stop %s", ssh.EscapeShellArg(containerName)))
-	default:
-		runOut, runStderr, runCode, runErr = client.RunSudoCommand(ctx, fmt.Sprintf("docker restart %s", ssh.EscapeShellArg(containerName)))
+	if req.Protocol == models.ProtocolVLESS {
+		defer h.xrayMgr.BeginServerStatusMutation(server)()
 	}
+
+	// The verb is allowlisted above, including the legacy restart default.
+	command := fmt.Sprintf("docker %s %s", req.Action, ssh.EscapeShellArg(containerName))
+	runOut, runStderr, runCode, runErr := client.RunSudoCommand(ctx, command)
 	if runErr != nil || runCode != 0 {
 		errMsg := strings.TrimSpace(runStderr)
 		if errMsg == "" && runOut != "" {
@@ -257,37 +252,10 @@ func (h *Handlers) ToggleContainerHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	h.audit(r, "server.container_toggle", map[string]any{"server_id": serverID, "protocol": req.Protocol, "action": req.Action})
-	// The command just changed the observation this panel holds about the
-	// container. A manager that memoizes it must drop the pre-action value, or
-	// the recheck the page schedules answers from an observation that describes
-	// the container before the action the operator just saw acknowledged, and
-	// offers the same action again.
-	h.invalidateContainerObservation(req.Protocol, server)
 	h.JSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
 		"state":  req.Action,
 	})
-}
-
-// invalidateContainerObservation tells the protocol's manager that its memoized
-// container observation is out of date after a successful mutation.
-//
-// The manager is resolved through the same lookup the rest of the handler uses,
-// so a protocol gains the invalidation by implementing
-// manager.StatusObservationInvalidator, not by being added to a second list
-// here. Managers that re-probe on every read implement nothing and are
-// unaffected.
-func (h *Handlers) invalidateContainerObservation(protocol string, server *models.Server) {
-	if server == nil {
-		return
-	}
-	mgr, err := h.GetProtocolManager(protocol)
-	if err != nil || mgr == nil {
-		return
-	}
-	if invalidator, ok := mgr.(manager.StatusObservationInvalidator); ok {
-		invalidator.InvalidateServerStatus(server)
-	}
 }
 
 // protocolStatusUnknownKey marks a protocol whose container state could not be
@@ -334,7 +302,7 @@ func (h *Handlers) queryProtocolsStatus(ctx context.Context, server *models.Serv
 	}
 	if h.xrayMgr != nil {
 		recordProtocolStatus(protocolsStatus, "vless", func() (map[string]any, error) {
-			return h.xrayMgr.GetServerStatus(ctx, server)
+			return h.xrayMgr.GetFreshServerStatus(ctx, server)
 		})
 	}
 	if h.naiveMgr != nil {

@@ -23,20 +23,6 @@ type ProtocolManager interface {
 	GetClientConfig(ctx context.Context, server *models.Server, clientID string) (string, error)
 }
 
-// StatusObservationInvalidator is implemented by a protocol manager that
-// memoizes a container observation between requests.
-//
-// Such a manager may answer GetServerStatus from that observation, so a
-// successful start/stop/restart must invalidate it: the observation describes
-// the container before the action, and the recheck the page schedules after it
-// would otherwise replay the pre-action state and keep offering the control the
-// operator just applied. Managers that probe the host on every read need no
-// entry here, and one that later starts caching gets the invalidation by
-// implementing this method rather than by a new call site.
-type StatusObservationInvalidator interface {
-	InvalidateServerStatus(server *models.Server)
-}
-
 // RollbackableManager defines an optional extension for protocol managers
 // capable of rolling back client creations, including restoring previous configuration on upsert.
 type RollbackableManager interface {
