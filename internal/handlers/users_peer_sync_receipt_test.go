@@ -226,3 +226,33 @@ func TestToggleUserReceiptConfirmsGrantAndWithdrawal(t *testing.T) {
 		assertToggleReceiptPeer(t, engine, conn, enabled)
 	}
 }
+
+func TestToggleUserReceiptStoreFaultAndRecovery(t *testing.T) {
+	h, db, engine := toggleReceiptEngine(t)
+	ctx := t.Context()
+	user := toggleReceiptUser(t, db, "receipt-store-fault", false)
+	conn := toggleReceiptPeer(t, db, user, "192.0.2.11")
+	if err := engine.ReconcilePeers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertToggleReceiptPeer(t, engine, conn, false)
+
+	// Fault the live worker's principal read in this disposable store while
+	// leaving the user write functional.
+	if _, err := db.ExecContext(ctx, "ALTER TABLE peer_credential_principals RENAME TO saved_peer_credential_principals"); err != nil {
+		t.Fatal(err)
+	}
+	w := toggleReceiptHTTP(t, h, ctx, user, true)
+	assertToggleReceiptSaved(t, db, user, true)
+	assertToggleReceiptPeer(t, engine, conn, false)
+	assertToggleReceiptFailure(t, w)
+	if _, err := db.ExecContext(ctx, "ALTER TABLE saved_peer_credential_principals RENAME TO peer_credential_principals"); err != nil {
+		t.Fatal(err)
+	}
+	w = toggleReceiptHTTP(t, h, ctx, user, true)
+	assertToggleReceiptSaved(t, db, user, true)
+	assertToggleReceiptPeer(t, engine, conn, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fresh operation did not recover enforcement: HTTP %d: %s", w.Code, w.Body.String())
+	}
+}

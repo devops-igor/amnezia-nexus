@@ -157,9 +157,10 @@ func TestPeerSyncReceiptRestartCannotAdoptOldPass(t *testing.T) {
 	}
 }
 
-// A stopped required DB cannot silently certify an eligible durable grant.
+// A required DB without an attached worker cannot certify an eligible grant.
 func TestPeerSyncReceiptRequiredServiceWithoutObserver(t *testing.T) {
 	db := setupTestDB(t)
+	db.RequirePeerRuntimeSync()
 	svc := newIngressEngineService(t, db)
 	peer, _ := newEnginePeer(t, svc, db, "receipt-unavailable")
 	conn := portalConnOf(t, db, peer.publicKey)

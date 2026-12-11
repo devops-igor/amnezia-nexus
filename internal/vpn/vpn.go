@@ -304,7 +304,6 @@ type Service struct {
 //
 //nolint:gocyclo // initialization validates and wires each owned subsystem in order.
 func NewVPNService(db *database.DB, cfg *models.VPNConfig) (*Service, error) {
-	db.RequirePeerRuntimeSync()
 	if cfg == nil {
 		if db != nil {
 			var err error
