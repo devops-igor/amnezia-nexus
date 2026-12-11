@@ -165,6 +165,50 @@ func upsertPeerInConfig(confText, peerSection string, removePubKeys ...string) (
 	return strings.Join(out, "\n") + "\n", nil
 }
 
+// peerSectionPresent reports whether confText already declares a [Peer] block
+// whose PublicKey is pubKey. Peer identity is the public key, so presence is
+// the entire "enabled" state: every other field of that block belongs to the
+// peer as it stands, including fields this panel never renders itself.
+func peerSectionPresent(confText, pubKey string) bool {
+	_, peers, err := ParseServerConfig(confText)
+	if err != nil {
+		return false
+	}
+	for _, peer := range peers {
+		if peer.PublicKey == pubKey {
+			return true
+		}
+	}
+	return false
+}
+
+// convergePeerState returns confText with the peer for pubKey present (enable)
+// or absent (disable), and reports whether the bytes changed. The requested
+// state is compared against the configuration itself instead of being assumed:
+//
+//   - enabling a peer that already owns a [Peer] block returns the input
+//     untouched, so a repeated enable cannot append a duplicate section and the
+//     peer-only fields of that block survive;
+//   - disabling removes every [Peer] block for that public key through the
+//     shared removal helper.
+//
+// Callers must skip the remote write when changed is false. A peer that is
+// genuinely absent (enable) or genuinely present (disable) is still applied.
+func convergePeerState(confText, pubKey, clientIP, psk string, enable bool) (newConfig string, changed bool, err error) {
+	if enable {
+		if peerSectionPresent(confText, pubKey) {
+			return confText, false, nil
+		}
+		newConfig, err = upsertPeerInConfig(confText, peerSectionFor(false, pubKey, psk, clientIP, ""))
+		if err != nil {
+			return confText, false, err
+		}
+		return newConfig, newConfig != confText, nil
+	}
+	newConfig = removePeerFromConfig(confText, pubKey, clientIP)
+	return newConfig, newConfig != confText, nil
+}
+
 // peerSectionFor renders the [Peer] section to append to the server config.
 // Probe peers carry no PresharedKey line: the prober probes with psk="", so
 // both sides must derive IKpsk2 keys with a zero PSK.

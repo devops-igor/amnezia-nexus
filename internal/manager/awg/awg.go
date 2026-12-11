@@ -1622,7 +1622,6 @@ func (m *AWGManager) ToggleClient(ctx context.Context, server *models.Server, cl
 	for i := range clients {
 		if clients[i].ClientID == clientID {
 			target = &clients[i]
-			clients[i].UserData.Enabled = enable
 			break
 		}
 	}
@@ -1635,26 +1634,22 @@ func (m *AWGManager) ToggleClient(ctx context.Context, server *models.Server, cl
 		return err
 	}
 
-	var newConfig string
-	if enable {
-		psk := target.UserData.PSK
-		peerSec := fmt.Sprintf("\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n", clientID, psk, target.UserData.ClientIP)
-		newConfig = strings.TrimRight(confText, "\n") + "\n" + peerSec
-	} else {
-		sections := strings.Split(confText, "[")
-		var newSections []string
-		for _, sec := range sections {
-			if strings.TrimSpace(sec) == "" || strings.Contains(sec, clientID) {
-				continue
-			}
-			newSections = append(newSections, sec)
-		}
-		newConfig = "[" + strings.Join(newSections, "[")
-	}
-
-	if err := m.saveServerConfigPreservingParams(ctx, client, newConfig); err != nil {
+	// Converge on the requested state instead of rewriting the peer
+	// unconditionally: a repeat enable must not append a second [Peer] block
+	// for the same public key, and a repeat disable must not touch the file.
+	newConfig, configChanged, err := convergePeerState(confText, clientID, target.UserData.ClientIP, target.UserData.PSK, enable)
+	if err != nil {
 		return err
 	}
+	if configChanged {
+		if err := m.saveServerConfigPreservingParams(ctx, client, newConfig); err != nil {
+			return err
+		}
+	}
+	if target.UserData.Enabled == enable {
+		return nil
+	}
+	target.UserData.Enabled = enable
 	return m.saveClientsTable(ctx, client, clients)
 }
 
@@ -1931,20 +1926,15 @@ func (m *AWGManager) updateServerConfigPeer(ctx context.Context, client ssh.SSHC
 	if err != nil {
 		return err
 	}
-	var newConfig string
-	if enable {
-		peerSec := fmt.Sprintf("\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n", clientID, psk, clientIP)
-		newConfig = strings.TrimRight(confText, "\n") + "\n" + peerSec
-	} else {
-		sections := strings.Split(confText, "[")
-		var newSections []string
-		for _, sec := range sections {
-			if strings.TrimSpace(sec) == "" || strings.Contains(sec, clientID) {
-				continue
-			}
-			newSections = append(newSections, sec)
-		}
-		newConfig = "[" + strings.Join(newSections, "[")
+	// Same convergence rule as ToggleClient: the requested state is compared
+	// with the configuration before anything is written. A peer section that is
+	// already live is adopted as-is, so an edit cannot append a duplicate.
+	newConfig, changed, err := convergePeerState(confText, clientID, clientIP, psk, enable)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
 	}
 	return m.saveServerConfigPreservingParams(ctx, client, newConfig)
 }
