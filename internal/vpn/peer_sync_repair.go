@@ -238,15 +238,17 @@ func (s *peerSynchronizer) reconcileDivergenceAfterVerify(countsRefreshed bool) 
 // transition is unresolved stays closed instead of stranding its siblings. The
 // authority fence then re-checks each candidate against durable state at the
 // mutation boundary before it may be installed (issue #408 F408-02A).
-func (s *peerSynchronizer) finishPass(ctx context.Context, desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus, repair repairOutcome, configDrift error) []error {
+func (s *peerSynchronizer) finishPass(ctx context.Context, desired map[string]desiredPeer, actual map[string]clientawg.PeerStatus, repair repairOutcome, configDrift error, evidence *receiptPassEvidence) []error {
 	failures := append(repair.failures, s.retryPendingRevokes(ctx)...)
-	failures = append(failures, s.retryDurableSessionCloses(ctx)...)
+	durableFailures := s.retryDurableSessionCloses(ctx)
+	failures = append(failures, durableFailures...)
 	s.settleQuiesce(repair.quiesced, actual, desired, repair.present)
 
 	// Desired-set-driven Nexus routing cleanup (finding 4): independent of
 	// upstream peer presence. A missing upstream peer must never suppress
 	// Nexus session/route/accounting cleanup.
-	failures = append(failures, s.cleanupOrphanedRouting(ctx, desired, repair.removed)...)
+	cleanupFailures := s.cleanupOrphanedRouting(ctx, desired, repair.removed)
+	failures = append(failures, cleanupFailures...)
 	failures = appendConfigDrift(failures, configDrift)
 
 	// The owed-close addresses are read AFTER the retry above, so a pass that
@@ -254,8 +256,17 @@ func (s *peerSynchronizer) finishPass(ctx context.Context, desired map[string]de
 	// pass, and one that did not keeps exactly that address unauthorized
 	// (issue #408 F408-02B).
 	repair.owedAddresses = s.owedCloseAddresses()
+	evidence.repair = repair
+	evidence.uncertain = configDrift != nil || !repair.countsRefreshed
+	evidence.cleanupFailed = receiptCleanupUnknown(cleanupFailures) || (len(durableFailures) != 0 && len(repair.owedAddresses) == 0)
+	evidence.prepareRetirements(ctx, s)
+	// Explicit receipt retirement can discover a still-owed routing close.
+	// Include that obligation in the SAME publication withholding decision.
+	repair.owedAddresses = s.owedCloseAddresses()
+	evidence.repair = repair
+	evidence.captureJoined(s)
 	candidates, withheld := s.publishCandidates(desired, repair)
-	published, publishErr := s.publishDesired(ctx, candidates)
+	published, publishErr := s.publishDesired(ctx, candidates, evidence)
 	if publishErr != nil {
 		failures = append(failures, publishErr)
 	}
@@ -503,6 +514,10 @@ func (s *peerSynchronizer) authorityRevision() uint64 {
 func (s *peerSynchronizer) publishConvergence(covered uint64, err error) {
 	s.lcMu.Lock()
 	defer s.lcMu.Unlock()
+	s.publishConvergenceLocked(covered, err)
+}
+
+func (s *peerSynchronizer) publishConvergenceLocked(covered uint64, err error) {
 	if covered > s.doneRev.Load() {
 		s.convergeErr = err
 		s.doneRev.Store(covered)
@@ -554,4 +569,10 @@ func (s *peerSynchronizer) quiesceNotifyWorker() {
 
 // ConvergeTimeouts reports how many caller-visible convergence waits hit their
 // bound without the enforcement completing. Never silently zero when nonzero.
-func (s *peerSynchronizer) ConvergeTimeouts() uint64 { return s.timeouts.Load() }
+func (s *peerSynchronizer) ConvergeTimeouts() uint64 {
+	total := s.timeouts.Load()
+	if s.db != nil {
+		total += s.db.PeerSyncAwaitTimeouts()
+	}
+	return total
+}

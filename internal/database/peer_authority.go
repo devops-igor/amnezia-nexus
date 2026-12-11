@@ -36,7 +36,10 @@ package database
 // that can affect every portal peer at once (a server-wide connection delete)
 // are recorded globally.
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 // PeerAuthorityKey names one durable ownership identity a publication can be
 // bound to. A portal peer's authorization is derived from its connection row
@@ -193,25 +196,30 @@ func (state *peerAuthorityState) recordLocked(keys []PeerAuthorityKey, global bo
 //
 // A failed write records nothing: nothing changed, so nothing is invalidated.
 // The write itself must already be atomic; this wrapper adds no transaction.
-func (d *DB) commitAuthoritative(fn func() error, keys func() []PeerAuthorityKey, global bool) error {
-	state := &d.authority
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if err := fn(); err != nil {
-		return err
-	}
-	state.recordLocked(keys(), global)
-	return nil
+func (d *DB) commitAuthoritative(ctx context.Context, fn func() error, keys func() []PeerAuthorityKey, global bool) error {
+	return d.commitAuthoritativeConditional(ctx, fn, func() ([]PeerAuthorityKey, bool) {
+		return keys(), global
+	})
 }
 
 // commitAuthoritativeConditional is commitAuthoritative for a write whose
 // affected identities — or whether it invalidates every portal peer at all —
 // are only known after it ran. record reports both, and a write that changed
 // nothing records nothing.
-func (d *DB) commitAuthoritativeConditional(fn func() error, record func() ([]PeerAuthorityKey, bool)) error {
+func (d *DB) commitAuthoritativeConditional(ctx context.Context, fn func() error, record func() ([]PeerAuthorityKey, bool)) error {
+	return d.commitPeerAuthorityChange(ctx, "1 = 1", nil, fn, record)
+}
+
+// Background authority writers have no receipt members, but must invalidate
+// incompatible unresolved intent under the same write exclusion.
+func (d *DB) commitPeerAuthorityChange(ctx context.Context, where string, args []any, fn func() error, record func() ([]PeerAuthorityKey, bool)) error {
 	state := &d.authority
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	before, err := d.readPeerSyncProjections(ctx, where, args...)
+	if err != nil {
+		return err
+	}
 	if err := fn(); err != nil {
 		return err
 	}
@@ -220,6 +228,14 @@ func (d *DB) commitAuthoritativeConditional(fn func() error, record func() ([]Pe
 		return nil
 	}
 	state.recordLocked(keys, global)
+	after, err := d.readPeerSyncProjections(context.WithoutCancel(ctx), where, args...)
+	change := peerSyncWrite{before: before, after: after}
+	if err == nil {
+		d.supersedePeerSyncTargets(change.incompatible)
+	} else {
+		change.unknown = []PeerSyncTarget{{}}
+		d.failUnknownPeerSyncTargets(change)
+	}
 	return nil
 }
 

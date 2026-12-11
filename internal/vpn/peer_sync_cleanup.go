@@ -12,6 +12,12 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
 )
 
+// Enumeration failure leaves the cleanup domain unknown; local revoke errors
+// instead retain the exact pendingRevoke key for independent receipt evidence.
+type peerCleanupUnknown struct{ error }
+
+func (e peerCleanupUnknown) Unwrap() error { return e.error }
+
 // cleanupOrphanedRouting runs the routing-only teardown for live
 // portal-scope routing sessions whose peer is no longer desired, exactly
 // once per session lifecycle, through the same revokeSession callback the
@@ -52,7 +58,7 @@ func (s *peerSynchronizer) cleanupOrphanedRouting(ctx context.Context, desired m
 	if s.db != nil {
 		assignments, err := s.db.GetVPNClientIPAssignments(ctx)
 		if err != nil {
-			return []error{fmt.Errorf("enumerate portal client assignments: %w", err)}
+			return []error{peerCleanupUnknown{fmt.Errorf("enumerate portal client assignments: %w", err)}}
 		}
 		for _, a := range assignments {
 			if a.PeerKey == "" {
@@ -65,7 +71,7 @@ func (s *peerSynchronizer) cleanupOrphanedRouting(ctx context.Context, desired m
 	// independent of the durable rows.
 	liveKeys, err := s.livePortalSessionKeys(ctx, portalKeys)
 	if err != nil {
-		return []error{err}
+		return []error{peerCleanupUnknown{err}}
 	}
 	for key := range liveKeys {
 		portalKeys[key] = struct{}{}

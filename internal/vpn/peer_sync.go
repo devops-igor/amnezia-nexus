@@ -202,6 +202,8 @@ type peerSynchronizer struct {
 	// from a retired generation must neither serve a pass nor decrement
 	// the settled count (issue #729).
 	lcGen uint64
+	// observer belongs to lcGen; old passes cannot adopt a new generation.
+	observer *database.PeerSyncObserver
 	// runOwner is the generation currently inside reconcileNow (0: none),
 	// guarded by lcMu; running is its boolean projection. Tracking the
 	// owner stops a retired worker from clearing a NEWER generation's
@@ -312,12 +314,8 @@ func (s *peerSynchronizer) startNotifyWorker() (stop func() error, err error) {
 		s.lcMu.Unlock()
 		return nil, errors.New("peer sync notify worker already started")
 	}
-	// wake is the capacity-1 coalescing token channel: kick's non-blocking
-	// send queues at most one pending reconcile per burst and never blocks,
-	// even when the worker is mid-reconcile. Shutdown uses a separate
-	// stopCh that stop closes: the worker never ranges over a channel the
-	// sender can rewrite or close, so the drain cannot hang on a nil or
-	// closed-channel receive race (the round-4a Stop hang).
+	// Capacity one coalesces nonblocking wakes; only the separate stopCh
+	// is closed, so the worker never receives from a retired wake channel.
 	wake := make(chan struct{}, 1)
 	// Every start opens a new accounting generation: the worker captures it
 	// so a pass it still owns after the stop transition cannot be mistaken
@@ -329,10 +327,7 @@ func (s *peerSynchronizer) startNotifyWorker() (stop func() error, err error) {
 			select {
 			case wake <- struct{}{}:
 			default:
-				// A reconcile is already queued or running: coalesced.
-				// The queued run re-reads durable state afresh, so it
-				// observes every commit that happened before it
-				// started. Never blocks: safe from under Service.mu.
+				// A successor pass is already queued.
 			}
 		},
 		armed: true,
@@ -346,12 +341,20 @@ func (s *peerSynchronizer) startNotifyWorker() (stop func() error, err error) {
 
 	stopCh := make(chan struct{})
 	done := make(chan struct{})
-	go s.runNotifyWorker(gen, wake, stopCh, done)
+	attached := make(chan *database.PeerSyncObserver, 1)
+	go s.runNotifyWorker(gen, attached, wake, stopCh, done)
+	observer, err := s.attachReceiptObserver(gen)
+	if err != nil {
+		s.retireNotifyWorker(stopCh)
+		<-done
+		return nil, err
+	}
+	attached <- observer
 
 	var stopOnce sync.Once
 	return func() error {
 		// Idempotent: teardown paths may stop an already-stopped worker.
-		stopOnce.Do(func() { s.retireNotifyWorker(stopCh) })
+		stopOnce.Do(func() { observer.Retire(); s.retireNotifyWorker(stopCh) })
 		select {
 		case <-done:
 			return nil
@@ -364,8 +367,14 @@ func (s *peerSynchronizer) startNotifyWorker() (stop func() error, err error) {
 // runNotifyWorker is the serialized reconcile loop of one generation. It
 // closes done when it exits, which is what the stop closure's bounded drain
 // waits on.
-func (s *peerSynchronizer) runNotifyWorker(gen uint64, wake chan struct{}, stopCh <-chan struct{}, done chan<- struct{}) {
+func (s *peerSynchronizer) runNotifyWorker(gen uint64, attached <-chan *database.PeerSyncObserver, wake chan struct{}, stopCh <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
+	var observer *database.PeerSyncObserver
+	select {
+	case observer = <-attached:
+	case <-stopCh:
+		return
+	}
 	for {
 		select {
 		case <-stopCh:
@@ -379,20 +388,14 @@ func (s *peerSynchronizer) runNotifyWorker(gen uint64, wake chan struct{}, stopC
 				// count.
 				return
 			}
-			s.serveNotifyPass(gen, wake)
+			s.serveNotifyPass(gen, observer, wake)
 		}
 	}
 }
 
-// serveNotifyPass runs one claimed reconcile and re-arms the wake token if
-// more notifications queued behind it. It serves exactly one token; counts
-// whose kick coalesced into it are re-armed afterwards so the backlog always
-// drains. The pass snapshots its durable coverage watermark before it reads
-// intent and publishes that watermark with its outcome, so its acknowledgement
-// is attributable to exactly the access commits it covered (issue #408
-// F408-06D).
-func (s *peerSynchronizer) serveNotifyPass(gen uint64, wake chan<- struct{}) {
-	outcome := s.reconcilePass(context.Background(), reportingPass)
+// serveNotifyPass runs one claimed pass and re-arms coalesced notifications.
+func (s *peerSynchronizer) serveNotifyPass(gen uint64, observer *database.PeerSyncObserver, wake chan<- struct{}) {
+	outcome := s.reconcileReceiptPass(context.Background(), reportingPass, observer)
 	// ack, not pass: a standing refusal of ANOTHER row is not this change's
 	// failure (issue #408 F408-06C), and a refusal the pass did not cover is
 	// never recorded (see recordQuarantines), so the pass that covers it must
@@ -461,12 +464,14 @@ func (s *peerSynchronizer) beginNotifyPass(gen uint64) bool {
 // convergence for a pass that is still running (issue #729).
 func (s *peerSynchronizer) endNotifyPass(gen uint64, covered uint64, err error) {
 	s.lcMu.Lock()
+	defer s.lcMu.Unlock()
 	if s.runOwner == gen {
 		s.runOwner = 0
 		s.running.Store(false)
 	}
-	s.lcMu.Unlock()
-	s.publishConvergence(covered, err)
+	if gen == s.lcGen {
+		s.publishConvergenceLocked(covered, err)
+	}
 }
 
 // peerSyncDrainTimeout bounds the stop-time wait for an in-flight reconcile.
@@ -510,12 +515,9 @@ func (s *peerSynchronizer) enqueuePeerReconcile() {
 	// armed, and the stop transition settles the count under the same lock,
 	// so the two can no longer interleave.
 	s.lcMu.Lock()
-	kick, armed := s.lcState.kick, s.lcState.armed
-	if armed && kick != nil {
-		s.pending.Add(1)
-	}
+	accepted := s.enqueueGenerationLocked(s.lcGen)
 	s.lcMu.Unlock()
-	if !armed || kick == nil {
+	if !accepted {
 		reason := "peer sync notify worker is not running"
 		if s.stoppedFlag.Load() {
 			reason = "peer sync notify worker stopped before enforcement"
@@ -529,10 +531,6 @@ func (s *peerSynchronizer) enqueuePeerReconcile() {
 		s.publishConvergence(s.authorityRevision(), errPeerSyncNotEnqueued(reason))
 		return
 	}
-	// kick is the non-blocking coalescing wake, so it never blocks and
-	// needs no lock; it is called outside lcMu because the worker takes
-	// lcMu to claim the token.
-	kick()
 }
 
 // errPeerSyncNotEnqueued marks a notification whose enforcement could not be
@@ -826,12 +824,7 @@ func (s *peerSynchronizer) desired(ctx context.Context) (map[string]desiredPeer,
 }
 
 func eligiblePeer(u models.User, c models.UserConnection, now time.Time) bool {
-	return u.Enabled &&
-		(u.ExpiresAt == nil || u.ExpiresAt.IsZero() || !now.After(*u.ExpiresAt)) &&
-		(u.ExpirationDate == nil || u.ExpirationDate.IsZero() || !now.After(*u.ExpirationDate)) &&
-		(u.TrafficLimit <= 0 || u.TrafficUsed < u.TrafficLimit) &&
-		c.ClientParams["disabled"] != true && c.ClientParams["config_regeneration_required"] != true &&
-		c.ClientParams["quarantined_ip_collision"] == nil
+	return database.EligiblePeer(u, c, now)
 }
 
 func (s *peerSynchronizer) peerFromConnection(c models.UserConnection, block netip.Prefix) (desiredPeer, bool, bool) {
@@ -887,6 +880,10 @@ func isIPv4Broadcast(block netip.Prefix, ip netip.Addr) bool {
 // withdrawn. The upstream device's Status is the only source used for actual
 // peer state.
 func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quarantineBookkeeping) passOutcome {
+	return s.reconcileReceiptPass(ctx, bookkeeping, s.receiptObserver())
+}
+
+func (s *peerSynchronizer) reconcileReceiptPass(ctx context.Context, bookkeeping quarantineBookkeeping, observer *database.PeerSyncObserver) passOutcome {
 	// The immutable collaborators are checked before locking; s.portal is
 	// read only under s.mu, because setPortalDeviceForTest may swap it while
 	// the notify worker is mid-reconcile.
@@ -895,9 +892,7 @@ func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quaran
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.portal == nil {
-		return failedPass(0, errors.New("peer synchronizer is not initialized"))
-	}
+
 	// COVERAGE WATERMARK (issue #408 F408-06D). This is the durable access
 	// revision the pass covers, read after it owns s.mu and BEFORE the
 	// durable read below. Every commit at or below it is already durable and
@@ -907,6 +902,11 @@ func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quaran
 	// both use this value, so neither can consume a change the pass did not
 	// cover (see recordQuarantines).
 	covered := s.authorityRevision()
+	evidence := &receiptPassEvidence{observer: observer, covered: covered, obligations: observer.Snapshot(covered)}
+	defer evidence.failUnsettled(s.db)
+	if s.portal == nil {
+		return failedPass(covered, errors.New("peer synchronizer is not initialized"))
+	}
 	configDrift := s.portalConfigDrift(ctx)
 	s.status.PortalConfigRestartRequired = configDrift != nil
 	// The desired map drives the repair below. It is a SNAPSHOT and the repair
@@ -998,7 +998,7 @@ func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quaran
 	// handoff, so it must not be forgotten (issue #408 F408-02). The same
 	// applies to a session row whose durable delete failed: it is retried
 	// until the row is verifiably gone (issue #408 F408-02B).
-	failures := s.finishPass(ctx, desired, actual, repair, configDrift)
+	failures := s.finishPass(ctx, desired, actual, repair, configDrift, evidence)
 	return s.settlePass(covered, desired, repair, failures, bookkeeping)
 }
 

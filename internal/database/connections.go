@@ -369,34 +369,7 @@ func (d *DB) deleteConnectionByClientID(ctx context.Context, clientID string, se
 // revokes access: the immediate live-session teardown runs after the commit
 // (issue #391 round 4a, finding 3), then reconciliation is requested.
 func (d *DB) ToggleConnection(ctx context.Context, id string, enabled bool) (bool, error) {
-	var rows int64
-	// Enabling or disabling a portal connection is a committed access change:
-	// a publication that read durable intent before it must not republish this
-	// ownership from the older snapshot (issue #408 F408-02A).
-	err := d.commitAuthoritative(func() error {
-		var execErr error
-		rows, execErr = d.writeConnectionDisabledFlag(ctx, id, enabled)
-		return execErr
-	}, func() []PeerAuthorityKey {
-		if rows == 0 {
-			return nil
-		}
-		return []PeerAuthorityKey{{ConnectionID: id}}
-	}, false)
-	if err != nil || rows == 0 {
-		return false, err
-	}
-	if !enabled {
-		if conn, getErr := d.GetConnection(ctx, id); getErr == nil && conn != nil {
-			d.recordPeerRevoke(ctx, PeerRevokeEvent{
-				Kind:        PeerRevokeConnection,
-				UserID:      conn.UserID,
-				ClientID:    conn.ClientID,
-				PortalScope: portalScopedConnection(conn),
-			})
-		}
-	}
-	return true, d.notifyPeerChange(ctx)
+	return d.togglePeerSyncConnection(ctx, id, enabled)
 }
 
 // writeConnectionDisabledFlag writes the disabled flag and reports the affected

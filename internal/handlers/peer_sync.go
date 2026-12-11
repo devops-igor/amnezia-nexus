@@ -49,3 +49,14 @@ func (h *Handlers) peerChangeConvergedContext(w http.ResponseWriter, ctx context
 	}
 	return true
 }
+
+// peerChangeReceiptConvergedContext confirms only the originating operation.
+// Await seals its writes and does not consult the legacy global confirmation.
+// A nil receipt is a contract error, never a fallback to unrelated work.
+func (h *Handlers) peerChangeReceiptConvergedContext(w http.ResponseWriter, ctx context.Context, receipt *database.PeerSyncReceipt) bool {
+	if err := receipt.Await(ctx); err != nil {
+		h.peerChangeError(w, err)
+		return false
+	}
+	return true
+}

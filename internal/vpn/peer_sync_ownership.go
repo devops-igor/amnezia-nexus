@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
@@ -92,11 +93,11 @@ func (s *peerSynchronizer) publishCandidates(desired map[string]desiredPeer, rep
 // published; it is empty (with an error) when the decision could not be made at
 // all, in which case the pass fails closed and withdraws what it would otherwise
 // have authorized.
-func (s *peerSynchronizer) publishDesired(ctx context.Context, candidates map[string]desiredPeer) (map[string]struct{}, error) {
+func (s *peerSynchronizer) publishDesired(ctx context.Context, candidates map[string]desiredPeer, evidence *receiptPassEvidence) (map[string]struct{}, error) {
 	keys := sortedKeysOf(candidates)
 	owners := s.retainCandidates(candidates, keys)
 
-	fence := &publicationFence{synchronizer: s, ctx: ctx, keys: keys, candidates: candidates}
+	fence := &publicationFence{synchronizer: s, ctx: ctx, keys: keys, candidates: candidates, receipts: evidence}
 	if s.prePublishHook != nil {
 		s.prePublishHook()
 	}
@@ -151,6 +152,7 @@ func publicationResult(keys, withheld []string) (map[string]struct{}, error) {
 // durable-authority state observed under the publication exclusion, and the
 // candidates the final read withdrew.
 type publicationFence struct {
+	receipts     *receiptPassEvidence
 	synchronizer *peerSynchronizer
 	ctx          context.Context
 	keys         []string
@@ -171,9 +173,15 @@ type publicationFence struct {
 func (f *publicationFence) plan(commit func(ingress.Publication) error) error {
 	release := f.synchronizer.db.LockPeerAuthorityRead()
 	defer release()
-	current, _, err := f.synchronizer.readDesired(f.ctx)
+	ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
+	defer cancel()
+	current, _, err := f.synchronizer.readDesired(ctx)
 	if err != nil {
 		return fmt.Errorf("re-read durable ownership before publication: %w", err)
+	}
+	final, err := f.readReceiptTargets()
+	if err != nil {
+		return err
 	}
 	f.authorityNow = f.synchronizer.db.PeerAuthorityBaseline(desiredAuthorityKeys(f.candidates))
 	if f.synchronizer.preSwapHook != nil {
@@ -194,6 +202,7 @@ func (f *publicationFence) plan(commit func(ingress.Publication) error) error {
 		return err
 	}
 	f.selected = selected
+	f.settleReceipts(current, final)
 	return nil
 }
 

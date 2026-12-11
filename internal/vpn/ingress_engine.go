@@ -189,6 +189,8 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 		_ = portal.Close()
 		return nil, fmt.Errorf("ingress engine: subscribe peer changes: %w", err)
 	}
+	detach := unsubscribe
+	unsubscribe = func() { peerSync.retireReceiptObserver(); detach() }
 	// Every access commit already recorded predates this subscription and will
 	// be installed by the synchronous initial reconciliation below. Claiming
 	// that durable revision as the coverage base keeps a caller whose watermark
@@ -450,6 +452,7 @@ func (e *IngressEngine) Stop() error {
 	}
 
 	// c) Unsubscribe peer changes & stop peer sync worker.
+	e.peerSync.retireReceiptObserver()
 	if e.unsubscribePeerChanges != nil {
 		e.unsubscribePeerChanges()
 	}
