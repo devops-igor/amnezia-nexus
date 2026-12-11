@@ -105,7 +105,7 @@ func ProbeAWGEndpointRange(ctx context.Context, endpoint string, serverPubKey st
 // extractHeaderProtectionKey extracts the base64 header protection key from an
 // awgParams object (map[string]any or map[string]string). Returns "" when absent.
 func extractHeaderProtectionKey(awgParams any) string {
-	v, _ := getMapParamValue(awgParams, "header_protection_key", "hpkey", "HeaderProtectionKey", "headerprotectionkey")
+	v, _ := getMapParamValue(awgParams, AWGParameterKeys(AWGParamHeaderProtectionKey)...)
 	return v
 }
 
@@ -182,141 +182,120 @@ func extractJunkPreambles(awgParams map[string]any) [][]byte {
 	return preambles
 }
 
+// getMapParamValue resolves one parameter from the keys its readers accept,
+// preferring the earlier spelling in keys when the record carries more than one.
+// A stored key matches when it normalizes to the same form as an accepted
+// spelling, so case and separators never decide whether a record's parameter is
+// read: the parameter table in params.go is what decides.
 func getMapParamValue(awgParams any, keys ...string) (string, bool) {
-	normalizeKey := func(s string) string {
-		return strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(s, "_", ""), "-", ""))
+	rank := make(map[string]int, len(keys))
+	for i, k := range keys {
+		if _, seen := rank[NormalizeAWGParameterKey(k)]; !seen {
+			rank[NormalizeAWGParameterKey(k)] = i
+		}
 	}
+	best, bestRank := "", len(keys)
+	for key, value := range awgParameterValues(awgParams) {
+		if r, accepts := rank[NormalizeAWGParameterKey(key)]; accepts && r < bestRank {
+			best, bestRank = value, r
+		}
+	}
+	return best, bestRank < len(keys)
+}
+
+// awgParameterValues returns the parameters a stored record carries, with the
+// empty and nil values a reader must not select already dropped. Both supported
+// representations answer the same map, so a reader resolves a parameter the same
+// way whichever one it was handed.
+func awgParameterValues(awgParams any) map[string]string {
 	switch m := awgParams.(type) {
 	case map[string]any:
-		for _, k := range keys {
-			nk := normalizeKey(k)
-			for mk, v := range m {
-				if (strings.EqualFold(mk, k) || normalizeKey(mk) == nk) && v != nil && fmt.Sprint(v) != "" {
-					return fmt.Sprint(v), true
-				}
+		values := make(map[string]string, len(m))
+		for key, raw := range m {
+			if raw == nil {
+				continue
+			}
+			if value := fmt.Sprint(raw); value != "" {
+				values[key] = value
 			}
 		}
+		return values
 	case map[string]string:
-		for _, k := range keys {
-			nk := normalizeKey(k)
-			for mk, v := range m {
-				if (strings.EqualFold(mk, k) || normalizeKey(mk) == nk) && v != "" {
-					return v, true
-				}
+		values := make(map[string]string, len(m))
+		for key, value := range m {
+			if value != "" {
+				values[key] = value
 			}
 		}
+		return values
 	}
-	return "", false
+	return nil
 }
 
 // ExtractAWGExplicitParams extracts H1, H2, S1, S2 from an awgParams object (map[string]any or map[string]string).
 // It returns found=true ONLY if at least one explicit header limit or junk parameter key is present and parsed.
 func ExtractAWGExplicitParams(awgParams any) (h1, h2 uint32, s1, s2 int, found bool) {
-	s1 = -1
-	s2 = -1
-	if awgParams == nil {
-		return 0, 0, -1, -1, false
-	}
-
-	if v, ok := getMapParamValue(awgParams, "init_packet_magic_header", "h1"); ok {
-		if hr, err := models.ParseHeaderRange(v); err == nil && !hr.IsZero() {
-			h1 = hr.Lo
-			found = true
-		}
-	}
-	if v, ok := getMapParamValue(awgParams, "response_packet_magic_header", "h2"); ok {
-		if hr, err := models.ParseHeaderRange(v); err == nil && !hr.IsZero() {
-			h2 = hr.Lo
-			found = true
-		}
-	}
-	if v, ok := getMapParamValue(awgParams, "init_packet_junk_size", "s1"); ok {
-		if num, err := strconv.Atoi(v); err == nil && num >= 0 {
-			s1 = num
-			found = true
-		}
-	}
-	if v, ok := getMapParamValue(awgParams, "response_packet_junk_size", "s2"); ok {
-		if num, err := strconv.Atoi(v); err == nil && num >= 0 {
-			s2 = num
-			found = true
-		}
-	}
-
-	if !found {
-		// Check for other explicit AWG obfuscation keys
-		for _, k := range []string{
-			"underload_packet_magic_header", "h3",
-			"transport_packet_magic_header", "h4",
-			"underload_packet_junk_size", "s3",
-			"transport_packet_junk_size", "s4",
-			"junk_packet_count", "jc",
-			"junk_packet_min_size", "jmin",
-			"junk_packet_max_size", "jmax",
-			"header_protection_key", "hpkey", "HeaderProtectionKey",
-		} {
-			if _, ok := getMapParamValue(awgParams, k); ok {
-				found = true
-				break
-			}
-		}
-	}
-
-	return h1, h2, s1, s2, found
+	rangeH1, rangeH2, s1, s2, found := awgExplicitHeaderValues(awgParams)
+	return rangeH1.Lo, rangeH2.Lo, s1, s2, found
 }
 
 // ExtractAWGExplicitRanges extracts H1, H2 as HeaderRange, and S1, S2 from an awgParams object (map[string]any or map[string]string).
 func ExtractAWGExplicitRanges(awgParams any) (h1, h2 models.HeaderRange, s1, s2 int, found bool) {
-	s1 = -1
-	s2 = -1
+	return awgExplicitHeaderValues(awgParams)
+}
+
+// awgExplicitHeaderValues resolves the header and junk parameters a stored
+// record states explicitly. Both exported forms of this read derive from it, so
+// the shorter uint32 form and the range form cannot disagree about a record.
+func awgExplicitHeaderValues(awgParams any) (h1, h2 models.HeaderRange, s1, s2 int, found bool) {
+	s1, s2 = -1, -1
 	if awgParams == nil {
-		return models.HeaderRange{}, models.HeaderRange{}, -1, -1, false
+		return h1, h2, s1, s2, false
 	}
+	h1, foundH1 := awgExplicitHeaderRange(awgParams, AWGParamInitMagicHeader)
+	h2, foundH2 := awgExplicitHeaderRange(awgParams, AWGParamResponseMagicHeader)
+	var foundS1, foundS2 bool
+	if s1, foundS1 = awgExplicitJunkSize(awgParams, AWGParamInitPacketJunkSize); !foundS1 {
+		s1 = -1
+	}
+	if s2, foundS2 = awgExplicitJunkSize(awgParams, AWGParamResponsePacketJunkSize); !foundS2 {
+		s2 = -1
+	}
+	if foundH1 || foundH2 || foundS1 || foundS2 {
+		return h1, h2, s1, s2, true
+	}
+	// Another explicit obfuscation parameter proves an explicit configuration
+	// just as H1/H2/S1/S2 do. The set is named by parameter and resolved through
+	// the shared table, so every spelling a reader accepts counts here too.
+	return h1, h2, s1, s2, anyAWGParameterPresent(awgParams, awgExplicitObfuscationParameters)
+}
 
-	if v, ok := getMapParamValue(awgParams, "init_packet_magic_header", "h1"); ok {
-		if hr, err := models.ParseHeaderRange(v); err == nil && !hr.IsZero() {
-			h1 = hr
-			found = true
-		}
+// awgExplicitHeaderRange reads one magic-header parameter as the range it
+// states. An unreadable or degenerate value is not a stated header.
+func awgExplicitHeaderRange(awgParams any, canonical string) (models.HeaderRange, bool) {
+	raw, ok := getMapParamValue(awgParams, AWGParameterKeys(canonical)...)
+	if !ok {
+		return models.HeaderRange{}, false
 	}
-	if v, ok := getMapParamValue(awgParams, "response_packet_magic_header", "h2"); ok {
-		if hr, err := models.ParseHeaderRange(v); err == nil && !hr.IsZero() {
-			h2 = hr
-			found = true
-		}
+	header, err := models.ParseHeaderRange(raw)
+	if err != nil || header.IsZero() {
+		return models.HeaderRange{}, false
 	}
-	if v, ok := getMapParamValue(awgParams, "init_packet_junk_size", "s1"); ok {
-		if num, err := strconv.Atoi(v); err == nil && num >= 0 {
-			s1 = num
-			found = true
-		}
-	}
-	if v, ok := getMapParamValue(awgParams, "response_packet_junk_size", "s2"); ok {
-		if num, err := strconv.Atoi(v); err == nil && num >= 0 {
-			s2 = num
-			found = true
-		}
-	}
+	return header, true
+}
 
-	if !found {
-		for _, k := range []string{
-			"underload_packet_magic_header", "h3",
-			"transport_packet_magic_header", "h4",
-			"underload_packet_junk_size", "s3",
-			"transport_packet_junk_size", "s4",
-			"junk_packet_count", "jc",
-			"junk_packet_min_size", "jmin",
-			"junk_packet_max_size", "jmax",
-			"header_protection_key", "hpkey", "HeaderProtectionKey",
-		} {
-			if _, ok := getMapParamValue(awgParams, k); ok {
-				found = true
-				break
-			}
-		}
+// awgExplicitJunkSize reads one junk-size parameter. A negative or unreadable
+// value is not a stated size.
+func awgExplicitJunkSize(awgParams any, canonical string) (int, bool) {
+	raw, ok := getMapParamValue(awgParams, AWGParameterKeys(canonical)...)
+	if !ok {
+		return 0, false
 	}
-
-	return h1, h2, s1, s2, found
+	size, err := strconv.Atoi(raw)
+	if err != nil || size < 0 {
+		return 0, false
+	}
+	return size, true
 }
 
 // ExtractAWGHeaderRanges extracts H1, H2 as HeaderRange, and S1, S2 from an awgParams object.
