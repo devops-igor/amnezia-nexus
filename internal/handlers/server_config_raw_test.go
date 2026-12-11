@@ -93,6 +93,18 @@ func (h *rawConfigHost) run(_ context.Context, cmd string) (string, string, int,
 			return "", "lock unavailable", 2, nil
 		}
 		return "", "", 0, nil
+	case strings.HasPrefix(cmd, "cp -p "):
+		content, ok := h.files[rawConfigTestUnquote(fields[2])]
+		if !ok {
+			return "", "no such predecessor", 1, nil
+		}
+		dest := rawConfigTestUnquote(fields[3])
+		h.files[dest] = append([]byte(nil), content...)
+		if len(fields) == 8 && fields[5] == "mv" {
+			h.files[rawConfigTestUnquote(fields[7])] = h.files[dest]
+			delete(h.files, dest)
+		}
+		return "", "", 0, nil
 	case len(fields) >= 2 && fields[0] == "docker" && fields[1] == "cp":
 		h.events = append(h.events, "cp")
 		if len(fields) != 4 {

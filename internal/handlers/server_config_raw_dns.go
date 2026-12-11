@@ -34,7 +34,15 @@ const (
 // verifies both the running state and the file the container reports.
 func (s *rawConfigSave) applyDNS() error {
 	backupPath := s.path + rawConfigBackupSuffix
+	savedBackup := backupPath + ".saved"
 	pendingPath := s.path + rawConfigPendingSuffix
+	// Do not overwrite the evidence of an unresolved predecessor on retry.
+	for _, path := range []string{backupPath, savedBackup} {
+		exists, err := s.client.FileExists(s.ctx, path)
+		if exists || err != nil {
+			return &rawConfigStepError{rawConfigStepRefuse, "A prior DNS recovery copy may still be on the server. Resolve it before saving again.", err}
+		}
+	}
 	if err := s.dockerCopyFromDNSContainer(s.ctx, rawConfigDNSContainerPath, backupPath); err != nil {
 		return &rawConfigStepError{rawConfigStepApply, "The DNS container did not expose a configuration file to replace.", err}
 	}
@@ -42,23 +50,29 @@ func (s *rawConfigSave) applyDNS() error {
 		s.cleanupDNSFiles(pendingPath, backupPath)
 		return err
 	}
+	if s.existed {
+		_, stderr, code, err := s.client.RunSudoCommand(s.ctx, "cp -p "+ssh.EscapeShellArg(s.path)+" "+ssh.EscapeShellArg(savedBackup))
+		if err != nil || code != 0 {
+			s.cleanupDNSFiles(pendingPath, backupPath, savedBackup)
+			return &rawConfigStepError{rawConfigStepStore, "Failed to retain the previous saved DNS configuration. Nothing was applied.", commandFailure("back up DNS config", code, stderr, err)}
+		}
+	}
 	if err := s.client.UploadSudoFile(s.ctx, s.path, s.text, rawConfigMode(s.protocol)); err != nil {
-		s.cleanupDNSFiles(pendingPath, backupPath)
-		return &rawConfigStepError{rawConfigStepStore, "Failed to store the configuration on the server.", err}
+		return s.recoverDNSStoreFailure(pendingPath, backupPath, savedBackup, &rawConfigStepError{rawConfigStepStore, "Failed to store the configuration on the server.", err})
 	}
 	if err := s.dockerCopyToDNSContainer(s.ctx, s.path, rawConfigDNSContainerPath); err != nil {
-		return s.rollbackDNS(pendingPath, backupPath, &rawConfigStepError{rawConfigStepApply, "The DNS container did not accept the configuration.", err})
+		return s.rollbackDNS(pendingPath, backupPath, savedBackup, &rawConfigStepError{rawConfigStepApply, "The DNS container did not accept the configuration.", err})
 	}
 	if err := s.restartDNSContainer(s.ctx); err != nil {
-		return s.rollbackDNS(pendingPath, backupPath, &rawConfigStepError{rawConfigStepReload, "The DNS container could not be restarted with the new configuration.", err})
+		return s.rollbackDNS(pendingPath, backupPath, savedBackup, &rawConfigStepError{rawConfigStepReload, "The DNS container could not be restarted with the new configuration.", err})
 	}
 	if err := s.verifyDNSRunning(s.ctx); err != nil {
-		return s.rollbackDNS(pendingPath, backupPath, &rawConfigStepError{rawConfigStepVerify, "The DNS container did not report a healthy running state after the reload.", err})
+		return s.rollbackDNS(pendingPath, backupPath, savedBackup, &rawConfigStepError{rawConfigStepVerify, "The DNS container did not report a healthy running state after the reload.", err})
 	}
 	if err := s.verifyDNSContainerText(s.ctx); err != nil {
-		return s.rollbackDNS(pendingPath, backupPath, &rawConfigStepError{rawConfigStepVerify, "The configuration the DNS container reports after the reload does not match the saved text.", err})
+		return s.rollbackDNS(pendingPath, backupPath, savedBackup, &rawConfigStepError{rawConfigStepVerify, "The configuration the DNS container reports after the reload does not match the saved text.", err})
 	}
-	s.cleanupDNSFiles(pendingPath, backupPath)
+	s.cleanupDNSFiles(pendingPath, backupPath, savedBackup)
 	return nil
 }
 
@@ -89,28 +103,72 @@ func (s *rawConfigSave) stageDNSConfig(pendingPath string) error {
 	return nil
 }
 
+// recoverDNSStoreFailure handles a stored-file upload that returned an error
+// after it may already have replaced the destination. The upload helper moves
+// the new bytes into place and then applies mode and owner, so a later failure
+// or a lost acknowledgement leaves the new text on the host while the container
+// still serves the previous one. The save is therefore refused only after the
+// saved file is back on the generation this save started from; the staged
+// candidate and the captured container copy are kept when that cannot be
+// established, because they are what recovery needs.
+func (s *rawConfigSave) recoverDNSStoreFailure(pendingPath, backupPath, savedBackup string, storeErr error) error {
+	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 30*time.Second)
+	defer cancel()
+	// Restore even if the bytes already match: the failed upload may have
+	// replaced the inode but not finished setting its mode or ownership.
+	if err := s.restoreDNSHostFile(recoveryCtx, pendingPath, savedBackup); err != nil {
+		return &rawConfigStepError{rawConfigStepRollback, "The previous saved DNS configuration could not be confirmed after the upload error. Recovery copies were retained; check the server before saving again.", errors.Join(storeErr, err)}
+	}
+	s.cleanupDNSFiles(pendingPath, backupPath, savedBackup)
+	return storeErr
+}
+
+func (s *rawConfigSave) restoreDNSHostFile(ctx context.Context, pendingPath, savedBackup string) error {
+	if s.existed {
+		stage := ssh.EscapeShellArg(pendingPath)
+		cmd := "cp -p " + ssh.EscapeShellArg(savedBackup) + " " + stage + " && mv " + stage + " " + ssh.EscapeShellArg(s.path)
+		if _, stderr, code, err := s.client.RunSudoCommand(ctx, cmd); err != nil || code != 0 {
+			return commandFailure("restore saved DNS config", code, stderr, err)
+		}
+	} else {
+		// A checked removal restores the absent predecessor without using SFTP
+		// Stat, which cannot be interrupted by the recovery context.
+		return s.restoreSavedFile(ctx)
+	}
+	content, err := readRawConfigText(ctx, s.client, rawConfigReadCommand(s.path))
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(content, s.previous) {
+		return errors.New("saved DNS configuration does not match its predecessor after restore")
+	}
+	return nil
+}
+
 // rollbackDNS restores the configuration the container read before this save and
 // then restores the saved file, restarting only when a changed container file
 // could be in effect.
-func (s *rawConfigSave) rollbackDNS(pendingPath, backupPath string, applyErr error) error {
+func (s *rawConfigSave) rollbackDNS(pendingPath, backupPath, savedBackup string, applyErr error) error {
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), 30*time.Second)
 	defer cancel()
 	var rollbackErrs []error
 	if err := s.dockerCopyToDNSContainer(rbCtx, backupPath, rawConfigDNSContainerPath); err != nil {
 		rollbackErrs = append(rollbackErrs, fmt.Errorf("restore the container configuration: %w", err))
 	}
-	if err := s.restoreSavedFile(rbCtx); err != nil {
+	if err := s.restoreDNSHostFile(rbCtx, pendingPath, savedBackup); err != nil {
 		rollbackErrs = append(rollbackErrs, err)
 	}
-	if err := s.restartDNSContainer(rbCtx); err != nil {
-		rollbackErrs = append(rollbackErrs, fmt.Errorf("restart the DNS container with the previous configuration: %w", err))
-	} else if err := s.verifyDNSRunning(rbCtx); err != nil {
-		rollbackErrs = append(rollbackErrs, fmt.Errorf("verify the DNS container after the restore: %w", err))
+	if len(rollbackErrs) == 0 {
+		if err := s.restartDNSContainer(rbCtx); err != nil {
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("restart the DNS container with the previous configuration: %w", err))
+		} else if err := s.verifyDNSRunning(rbCtx); err != nil {
+			rollbackErrs = append(rollbackErrs, fmt.Errorf("verify the DNS container after the restore: %w", err))
+		}
 	}
-	s.cleanupDNSFiles(pendingPath, backupPath)
 	if len(rollbackErrs) > 0 {
-		return &rawConfigStepError{rawConfigStepRollback, "The new configuration was not applied and the previous one could not be restored; check the DNS service on the server.", errors.Join(append([]error{applyErr}, rollbackErrs...)...)}
+		return &rawConfigStepError{rawConfigStepRollback, "The previous DNS configuration could not be confirmed after the apply error. Recovery copies were retained; check the server before saving again.", errors.Join(append([]error{applyErr}, rollbackErrs...)...)}
 	}
+	s.cleanupDNSFiles(pendingPath, backupPath, savedBackup)
 	return applyErr
 }
 
