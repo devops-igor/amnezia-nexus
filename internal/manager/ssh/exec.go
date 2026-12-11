@@ -115,11 +115,11 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		}
 		session = res.session
 	}
-	// The signal and the close both write to the SSH transport and wait for
-	// their replies, so they are not run on the cancellation path below: doing
-	// that inline would hold the caller past the deadline that just fired. The
-	// session is closed here instead of from a deferred call so that path can
-	// hand it to a background goroutine without closing it twice.
+	// The signal and the close both write to the SSH transport, and a write to a
+	// connection that stopped draining blocks; running them inline would hold the
+	// caller past the deadline that just fired. The session is closed here
+	// instead of from a deferred call so that path can hand it to a background
+	// goroutine without closing it twice.
 	abandoned := false
 	defer func() {
 		if !abandoned {
