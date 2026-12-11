@@ -362,11 +362,21 @@ func (m *testMockSSHClient) handleAWGProvisioning(cmd string) (string, string, i
 		}
 		return "ok", "", 0, nil, true
 	}
-	if strings.Contains(cmd, "tar -xOf") || strings.Contains(cmd, "showconf awg0") {
+	if strings.Contains(cmd, "tar -xOf") {
 		if content, ok := m.uploadedFiles["/opt/amnezia/awg/awg0.conf"]; ok {
 			return string(content), "", 0, nil, true
 		}
 		return "", "configuration unavailable", 1, nil, true
+	}
+	if strings.Contains(cmd, "showconf awg0") {
+		// The running interface is read back for peer convergence. These
+		// fixtures model a host whose only configuration source is the
+		// upload below, so an absent upload is an interface holding no
+		// peers rather than an unreadable one.
+		if content, ok := m.uploadedFiles["/opt/amnezia/awg/awg0.conf"]; ok {
+			return string(content), "", 0, nil, true
+		}
+		return "", "", 0, nil, true
 	}
 	return "", "", 0, nil, false
 }
