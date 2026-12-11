@@ -263,6 +263,70 @@ func stripComment(val string) string {
 	return val
 }
 
+// sectionHeaderName returns the lower-cased name of a configuration section
+// header with any inline comment removed, so "[Peer] # office link" and
+// "[peer]" name the same section. The installed AWG tools strip inline "#" and
+// ";" comments before interpreting a section or a directive, and the raw
+// configuration editor stores the operator's text as submitted, so both shapes
+// are supported configuration text.
+func sectionHeaderName(line string) (string, bool) {
+	trimmed := strings.TrimSpace(stripComment(line))
+	if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
+		return "", false
+	}
+	name := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	if name == "" {
+		return "", false
+	}
+	return strings.ToLower(name), true
+}
+
+// isSectionBoundary reports whether the line starts a new section, and so ends
+// the current [Peer] block. It keeps the writer's delimiter rule (any line that
+// begins with '['), including a header that sectionHeaderName cannot resolve.
+func isSectionBoundary(line string) bool {
+	return strings.HasPrefix(strings.TrimSpace(line), "[")
+}
+
+// isSection reports whether the line is the header of the named section under
+// the same identity rule every section consumer uses.
+func isSection(line, name string) bool {
+	got, ok := sectionHeaderName(line)
+	return ok && got == name
+}
+
+// directiveValue returns the effective value of a "Key = Value" line when the
+// line names key (case-insensitively), with any inline comment removed. It is
+// the single identity rule for a directive line, so presence, insertion and
+// removal of a peer cannot disagree about which directive they are looking at.
+func directiveValue(line, key string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+		return "", false
+	}
+	name, value, ok := strings.Cut(trimmed, "=")
+	if !ok || !strings.EqualFold(strings.TrimSpace(name), key) {
+		return "", false
+	}
+	value = stripComment(strings.TrimSpace(value))
+	if value == "" {
+		return "", false
+	}
+	return value, true
+}
+
+// peerPublicKeyInBlock returns the public key declared by a [Peer] block. Peer
+// identity is the public key, so every peer path resolves it through this one
+// rule.
+func peerPublicKeyInBlock(block []string) string {
+	for _, line := range block {
+		if value, ok := directiveValue(line, "PublicKey"); ok {
+			return value
+		}
+	}
+	return ""
+}
+
 func ParseServerConfig(configText string) (map[string]string, []AWGPeer, error) {
 	params := make(map[string]string)
 	var peers []AWGPeer
@@ -300,7 +364,7 @@ func ParseServerConfig(configText string) (map[string]string, []AWGPeer, error) 
 			continue
 		}
 
-		if strings.EqualFold(trimmed, "[Interface]") {
+		if isSection(trimmed, "interface") {
 			if currentPeer != nil {
 				peers = append(peers, *currentPeer)
 				currentPeer = nil
@@ -309,7 +373,7 @@ func ParseServerConfig(configText string) (map[string]string, []AWGPeer, error) 
 			continue
 		}
 
-		if strings.EqualFold(trimmed, "[Peer]") {
+		if isSection(trimmed, "peer") {
 			if currentPeer != nil {
 				peers = append(peers, *currentPeer)
 			}

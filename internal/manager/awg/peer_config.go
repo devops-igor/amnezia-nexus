@@ -90,14 +90,7 @@ func parseSizeHuman(s string) int64 {
 func upsertPeerInConfig(confText, peerSection string, removePubKeys ...string) (string, error) {
 	confText = EnsureInterfaceTableOff(confText)
 	peerLines := strings.Split(strings.TrimSpace(peerSection), "\n")
-	newPub := ""
-	for _, line := range peerLines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "PublicKey = ") {
-			newPub = strings.TrimSpace(strings.TrimPrefix(trimmed, "PublicKey = "))
-			break
-		}
-	}
+	newPub := peerPublicKeyInBlock(peerLines)
 	if newPub == "" {
 		return "", errors.New("peer section is missing a PublicKey line")
 	}
@@ -106,7 +99,7 @@ func upsertPeerInConfig(confText, peerSection string, removePubKeys ...string) (
 	var out []string
 	replaced := false
 	for i := 0; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) != "[Peer]" {
+		if !isSection(lines[i], "peer") {
 			line := lines[i]
 			if strings.TrimSpace(line) == "" && len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
 				continue
@@ -116,18 +109,11 @@ func upsertPeerInConfig(confText, peerSection string, removePubKeys ...string) (
 		}
 		// Collect the whole [Peer] block (up to the next section header).
 		j := i + 1
-		for j < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[j]), "[") {
+		for j < len(lines) && !isSectionBoundary(lines[j]) {
 			j++
 		}
 		block := lines[i:j]
-		blockPub := ""
-		for _, bl := range block {
-			trimmed := strings.TrimSpace(bl)
-			if strings.HasPrefix(trimmed, "PublicKey = ") {
-				blockPub = strings.TrimSpace(strings.TrimPrefix(trimmed, "PublicKey = "))
-				break
-			}
-		}
+		blockPub := peerPublicKeyInBlock(block)
 		stale := false
 		for _, rk := range removePubKeys {
 			if rk != "" && rk != newPub && rk == blockPub {
@@ -230,49 +216,41 @@ func extractPeerSection(confText, pubKey, ip string) string {
 	}
 
 	for i := 0; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) != "[Peer]" {
+		if !isSection(lines[i], "peer") {
 			continue
 		}
 		j := i + 1
-		for j < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[j]), "[") {
+		for j < len(lines) && !isSectionBoundary(lines[j]) {
 			j++
 		}
 		block := lines[i:j]
 		match := false
 
-		if pubKey != "" {
+		if pubKey != "" && peerPublicKeyInBlock(block) == pubKey {
+			match = true
+		}
+		if !match && targetIP != nil {
 			for _, bl := range block {
-				trimmed := strings.TrimSpace(bl)
-				if strings.HasPrefix(trimmed, "PublicKey = ") {
-					if strings.TrimSpace(strings.TrimPrefix(trimmed, "PublicKey = ")) == pubKey {
+				rawIPs, ok := directiveValue(bl, "AllowedIPs")
+				if !ok {
+					continue
+				}
+				for _, part := range strings.Split(rawIPs, ",") {
+					part = strings.TrimSpace(part)
+					if part == "" {
+						continue
+					}
+					parsedIP, _, err := net.ParseCIDR(part)
+					if err != nil {
+						parsedIP = net.ParseIP(part)
+					}
+					if parsedIP != nil && parsedIP.Equal(targetIP) {
 						match = true
 						break
 					}
 				}
-			}
-		}
-		if !match && targetIP != nil {
-			for _, bl := range block {
-				trimmed := strings.TrimSpace(bl)
-				if strings.HasPrefix(trimmed, "AllowedIPs = ") {
-					rawIPs := strings.TrimSpace(strings.TrimPrefix(trimmed, "AllowedIPs = "))
-					for _, part := range strings.Split(rawIPs, ",") {
-						part = strings.TrimSpace(part)
-						if part == "" {
-							continue
-						}
-						parsedIP, _, err := net.ParseCIDR(part)
-						if err != nil {
-							parsedIP = net.ParseIP(part)
-						}
-						if parsedIP != nil && parsedIP.Equal(targetIP) {
-							match = true
-							break
-						}
-					}
-					if match {
-						break
-					}
+				if match {
+					break
 				}
 			}
 		}
@@ -296,49 +274,41 @@ func removePeerFromConfig(confText, pubKey, ip string) string {
 	}
 
 	for i := 0; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) != "[Peer]" {
+		if !isSection(lines[i], "peer") {
 			out = append(out, lines[i])
 			continue
 		}
 		j := i + 1
-		for j < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[j]), "[") {
+		for j < len(lines) && !isSectionBoundary(lines[j]) {
 			j++
 		}
 		block := lines[i:j]
 		match := false
 
 		if pubKey != "" {
+			match = peerPublicKeyInBlock(block) == pubKey
+		} else if targetIP != nil {
 			for _, bl := range block {
-				trimmed := strings.TrimSpace(bl)
-				if strings.HasPrefix(trimmed, "PublicKey = ") {
-					if strings.TrimSpace(strings.TrimPrefix(trimmed, "PublicKey = ")) == pubKey {
+				rawIPs, ok := directiveValue(bl, "AllowedIPs")
+				if !ok {
+					continue
+				}
+				for _, part := range strings.Split(rawIPs, ",") {
+					part = strings.TrimSpace(part)
+					if part == "" {
+						continue
+					}
+					parsedIP, _, err := net.ParseCIDR(part)
+					if err != nil {
+						parsedIP = net.ParseIP(part)
+					}
+					if parsedIP != nil && parsedIP.Equal(targetIP) {
 						match = true
 						break
 					}
 				}
-			}
-		} else if targetIP != nil {
-			for _, bl := range block {
-				trimmed := strings.TrimSpace(bl)
-				if strings.HasPrefix(trimmed, "AllowedIPs = ") {
-					rawIPs := strings.TrimSpace(strings.TrimPrefix(trimmed, "AllowedIPs = "))
-					for _, part := range strings.Split(rawIPs, ",") {
-						part = strings.TrimSpace(part)
-						if part == "" {
-							continue
-						}
-						parsedIP, _, err := net.ParseCIDR(part)
-						if err != nil {
-							parsedIP = net.ParseIP(part)
-						}
-						if parsedIP != nil && parsedIP.Equal(targetIP) {
-							match = true
-							break
-						}
-					}
-					if match {
-						break
-					}
+				if match {
+					break
 				}
 			}
 		}

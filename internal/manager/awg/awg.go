@@ -1634,17 +1634,16 @@ func (m *AWGManager) ToggleClient(ctx context.Context, server *models.Server, cl
 		return err
 	}
 
-	// Converge on the requested state instead of rewriting the peer
-	// unconditionally: a repeat enable must not append a second [Peer] block
-	// for the same public key, and a repeat disable must not touch the file.
+	// The requested state is compared with the saved configuration rather than
+	// assumed; the shared step then applies exactly what that comparison
+	// decided, including a re-apply of the running interface when an earlier
+	// attempt's copy landed without its apply (see applyPeerState).
 	newConfig, configChanged, err := convergePeerState(confText, clientID, target.UserData.ClientIP, target.UserData.PSK, enable)
 	if err != nil {
 		return err
 	}
-	if configChanged {
-		if err := m.saveServerConfigPreservingParams(ctx, client, newConfig); err != nil {
-			return err
-		}
+	if err := m.applyPeerState(ctx, client, newConfig, configChanged, target.UserData.Enabled != enable); err != nil {
+		return err
 	}
 	if target.UserData.Enabled == enable {
 		return nil
@@ -1933,10 +1932,10 @@ func (m *AWGManager) updateServerConfigPeer(ctx context.Context, client ssh.SSHC
 	if err != nil {
 		return err
 	}
-	if !changed {
-		return nil
-	}
-	return m.saveServerConfigPreservingParams(ctx, client, newConfig)
+	// Callers reach this setter only because the recorded enabled flag
+	// disagrees with the request, so an unfinished apply is always possible
+	// here even when the saved bytes already carry the requested state.
+	return m.applyPeerState(ctx, client, newConfig, changed, true)
 }
 
 // RotateMimicry rotates a client's mimicry profile strictly between verified DPI-passing UDP protocols (SIP <-> DNS),

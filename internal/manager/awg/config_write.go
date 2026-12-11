@@ -144,6 +144,48 @@ func (m *AWGManager) writeServerConfigTracked(ctx context.Context, client ssh.SS
 	return configMutationSucceeded, nil
 }
 
+// applyPeerState commits the decision convergePeerState made about a peer's
+// requested state:
+//
+//   - the saved configuration had to change: write the converged bytes, whose
+//     checked copy+strip+syncconf is the apply;
+//   - the saved configuration already held the requested state and the caller
+//     holds no evidence of an unfinished attempt: a true no-write no-op;
+//   - the saved configuration already held the requested state but the recorded
+//     enabled flag still names the previous one: an earlier attempt may have
+//     copied the bytes and never had its apply accepted, and saved bytes alone
+//     are not proof of live state, so the running interface is re-applied from
+//     the unchanged file before the flag may be committed.
+func (m *AWGManager) applyPeerState(ctx context.Context, client ssh.SSHClient, newConfig string, configChanged, applyUnproven bool) error {
+	if configChanged {
+		return m.saveServerConfigPreservingParams(ctx, client, newConfig)
+	}
+	if !applyUnproven {
+		return nil
+	}
+	return m.reapplyInterfaceConfig(ctx, client)
+}
+
+// reapplyInterfaceConfig pushes the configuration already saved in the
+// container onto the running interface without rewriting it. A peer setter
+// calls it when the saved configuration already carries the requested state but
+// the recorded enabled flag does not: that disagreement is the evidence that an
+// earlier attempt copied the file and never had its apply accepted, and saved
+// bytes alone cannot answer whether the running interface converged. The
+// configuration write path stays the only writer of the file, and the checked
+// strip+syncconf below is the same apply step it uses, so a failed re-apply is
+// reported to the caller instead of being published as success.
+func (m *AWGManager) reapplyInterfaceConfig(ctx context.Context, client ssh.SSHClient) error {
+	cName := m.resolveContainerName(ctx, client)
+	if !IsValidContainerName(cName) {
+		cName = m.containerName()
+	}
+	if !IsValidContainerName(cName) {
+		return errors.New("invalid container name")
+	}
+	return m.syncInterfaceConfig(ctx, client, cName, m.resolveContainerConfigPath(ctx, client, cName))
+}
+
 // strippedConfigPath returns the in-container path that holds the stripped
 // configuration. It lives next to the real configuration so it inherits the
 // same directory conventions, and it is unique per call so concurrent
