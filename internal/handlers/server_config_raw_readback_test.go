@@ -1,10 +1,16 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
 func TestRawConfigSaveDNSReadbackBytes(t *testing.T) {
@@ -54,5 +60,45 @@ func TestRawConfigSaveDNSReadbackRejectsDifferentBytes(t *testing.T) {
 	}
 	if _, ok := host.files[path+".nexus-applied"]; ok {
 		t.Fatal("byte mismatch was certified")
+	}
+}
+
+func checkServerConfigRoundTrip(t *testing.T, r http.Handler, sCfgID int64) {
+	t.Helper()
+	for _, p := range []string{"awg", "telemt", "dns"} {
+		router, id := r, sCfgID
+		var predecessor string
+		if p != "awg" {
+			host := newRawConfigHost()
+			path, _ := models.ConfigPathForProtocol(p)
+			predecessor = "PROXY_PORT='8443'\n"
+			if p == "dns" {
+				predecessor = "server:\n  verbosity: 1\n"
+				host.files[rawConfigTestDNSContainerKey] = []byte(predecessor)
+			}
+			host.files[path] = []byte(predecessor)
+			router, id = setupRawConfigSaveTest(t, host, p)
+		}
+		bodyGet, _ := json.Marshal(models.ProtocolRequest{Protocol: p})
+		reqGet := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/server_config", id), bytes.NewReader(bodyGet))
+		wGet := httptest.NewRecorder()
+		router.ServeHTTP(wGet, reqGet)
+		if wGet.Code != http.StatusOK {
+			t.Fatalf("expected 200 get config %s, got %d", p, wGet.Code)
+		}
+		if predecessor != "" {
+			var response struct{ Config string }
+			if err := json.Unmarshal(wGet.Body.Bytes(), &response); err != nil || response.Config != predecessor {
+				t.Fatalf("get config %s did not return the exact predecessor bytes", p)
+			}
+		}
+
+		bodySave, _ := json.Marshal(models.ServerConfigSaveRequest{Protocol: p, Config: saveTestConfig(t, p)})
+		reqSave := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/server_config/save", id), bytes.NewReader(bodySave))
+		wSave := httptest.NewRecorder()
+		router.ServeHTTP(wSave, reqSave)
+		if wSave.Code != http.StatusOK {
+			t.Fatalf("expected 200 save config %s, got %d: %s", p, wSave.Code, wSave.Body.String())
+		}
 	}
 }

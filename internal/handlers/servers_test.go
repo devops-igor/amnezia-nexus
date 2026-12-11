@@ -430,23 +430,7 @@ func TestServerHandlers(t *testing.T) {
 		sCfg := &models.Server{Name: "Cfg-Server", Host: "1.1.1.4", SSHUser: "root", Protocols: map[string]any{"awg": map[string]any{"installed": true}, "telemt": map[string]any{"installed": true}, "dns": map[string]any{"installed": true}}}
 		sCfgID, _ := db.CreateServer(ctx, sCfg)
 
-		for _, p := range []string{"awg", "telemt", "dns"} {
-			bodyGet, _ := json.Marshal(models.ProtocolRequest{Protocol: p})
-			reqGet := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/server_config", sCfgID), bytes.NewReader(bodyGet))
-			wGet := httptest.NewRecorder()
-			r.ServeHTTP(wGet, reqGet)
-			if wGet.Code != http.StatusOK {
-				t.Fatalf("expected 200 get config %s, got %d", p, wGet.Code)
-			}
-
-			bodySave, _ := json.Marshal(models.ServerConfigSaveRequest{Protocol: p, Config: saveTestConfig(t, p)})
-			reqSave := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/server_config/save", sCfgID), bytes.NewReader(bodySave))
-			wSave := httptest.NewRecorder()
-			r.ServeHTTP(wSave, reqSave)
-			if wSave.Code != http.StatusOK {
-				t.Fatalf("expected 200 save config %s, got %d", p, wSave.Code)
-			}
-		}
+		checkServerConfigRoundTrip(t, r, sCfgID)
 	})
 
 	t.Run("RebootServerHandler", func(t *testing.T) {
