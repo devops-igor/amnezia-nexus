@@ -6,6 +6,21 @@ let telemetryInitialized = false;
 let installedProtocols = {};
 let connectionsTableInstance = null;
 
+// Protocols that can be chosen as a connection target. This list answers one
+// question only - which protocols the selector may offer - and must not be
+// reused to decide whether a check measured everything it asked for: a service
+// such as DNS is part of the check without being selectable.
+const SELECTOR_PROTOCOLS = ['awg', 'telemt', 'vless', 'naive'];
+
+// protocolsMeasuredUnknown returns every protocol in a check response whose
+// measurement did not answer, in response order. It reads the whole response,
+// so one aggregate can be derived from every measurement the operator asked for
+// rather than from the subset that happens to be selectable.
+function protocolsMeasuredUnknown(protocols) {
+    if (!protocols) return [];
+    return Object.keys(protocols).filter(proto => protocols[proto] && protocols[proto].status_unknown === true);
+}
+
 // ========== Server Stats ==========
 async function loadServerStats() {
     try {
@@ -154,13 +169,11 @@ async function checkServer() {
             html += `<span class="badge badge-warn"><span class="badge-dot"></span> ${_('docker_not_installed')}</span>`;
         }
         if (badges) badges.innerHTML = html;
-        // A protocol whose probe could not answer comes back marked unknown for
-        // that protocol. It is neither running nor absent, so the card is
-        // repainted as unknown and the connection selector must not present the
-        // emptiness as "No protocols".
-        const unknownVPNs = (data && data.protocols)
-            ? ['awg', 'telemt', 'vless', 'naive'].filter(p => data.protocols[p] && data.protocols[p].status_unknown === true)
-            : [];
+        // Two populations, two questions. An unmeasured protocol must suppress
+        // the completion claim whether or not it can be selected; the selector
+        // still only cares about the protocols it can offer.
+        const unmeasuredProtocols = protocolsMeasuredUnknown(data && data.protocols);
+        const unknownVPNs = unmeasuredProtocols.filter(p => SELECTOR_PROTOCOLS.includes(p));
         if (data && data.protocols) {
             const protoSelect = document.getElementById('connProtoSelect');
             if (protoSelect) {
@@ -170,7 +183,7 @@ async function checkServer() {
 
                 for (const [proto, info] of Object.entries(data.protocols)) {
                     updateProtocolCard(proto, info);
-                    const isVPN = ['awg', 'telemt', 'vless', 'naive'].includes(proto);
+                    const isVPN = SELECTOR_PROTOCOLS.includes(proto);
                     if (info.container_running && isVPN) {
                         const opt = document.createElement('option');
                         opt.value = proto;
@@ -210,7 +223,7 @@ async function checkServer() {
         }
         updateStatusCounts((data && data.protocols) || {});
         updateReachability().catch(() => {});
-        if (unknownVPNs.length > 0) {
+        if (unmeasuredProtocols.length > 0) {
             UI.toast(_('check_partial_unknown'), 'error');
         } else {
             UI.toast(_('check_done'), 'success');
@@ -231,7 +244,7 @@ async function checkServer() {
 }
 
 function updateStatusCounts(protocols) {
-    const protos = ['awg', 'telemt', 'vless', 'naive'];
+    const protos = SELECTOR_PROTOCOLS;
     const servs = ['dns'];
     let pRunning = 0, pTotal = protos.length;
     let sRunning = 0, sTotal = servs.length;

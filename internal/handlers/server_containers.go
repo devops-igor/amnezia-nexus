@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -256,10 +257,37 @@ func (h *Handlers) ToggleContainerHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	h.audit(r, "server.container_toggle", map[string]any{"server_id": serverID, "protocol": req.Protocol, "action": req.Action})
+	// The command just changed the observation this panel holds about the
+	// container. A manager that memoizes it must drop the pre-action value, or
+	// the recheck the page schedules answers from an observation that describes
+	// the container before the action the operator just saw acknowledged, and
+	// offers the same action again.
+	h.invalidateContainerObservation(req.Protocol, server)
 	h.JSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
 		"state":  req.Action,
 	})
+}
+
+// invalidateContainerObservation tells the protocol's manager that its memoized
+// container observation is out of date after a successful mutation.
+//
+// The manager is resolved through the same lookup the rest of the handler uses,
+// so a protocol gains the invalidation by implementing
+// manager.StatusObservationInvalidator, not by being added to a second list
+// here. Managers that re-probe on every read implement nothing and are
+// unaffected.
+func (h *Handlers) invalidateContainerObservation(protocol string, server *models.Server) {
+	if server == nil {
+		return
+	}
+	mgr, err := h.GetProtocolManager(protocol)
+	if err != nil || mgr == nil {
+		return
+	}
+	if invalidator, ok := mgr.(manager.StatusObservationInvalidator); ok {
+		invalidator.InvalidateServerStatus(server)
+	}
 }
 
 // protocolStatusUnknownKey marks a protocol whose container state could not be

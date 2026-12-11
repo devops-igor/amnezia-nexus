@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager/dns"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 )
@@ -22,6 +23,14 @@ func containerStateProbe(cmd string) bool {
 // query a protocol manager uses to tell a stopped container from a removed one.
 func containerInventoryProbe(cmd string) bool {
 	return strings.Contains(cmd, "docker ps -a --filter name=")
+}
+
+// containerStatusFormatProbe reports whether cmd asks docker for the container's
+// status text rather than its name. The DNS manager reads running state this way
+// while the protocol managers use a name filter, so the fixture has to answer
+// both shapes from the same per-container state.
+func containerStatusFormatProbe(cmd string) bool {
+	return strings.Contains(cmd, "{{.Status}}")
 }
 
 // containerFixtureState is the host state a fixture reports for one protocol's
@@ -61,6 +70,7 @@ func (f *protocolProbeFixture) set(name string, state containerFixtureState) {
 func (f *protocolProbeFixture) setAll(state containerFixtureState) {
 	f.set(xray.XrayContainerName, state)
 	f.set(naive.NaiveContainerName, state)
+	f.set(dns.DNSContainerName, state)
 }
 
 func (f *protocolProbeFixture) cmd(_ context.Context, cmd string) (string, string, int, error) {
@@ -76,6 +86,8 @@ func (f *protocolProbeFixture) cmd(_ context.Context, cmd string) (string, strin
 		name = xray.XrayContainerName
 	case strings.Contains(cmd, naive.NaiveContainerName):
 		name = naive.NaiveContainerName
+	case strings.Contains(cmd, dns.DNSContainerName):
+		name = dns.DNSContainerName
 	default:
 		return "", "", 0, nil
 	}
@@ -86,6 +98,15 @@ func (f *protocolProbeFixture) cmd(_ context.Context, cmd string) (string, strin
 		switch state {
 		case probeRunning, probeStopped:
 			return name + "\n", "", 0, nil
+		case probeFailed:
+			return "", "", -1, errors.New("ssh: i/o timeout")
+		default:
+			return "", "", 0, nil
+		}
+	case containerStatusFormatProbe(cmd):
+		switch state {
+		case probeRunning:
+			return "Up 2 hours\n", "", 0, nil
 		case probeFailed:
 			return "", "", -1, errors.New("ssh: i/o timeout")
 		default:
@@ -153,6 +174,7 @@ func serverCheckSequence(t *testing.T) []pageCheckState {
 		return map[string]containerFixtureState{
 			xray.XrayContainerName:   state,
 			naive.NaiveContainerName: state,
+			dns.DNSContainerName:     state,
 		}
 	}
 
@@ -190,6 +212,27 @@ func serverCheckSequence(t *testing.T) []pageCheckState {
 
 	h, serverID, _ = newHost(allIn(probeAbsent))
 	record("absent", "", h, serverID)
+
+	// A measurement that did not answer on a protocol the selector does not
+	// offer. DNS is a service, not a connection target, so its failure can only
+	// reach the operator through its own card and through the check's
+	// completion claim; the VPN protocols answer normally.
+	h, serverID, _ = newHost(map[string]containerFixtureState{
+		xray.XrayContainerName:   probeRunning,
+		naive.NaiveContainerName: probeRunning,
+		dns.DNSContainerName:     probeFailed,
+	})
+	record("dnsOnlyUnknown", "", h, serverID)
+
+	// The answered control: DNS reports a genuine absence. That is a completed
+	// measurement - the panel knows the service is not installed - so the check
+	// still completed.
+	h, serverID, _ = newHost(map[string]containerFixtureState{
+		xray.XrayContainerName:   probeRunning,
+		naive.NaiveContainerName: probeRunning,
+		dns.DNSContainerName:     probeAbsent,
+	})
+	record("dnsAnsweredAbsent", "", h, serverID)
 
 	if probes == 0 {
 		t.Fatalf("the protocol managers never probed the host: the sequence would be vacuous")

@@ -50,8 +50,40 @@ type serverCheckView struct {
 	Toasts    [][]string         `json:"toasts"`
 }
 
+// presentationProtocols is the card order the renderer mounts for this fixture.
+// DNS is included because it is a measurement the check returns although the
+// connection selector cannot offer it.
+var presentationProtocols = []string{"vless", "naive", "dns"}
+
+// serverCardCaptureJS reads one rendered protocol card out of the page. Both
+// renderer regressions use it, so the controls they assert on cannot drift into
+// two slightly different readers.
+const serverCardCaptureJS = `
+const byID = id => w.document.getElementById(id);
+const onClicks = el => Array.from(el.querySelectorAll('button'), b => b.getAttribute('onclick') || '');
+const card = proto => {
+  const status = byID(proto + '-status');
+  const actions = byID(proto + '-actions');
+  const ctrl = byID(proto + '-ctrl');
+  const stopOn = onClicks(ctrl);
+  const actionOn = onClicks(actions);
+  const installButton = Array.from(actions.querySelectorAll('button'))
+    .find(b => (b.getAttribute('onclick') || '').includes('openInstallModal'));
+  return {
+    title: status.textContent.trim(),
+    healthy: Boolean(status.querySelector('.badge-success')),
+    stop: stopOn.some(v => v.includes("toggleContainer('" + proto + "', true)")),
+    start: stopOn.some(v => v.includes("toggleContainer('" + proto + "', false)")),
+    install: Boolean(installButton),
+    installLabel: installButton ? installButton.textContent.replace(/\s+/g, ' ').trim() : '',
+    uninstall: actionOn.some(v => v.includes('uninstallProtocol')),
+    connections: actionOn.some(v => v.includes('selectProtocolForConns')),
+  };
+};
+`
+
 func (v serverCheckView) card(proto string) serverCardView {
-	for i, name := range []string{"vless", "naive"} {
+	for i, name := range presentationProtocols {
 		if name == proto && i < len(v.Cards) {
 			return v.Cards[i]
 		}
@@ -91,7 +123,7 @@ const dom = new JSDOM(
   '<span id="checkSpinner" class="hidden"></span><span id="checkIcon"></span>' +
   '<span id="protocols-count"></span><span id="services-count"></span>' +
   '<section id="connectionsSection"><select id="connProtoSelect"></select></section>' +
-  ['vless', 'naive'].map(p => '<div id="' + p + '-status"></div>' +
+  ['vless', 'naive', 'dns'].map(p => '<div id="' + p + '-status"></div>' +
     '<div id="' + p + '-info" class="hidden"></div><div id="' + p + '-info-grid"></div>' +
     '<div id="' + p + '-actions"></div><div id="' + p + '-ctrl"></div>').join(''),
   {runScripts: 'outside-only'});
@@ -111,27 +143,7 @@ w.API = {
   get: async url => (String(url).includes('/connections?') ? {clients: []} : {}),
 };
 w.eval(moduleSource);
-const byID = id => w.document.getElementById(id);
-const onClicks = el => Array.from(el.querySelectorAll('button'), b => b.getAttribute('onclick') || '');
-const card = proto => {
-  const status = byID(proto + '-status');
-  const actions = byID(proto + '-actions');
-  const ctrl = byID(proto + '-ctrl');
-  const stopOn = onClicks(ctrl);
-  const actionOn = onClicks(actions);
-  const installButton = Array.from(actions.querySelectorAll('button'))
-    .find(b => (b.getAttribute('onclick') || '').includes('openInstallModal'));
-  return {
-    title: status.textContent.trim(),
-    healthy: Boolean(status.querySelector('.badge-success')),
-    stop: stopOn.some(v => v.includes("toggleContainer('" + proto + "', true)")),
-    start: stopOn.some(v => v.includes("toggleContainer('" + proto + "', false)")),
-    install: Boolean(installButton),
-    installLabel: installButton ? installButton.textContent.replace(/\s+/g, ' ').trim() : '',
-    uninstall: actionOn.some(v => v.includes('uninstallProtocol')),
-    connections: actionOn.some(v => v.includes('selectProtocolForConns')),
-  };
-};
+%[4]s
 (async () => {
   const views = [];
   for (const step of sequence) {
@@ -144,7 +156,7 @@ const card = proto => {
     views.push({
       state: step.state,
       preselect: step.preselect || '',
-      cards: ['vless', 'naive'].map(card),
+      cards: ['vless', 'naive', 'dns'].map(card),
       count: byID('protocols-count').textContent,
       choices: Array.from(byID('connProtoSelect').options, o => ({value: o.value, disabled: Boolean(o.disabled)})),
       selected: byID('connProtoSelect').value,
@@ -155,7 +167,7 @@ const card = proto => {
   process.stdout.write('CHECK_VIEWS=' + JSON.stringify(views) + '\n');
   w.close();
 })().catch(err => { console.error(err && err.stack || err); process.exit(1); });
-`, string(seqJSON), string(dictJSON), string(moduleJSON))
+`, string(seqJSON), string(dictJSON), string(moduleJSON), serverCardCaptureJS)
 
 	node := gigahostOrderStatusNode(t)
 	cmd := exec.Command(node)
@@ -341,6 +353,45 @@ func TestServerCheckHandler_StatusPresentationOnTheServerPage(t *testing.T) {
 		}
 		if len(view.Choices) < 2 || view.Section != "block" {
 			t.Errorf("recovery from a stop must restore the connection choices, got %+v section %q", view.Choices, view.Section)
+		}
+	})
+
+	t.Run("DNSOnlyUnknownWithholdsTheCompletionClaim", func(t *testing.T) {
+		view := views["dnsOnlyUnknown"]
+		card := view.card("dns")
+		if card.Healthy || card.Stop || card.Start || card.Install || card.Uninstall {
+			t.Errorf("the unmeasured DNS service offers an action on a state nobody measured: %+v", card)
+		}
+		if card.Title != dict["container_status_unknown"] {
+			t.Errorf("the unmeasured DNS service is labelled %q, want %q", card.Title, dict["container_status_unknown"])
+		}
+		// The answering protocols are unaffected: the failure belongs to one
+		// measurement, and the selector keeps offering the ones that answered.
+		for _, proto := range []string{"vless", "naive"} {
+			sibling := view.card(proto)
+			if !sibling.Healthy || !sibling.Stop {
+				t.Errorf("%s beside an unmeasured DNS service = %+v, want its running card preserved", proto, sibling)
+			}
+		}
+		if len(view.Choices) != 2 || view.Section != "block" {
+			t.Errorf("an unmeasured DNS service changed the connection choices: %+v section %q", view.Choices, view.Section)
+		}
+		// The whole-check completion claim covers every measurement the response
+		// carries, not only the selectable ones: this check could not measure DNS,
+		// so it did not complete.
+		if got := toastOf(view); got != dict["check_partial_unknown"] {
+			t.Errorf("a check that could not measure DNS toasted %q, want %q", got, dict["check_partial_unknown"])
+		}
+	})
+
+	t.Run("DNSAnsweredAbsenceStillCompletes", func(t *testing.T) {
+		view := views["dnsAnsweredAbsent"]
+		card := view.card("dns")
+		if card.Title != dict["not_installed"] || !card.Install || card.Start || card.Stop {
+			t.Errorf("an answered DNS absence = %+v, want the ordinary Not installed presentation", card)
+		}
+		if got := toastOf(view); got != dict["check_done"] {
+			t.Errorf("a check that measured every protocol toasted %q, want %q", got, dict["check_done"])
 		}
 	})
 

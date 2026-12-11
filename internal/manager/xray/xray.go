@@ -292,6 +292,19 @@ func (m *XrayManager) GetServerStatus(ctx context.Context, server *models.Server
 	return status, nil
 }
 
+// InvalidateServerStatus drops this server's cached container observation.
+//
+// A start, stop or restart changes exactly the fact that is cached, so the
+// observation must not answer the read that follows the action: the operator
+// would be told the container is still in its previous state and offered the
+// action that was already applied. The next read probes the host again.
+func (m *XrayManager) InvalidateServerStatus(server *models.Server) {
+	if m.containerCache == nil {
+		return
+	}
+	m.containerCache.invalidate(m.containerCache.keyForServer(server))
+}
+
 // xrayContainerExists reports whether the named container exists at all,
 // including a stopped one. An unanswerable query is an error: a failed read
 // proves neither existence nor absence.
