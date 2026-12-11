@@ -263,6 +263,94 @@ func stripComment(val string) string {
 	return val
 }
 
+// configComment returns the line with the pinned parser's comment removed:
+// everything from the first '#'. The pinned Linux parser strips '#' only (';'
+// is not a comment character there), so a semicolon stays part of the line.
+func configComment(line string) string {
+	if i := strings.IndexByte(line, '#'); i >= 0 {
+		return line[:i]
+	}
+	return line
+}
+
+// configLineIdentity returns a configuration line in exactly the form the
+// pinned parser compares and stores it: its '#' comment removed and every
+// whitespace character dropped. This one normalisation is the identity rule for
+// sections and for peer public keys, so a key that the pinned command accepts
+// with padding inside it is the same peer everywhere in this package.
+func configLineIdentity(line string) string {
+	line = configComment(line)
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ', '	', '\r', '\n', '\v', '\f':
+		default:
+			b.WriteByte(line[i])
+		}
+	}
+	return b.String()
+}
+
+// sectionName returns the section a line starts under the pinned parser's
+// identity: comment removed, all whitespace dropped, then an exact
+// case-insensitive match against "[interface]" or "[peer]". bracketed reports
+// that the line begins a section-like construct; a bracketed line that is
+// neither header is rejected by the pinned parser, so callers must refuse it
+// instead of guessing where a section began or ended.
+func sectionName(line string) (name string, bracketed, ok bool) {
+	id := configLineIdentity(line)
+	if !strings.HasPrefix(id, "[") {
+		return "", false, false
+	}
+	switch strings.ToLower(id) {
+	case "[interface]":
+		return "interface", true, true
+	case "[peer]":
+		return "peer", true, true
+	}
+	return "", true, false
+}
+
+// isSection reports whether the line is the header of the named section under
+// the same identity rule every section consumer uses.
+func isSection(line, name string) bool {
+	got, _, ok := sectionName(line)
+	return ok && got == name
+}
+
+// directiveValue returns the effective value of a "Key = Value" line when the
+// line names key (case-insensitively), with any inline comment removed. It is
+// the single identity rule for a directive line, so presence, insertion and
+// removal of a peer cannot disagree about which directive they are looking at.
+func directiveValue(line, key string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+		return "", false
+	}
+	name, value, ok := strings.Cut(trimmed, "=")
+	if !ok || !strings.EqualFold(strings.TrimSpace(name), key) {
+		return "", false
+	}
+	value = stripComment(strings.TrimSpace(value))
+	if value == "" {
+		return "", false
+	}
+	return value, true
+}
+
+// peerKeyFromLine returns the value of a PublicKey assignment exactly as the
+// pinned parser reads it: comment removed, whitespace dropped, name matched
+// case-insensitively. Peer identity is resolved through this one rule.
+func peerKeyFromLine(line string) (string, bool) {
+	id := configLineIdentity(line)
+	const prefix = "PublicKey="
+	if len(id) < len(prefix) || !strings.EqualFold(id[:len(prefix)], prefix) {
+		return "", false
+	}
+	return id[len(prefix):], true
+}
+
 func ParseServerConfig(configText string) (map[string]string, []AWGPeer, error) {
 	params := make(map[string]string)
 	var peers []AWGPeer
@@ -300,7 +388,7 @@ func ParseServerConfig(configText string) (map[string]string, []AWGPeer, error) 
 			continue
 		}
 
-		if strings.EqualFold(trimmed, "[Interface]") {
+		if isSection(trimmed, "interface") {
 			if currentPeer != nil {
 				peers = append(peers, *currentPeer)
 				currentPeer = nil
@@ -309,7 +397,7 @@ func ParseServerConfig(configText string) (map[string]string, []AWGPeer, error) 
 			continue
 		}
 
-		if strings.EqualFold(trimmed, "[Peer]") {
+		if isSection(trimmed, "peer") {
 			if currentPeer != nil {
 				peers = append(peers, *currentPeer)
 			}
@@ -332,9 +420,16 @@ func ParseServerConfig(configText string) (map[string]string, []AWGPeer, error) 
 				params[key] = val
 			}
 		} else if currentPeer != nil {
+			// Peer identity follows the pinned parser's rule (last
+			// PublicKey assignment, comment and whitespace removed), so the
+			// parser and every peer mutation report the same key.
+			if publicKey, isKey := peerKeyFromLine(line); isKey {
+				if publicKey != "" {
+					currentPeer.PublicKey = publicKey
+				}
+				continue
+			}
 			switch strings.ToLower(key) {
-			case "publickey":
-				currentPeer.PublicKey = val
 			case "presharedkey":
 				currentPeer.PresharedKey = val
 			case "allowedips":

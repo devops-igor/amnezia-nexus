@@ -1618,14 +1618,7 @@ func (m *AWGManager) ToggleClient(ctx context.Context, server *models.Server, cl
 		return err
 	}
 
-	var target *AWGClient
-	for i := range clients {
-		if clients[i].ClientID == clientID {
-			target = &clients[i]
-			clients[i].UserData.Enabled = enable
-			break
-		}
-	}
+	target := findClientByID(clients, clientID)
 	if target == nil {
 		return fmt.Errorf("client %s not found", clientID)
 	}
@@ -1635,26 +1628,21 @@ func (m *AWGManager) ToggleClient(ctx context.Context, server *models.Server, cl
 		return err
 	}
 
-	var newConfig string
-	if enable {
-		psk := target.UserData.PSK
-		peerSec := fmt.Sprintf("\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n", clientID, psk, target.UserData.ClientIP)
-		newConfig = strings.TrimRight(confText, "\n") + "\n" + peerSec
-	} else {
-		sections := strings.Split(confText, "[")
-		var newSections []string
-		for _, sec := range sections {
-			if strings.TrimSpace(sec) == "" || strings.Contains(sec, clientID) {
-				continue
-			}
-			newSections = append(newSections, sec)
-		}
-		newConfig = "[" + strings.Join(newSections, "[")
-	}
-
-	if err := m.saveServerConfigPreservingParams(ctx, client, newConfig); err != nil {
+	// The requested state is compared with the saved configuration rather than
+	// assumed; the shared step then establishes it on the running interface
+	// (by the write, or by observing and re-applying an unchanged file), so a
+	// request cannot report success from saved state alone.
+	newConfig, configChanged, err := convergePeerState(confText, clientID, target.UserData.ClientIP, target.UserData.PSK, enable)
+	if err != nil {
 		return err
 	}
+	if err := m.applyPeerState(ctx, client, newConfig, clientID, enable, configChanged); err != nil {
+		return err
+	}
+	if target.UserData.Enabled == enable {
+		return nil
+	}
+	target.UserData.Enabled = enable
 	return m.saveClientsTable(ctx, client, clients)
 }
 
@@ -1898,31 +1886,18 @@ func (m *AWGManager) EditClient(ctx context.Context, server *models.Server, clie
 		return err
 	}
 
-	var target *AWGClient
-	for i := range clients {
-		if clients[i].ClientID == clientID {
-			target = &clients[i]
-			break
-		}
-	}
+	target := findClientByID(clients, clientID)
 	if target == nil {
 		return fmt.Errorf("client %s not found in clients table", clientID)
 	}
 
-	if name, ok := parseParamString(params, "name", "clientName", "client_name"); ok {
-		target.UserData.ClientName = name
+	changed, err := m.applyClientEdits(ctx, client, target, params)
+	if err != nil {
+		return err
 	}
-	if mimicry, ok := parseParamString(params, "awg_mimicry", "mimicry"); ok {
-		target.UserData.AWGMimicry = mimicry
+	if !changed {
+		return nil
 	}
-
-	if newEnabled, ok := parseBoolParam(params["enabled"]); ok && newEnabled != target.UserData.Enabled {
-		if err := m.updateServerConfigPeer(ctx, client, clientID, target.UserData.ClientIP, target.UserData.PSK, newEnabled); err != nil {
-			return fmt.Errorf("failed to update server peer config: %w", err)
-		}
-		target.UserData.Enabled = newEnabled
-	}
-
 	return m.saveClientsTable(ctx, client, clients)
 }
 
@@ -1931,22 +1906,16 @@ func (m *AWGManager) updateServerConfigPeer(ctx context.Context, client ssh.SSHC
 	if err != nil {
 		return err
 	}
-	var newConfig string
-	if enable {
-		peerSec := fmt.Sprintf("\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s/32\n", clientID, psk, clientIP)
-		newConfig = strings.TrimRight(confText, "\n") + "\n" + peerSec
-	} else {
-		sections := strings.Split(confText, "[")
-		var newSections []string
-		for _, sec := range sections {
-			if strings.TrimSpace(sec) == "" || strings.Contains(sec, clientID) {
-				continue
-			}
-			newSections = append(newSections, sec)
-		}
-		newConfig = "[" + strings.Join(newSections, "[")
+	// Same convergence rule as ToggleClient: the requested state is compared
+	// with the configuration before anything is written. A peer section that is
+	// already live is adopted as-is, so an edit cannot append a duplicate, and
+	// the commit point observes the running interface before a no-op is
+	// reported (an explicit request is not satisfied by the stored flag alone).
+	newConfig, changed, err := convergePeerState(confText, clientID, clientIP, psk, enable)
+	if err != nil {
+		return err
 	}
-	return m.saveServerConfigPreservingParams(ctx, client, newConfig)
+	return m.applyPeerState(ctx, client, newConfig, clientID, enable, changed)
 }
 
 // RotateMimicry rotates a client's mimicry profile strictly between verified DPI-passing UDP protocols (SIP <-> DNS),
