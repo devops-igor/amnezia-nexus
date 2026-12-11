@@ -239,8 +239,10 @@ func (c *Client) buildClientConfig(ctx context.Context) (*gossh.ClientConfig, er
 	}, nil
 }
 
-// getSFTP returns an initialized SFTP client instance, creating one if not present or refreshing if stale.
-func (c *Client) getSFTP() (*sftp.Client, error) {
+// getSFTP returns a cached SFTP client, creating one when the cached client is
+// unusable. Opening the subsystem and probing the cached client are both round
+// trips, so a caller whose context ends stops waiting for them.
+func (c *Client) getSFTP(ctx context.Context) (*sftp.Client, error) {
 	c.mu.Lock()
 	cached, transport, closed := c.sftpClient, c.sshClient, c.closed
 	c.mu.Unlock()
@@ -248,12 +250,12 @@ func (c *Client) getSFTP() (*sftp.Client, error) {
 		return nil, ErrNotConnected
 	}
 	if cached != nil {
-		if _, err := cached.Getwd(); err == nil {
+		if _, err := awaitRemote(ctx, func() (string, error) { return cached.Getwd() }); err == nil {
 			return cached, nil
 		}
-		_ = cached.Close()
+		_ = awaitRemoteError(ctx, cached.Close)
 	}
-	candidate, err := sftp.NewClient(transport)
+	candidate, err := awaitRemote(ctx, func() (*sftp.Client, error) { return sftp.NewClient(transport) })
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize sftp client: %w", err)
 	}
@@ -374,7 +376,7 @@ func (c *Client) UploadFile(ctx context.Context, remotePath string, content []by
 		return err
 	}
 	defer c.startOp()()
-	sftpClient, err := c.getSFTP()
+	sftpClient, err := c.getSFTP(ctx)
 	if err != nil {
 		return err
 	}
@@ -445,7 +447,7 @@ func (c *Client) DownloadFile(ctx context.Context, remotePath string) ([]byte, e
 		return nil, err
 	}
 	defer c.startOp()()
-	sftpClient, err := c.getSFTP()
+	sftpClient, err := c.getSFTP(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -479,7 +481,7 @@ func (c *Client) FileExists(ctx context.Context, remotePath string) (bool, error
 		return false, err
 	}
 	defer c.startOp()()
-	sftpClient, err := c.getSFTP()
+	sftpClient, err := c.getSFTP(ctx)
 	if err != nil {
 		return false, err
 	}

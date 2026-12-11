@@ -24,6 +24,11 @@ import (
 
 type CommandHandler func(cmd string, stdin []byte) (stdout, stderr string, exitCode int)
 
+// mockStallDuration is how long a stalled peer stays silent. It is far longer
+// than any bound a test installs, so a caller that gives up on time is
+// distinguishable from one that waited for the peer.
+const mockStallDuration = 10 * time.Second
+
 type MockSSHServer struct {
 	t            *testing.T
 	listener     net.Listener
@@ -41,9 +46,12 @@ type MockSSHServer struct {
 	// answer it, which models an established session that stopped serving
 	// requests while its socket stays open.
 	ignoreKeepalives bool
-	channels         atomic.Int64
-	commands         atomic.Int64
-	keepalives       atomic.Int64
+	// hangSFTP accepts the sftp subsystem and never serves it, which models a
+	// peer whose file-transfer requests stopped being answered.
+	hangSFTP   bool
+	channels   atomic.Int64
+	commands   atomic.Int64
+	keepalives atomic.Int64
 	// connects counts accepted TCP connections, so a test can tell a reused
 	// transport from a replacement handshake.
 	connects atomic.Int64
@@ -108,6 +116,14 @@ func (s *MockSSHServer) SetIgnoreKeepalives(ignore bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ignoreKeepalives = ignore
+}
+
+// SetHangSFTP makes the peer accept the sftp subsystem and stop answering the
+// requests it receives, so a caller can be shown to give up on its own deadline.
+func (s *MockSSHServer) SetHangSFTP(hang bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hangSFTP = hang
 }
 
 func (s *MockSSHServer) Addr() string {
@@ -668,6 +684,15 @@ func (s *MockSSHServer) handleFileCommand(cmd string) (stdout, stderr string, ex
 }
 
 func (s *MockSSHServer) handleSFTP(ch gossh.Channel) {
+	s.mu.RLock()
+	hang := s.hangSFTP
+	s.mu.RUnlock()
+	if hang {
+		// The subsystem request is already accepted; serving nothing is what a
+		// peer that stopped answering its file-transfer requests looks like.
+		time.Sleep(mockStallDuration)
+		return
+	}
 	// Root the SFTP server to our isolated temp directory
 	server, err := sftp.NewServer(ch, sftp.WithDebug(io.Discard))
 	if err != nil {

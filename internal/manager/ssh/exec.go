@@ -115,7 +115,17 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		}
 		session = res.session
 	}
-	defer session.Close()
+	// The signal and the close both write to the SSH transport and wait for
+	// their replies, so they are not run on the cancellation path below: doing
+	// that inline would hold the caller past the deadline that just fired. The
+	// session is closed here instead of from a deferred call so that path can
+	// hand it to a background goroutine without closing it twice.
+	abandoned := false
+	defer func() {
+		if !abandoned {
+			_ = session.Close()
+		}
+	}()
 
 	var stdoutBuf SafeBuffer
 	var stderrBuf SafeBuffer
@@ -138,8 +148,11 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 	var runErr error
 	select {
 	case <-ctx.Done():
-		_ = session.Signal(gossh.SIGKILL)
-		_ = session.Close()
+		abandoned = true
+		go func() {
+			_ = session.Signal(gossh.SIGKILL)
+			_ = session.Close()
+		}()
 	case runErr = <-runCh:
 	}
 
