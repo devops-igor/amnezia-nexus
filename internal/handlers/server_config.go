@@ -74,14 +74,24 @@ func (h *Handlers) GetServerConfigHandler(w http.ResponseWriter, r *http.Request
 		h.JSON(w, http.StatusOK, map[string]any{"status": "ok", "config": out})
 		return
 	}
-	out, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("cat %s 2>/dev/null", ssh.EscapeShellArg(configPath)))
-	if err != nil || code != 0 {
-		out = "# Configuration not found or empty"
+	// Read a DNS configuration byte-for-byte: the command transport trims
+	// stdout, and a trimmed read would drop the terminal newline the file carries,
+	// so the editor's text could not be saved back unchanged. The editor is also
+	// what the DNS save compares against, so a trimmed read here would make an
+	// untouched save look like a change. Every other protocol keeps its existing
+	// read, and the global command-output contract is unchanged.
+	configText := "# Configuration not found or empty"
+	if models.NormalizeProtocol(req.Protocol) == rawConfigDNSProtocol {
+		if content, readErr := readRawConfigText(ctx, client, rawConfigReadCommand(configPath)); readErr == nil {
+			configText = string(content)
+		}
+	} else if out, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("cat %s 2>/dev/null", ssh.EscapeShellArg(configPath))); err == nil && code == 0 {
+		configText = out
 	}
 
 	h.JSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
-		"config": out,
+		"config": configText,
 	})
 }
 
@@ -164,7 +174,7 @@ func (h *Handlers) SaveServerConfigHandler(w http.ResponseWriter, r *http.Reques
 	if h.saveXrayOrNaiveConfig(w, r, server, req) {
 		return
 	}
-	h.saveRawServerConfig(w, r, client, req)
+	h.saveRawServerConfig(w, r, client, server, req)
 }
 
 // writeXrayOrNaiveSaveError maps a NaiveProxy or Xray save failure to its response: the fixed
@@ -291,23 +301,6 @@ func (h *Handlers) writeRemoteLockRefusalError(w http.ResponseWriter, serverID i
 		return true
 	}
 	return false
-}
-
-func (h *Handlers) saveRawServerConfig(
-	w http.ResponseWriter,
-	r *http.Request,
-	client ssh.SSHClient,
-	req models.ServerConfigSaveRequest,
-) {
-	configPath, _ := models.ConfigPathForProtocol(req.Protocol)
-	if err := client.UploadSudoFile(r.Context(), configPath, []byte(req.Config), rawConfigMode(req.Protocol)); err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
-		return
-	}
-
-	serverID, _ := parseServerID(r)
-	h.audit(r, "server.config_save", map[string]any{"server_id": serverID, "protocol": req.Protocol})
-	h.JSONOK(w)
 }
 
 func (h *Handlers) saveXrayOrNaiveConfig(

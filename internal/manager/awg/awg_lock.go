@@ -552,16 +552,66 @@ func AcquireRemoteServerLock(ctx context.Context, client ssh.SSHClient, resource
 	return AcquireRemoteServerLockWithHeartbeat(ctx, client, resource, defaultRemoteLockHeartbeatInterval, defaultRemoteLockHeartbeatTimeout)
 }
 
+// remoteLockDefaultReleaseBudget bounds how long the release path may spend after
+// the caller's work has finished: waiting for the heartbeat worker, then the
+// token-checked release command itself.
+const remoteLockDefaultReleaseBudget = 5 * time.Second
+
+// releaseLostAcquisition attempts a token-checked release after an acquisition
+// attempt whose outcome was never read — the caller's deadline fired, or the
+// session ended without the peer's exit status. The attempt may have published
+// the owner record after the caller stopped waiting, and nothing else would ever
+// release it: no heartbeat worker exists for a lock nobody believes it holds.
+// The release command removes the lock only while it still carries this
+// attempt's token, so an attempt that never acquired anything cannot remove a
+// different owner's lock. The budget is independent of the ended context.
+//
+// #nosec G118 -- the release must outlive the context that ended the acquisition;
+// inheriting it is what would leave the lock published with no owner.
+func releaseLostAcquisition(client ssh.SSHClient, resource any, token string, acquireErr error) {
+	releaseCtx, cancel := context.WithTimeout(context.Background(),
+		time.Duration(remoteLockReleaseGuardSeconds+2)*time.Second)
+	defer cancel()
+	_, releaseOut, code, err := client.RunSudoCommand(releaseCtx, remoteLockReleaseCmd(resource, token))
+	if err != nil || code != 0 {
+		slog.Warn("release attempt after an unacknowledged remote lock acquisition failed",
+			"resource", resource, "code", code, "error", err, "stderr", strings.TrimSpace(releaseOut),
+			"acquire_error", acquireErr)
+		return
+	}
+	slog.Warn("released the remote server lock after an unacknowledged acquisition outcome",
+		"resource", resource)
+}
+
 // AcquireRemoteServerLockWithHeartbeat acquires a remote shell lock with custom heartbeat settings.
 func AcquireRemoteServerLockWithHeartbeat(ctx context.Context, client ssh.SSHClient, resource any, interval, timeout time.Duration) (func(), error) {
+	return AcquireRemoteServerLockWithReleaseBudget(ctx, client, resource, interval, timeout, remoteLockDefaultReleaseBudget)
+}
+
+// AcquireRemoteServerLockWithReleaseBudget is AcquireRemoteServerLockWithHeartbeat
+// with an explicit bound for the release path. The release runs after the
+// protected work has finished, so a caller whose request carries its own deadline
+// passes what is left of that budget instead of spending a fixed share of it: a
+// stalled release must not hold the response past the deadline the operator's
+// request is already bound by.
+func AcquireRemoteServerLockWithReleaseBudget(ctx context.Context, client ssh.SSHClient, resource any, interval, timeout, releaseBudget time.Duration) (func(), error) {
 	if client == nil {
 		return func() {}, nil
+	}
+	if releaseBudget <= 0 {
+		releaseBudget = remoteLockDefaultReleaseBudget
 	}
 	token := generateLockToken()
 	cmd := remoteLockAcquireCmd(resource, token)
 	_, errOut, code, err := client.RunSudoCommand(ctx, cmd)
 	if err != nil || code != 0 {
-		return nil, remoteLockAcquireError(resource, errOut, code, err)
+		acquireErr := remoteLockAcquireError(resource, errOut, code, err)
+		if ssh.CommandOutcomeUnknown(acquireErr) {
+			// #nosec G118 -- the compensating release must outlive the context
+			// that ended the acquisition, and must not delay the response.
+			go releaseLostAcquisition(client, resource, token, acquireErr)
+		}
+		return nil, acquireErr
 	}
 
 	if interval <= 0 {
@@ -608,11 +658,11 @@ func AcquireRemoteServerLockWithHeartbeat(ctx context.Context, client ssh.SSHCli
 			}()
 			select {
 			case <-done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(releaseBudget):
 				slog.Warn("remote server lock heartbeat worker did not exit promptly on cancel")
 			}
 
-			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			relCtx, cancel := context.WithTimeout(context.Background(), releaseBudget)
 			defer cancel()
 			relCmd := remoteLockReleaseCmd(resource, token)
 			_, errOut, code, err := client.RunSudoCommand(relCtx, relCmd)
