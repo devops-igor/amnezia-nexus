@@ -6,12 +6,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,22 +23,69 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 )
 
-// dnsWirePeer is an in-process SSH test double, not the host helper. It
-// validates the concrete transport protocol, then models a single retained ID.
-// It never invokes a command, config parser, or resolver.
-type dnsWirePeer struct {
+// The contract's fixed commands, pinned here as literals rather than read from
+// the package constants: a drift in the dispatched text has to fail the test,
+// not follow it.
+const (
+	dnsInstallCandidate = "/usr/bin/sudo -n -- install -m 0644 /dev/stdin /srv/nexus-dns/staging/poc.nexus.test.zone.next"
+	dnsCheckCandidate   = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose run --rm --no-deps --pull never --entrypoint named-checkzone -v /srv/nexus-dns/staging:/candidate:ro dns poc.nexus.test. /candidate/poc.nexus.test.zone.next"
+	dnsInstallConfig    = "/usr/bin/sudo -n -- install -m 0644 /srv/nexus-dns/staging/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone.next"
+	dnsPublish          = "/usr/bin/sudo -n -- mv -f /srv/nexus-dns/config/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone"
+	dnsRecreate         = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose up -d --no-deps --force-recreate --pull never --wait --wait-timeout 30 dns"
+	dnsReadDigest       = "sha256sum /srv/nexus-dns/config/poc.nexus.test.zone"
+	dnsReadContainer    = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose ps --all --format json dns"
+	dnsReadApex         = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. A +norecurse +time=1 +tries=1"
+	dnsReadSerial       = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. SOA +norecurse +time=1 +tries=1"
+
+	dnsZoneFixturePath = "/srv/nexus-dns/config/poc.nexus.test.zone"
+)
+
+func dnsWriteStep(command string) int {
+	for index, known := range []string{dnsInstallCandidate, dnsCheckCandidate, dnsInstallConfig, dnsPublish, dnsRecreate} {
+		if command == known {
+			return index + 1
+		}
+	}
+	return 0
+}
+
+// dnsDockerPeer is an in-process SSH test double that models the fixture's
+// Docker and DNS boundary: the published bytes, the container's health and the
+// resolver's answers. It executes no command and no resolver; it answers the
+// contract's fixed commands so the panel's parsing and sequencing are exercised
+// end to end over a real SSH transport.
+type dnsDockerPeer struct {
 	connections atomic.Int32
 	auth        atomic.Int32
 	execs       atomic.Int32
 	rejectExec  atomic.Bool
+	firstHook   atomic.Pointer[func()]
+	firstFired  atomic.Bool
 	authHook    atomic.Pointer[func()]
 	openHook    atomic.Pointer[func()]
-	mu          sync.Mutex
-	lastFrame   string
-	intent      string
-	admissions  int
 	pin         string
 	port        int
+
+	mu        sync.Mutex
+	published []byte
+	staging   []byte
+	config    []byte
+	healthy   bool
+	commands  []string
+	dropped   int
+	failed    int
+	unhealthy bool
+	stale     bool
+	apex      string // answer override for the apex A record
+	serial    string // answer override for the SOA serial
+}
+
+// configure mutates the double's model between requests under the same lock the
+// command path uses, so a scenario change cannot race a live exchange.
+func (p *dnsDockerPeer) configure(mutate func(*dnsDockerPeer)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	mutate(p)
 }
 
 func newDNSFixtureKey(t *testing.T) (gossh.Signer, string) {
@@ -56,10 +105,16 @@ func newDNSFixtureKey(t *testing.T) (gossh.Signer, string) {
 	return signer, string(pem.EncodeToMemory(block))
 }
 
-func startDNSWirePeer(t *testing.T, key gossh.PublicKey, allowNone bool) *dnsWirePeer {
+// newDNSDockerPeer starts the double on loopback with the fixture's initial
+// published zone (serial 1, apex 203.0.113.10) and a healthy container.
+func newDNSDockerPeer(t *testing.T, key gossh.PublicKey, allowNone bool) *dnsDockerPeer {
 	t.Helper()
 	hostSigner, _ := newDNSFixtureKey(t)
-	p := &dnsWirePeer{pin: gossh.FingerprintSHA256(hostSigner.PublicKey())}
+	p := &dnsDockerPeer{
+		pin:       gossh.FingerprintSHA256(hostSigner.PublicKey()),
+		published: fixtureZone(1, "203.0.113.10"),
+		healthy:   true,
+	}
 	cfg := &gossh.ServerConfig{NoClientAuth: allowNone,
 		PublicKeyCallback: func(conn gossh.ConnMetadata, offered gossh.PublicKey) (*gossh.Permissions, error) {
 			p.auth.Add(1)
@@ -99,9 +154,14 @@ func startDNSWirePeer(t *testing.T, key gossh.PublicKey, allowNone bool) *dnsWir
 	return p
 }
 
-func (p *dnsWirePeer) serveConn(socket net.Conn, cfg *gossh.ServerConfig) {
+func fixtureZone(serial int64, apex string) []byte {
+	return []byte(fmt.Sprintf("$ORIGIN poc.nexus.test.\n$TTL 30\n@ IN SOA ns.poc.nexus.test. hostmaster.poc.nexus.test. ( %d 60 60 3600 30 )\n"+
+		"@ IN NS ns.poc.nexus.test.\nns IN A 127.0.0.1\n@ IN A %s\n", serial, apex))
+}
+
+func (p *dnsDockerPeer) serveConn(socket net.Conn, cfg *gossh.ServerConfig) {
 	defer func() { _ = socket.Close() }()
-	if err := socket.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+	if err := socket.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		return
 	}
 	conn, incoming, globals, err := gossh.NewServerConn(socket, cfg)
@@ -121,112 +181,175 @@ func (p *dnsWirePeer) serveConn(socket net.Conn, cfg *gossh.ServerConfig) {
 	}
 }
 
-func (p *dnsWirePeer) serveSession(ch gossh.Channel, requests <-chan *gossh.Request) {
+func (p *dnsDockerPeer) serveSession(ch gossh.Channel, requests <-chan *gossh.Request) {
 	defer func() { _ = ch.Close() }()
 	req := <-requests
 	if req == nil {
 		return
 	}
-	p.execs.Add(1)
 	var exec struct{ Command string }
-	if p.rejectExec.Load() || req.Type != "exec" || gossh.Unmarshal(req.Payload, &exec) != nil ||
-		exec.Command != "/usr/bin/sudo -n -- /usr/local/sbin/nexus-dns-v1" {
+	p.execs.Add(1)
+	if p.rejectExec.Load() || req.Type != "exec" || gossh.Unmarshal(req.Payload, &exec) != nil {
 		_ = req.Reply(false, nil)
 		return
+	}
+	if hook := p.firstHook.Load(); hook != nil && !p.firstFired.Swap(true) {
+		(*hook)()
 	}
 	if err := req.Reply(true, nil); err != nil {
 		return
 	}
-	frame, err := io.ReadAll(io.LimitReader(ch, 70000)) // EOF is part of the contract.
+	stdin, err := io.ReadAll(io.LimitReader(ch, 1<<20)) // EOF is part of the contract.
 	if err != nil {
 		return
 	}
-	reply, marker := p.reply(string(frame))
-	if marker == "drop" {
-		return // No terminal status, although the double retained the admission.
+	output, mode := p.execute(exec.Command, string(stdin))
+	if mode == dropReply {
+		return // The effect happened; the terminal result never arrives.
 	}
-	if _, err := ch.Write(reply); err != nil {
-		return
+	if output != "" {
+		if _, err := ch.Write([]byte(output)); err != nil {
+			return
+		}
 	}
 	var status [4]byte
-	if marker == "nonzero" {
+	if mode == failReply {
 		binary.BigEndian.PutUint32(status[:], 1)
 	}
 	_, _ = ch.SendRequest("exit-status", false, status[:])
 }
 
-func (p *dnsWirePeer) reply(frame string) ([]byte, string) {
+const (
+	okReply   = ""
+	failReply = "fail"
+	dropReply = "drop"
+)
+
+func (p *dnsDockerPeer) execute(command, stdin string) (string, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.lastFrame = frame
-	header, candidate, ok := strings.Cut(frame, "\n")
-	words := strings.Split(header, " ")
-	if !ok || len(header)+1 > 256 || len(words) < 8 || words[0] != "NEXUS-DNS/1" {
-		return nil, "nonzero"
+	p.commands = append(p.commands, command)
+	if step := dnsWriteStep(command); step != 0 {
+		return p.write(step, stdin)
 	}
-	reply := map[string]any{
-		"version": 1, "kind": words[1], "request_id": words[2], "incarnation": words[3],
-		"operation_id": words[4], "base_token": words[5], "candidate_sha256": words[6], "expected_ipv4": words[7],
+	switch command {
+	case dnsReadDigest:
+		return p.digest()
+	case dnsReadContainer:
+		return p.container()
+	case dnsReadApex:
+		return p.answer("A")
+	case dnsReadSerial:
+		return p.answer("SOA")
 	}
-	identity := strings.Join(words[3:8], " ")
-	mode := ""
-	switch words[1] {
-	case "submit":
-		if len(words) != 9 || words[8] != fmt.Sprint(len(candidate)) || words[6] != fmt.Sprintf("%x", sha256.Sum256([]byte(candidate))) {
-			return nil, "nonzero"
-		}
-		mode = p.admit(reply, words[2], identity+" "+words[8])
-	case "receipt":
-		if len(words) != 8 || candidate != "" {
-			return nil, "nonzero"
-		}
-		reply["result"] = "receipt_not_observed"
-		if strings.HasPrefix(p.intent, identity+" ") {
-			reply["result"], reply["state"] = "operation", "verified"
-			reply["candidate_revision"], reply["verified_revision"] = "fixture-v1", "fixture-v1"
-			reply["observed_at"], reply["reason"] = "2026-01-02T03:04:05Z", nil
-		}
-	default:
-		return nil, "nonzero"
+	return "", failReply
+}
+
+func (p *dnsDockerPeer) write(step int, stdin string) (string, string) {
+	if p.failed == step {
+		return "fixture step failed\n", failReply
 	}
-	data, err := json.Marshal(reply)
+	switch step {
+	case 1:
+		p.staging = []byte(stdin)
+	case 2:
+		if _, _, ok := fixtureRecords(p.staging); !ok {
+			return "named-checkzone: bad zone\n", failReply
+		}
+	case 3:
+		p.config = append([]byte(nil), p.staging...)
+	case 4:
+		p.published = append([]byte(nil), p.config...)
+	case 5:
+		p.healthy = !p.unhealthy
+	}
+	if p.dropped == step {
+		return "", dropReply
+	}
+	return "", okReply
+}
+
+func (p *dnsDockerPeer) digest() (string, string) {
+	if p.stale {
+		return strings.Repeat("0", 64) + "  " + dnsZoneFixturePath + "\n", okReply
+	}
+	sum := sha256.Sum256(p.published)
+	return hex.EncodeToString(sum[:]) + "  " + dnsZoneFixturePath + "\n", okReply
+}
+
+func (p *dnsDockerPeer) container() (string, string) {
+	health, state := "healthy", "running"
+	if !p.healthy {
+		health = "starting"
+	}
+	entry, err := json.Marshal(map[string]string{"Service": "dns", "State": state, "Health": health})
 	if err != nil {
-		return nil, "nonzero"
+		return "", failReply
 	}
-	if mode == "oversized" {
-		data = append(data, strings.Repeat(" ", 96<<10)...)
-	}
-	return data, mode
+	return string(entry) + "\n", okReply
 }
 
-func (p *dnsWirePeer) admit(reply map[string]any, requestID, intent string) string {
-	if p.intent != "" && p.intent != intent {
-		reply["result"], reply["reason"] = "refused", "id_conflict"
-		return ""
+func (p *dnsDockerPeer) answer(kind string) (string, string) {
+	if !p.healthy {
+		return "container is not running\n", failReply
 	}
-	reply["result"], reply["admission"] = "accepted", "replay"
-	if p.intent == "" {
-		p.intent = intent
-		p.admissions++
-		reply["admission"] = "new"
+	serial, apex, ok := fixtureRecords(p.published)
+	if !ok {
+		return "", failReply
 	}
-	switch requestID[0] {
-	case 'd':
-		return "drop"
-	case 'e':
-		reply["request_id"] = strings.Repeat("0", 32)
-	case 'f':
-		return "nonzero"
-	case '9':
-		reply["state"] = "verified" // Superseded submit shape must not be accepted.
-	case '8':
-		return "oversized"
+	if p.serial != "" {
+		serial, _ = strconv.ParseInt(p.serial, 10, 64)
 	}
-	return ""
+	if p.apex != "" {
+		apex = p.apex
+	}
+	record := fmt.Sprintf("poc.nexus.test.\t\t30\tIN\t%s\t", kind)
+	if kind == "A" {
+		record += apex
+	} else {
+		record += fmt.Sprintf("ns.poc.nexus.test. hostmaster.poc.nexus.test. %d 60 60 3600 30", serial)
+	}
+	return fmt.Sprintf("; <<>> DiG 9.20 <<>> @127.0.0.1 poc.nexus.test. %s +norecurse\n"+
+		";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 4242\n"+
+		";; flags: qr aa ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n\n"+
+		";; QUESTION SECTION:\n;poc.nexus.test.\t\tIN\t%s\n\n"+
+		";; ANSWER SECTION:\n%s\n\n;; Query time: 0 msec\n", kind, kind, record), okReply
 }
 
-func (p *dnsWirePeer) observation() (string, int) {
+// fixtureRecords reads the serial and apex address out of zone bytes.
+func fixtureRecords(zone []byte) (int64, string, bool) {
+	var serial int64
+	apex := ""
+	for line := range strings.SplitSeq(string(zone), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 7 && fields[2] == "SOA" {
+			parsed, err := strconv.ParseInt(fields[6], 10, 64)
+			if err != nil {
+				return 0, "", false
+			}
+			serial = parsed
+		}
+		if len(fields) == 4 && fields[0] == "@" && fields[2] == "A" {
+			apex = fields[3]
+		}
+	}
+	return serial, apex, serial > 0 && apex != ""
+}
+
+func (p *dnsDockerPeer) observed() ([]string, []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.lastFrame, p.admissions
+	return append([]string(nil), p.commands...), append([]byte(nil), p.published...)
+}
+
+func (p *dnsDockerPeer) reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.commands = nil
+}
+
+func (p *dnsDockerPeer) publishedZone() []byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]byte(nil), p.published...)
 }
