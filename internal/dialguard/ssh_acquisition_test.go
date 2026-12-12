@@ -23,6 +23,11 @@ func TestSSHAcquisitionCoverage(t *testing.T) {
 	if !mentions(functionBody(t, root, sshClientFile, "", "Dial"), "getOrCreate") {
 		t.Error("one-shot Dial bypasses pool checkout")
 	}
+	// The pilot checkout is a reviewed route: it keeps its own key namespace and
+	// adds the pinned-enrollment authority, so it is enumerated above instead of
+	// looking like an unreviewed transport route. Assert the function still
+	// exists, so the allowance cannot outlive the code it describes.
+	functionBody(t, root, sshPilotFile, "*SSHClientPool", "GetDNSPilot")
 	for _, rel := range productionFiles(t, root) {
 		file := parseFile(t, root, rel)
 		for _, decl := range file.Decls {
@@ -272,7 +277,7 @@ func checkSSHConstruction(t *testing.T, rel string, file *ast.File, fn *ast.Func
 				}
 			}
 			if n.Sel.Name == "getOrCreate" {
-				allowed := rel == sshClientFile && fn.Name.Name == "Dial" || rel == sshPoolFile && (fn.Name.Name == "Get" || fn.Name.Name == "GetWithConfig" || fn.Name.Name == "publishClient")
+				allowed := rel == sshClientFile && fn.Name.Name == "Dial" || rel == sshPilotFile && fn.Name.Name == "GetDNSPilot" || rel == sshPoolFile && (fn.Name.Name == "Get" || fn.Name.Name == "GetWithConfig" || fn.Name.Name == "publishClient")
 				if !allowed {
 					t.Errorf("%s:%s adds an unreviewed checkout route", rel, fn.Name.Name)
 				}

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -26,8 +27,12 @@ func (h *Handlers) GetServerConfigHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	body, legacy := h.serverConfigBody(w, r, serverID, "receipt")
+	if !legacy {
+		return
+	}
 	var req models.ProtocolRequest
-	if err := h.DecodeJSON(r, &req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		h.JSONError(w, http.StatusBadRequest, "validation_failed", "Invalid request body")
 		return
 	}
@@ -93,8 +98,12 @@ func (h *Handlers) SaveServerConfigHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	body, legacy := h.serverConfigBody(w, r, serverID, "submit")
+	if !legacy {
+		return
+	}
 	var req models.ServerConfigSaveRequest
-	if err := h.DecodeJSON(r, &req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		h.JSONError(w, http.StatusBadRequest, "validation_failed", "Invalid request body")
 		return
 	}

@@ -51,6 +51,7 @@ type Config struct {
 	VPNEnabled     bool
 	VPNListenPort  int
 	VPNSubnet      string
+	DNSPilot       DNSPilotEnrollment
 }
 
 // AppConfig is an alias for Config to match specification naming.
@@ -288,6 +289,10 @@ func Load() (*Config, error) {
 
 // LoadConfig initializes AppConfig per specification.
 func LoadConfig() (*AppConfig, error) {
+	pilot, err := loadDNSPilotEnrollment()
+	if err != nil {
+		return nil, err
+	}
 	paths := ResolvePaths()
 
 	host := os.Getenv("HOST")
@@ -359,6 +364,7 @@ func LoadConfig() (*AppConfig, error) {
 		VPNEnabled:     vpnEnabled,
 		VPNListenPort:  vpnListenPort,
 		VPNSubnet:      vpnSubnet,
+		DNSPilot:       pilot,
 	}, nil
 }
 

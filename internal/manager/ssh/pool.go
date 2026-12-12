@@ -186,12 +186,18 @@ func (p *SSHClientPool) getOrCreate(ctx context.Context, key string, cfg Config)
 	if err := checkProviderPresence(ctx, cfg); err != nil {
 		return nil, err
 	}
-	cached, err := p.cachedClient(ctx, key)
+	// The transport's own authority follows the shared admission, still before
+	// the cache is consulted: a pinned checkout must never hand out a warm entry
+	// that another enrollment established.
+	if err := checkPinnedAuthority(ctx, cfg); err != nil {
+		return nil, err
+	}
+	cached, err := p.cachedClient(ctx, key, cfg)
 	if err != nil {
 		return nil, err
 	}
 	if cached != nil {
-		if err := checkProviderPresence(ctx, cfg); err != nil {
+		if err := checkCheckoutAuthority(ctx, cfg); err != nil {
 			return nil, err
 		}
 		return cached, nil
@@ -200,14 +206,35 @@ func (p *SSHClientPool) getOrCreate(ctx context.Context, key string, cfg Config)
 	if err != nil {
 		return nil, fmt.Errorf("pool failed to dial %s: %w", key, err)
 	}
-	if err := checkProviderPresence(ctx, cfg); err != nil {
+	if err := checkCheckoutAuthority(ctx, cfg); err != nil {
 		_ = client.Close() // Never published; no operation owns this transport.
 		return nil, err
 	}
 	return p.publishClient(ctx, key, cfg, client)
 }
 
-func (p *SSHClientPool) cachedClient(ctx context.Context, key string) (*Client, error) {
+// checkCheckoutAuthority is the full authority for a checkout that has already
+// done I/O: the shared provider-absence boundary and, for a pinned transport,
+// its own enrollment authority. Both are re-read after every exchange, because
+// that is the only moment a result can be learned to have been retired.
+func checkCheckoutAuthority(ctx context.Context, cfg Config) error {
+	if err := checkProviderPresence(ctx, cfg); err != nil {
+		return err
+	}
+	return checkPinnedAuthority(ctx, cfg)
+}
+
+// checkPinnedAuthority admits only the transport's own pinned enrollment. It is
+// the part of checkout authority that a cache hit or a fresh dial can invalidate
+// on its own, so getOrCreate applies it before the cache and again after I/O.
+func checkPinnedAuthority(ctx context.Context, cfg Config) error {
+	if cfg.dnsPilot == nil {
+		return nil
+	}
+	return checkDNSPilotPin(ctx, cfg.Store, cfg.dnsPilot.binding)
+}
+
+func (p *SSHClientPool) cachedClient(ctx context.Context, key string, cfg Config) (*Client, error) {
 	p.mu.RLock()
 	entry, closed := p.conns[key], p.closed
 	p.mu.RUnlock()
@@ -216,6 +243,9 @@ func (p *SSHClientPool) cachedClient(ctx context.Context, key string) (*Client, 
 	}
 	if entry == nil {
 		return nil, nil
+	}
+	if cfg.dnsPilot != nil && entry.client.dnsPilotBinding != cfg.dnsPilot.binding {
+		return p.replaceRejected(key, entry)
 	}
 	alive, err := entry.client.alive(ctx)
 	if err != nil && !errors.Is(err, errLivenessUnresponsive) {
