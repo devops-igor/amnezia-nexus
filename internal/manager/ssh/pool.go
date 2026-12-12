@@ -183,15 +183,15 @@ func (p *SSHClientPool) GetWithConfig(ctx context.Context, cfg Config) (SSHClien
 func (p *SSHClientPool) getOrCreate(ctx context.Context, key string, cfg Config) (*Client, error) {
 	// This admission dominates every cache lookup, validation and dial. Refusal
 	// parks the entry: it neither closes it nor changes its activity timestamp.
-	if err := checkProviderPresence(ctx, cfg); err != nil {
+	if err := checkCheckoutAuthority(ctx, cfg); err != nil {
 		return nil, err
 	}
-	cached, err := p.cachedClient(ctx, key)
+	cached, err := p.cachedClient(ctx, key, cfg)
 	if err != nil {
 		return nil, err
 	}
 	if cached != nil {
-		if err := checkProviderPresence(ctx, cfg); err != nil {
+		if err := checkCheckoutAuthority(ctx, cfg); err != nil {
 			return nil, err
 		}
 		return cached, nil
@@ -200,14 +200,24 @@ func (p *SSHClientPool) getOrCreate(ctx context.Context, key string, cfg Config)
 	if err != nil {
 		return nil, fmt.Errorf("pool failed to dial %s: %w", key, err)
 	}
-	if err := checkProviderPresence(ctx, cfg); err != nil {
+	if err := checkCheckoutAuthority(ctx, cfg); err != nil {
 		_ = client.Close() // Never published; no operation owns this transport.
 		return nil, err
 	}
 	return p.publishClient(ctx, key, cfg, client)
 }
 
-func (p *SSHClientPool) cachedClient(ctx context.Context, key string) (*Client, error) {
+func checkCheckoutAuthority(ctx context.Context, cfg Config) error {
+	if err := checkProviderPresence(ctx, cfg); err != nil {
+		return err
+	}
+	if cfg.dnsPilot != nil {
+		return checkDNSPilotPin(ctx, cfg.Store, cfg.dnsPilot.binding)
+	}
+	return nil
+}
+
+func (p *SSHClientPool) cachedClient(ctx context.Context, key string, cfg Config) (*Client, error) {
 	p.mu.RLock()
 	entry, closed := p.conns[key], p.closed
 	p.mu.RUnlock()
@@ -216,6 +226,9 @@ func (p *SSHClientPool) cachedClient(ctx context.Context, key string) (*Client, 
 	}
 	if entry == nil {
 		return nil, nil
+	}
+	if cfg.dnsPilot != nil && entry.client.dnsPilotBinding != cfg.dnsPilot.binding {
+		return p.replaceRejected(key, entry)
 	}
 	alive, err := entry.client.alive(ctx)
 	if err != nil && !errors.Is(err, errLivenessUnresponsive) {

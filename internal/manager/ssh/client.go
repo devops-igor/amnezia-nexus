@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/pkg/sftp"
 	gossh "golang.org/x/crypto/ssh"
@@ -77,6 +78,7 @@ type Config struct {
 	// refuses before opening a socket when it is true.
 	ProviderAbsent bool
 	presenceStore  ProviderPresenceStore
+	dnsPilot       *dnsPilotDial
 }
 
 // defaultReplyTimeout bounds a liveness exchange when the caller sets none.
@@ -96,6 +98,8 @@ type Client struct {
 	activeOps           atomic.Int64
 	closed              bool
 	mu                  sync.Mutex
+	// Set only after a successful strict handshake, before pool publication.
+	dnsPilotBinding config.DNSPilotEnrollment
 }
 
 // NewClient initializes an unconnected Client with the given configuration.
@@ -176,7 +180,8 @@ func (c *Client) connect(ctx context.Context) error {
 		return errors.New("host is required")
 	}
 
-	sshConfig, err := c.buildClientConfig(ctx)
+	var proof dnsPilotProof
+	sshConfig, err := c.buildClientConfig(ctx, &proof)
 	if err != nil {
 		return err
 	}
@@ -197,6 +202,10 @@ func (c *Client) connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := c.recordDNSPilotHandshake(&proof); err != nil {
+		_ = sshConn.Close() // Not published.
+		return err
+	}
 
 	if c.sftpClient != nil {
 		_ = c.sftpClient.Close()
@@ -215,7 +224,10 @@ func (c *Client) connect(ctx context.Context) error {
 // buildClientConfig resolves the authentication methods and the host-key policy
 // into the configuration the transport handshake uses. It is split out of Connect
 // so that function stays a sequence of decisions about the connection itself.
-func (c *Client) buildClientConfig(ctx context.Context) (*gossh.ClientConfig, error) {
+func (c *Client) buildClientConfig(ctx context.Context, proof *dnsPilotProof) (*gossh.ClientConfig, error) {
+	if c.cfg.dnsPilot != nil {
+		return c.cfg.dnsPilot.clientConfig(proof, c.cfg.Timeout), nil
+	}
 	authMethods, err := BuildAuthMethods(c.cfg.Password, c.cfg.PrivateKey, c.cfg.Passphrase)
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure authentication: %w", err)

@@ -66,6 +66,7 @@ type Dependencies struct {
 // Handlers encapsulates all HTTP route handlers and business logic.
 type Handlers struct {
 	cfg             *config.Config
+	dnsPilot        config.DNSPilotEnrollment // immutable startup reservation
 	db              *database.DB
 	registry        *manager.Registry
 	sshPool         SSHPoolProvider
@@ -181,6 +182,9 @@ func NewHandlers(deps Dependencies) *Handlers {
 		notificationSvc: deps.NotificationService,
 		gigahostClient:  deps.GigahostClient,
 		updaterSvc:      deps.UpdaterService,
+	}
+	if deps.Config != nil {
+		h.dnsPilot = deps.Config.DNSPilot
 	}
 
 	if h.notificationSvc == nil && h.db != nil {

@@ -246,6 +246,11 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (
 	return code, err, false
 }
 
+type sessionPolicy struct {
+	rawOutput  bool
+	beforeExec func(context.Context) error
+}
+
 // RunSession executes a command on an SSH client with context cancellation, stdin support, and exit code capture.
 //
 // The command is opened, dispatched and awaited as separate phases, and the
@@ -256,7 +261,7 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (
 // carries ErrCommandOutcomeUnknown: the remote state is unestablished, and the
 // caller must not report it as a definite failure or treat it as a safe automatic
 // retry or compensation signal.
-func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader) (stdout string, stderr string, exitCode int, err error) {
+func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader, policies ...sessionPolicy) (stdout string, stderr string, exitCode int, err error) {
 	if client == nil {
 		return "", "", -1, ErrNotConnected
 	}
@@ -319,6 +324,22 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		}
 	}
 
+	var policy sessionPolicy
+	if len(policies) != 0 {
+		policy = policies[0]
+	}
+	if policy.beforeExec != nil {
+		if err := policy.beforeExec(ctx); err != nil {
+			return "", "", -1, err
+		}
+		if err := ctx.Err(); err != nil {
+			return "", "", -1, err
+		}
+	}
 	exitCode, err, abandoned = executeOnSession(ctx, session, cmd)
-	return strings.TrimSpace(stdoutBuf.String()), strings.TrimSpace(stderrBuf.String()), exitCode, err
+	stdout, stderr = stdoutBuf.String(), stderrBuf.String()
+	if !policy.rawOutput {
+		stdout, stderr = strings.TrimSpace(stdout), strings.TrimSpace(stderr)
+	}
+	return stdout, stderr, exitCode, err
 }
