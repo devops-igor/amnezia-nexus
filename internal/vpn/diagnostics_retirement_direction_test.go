@@ -65,7 +65,7 @@ func produceReturnQueueFullDrops(t *testing.T, dev *realVtunBackendDevice, n int
 	if got := dev.vtun.Stats().OutboundQueueFullDrops; got != uint64(n) {
 		t.Fatalf("fixture produced %d outbound queue-full drops, want %d", got, n)
 	}
-	if _, err := dev.vtun.ReceiveOutbound(); err != nil {
+	if _, err := dev.vtun.ReceiveOutboundPacket(); err != nil {
 		t.Fatalf("draining the admitted outbound packet failed: %v", err)
 	}
 	if s := dev.vtun.Stats(); s.InboundDepth != 0 || s.OutboundDepth != 0 {

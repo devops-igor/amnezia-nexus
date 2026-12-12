@@ -10,6 +10,11 @@ import (
 
 // Start launches the complete VPN subsystem.
 func (s *Service) Start(ctx context.Context) error {
+	// The panel only calls Start when VPN_ENABLED is true. Require live
+	// confirmation before attempting startup, not after a worker attaches:
+	// failed startup or a later Stop must not look like deliberate opt-out.
+	s.db.RequirePeerRuntimeSync()
+
 	s.mu.Lock()
 	if s.running {
 		s.mu.Unlock()

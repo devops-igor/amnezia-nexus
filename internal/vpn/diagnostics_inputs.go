@@ -86,6 +86,7 @@ func (inputs diagnosticsInputs) collectDropCategories() DropCategoryBreakdown {
 	routerMalformed := losses.router.MalformedPacketDrops
 	routerUnmapped := losses.router.UnmappedSourceIPDrops
 	routerMismatch := losses.router.OwnershipMismatchDrops
+	routerStale := losses.router.StaleOwnershipDrops
 	routerNoBackend := losses.router.NoActiveBackendDrops
 	routerRejected := losses.router.AdmissionRejectedDrops - routerNoBackend + losses.router.RouteRegistrationErrors
 	var fwdClientQueueFull, fwdClientRateLimited, fwdClientNoBackend uint64
@@ -126,6 +127,7 @@ func (inputs diagnosticsInputs) collectDropCategories() DropCategoryBreakdown {
 	clientTotal := routerMalformed +
 		routerUnmapped +
 		routerMismatch +
+		routerStale +
 		routerRejected +
 		fwdClientQueueFull +
 		fwdClientRateLimited +
@@ -167,6 +169,7 @@ func (inputs diagnosticsInputs) collectDropCategories() DropCategoryBreakdown {
 		ClientMalformed:              routerMalformed,
 		ClientUnmappedSource:         routerUnmapped,
 		ClientMismatch:               routerMismatch,
+		ClientStaleOwnership:         routerStale,
 		ClientRejected:               routerRejected,
 		ClientBackendQueueFull:       fwdClientQueueFull,
 		ClientRateLimited:            fwdClientRateLimited,

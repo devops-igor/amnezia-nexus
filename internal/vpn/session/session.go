@@ -84,15 +84,36 @@ type SessionManager struct {
 	lifecycleVersion atomic.Uint64
 	metrics          SessionMetrics
 	replacementHook  ReplacementHook
+	// pendingDurableCloses maps a session row that could not be deleted when
+	// its runtime session closed to the exact evidence of that row (issue #408
+	// F408-02B): the peer key that owned it and the address its lease held. The
+	// evidence is exact — the session ID is what the delete needs — so a later
+	// retry deletes THE row the teardown failed on instead of looking the peer
+	// up again (which no longer has a live session). The address is recorded
+	// because the obligation outlives the KEY: once the lease moves to a
+	// different credential, the successor's address is what must stay withheld
+	// until the row is absent. An entry is cleared only when the delete
+	// succeeds, i.e. when durable absence is verified. Guarded by mu; the
+	// delete itself runs outside it.
+	pendingDurableCloses map[string]owedDurableClose
+}
+
+// owedDurableClose is the immutable evidence for one session row whose durable
+// deletion failed: the peer key that owned it and the assigned address its
+// lease held at that moment.
+type owedDurableClose struct {
+	peerKey    string
+	assignedIP string
 }
 
 // NewSessionManager initializes a new VPN Session Manager.
 func NewSessionManager(db *database.DB, ipam *ipam.IPAM) *SessionManager {
 	return &SessionManager{
-		db:             db,
-		ipam:           ipam,
-		sessionsByPeer: make(map[string]*models.VPNSession),
-		sessionsByID:   make(map[string]*models.VPNSession),
+		db:                   db,
+		ipam:                 ipam,
+		sessionsByPeer:       make(map[string]*models.VPNSession),
+		sessionsByID:         make(map[string]*models.VPNSession),
+		pendingDurableCloses: make(map[string]owedDurableClose),
 	}
 }
 
@@ -422,6 +443,14 @@ func (sm *SessionManager) SetSessionLastSeen(peerPublicKey string, t time.Time) 
 
 // CloseSession ends a session. Its persisted client address stays reserved
 // until the client connection is removed, including across idle disconnects.
+//
+// The runtime session is removed whether or not the durable row could be
+// deleted: the peer's routing state must stop either way. A failed delete is
+// NOT a successful teardown, though — it is returned, and the exact session ID
+// is kept as an owed-deletion obligation (issue #408 F408-02B). Without that,
+// reconciliation consumed the nil as proof the predecessor was gone, cleared
+// its retry obligation and published the successor while the row stayed visible
+// to the active-session and backend consumers.
 func (sm *SessionManager) CloseSession(ctx context.Context, sessionID string, status string) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -438,8 +467,12 @@ func (sm *SessionManager) CloseSession(ctx context.Context, sessionID string, st
 	sess.Status = status
 	sess.LastSeen = time.Now().UTC()
 
+	var durableErr error
 	if sm.db != nil {
-		_ = sm.db.CloseVPNSession(ctx, sess.ID)
+		if err := sm.db.CloseVPNSession(ctx, sess.ID); err != nil {
+			durableErr = fmt.Errorf("close persisted vpn session %s: %w", sess.ID, err)
+			sm.recordDurableCloseOwed(sess.ID, sess.PeerPublicKey, sess.AssignedIP)
+		}
 	}
 	sm.releaseUnpersistedLease(ctx, sess.PeerPublicKey)
 
@@ -448,7 +481,89 @@ func (sm *SessionManager) CloseSession(ctx context.Context, sessionID string, st
 	sm.activeCount.Add(-1)
 	sm.lifecycleVersion.Add(1)
 
-	return nil
+	return durableErr
+}
+
+// recordDurableCloseOwed remembers the exact session row whose deletion failed,
+// together with the peer key and assigned address it held at that moment.
+// Caller holds sm.mu.
+func (sm *SessionManager) recordDurableCloseOwed(sessionID, peerKey, assignedIP string) {
+	if sm.pendingDurableCloses == nil {
+		sm.pendingDurableCloses = make(map[string]owedDurableClose)
+	}
+	sm.pendingDurableCloses[sessionID] = owedDurableClose{peerKey: peerKey, assignedIP: assignedIP}
+}
+
+// DurableCloseOwed reports whether a session row this manager closed is still
+// owed a durable delete for the given peer. It is the predicate a teardown
+// reports to its caller so a successor is not published over the row.
+func (sm *SessionManager) DurableCloseOwed(peerKey string) bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	for _, close := range sm.pendingDurableCloses {
+		if close.peerKey == peerKey {
+			return true
+		}
+	}
+	return false
+}
+
+// OwedCloseAddresses reports every assigned address whose predecessor session
+// row is still owed a durable delete, deduplicated and sorted. It is the
+// ADDRESS-scoped projection of the teardown obligation (issue #408 F408-02B): a
+// reconciler withholds publication for these addresses until the row is
+// verifiably gone, even when the lease has already moved to a different peer
+// key, and for no other address.
+func (sm *SessionManager) OwedCloseAddresses() []string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	seen := make(map[string]struct{}, len(sm.pendingDurableCloses))
+	out := make([]string, 0, len(sm.pendingDurableCloses))
+	for _, close := range sm.pendingDurableCloses {
+		if close.assignedIP == "" {
+			continue
+		}
+		if _, dup := seen[close.assignedIP]; dup {
+			continue
+		}
+		seen[close.assignedIP] = struct{}{}
+		out = append(out, close.assignedIP)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RetryDurableCloses retries the durable delete of every owed session row for
+// peerKey (every peer when peerKey is empty) and reports the failures still
+// outstanding. The delete runs outside the manager lock; an entry is cleared
+// only after the row is verifiably gone.
+func (sm *SessionManager) RetryDurableCloses(ctx context.Context, peerKey string) []error {
+	if sm == nil || sm.db == nil {
+		return nil
+	}
+	sm.mu.RLock()
+	ids := make([]string, 0, len(sm.pendingDurableCloses))
+	for id, close := range sm.pendingDurableCloses {
+		if peerKey == "" || close.peerKey == peerKey {
+			ids = append(ids, id)
+		}
+	}
+	sm.mu.RUnlock()
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Strings(ids)
+	var failures []error
+	for _, id := range ids {
+		if err := sm.db.CloseVPNSession(ctx, id); err != nil {
+			failures = append(failures, fmt.Errorf("retry close persisted vpn session %s: %w", id, err))
+			continue
+		}
+		sm.mu.Lock()
+		delete(sm.pendingDurableCloses, id)
+		sm.mu.Unlock()
+	}
+	return failures
 }
 
 // UpdateSessionBackend safely updates a session's backend tunnel ID and status in memory (issue #289).
@@ -520,7 +635,13 @@ func (sm *SessionManager) CheckTimeouts(ctx context.Context, idleTimeout time.Du
 		sess.TimedOutAt = now
 		sess.Status = "disconnected"
 		if sm.db != nil {
-			_ = sm.db.CloseVPNSession(ctx, sess.ID)
+			if err := sm.db.CloseVPNSession(ctx, sess.ID); err != nil {
+				// The row survives the runtime close: keep it as an owed
+				// durable deletion so a later pass retries THIS row instead
+				// of leaving a connected row for a session that is gone
+				// (issue #408 F408-02B).
+				sm.recordDurableCloseOwed(sess.ID, sess.PeerPublicKey, sess.AssignedIP)
+			}
 		}
 		sm.releaseUnpersistedLease(ctx, sess.PeerPublicKey)
 		delete(sm.sessionsByID, sess.ID)

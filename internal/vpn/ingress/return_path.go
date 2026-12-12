@@ -32,3 +32,6 @@ func (o ownedRoutes) TryRegisterSessionWithLimit(sessionID, connectionID, peerKe
 func (o ownedRoutes) RouteClientToBackend(peerKey string, packet []byte) error {
 	return o.fwd.RouteClientToBackendWithReturnPath(peerKey, packet, o.path)
 }
+func (o ownedRoutes) RouteClientToBackendExact(peerKey, sessionID, connectionID, assignedIP string, backendID int64, packet []byte) error {
+	return o.fwd.RouteClientToBackendExactWithReturnPath(peerKey, sessionID, connectionID, assignedIP, backendID, packet, o.path)
+}

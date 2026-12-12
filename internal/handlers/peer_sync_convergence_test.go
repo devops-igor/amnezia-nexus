@@ -225,6 +225,9 @@ func TestConnectionDeleteWithoutListenerReportsSuccess(t *testing.T) {
 // to be covered.
 func TestToggleUserReportsRuntimeEnforcementFailure(t *testing.T) {
 	h, db, _ := setupTestHandlersWithMockSSH(t, &testMockSSHClient{})
+	// The toggle uses a receipt, not the legacy listener's wait result.
+	// This fixture has a required portal but no receipt observer.
+	db.RequirePeerRuntimeSync()
 	ctx := t.Context()
 	user := &models.User{ID: "u-toggle-converge", Username: "toggleconverge", Role: models.RoleAdmin, Enabled: true}
 	if _, err := db.CreateUser(ctx, user); err != nil {

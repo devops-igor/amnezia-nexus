@@ -160,9 +160,28 @@ func (d *ClientAWGDevice) Close() error {
 	return nil
 }
 
-// ReceiveOutbound returns an authenticated plaintext packet from a client.
-// Close interrupts blocked receivers with virtualtun.ErrClosed.
-func (d *ClientAWGDevice) ReceiveOutbound() ([]byte, error) { return d.tun.ReceiveOutbound() }
+// ReceiveOutboundPacket returns an authenticated plaintext packet from a
+// client together with the authorization stamp the TUN write boundary
+// captured when it was accepted. The payload is a private copy owned by the
+// caller. Close interrupts blocked receivers with virtualtun.ErrClosed.
+func (d *ClientAWGDevice) ReceiveOutboundPacket() (virtualtun.OutboundPacket, error) {
+	return d.tun.ReceiveOutboundPacket()
+}
+
+// SetOutboundAuthorizer installs the authorization stamper the upstream
+// engine's TUN write path applies to every plaintext packet it emits toward
+// Nexus (see virtualtun.Authorizer). The portal device sets it from its
+// durable-ownership resolver at construction, before the receive loop starts;
+// a device without one (every backend/canary device) enqueues unstamped
+// packets exactly as before.
+func (d *ClientAWGDevice) SetOutboundAuthorizer(fn virtualtun.Authorizer) {
+	d.tun.SetAuthorizer(fn)
+}
+
+// HasOutboundAuthorizer reports whether this device stamps its outbound
+// plaintext. It exists so a test can prove the production wiring really
+// installed the stamper instead of assuming it.
+func (d *ClientAWGDevice) HasOutboundAuthorizer() bool { return d.tun.HasAuthorizer() }
 
 // InjectInbound queues a plaintext packet for upstream destination lookup,
 // encryption and delivery to a client. The packet is copied before return.

@@ -300,8 +300,7 @@ type Service struct {
 }
 
 // NewVPNService initializes the complete unified VPN subsystem.
-// Server-side RejectAfterTime defaults to device.RejectAfterTime (180s WireGuard protocol standard),
-// providing a stable transition window intentionally independent of client-configured timing ranges.
+// Server-side RejectAfterTime keeps the standard 180s window independent of client timing.
 //
 //nolint:gocyclo // initialization validates and wires each owned subsystem in order.
 func NewVPNService(db *database.DB, cfg *models.VPNConfig) (*Service, error) {

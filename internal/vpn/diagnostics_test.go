@@ -214,6 +214,7 @@ func assertDropBreakdown(t *testing.T, b DropCategoryBreakdown, expected string)
 		"ClientMalformed":        b.ClientMalformed,
 		"ClientUnmappedSource":   b.ClientUnmappedSource,
 		"ClientMismatch":         b.ClientMismatch,
+		"ClientStaleOwnership":   b.ClientStaleOwnership,
 		"ClientRejected":         b.ClientRejected,
 		"ClientBackendQueueFull": b.ClientBackendQueueFull,
 		"ClientRateLimited":      b.ClientRateLimited,
@@ -230,6 +231,7 @@ func assertDropBreakdown(t *testing.T, b DropCategoryBreakdown, expected string)
 		"ClientMalformed":        true,
 		"ClientUnmappedSource":   true,
 		"ClientMismatch":         true,
+		"ClientStaleOwnership":   true,
 		"ClientRejected":         true,
 		"ClientBackendQueueFull": true,
 		"ClientRateLimited":      true,
@@ -277,7 +279,7 @@ func assertDropBreakdown(t *testing.T, b DropCategoryBreakdown, expected string)
 func TestDropCategoryBreakdown_SingleOwnerAccounting(t *testing.T) {
 	t.Run("ClientMalformed", func(t *testing.T) {
 		svc, _, engine, _, _ := newSingleOwnerFixture(t)
-		_ = engine.router.HandlePacket([]byte{1, 2, 3})
+		_ = engine.router.HandlePacket(outbound(engine, []byte{1, 2, 3}))
 		var status Status
 		svc.populateOperationalDiagnostics(&status)
 		assertDropBreakdown(t, status.DropCategories, "ClientMalformed")
@@ -286,7 +288,7 @@ func TestDropCategoryBreakdown_SingleOwnerAccounting(t *testing.T) {
 	t.Run("ClientUnmappedSource", func(t *testing.T) {
 		svc, _, engine, _, _ := newSingleOwnerFixture(t)
 		pkt := buildTestIPv4Packet(net.ParseIP("198.51.100.99"), net.ParseIP("10.100.0.1"), 40)
-		_ = engine.router.HandlePacket(pkt)
+		_ = engine.router.HandlePacket(outbound(engine, pkt))
 		var status Status
 		svc.populateOperationalDiagnostics(&status)
 		assertDropBreakdown(t, status.DropCategories, "ClientUnmappedSource")
@@ -298,10 +300,29 @@ func TestDropCategoryBreakdown_SingleOwnerAccounting(t *testing.T) {
 		_ = resolver.Update(ingress.PeerOwnership{PeerPublicKey: peer, IP: netip.MustParseAddr("10.40.0.2"), ConnectionID: "c1", UserID: "u1"})
 		adm.divergentIP = "10.40.0.99"
 		pkt := buildTestIPv4Packet(net.ParseIP("10.40.0.2"), net.ParseIP("10.100.0.1"), 40)
-		_ = engine.router.HandlePacket(pkt)
+		_ = engine.router.HandlePacket(outbound(engine, pkt))
 		var status Status
 		svc.populateOperationalDiagnostics(&status)
 		assertDropBreakdown(t, status.DropCategories, "ClientMismatch")
+	})
+
+	t.Run("ClientStaleOwnership", func(t *testing.T) {
+		svc, _, engine, resolver, _ := newSingleOwnerFixture(t)
+		const peer = "test-peer-stale"
+		ip := netip.MustParseAddr("10.40.0.4")
+		_ = resolver.Update(ingress.PeerOwnership{PeerPublicKey: peer, IP: ip, ConnectionID: "c1", UserID: "u1"})
+		// A packet accepted while u1 held the address...
+		_, staleToken, ok := resolver.Authorize(ip)
+		if !ok {
+			t.Fatal("fixture did not authorize the address")
+		}
+		// ...consumed after the ownership moved: a retired incarnation.
+		_ = resolver.Update(ingress.PeerOwnership{PeerPublicKey: peer, IP: ip, ConnectionID: "c1", UserID: "u2"})
+		pkt := buildTestIPv4Packet(net.ParseIP("10.40.0.4"), net.ParseIP("10.100.0.1"), 40)
+		_ = engine.router.HandlePacket(virtualtun.OutboundPacket{Payload: pkt, Token: staleToken, Stamped: true})
+		var status Status
+		svc.populateOperationalDiagnostics(&status)
+		assertDropBreakdown(t, status.DropCategories, "ClientStaleOwnership")
 	})
 
 	t.Run("ClientRejected", func(t *testing.T) {
@@ -310,7 +331,7 @@ func TestDropCategoryBreakdown_SingleOwnerAccounting(t *testing.T) {
 		_ = resolver.Update(ingress.PeerOwnership{PeerPublicKey: peer, IP: netip.MustParseAddr("10.40.0.3"), ConnectionID: "c1", UserID: "u1"})
 		adm.rejectErr = errors.New("admission rejected: disabled user")
 		pkt := buildTestIPv4Packet(net.ParseIP("10.40.0.3"), net.ParseIP("10.100.0.1"), 40)
-		_ = engine.router.HandlePacket(pkt)
+		_ = engine.router.HandlePacket(outbound(engine, pkt))
 		var status Status
 		svc.populateOperationalDiagnostics(&status)
 		assertDropBreakdown(t, status.DropCategories, "ClientRejected")

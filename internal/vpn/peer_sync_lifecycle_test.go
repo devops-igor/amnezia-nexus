@@ -106,6 +106,7 @@ func newTestPeerSynchronizer(t *testing.T, svc *Service, db *database.DB) (*peer
 		_ = portal.Close()
 		t.Fatalf("subscribe peer changes: %v", err)
 	}
+	ps.claimCoveredRevision(ps.authorityRevision())
 	teardown := func() {
 		unsubscribe()
 		_ = stop()
@@ -465,27 +466,26 @@ func TestPeerSyncStopSettlesAcceptedNotificationAccounting(t *testing.T) {
 }
 
 // TestPeerSyncStopDrainsQueuedTokenAndReportsIt drives the same contract
-// through the real notification path: one pass in flight, one notification
-// coalesced behind it, then stop. The in-flight pass is awaited, the queued
-// notification is settled by the stop transition instead of being stranded,
-// and the caller waiting on it is told it was not enforced.
+// through the real notification path: one pass in flight, one durable access
+// change coalesced behind it, then stop. The queued change is settled by the
+// stop transition instead of being stranded, and its caller is told it was not
+// enforced. The queued work is staged from real durable commits, because the
+// convergence watermark is the durable access revision: a bare enqueue with no
+// committed change is not something a caller can be owed an acknowledgement for.
 func TestPeerSyncStopDrainsQueuedTokenAndReportsIt(t *testing.T) {
 	ctx := t.Context()
 	withSyncTestBounds(t)
 	db := setupTestDB(t)
 	svc := newIngressEngineService(t, db)
+	peer, _ := newEnginePeer(t, svc, db, "sync-stop-queued")
 	ps, stop, _ := newTestPeerSynchronizer(t, svc, db)
 	if err := ps.reconcileNow(ctx); err != nil {
 		t.Fatalf("initial reconcile: %v", err)
 	}
+	connID := peerConnectionID(t, db, peer.publicKey)
 	gate := newGatedPortalDevice(1)
 	ps.setPortalDeviceForTest(gate)
-
-	// First notification: taken by the worker, which parks inside the pass.
-	ps.enqueuePeerReconcile()
-	waitGateEntered(t, gate, 1)
-	// Second notification: coalesces into a queued token behind that pass.
-	ps.enqueuePeerReconcile()
+	stageQueuedAccessChange(t, db, connID, gate)
 	if got := ps.pending.Load(); got != 1 {
 		t.Fatalf("queued count behind one running pass = %d, want 1", got)
 	}
