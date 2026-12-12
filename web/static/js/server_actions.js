@@ -55,6 +55,11 @@ function getProtoTitle(proto) {
 }
 
 // Toggle Docker container start/stop
+//
+// The intended transition is always named in the request. The endpoint's
+// omitted-action default is `restart`, which would restart a container the
+// operator is starting; a control labelled Start must therefore send `start`
+// rather than inherit that default, and Stop sends `stop`.
 async function toggleContainer(proto, isRunning) {
     const name = getProtoTitle(proto);
     const action = isRunning ? _('stopping') : _('starting');
@@ -67,8 +72,11 @@ async function toggleContainer(proto, isRunning) {
 
     try {
         UI.toast(`${action} ${name}...`, 'info');
-        const res = await API.post(`/api/servers/${SERVER_ID}/container/toggle`, { protocol: proto });
-        UI.toast(`${name} ${res.action === 'stopped' ? _('stopped') : _('started')}`, 'success');
+        const res = await API.post(`/api/servers/${SERVER_ID}/container/toggle`, {
+            protocol: proto,
+            action: isRunning ? 'stop' : 'start',
+        });
+        UI.toast(`${name} ${res.state === 'stop' ? _('stopped') : _('started')}`, 'success');
         setTimeout(() => checkServer(), 1500);
     } catch (err) {
         UI.toast(_('error') + ': ' + err.message, 'error');

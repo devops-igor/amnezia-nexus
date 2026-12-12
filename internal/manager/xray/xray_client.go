@@ -68,7 +68,7 @@ func (m *XrayManager) AddClient(ctx context.Context, server *models.Server, clie
 		return nil, err
 	}
 
-	unlock, err := m.lockServer(ctx, client, server.ID)
+	unlock, err := m.lockServer(ctx, client, server)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func (m *XrayManager) RemoveClient(ctx context.Context, server *models.Server, c
 		return err
 	}
 
-	unlock, err := m.lockServer(ctx, client, server.ID)
+	unlock, err := m.lockServer(ctx, client, server)
 	if err != nil {
 		return err
 	}

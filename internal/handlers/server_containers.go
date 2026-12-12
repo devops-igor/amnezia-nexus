@@ -14,6 +14,7 @@ import (
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
@@ -228,17 +229,13 @@ func (h *Handlers) ToggleContainerHandler(w http.ResponseWriter, r *http.Request
 	}
 	defer unlock()
 
-	var runOut, runStderr string
-	var runCode int
-	var runErr error
-	switch req.Action {
-	case "start":
-		runOut, runStderr, runCode, runErr = client.RunSudoCommand(ctx, fmt.Sprintf("docker start %s", ssh.EscapeShellArg(containerName)))
-	case "stop":
-		runOut, runStderr, runCode, runErr = client.RunSudoCommand(ctx, fmt.Sprintf("docker stop %s", ssh.EscapeShellArg(containerName)))
-	default:
-		runOut, runStderr, runCode, runErr = client.RunSudoCommand(ctx, fmt.Sprintf("docker restart %s", ssh.EscapeShellArg(containerName)))
+	if req.Protocol == models.ProtocolVLESS {
+		defer h.xrayMgr.BeginServerStatusMutation(server)()
 	}
+
+	// The verb is allowlisted above, including the legacy restart default.
+	command := fmt.Sprintf("docker %s %s", req.Action, ssh.EscapeShellArg(containerName))
+	runOut, runStderr, runCode, runErr := client.RunSudoCommand(ctx, command)
 	if runErr != nil || runCode != 0 {
 		errMsg := strings.TrimSpace(runStderr)
 		if errMsg == "" && runOut != "" {
@@ -262,35 +259,89 @@ func (h *Handlers) ToggleContainerHandler(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// protocolStatusUnknownKey marks a protocol whose container state could not be
+// measured. It is a protocol-scoped fact, not an absence: the entry carries no
+// container_running value, so no consumer can read the failure as "not
+// running", and the page can say the state is unknown instead of leaving the
+// previous card on screen as if it were current.
+const protocolStatusUnknownKey = "status_unknown"
+
+// recordProtocolStatus stores one protocol's probe result, or the unknown
+// marker when the probe could not answer. The error text is not forwarded: it
+// can carry remote command output to the browser.
+func recordProtocolStatus(statuses map[string]any, proto string, read func() (map[string]any, error)) {
+	status, err := read()
+	if err != nil || status == nil {
+		statuses[proto] = map[string]any{protocolStatusUnknownKey: true}
+		return
+	}
+	statuses[proto] = status
+}
+
 // queryProtocolsStatus queries remote managers for protocol container status.
+//
+// A protocol whose measurement failed is reported as unknown rather than
+// omitted. Omitting it made the server page skip that card, so a failed
+// recheck left the last green Running badge and its controls on screen; the
+// unknown marker is the protocol-scoped outcome the page renders instead.
 func (h *Handlers) queryProtocolsStatus(ctx context.Context, server *models.Server) map[string]any {
 	protocolsStatus := make(map[string]any)
 	if h.awgMgr != nil {
-		if status, err := h.awgMgr.GetServerStatus(ctx, server); err == nil {
-			protocolsStatus["awg"] = status
-		}
+		recordProtocolStatus(protocolsStatus, "awg", func() (map[string]any, error) {
+			return h.awgMgr.GetServerStatus(ctx, server)
+		})
 	}
 	if h.mtproxylMgr != nil {
-		if status, err := h.mtproxylMgr.GetServerStatus(ctx, server); err == nil {
-			protocolsStatus["telemt"] = status
-		}
+		recordProtocolStatus(protocolsStatus, "telemt", func() (map[string]any, error) {
+			return h.mtproxylMgr.GetServerStatus(ctx, server)
+		})
 	}
 	if h.dnsMgr != nil {
-		if status, err := h.dnsMgr.GetServerStatus(ctx, server); err == nil {
-			protocolsStatus["dns"] = status
-		}
+		recordProtocolStatus(protocolsStatus, "dns", func() (map[string]any, error) {
+			return h.dnsMgr.GetServerStatus(ctx, server)
+		})
 	}
 	if h.xrayMgr != nil {
-		if status, err := h.xrayMgr.GetServerStatus(ctx, server); err == nil {
-			protocolsStatus["vless"] = status
-		}
+		recordProtocolStatus(protocolsStatus, "vless", func() (map[string]any, error) {
+			return h.xrayMgr.GetFreshServerStatus(ctx, server)
+		})
 	}
 	if h.naiveMgr != nil {
-		if status, err := h.naiveMgr.GetServerStatus(ctx, server); err == nil {
-			protocolsStatus["naive"] = status
-		}
+		recordProtocolStatus(protocolsStatus, "naive", func() (map[string]any, error) {
+			return h.naiveMgr.GetServerStatus(ctx, server)
+		})
 	}
 	return protocolsStatus
+}
+
+// finalizeServerCheck accepts the protocol results for both SQLite and the
+// response under one publication reservation. Once selected, the response can
+// be sent without making a lifecycle writer wait on the client connection.
+func (h *Handlers) finalizeServerCheck(
+	ctx context.Context,
+	server *models.Server,
+	observation xray.ServerStatusSnapshot,
+	response models.ServerCheckResponse,
+) models.ServerCheckResponse {
+	release := observation.BeginPublication()
+	if release == nil {
+		// The server epoch covers host-wide operations too. Do not let any
+		// part of the superseded check imply absence or offer controls.
+		for proto := range response.Protocols {
+			response.Protocols[proto] = map[string]any{protocolStatusUnknownKey: true}
+		}
+		return response
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = h.db.UpdateServerReachability(ctx, server.ID, models.ReachabilityOnline)
+	if syncDiscoveredProtocols(server, response.Protocols) {
+		if err := h.db.UpdateServerProtocols(ctx, server.ID, server.Protocols); err != nil {
+			slog.Warn("ServerCheckHandler: failed to persist detected protocols", "server_id", server.ID, "err", err)
+		}
+	}
+	return response
 }
 
 // syncDiscoveredProtocols updates server.Protocols with running protocol configurations.
