@@ -311,61 +311,59 @@ func (d *DB) validatePortalConfig(cfg *models.VPNConfig) error {
 
 // CreateConnection persists a connection, then synchronizes portal peers.
 func (d *DB) CreateConnection(ctx context.Context, c *models.UserConnection) (string, error) {
-	id, err := d.createConnection(ctx, c)
-	if err != nil || c.ServerID != 0 || models.NormalizeProtocol(c.Protocol) != "awg" {
-		return id, err
-	}
-	return id, d.notifyPeerChange(ctx)
+	return d.createPeerSyncConnection(ctx, c)
 }
 
 // UpdateConnection synchronizes access changes after the durable update.
 func (d *DB) UpdateConnection(ctx context.Context, id string, updates map[string]any) (bool, error) {
-	ok, err := d.updateConnection(ctx, id, updates)
-	if err != nil || !ok || len(updates) == 0 {
-		return ok, err
-	}
-	for _, field := range []string{"user_id", "server_id", "protocol", "client_id", "client_params"} {
-		if _, changed := updates[field]; changed {
-			return ok, d.notifyPeerChange(ctx)
+	var ok bool
+	err := d.runPeerSyncWrite(ctx, func() (peerSyncWrite, error) {
+		if !hasAnyField(updates, connectionAuthorityFields) {
+			var err error
+			ok, err = d.updateConnection(ctx, id, updates)
+			return peerSyncWrite{}, err
 		}
-	}
-	return ok, nil
+		change, err := d.capturePeerSyncWrite(ctx, "c.id = ?", []any{id}, func() (peerSyncWrite, error) {
+			var err error
+			ok, err = d.updateConnection(ctx, id, updates)
+			change := peerSyncWrite{}
+			if ok && err == nil {
+				change.keys = []PeerAuthorityKey{{ConnectionID: id}}
+				change.notify = true
+			}
+			return change, err
+		})
+		change.noTargets = len(change.unknown) == 0 && !connectionRequestsAccess(updates) && equalPeerSyncProjections(change.before, change.after)
+		if change.noTargets {
+			change.keys = nil
+		}
+		return change, err
+	})
+	return ok, err
 }
 
 // DeleteConnection removes the durable row, then revokes its runtime peer.
 func (d *DB) DeleteConnection(ctx context.Context, id string) (bool, error) {
-	conn, _ := d.GetConnection(ctx, id)
-	ok, err := d.deleteConnection(ctx, id)
-	if err != nil || !ok {
-		return ok, err
-	}
-	if conn != nil {
-		d.recordPeerRevoke(ctx, PeerRevokeEvent{
-			Kind:        PeerRevokeConnection,
-			UserID:      conn.UserID,
-			ClientID:    conn.ClientID,
-			PortalScope: portalScopedConnection(conn),
-		})
-	}
-	return ok, d.notifyPeerChange(ctx)
+	n, err := d.deletePeerSyncConnections(ctx, "c.id = ?", []any{id}, func() (int, error) {
+		ok, err := d.deleteConnection(ctx, id)
+		if ok {
+			return 1, err
+		}
+		return 0, err
+	})
+	return n != 0, err
 }
 
 // DeleteConnectionByClientID removes matching durable rows and portal access.
 func (d *DB) DeleteConnectionByClientID(ctx context.Context, clientID string, serverID int64) (bool, error) {
-	conn, _ := d.GetConnectionByClientID(ctx, clientID, serverID)
-	ok, err := d.deleteConnectionByClientID(ctx, clientID, serverID)
-	if err != nil || !ok {
-		return ok, err
-	}
-	if conn != nil {
-		d.recordPeerRevoke(ctx, PeerRevokeEvent{
-			Kind:        PeerRevokeConnection,
-			UserID:      conn.UserID,
-			ClientID:    conn.ClientID,
-			PortalScope: portalScopedConnection(conn),
-		})
-	}
-	return ok, d.notifyPeerChange(ctx)
+	n, err := d.deletePeerSyncConnections(ctx, "c.client_id = ? AND c.server_id = ?", []any{clientID, serverID}, func() (int, error) {
+		ok, err := d.deleteConnectionByClientID(ctx, clientID, serverID)
+		if ok {
+			return 1, err
+		}
+		return 0, err
+	})
+	return n != 0, err
 }
 
 // DeleteConnectionsByUserID removes a user's rows and reconciles portal access.
@@ -373,78 +371,52 @@ func (d *DB) DeleteConnectionByClientID(ctx context.Context, clientID string, se
 // and carried on the revoke event, so an established portal session is torn
 // down immediately instead of leaking (issue #391 round 4b, finding 1).
 func (d *DB) DeleteConnectionsByUserID(ctx context.Context, userID string) (int, error) {
-	n, portalKeys, err := d.deleteConnectionsByUserID(ctx, userID)
-	if err != nil || n == 0 {
-		return n, err
-	}
-	if len(portalKeys) != 0 {
-		d.recordPeerRevoke(ctx, PeerRevokeEvent{
-			Kind:        PeerRevokeUser,
-			UserID:      userID,
-			PortalPeers: portalKeys,
-		})
-	}
-	return n, d.notifyPeerChange(ctx)
+	return d.deletePeerSyncUserConnections(ctx, userID)
 }
 
 // DeleteConnectionsByServerID removes server rows and reconciles portal access.
+// A portal-wide delete (server 0) invalidates every portal peer at once, which
+// is recorded globally so no in-flight publication can republish any of them.
 func (d *DB) DeleteConnectionsByServerID(ctx context.Context, serverID int64) (int, error) {
-	n, err := d.deleteConnectionsByServerID(ctx, serverID)
-	if err != nil || n == 0 || serverID != 0 {
-		return n, err
+	if serverID != 0 {
+		return d.deleteConnectionsByServerID(ctx, serverID)
 	}
-	return n, d.notifyPeerChange(ctx)
+	return d.deletePeerSyncPortalRows(ctx, "c.server_id = ?", []any{serverID}, func() (int, error) {
+		return d.deleteConnectionsByServerID(ctx, serverID)
+	})
 }
 
 // DeleteConnectionsByServerAndProtocol reconciles portal access after deletion.
 func (d *DB) DeleteConnectionsByServerAndProtocol(ctx context.Context, serverID int64, proto string) (int, error) {
-	n, err := d.deleteConnectionsByServerAndProtocol(ctx, serverID, proto)
-	if err != nil || n == 0 || serverID != 0 || models.NormalizeProtocol(proto) != "awg" {
-		return n, err
+	if serverID != 0 || models.NormalizeProtocol(proto) != "awg" {
+		return d.deleteConnectionsByServerAndProtocol(ctx, serverID, proto)
 	}
-	return n, d.notifyPeerChange(ctx)
+	return d.deletePeerSyncPortalRows(ctx, "c.server_id = ? AND c.protocol = ?", []any{serverID, "awg"}, func() (int, error) {
+		return d.deleteConnectionsByServerAndProtocol(ctx, serverID, proto)
+	})
 }
 
 // UpdateUser reconciles peers when a user access field changes. Disabling a
 // user revokes access: the immediate live-session teardown runs after the
 // commit (issue #391 round 4a, finding 3).
 func (d *DB) UpdateUser(ctx context.Context, id string, updates map[string]any) (bool, error) {
-	ok, err := d.updateUser(ctx, id, updates)
-	if err != nil || !ok {
-		return ok, err
-	}
-	for _, field := range []string{"enabled", "traffic_limit", "traffic_used", "expires_at", "expiration_date"} {
-		if _, changed := updates[field]; changed {
-			if field == "enabled" {
-				if enabled, isBool := updates["enabled"].(bool); isBool && !enabled {
-					d.recordPeerRevoke(ctx, PeerRevokeEvent{Kind: PeerRevokeUser, UserID: id})
-				}
-			}
-			return ok, d.notifyPeerChange(ctx)
-		}
-	}
-	return ok, nil
+	return d.updatePeerSyncUser(ctx, id, updates, func() (bool, error) {
+		return d.updateUser(ctx, id, updates)
+	})
 }
 
 // UpdateUserAndBumpSession reconciles peers after an access change commits.
 // Disabling a user revokes access: the immediate live-session teardown runs
 // after the commit (issue #391 round 4a, finding 3).
 func (d *DB) UpdateUserAndBumpSession(ctx context.Context, id string, updates map[string]any) (bool, int, error) {
-	ok, version, err := d.updateUserAndBumpSession(ctx, id, updates)
-	if err != nil || !ok {
-		return ok, version, err
-	}
-	for _, field := range []string{"enabled", "traffic_limit", "traffic_used", "expires_at", "expiration_date"} {
-		if _, changed := updates[field]; changed {
-			if field == "enabled" {
-				if enabled, isBool := updates["enabled"].(bool); isBool && !enabled {
-					d.recordPeerRevoke(ctx, PeerRevokeEvent{Kind: PeerRevokeUser, UserID: id})
-				}
-			}
-			return ok, version, d.notifyPeerChange(ctx)
-		}
-	}
-	return ok, version, nil
+	var version int
+	ok, err := d.updatePeerSyncUser(ctx, id, updates, func() (bool, error) {
+		var ok bool
+		var err error
+		ok, version, err = d.updateUserAndBumpSession(ctx, id, updates)
+		return ok, err
+	})
+	return ok, version, err
 }
 
 // DeleteUser removes a user and reconciles any portal peer revocations. The
@@ -452,34 +424,58 @@ func (d *DB) UpdateUserAndBumpSession(ctx context.Context, id string, updates ma
 // and carried on the revoke event, so an established portal session is torn
 // down immediately instead of leaking (issue #391 round 4b, finding 1).
 func (d *DB) DeleteUser(ctx context.Context, id string) (bool, error) {
-	ok, portalKeys, err := d.deleteUser(ctx, id)
-	if err != nil || !ok {
-		return ok, err
-	}
-	d.recordPeerRevoke(ctx, PeerRevokeEvent{
-		Kind:        PeerRevokeUser,
-		UserID:      id,
-		PortalPeers: portalKeys,
+	var ok bool
+	err := d.runPeerSyncWrite(ctx, func() (peerSyncWrite, error) {
+		before, err := d.readPeerSyncProjections(ctx, "c.user_id = ?", id)
+		if err != nil {
+			return peerSyncWrite{}, err
+		}
+		var keys []string
+		ok, keys, err = d.deleteUser(ctx, id)
+		if err != nil || !ok {
+			return peerSyncWrite{}, err
+		}
+		return peerSyncWrite{before: before, keys: []PeerAuthorityKey{{UserID: id}}, notify: true,
+			revokes: []PeerRevokeEvent{{Kind: PeerRevokeUser, UserID: id, PortalPeers: keys}}}, nil
 	})
-	return ok, d.notifyPeerChange(ctx)
+	return ok, err
 }
 
 // AddUserTraffic reconciles peers when usage crosses the access quota.
 func (d *DB) AddUserTraffic(ctx context.Context, id string, rxDelta, txDelta int64) (UserTrafficTotals, error) {
-	totals, err := d.addUserTraffic(ctx, id, rxDelta, txDelta)
-	if err != nil || totals.Limit <= 0 {
+	var totals UserTrafficTotals
+	var crossing bool
+	err := d.commitPeerAuthorityChange(ctx, "c.user_id = ?", []any{id}, func() error {
+		var err error
+		totals, err = d.addUserTraffic(ctx, id, rxDelta, txDelta)
+		previous := totals.Used - rxDelta - txDelta
+		crossing = err == nil && totals.Limit > 0 && (previous >= totals.Limit) != (totals.Used >= totals.Limit)
+		return err
+	}, func() ([]PeerAuthorityKey, bool) {
+		if crossing {
+			return []PeerAuthorityKey{{UserID: id}}, false
+		}
+		return nil, false
+	})
+	if err != nil || !crossing {
 		return totals, err
 	}
-	previous := totals.Used - rxDelta - txDelta
-	if (previous >= totals.Limit) != (totals.Used >= totals.Limit) {
-		return totals, d.notifyPeerChange(ctx)
-	}
-	return totals, nil
+	return totals, d.notifyPeerChange(ctx)
 }
 
 // ResetUserMonthlyTraffic reconciles access after a successful quota reset.
 func (d *DB) ResetUserMonthlyTraffic(ctx context.Context, id string, expectedResetAt *string, snapshot UserTrafficTotals, resetAt string) (bool, error) {
-	ok, err := d.resetUserMonthlyTraffic(ctx, id, expectedResetAt, snapshot, resetAt)
+	var ok bool
+	err := d.commitAuthoritative(ctx, func() error {
+		var innerErr error
+		ok, innerErr = d.resetUserMonthlyTraffic(ctx, id, expectedResetAt, snapshot, resetAt)
+		return innerErr
+	}, func() []PeerAuthorityKey {
+		if !ok {
+			return nil
+		}
+		return []PeerAuthorityKey{{UserID: id}}
+	}, false)
 	if err != nil || !ok {
 		return ok, err
 	}
@@ -488,7 +484,17 @@ func (d *DB) ResetUserMonthlyTraffic(ctx context.Context, id string, expectedRes
 
 // ResetUserPeriodTraffic reconciles access after a successful period reset.
 func (d *DB) ResetUserPeriodTraffic(ctx context.Context, id string, expectedResetAt *string, expectedStrategy string, snapshotUsed int64, resetAt string) (bool, error) {
-	ok, err := d.resetUserPeriodTraffic(ctx, id, expectedResetAt, expectedStrategy, snapshotUsed, resetAt)
+	var ok bool
+	err := d.commitAuthoritative(ctx, func() error {
+		var innerErr error
+		ok, innerErr = d.resetUserPeriodTraffic(ctx, id, expectedResetAt, expectedStrategy, snapshotUsed, resetAt)
+		return innerErr
+	}, func() []PeerAuthorityKey {
+		if !ok {
+			return nil
+		}
+		return []PeerAuthorityKey{{UserID: id}}
+	}, false)
 	if err != nil || !ok {
 		return ok, err
 	}

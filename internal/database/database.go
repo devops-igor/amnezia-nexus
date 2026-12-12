@@ -125,6 +125,10 @@ type DB struct {
 	reachabilityCache  map[int64]models.ReachabilityStatus
 	peerListener       peerListenerSlot
 	peerRevokeListener peerRevokeSlot
+	peerSync           peerSyncCoordinator
+	// authority is the durable-access revision ledger that binds a resolver
+	// publication to the intent it was derived from (issue #408 F408-02A).
+	authority peerAuthorityState
 }
 
 // SQLite lock-wait policy for opening and initializing the database.

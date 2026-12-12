@@ -364,10 +364,11 @@ func (d *AWGClientDevice) RegisterCanaryResponseHook(hook CanaryResponseHook) fu
 func (d *AWGClientDevice) Read(p []byte) (int, error) {
 	for {
 		select {
-		case pkt, ok := <-d.vtun.Outbound():
+		case entry, ok := <-d.vtun.Outbound():
 			if !ok {
 				return 0, errors.New("device closed")
 			}
+			pkt := entry.Payload
 			d.canaryMu.RLock()
 			consumed := false
 			for _, h := range d.canaryHooks {

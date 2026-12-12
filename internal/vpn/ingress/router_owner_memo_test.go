@@ -49,7 +49,7 @@ func TestRouterMemoRefusesChangedOwnerIdentity(t *testing.T) {
 
 			// First packet under the original owner: admission runs, the
 			// route registers, and the memo records that identity.
-			if err := router.HandlePacket(pkt); err != nil {
+			if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 				t.Fatalf("first packet: %v", err)
 			}
 			if got := admission.calls(peer); got != 1 {
@@ -72,7 +72,7 @@ func TestRouterMemoRefusesChangedOwnerIdentity(t *testing.T) {
 
 			// The next packet must re-admit under the new owner rather than
 			// ride the previous owner's memoized route.
-			if err := router.HandlePacket(pkt); err != nil {
+			if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 				t.Fatalf("post-reassignment packet: %v", err)
 			}
 			if got := admission.calls(peer); got != 2 {
@@ -98,13 +98,13 @@ func TestRouterMemoAcceptsUnchangedOwner(t *testing.T) {
 	router, _, admission, _ := fixture(t, peer, assignedIP)
 	pkt := buildPacket(t, netip.MustParseAddr(assignedIP), 40)
 
-	if err := router.HandlePacket(pkt); err != nil {
+	if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 		t.Fatalf("first packet: %v", err)
 	}
 	// Re-asserting the peer's exact current ownership is what a
 	// reconciliation that observed no change effectively does.
 	for range 16 {
-		if err := router.HandlePacket(pkt); err != nil {
+		if err := router.HandlePacket(outbound(router, pkt)); err != nil {
 			t.Fatalf("steady-state packet: %v", err)
 		}
 	}

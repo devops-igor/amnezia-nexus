@@ -272,3 +272,20 @@ CREATE TABLE IF NOT EXISTS gigahost_association_authority (
     unstated_orders TEXT NOT NULL DEFAULT '[]',
     expires_at INTEGER NOT NULL
 );
+
+-- Portal credential principal history (issue #408). One row per client
+-- credential (peer public key): the principal it was first authorized for.
+--
+-- This is deliberately NOT teardown evidence. The peer, its routing session,
+-- its session row and its connection row are all removed when a client stops
+-- being served, and none of them may be the only record that a human was
+-- handed this private key: a released credential that keeps working upstream
+-- would otherwise become assignable to a different principal once the
+-- temporary evidence is gone. There is no expiry and no delete path for the
+-- same reason: an "inactive period" long enough to expire the row is exactly
+-- the window the record exists to close.
+CREATE TABLE IF NOT EXISTS peer_credential_principals (
+    peer_public_key TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    authorized_at TEXT NOT NULL
+);

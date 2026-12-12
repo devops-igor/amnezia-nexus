@@ -7,14 +7,32 @@
 //   - The AWG engine consumes packets enqueued by InjectInbound through the
 //     tun.Device Read path (device -> engine direction).
 //   - A portal consumer drains packets the engine enqueues through its
-//     tun.Device Write path via ReceiveOutbound (engine -> consumer
+//     tun.Device Write path via ReceiveOutboundPacket (engine -> consumer
 //     direction).
 //
 // # Packet ownership
 //
 // Every packet is copied when it enters a queue and when it leaves it: callers
-// may reuse their buffers as soon as InjectInbound/Write return, and slices
-// returned by ReceiveOutbound belong to the caller.
+// may reuse their buffers as soon as InjectInbound/Write return, and the
+// OutboundPacket returned by ReceiveOutboundPacket belongs to the caller.
+//
+// # Outbound authorization stamp
+//
+// The engine -> consumer queue is the only boundary at which the upstream
+// engine's authenticated plaintext becomes Nexus-routable, so it is also the
+// only place a packet's authorization can be captured with the buffer that
+// carries it. When the device is built for a portal consumer, SetAuthorizer
+// installs a stamper; Write then calls it with the exact packet being
+// accepted and stores the opaque AuthorizationToken it returns in the queue
+// entry (OutboundPacket). VirtualTUN itself never interprets the token: it
+// does not know what an owner is, and the package stays ownership-neutral.
+// The stamp is captured from ONE authorization-state read and is immutable
+// from acceptance onwards — nothing downstream may restamp a delayed packet.
+//
+// A packet the stamper cannot authorize (unknown source, withdrawn address,
+// malformed header) enters the queue with Stamped=false and token zero. It is
+// therefore enqueued, and counted, exactly like any other packet and dropped
+// once by the consumer, which owns the durable-ownership semantics.
 //
 // # Loss and accounting
 //
@@ -54,7 +72,7 @@
 // Close returns, queue depths are permanently zero and every method rejects
 // with an error wrapping ErrClosed. Close is idempotent and never closes the
 // packet channels, so a packet sender can never panic on a closed channel.
-// Blocked Read and ReceiveOutbound calls are unblocked and return an error
+// Blocked Read and ReceiveOutboundPacket calls are unblocked and return an error
 // wrapping ErrClosed. BatchSize is constant for the lifetime of the device.
 //
 // # Event lifecycle
@@ -133,11 +151,21 @@ var (
 	ErrQueueFull = errors.New("virtualtun: inbound queue is full")
 )
 
+// AuthorizationToken, OutboundPacket and Authorizer — the outbound stamp
+// envelope and its write-boundary hook — live in authorization.go.
+
 // VirtualTUN is an in-memory tun.Device: a bounded packet queue pair with
 // explicit drop accounting and idempotent shutdown. Create one with New.
 type VirtualTUN struct {
 	inPackets  chan []byte
-	outPackets chan []byte
+	outPackets chan OutboundPacket
+	// authorizer is the optional outbound stamper (see Authorizer). It is
+	// nil for every device whose consumer does not need an authorization
+	// stamp (backend and canary devices), and installed before use by the
+	// portal engine through SetAuthorizer. Guarded by closeMu: the write
+	// path reads it under the same lock that fences Close, so a stamp can
+	// never be read from a half-installed field.
+	authorizer Authorizer
 	// events carries tun events to the engine. Unlike the packet channels it
 	// IS closed by Close: its only consumer ranges over it and can exit no
 	// other way, and tun.Device requires Close to close the event channel.
@@ -227,7 +255,7 @@ type Config struct {
 	// Zero selects DefaultInboundCapacity.
 	InboundCapacity int
 
-	// OutboundCapacity bounds the queue drained by ReceiveOutbound.
+	// OutboundCapacity bounds the queue drained by ReceiveOutboundPacket.
 	// Zero selects DefaultOutboundCapacity.
 	OutboundCapacity int
 
@@ -268,7 +296,7 @@ func New(cfg Config) (*VirtualTUN, error) {
 
 	return &VirtualTUN{
 		inPackets:  make(chan []byte, inbound),
-		outPackets: make(chan []byte, outbound),
+		outPackets: make(chan OutboundPacket, outbound),
 		events:     make(chan tun.Event, eventsCapacity),
 		closed:     make(chan struct{}),
 		mtu:        cfg.MTU,
@@ -510,6 +538,16 @@ func (t *VirtualTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 //
 // After Close, Write returns an error wrapping ErrClosed without touching the
 // queue; mid-batch it returns the count processed so far.
+//
+// Authorization stamp: when an Authorizer is installed (SetAuthorizer), each
+// packet is stamped BEFORE it is accepted, from the exact buffer being written
+// and in the same critical section that decides acceptance. The stamp is part
+// of the queue entry, so a packet that is delayed in the queue — or written
+// during a peer transition and consumed after it — still carries the
+// authorization that was in force when it crossed the TUN boundary. A packet
+// the authorizer cannot authorize is accepted with Stamped=false; it occupies
+// the queue like any other packet and the consumer drops it once. Nothing in
+// this path retries with a fresh stamp.
 func (t *VirtualTUN) Write(bufs [][]byte, offset int) (int, error) {
 	select {
 	case <-t.closed:
@@ -525,37 +563,55 @@ func (t *VirtualTUN) Write(bufs [][]byte, offset int) (int, error) {
 		if len(buf) <= offset {
 			continue
 		}
-		// The read lock makes the closed check and the send a
-		// single atomic step relative to Close: either both happen
-		// before Close's transition (and Close drains the packet),
-		// or isClosed() is true and the submission fails.
+		// The read lock makes the closed check, the stamp and the send a
+		// single atomic step relative to Close: either all happen before
+		// Close's transition (and Close drains the packet), or isClosed()
+		// is true and the submission fails.
 		t.closeMu.RLock()
 		if t.isClosed() {
 			t.closeMu.RUnlock()
 			return n, ErrClosed
 		}
 		pkt := buf[offset:]
+		var token AuthorizationToken
+		stamped := false
+		if t.authorizer != nil {
+			// Capture one authorization observation for THIS buffer, before
+			// acceptance. A withdrawal landing after this read does not and
+			// must not invalidate the captured value: the packet then fails
+			// admission with the retired token, which is the fence.
+			token, stamped = t.authorizer(pkt)
+		}
 		out := make([]byte, len(pkt))
 		copy(out, pkt)
-		select {
-		case t.outPackets <- out:
-			depth := uint64(len(t.outPackets))
-			for current := t.outHighWater.Load(); depth > current; {
-				if t.outHighWater.CompareAndSwap(current, depth) {
-					break
-				}
-				current = t.outHighWater.Load()
-			}
-			n++
-		default:
-			// Drop when full to avoid blocking the tun writer.
-			t.dropCount.Add(1)
-			t.outQueueFull.Add(1)
-			n++
-		}
+		entry := OutboundPacket{Payload: out, Token: token, Stamped: stamped}
+		t.enqueueOutboundLocked(entry)
+		n++
 		t.closeMu.RUnlock()
 	}
 	return n, nil
+}
+
+// enqueueOutboundLocked sends one prepared envelope to the outbound queue and
+// keeps the queue's established accounting: a full queue drops the packet
+// (counted as queue-full) while the packet still counts as processed, and a
+// successful send raises the depth high-water mark. Caller holds the lifecycle
+// read lock, so the send is atomic with respect to Close's drain.
+func (t *VirtualTUN) enqueueOutboundLocked(entry OutboundPacket) {
+	select {
+	case t.outPackets <- entry:
+		depth := uint64(len(t.outPackets))
+		for current := t.outHighWater.Load(); depth > current; {
+			if t.outHighWater.CompareAndSwap(current, depth) {
+				break
+			}
+			current = t.outHighWater.Load()
+		}
+	default:
+		// Drop when full to avoid blocking the tun writer.
+		t.dropCount.Add(1)
+		t.outQueueFull.Add(1)
+	}
 }
 
 // InjectInbound enqueues one packet for delivery to the engine's Read path.
@@ -595,29 +651,6 @@ func (t *VirtualTUN) InjectInbound(pkt []byte) error {
 	}
 }
 
-// ReceiveOutbound blocks until one engine-written packet is available and
-// returns it; ownership of the returned slice passes to the caller. When the
-// device is closed it unblocks and returns ErrClosed. Because Close drains
-// the queues before unblocking waiters, ReceiveOutbound never races a packet
-// away from shutdown accounting: after Close returns it always fails with
-// ErrClosed.
-func (t *VirtualTUN) ReceiveOutbound() ([]byte, error) {
-	select {
-	case pkt, ok := <-t.outPackets:
-		if !ok {
-			// Unreachable today: the packet channels are never
-			// closed; guarded for safety.
-			return nil, ErrClosed
-		}
-		return pkt, nil
-	case <-t.closed:
-		// Close drains the queues while holding the lifecycle write
-		// lock and only then closes the wakeup channel, so no
-		// packet can remain here.
-		return nil, ErrClosed
-	}
-}
-
 // Inbound returns a receive-only view of the inbound packet queue, for tests
 // and tooling that need to observe the raw queue. Production code should use
 // Read or InjectInbound instead.
@@ -625,10 +658,11 @@ func (t *VirtualTUN) Inbound() <-chan []byte {
 	return t.inPackets
 }
 
-// Outbound returns a receive-only view of the outbound packet queue, for
-// tests and tooling that need to observe the raw queue. Production code
-// should use ReceiveOutbound or Write instead.
-func (t *VirtualTUN) Outbound() <-chan []byte {
+// Outbound returns a receive-only view of the outbound packet queue, with each
+// packet's authorization stamp, for tests and tooling that need to observe the
+// raw queue. Production code should use ReceiveOutboundPacket or Write
+// instead.
+func (t *VirtualTUN) Outbound() <-chan OutboundPacket {
 	return t.outPackets
 }
 
@@ -653,7 +687,7 @@ type StatsSnapshot struct {
 	InboundDepth int
 
 	// OutboundDepth is the number of engine-written packets currently
-	// queued for ReceiveOutbound (engine -> consumer). After Close
+	// queued for ReceiveOutboundPacket (engine -> consumer). After Close
 	// returns it is permanently zero: Close drains the queue under its
 	// linearization point.
 	OutboundDepth int
@@ -869,7 +903,7 @@ func (t *VirtualTUN) Events() <-chan tun.Event { return t.events }
 //
 // Linearization: Close acquires the lifecycle write lock, marks the device
 // closed, closes the wakeup channel (unblocking blocked Read and
-// ReceiveOutbound calls, which then fail with ErrClosed), closes the event
+// ReceiveOutboundPacket calls, which then fail with ErrClosed), closes the event
 // channel, and — with no concurrent senders possible — drains both queues
 // nonblockingly, counting every drained packet as a shutdown drop
 // (DropsShutdown and DroppedPackets). The lock acquisition is the

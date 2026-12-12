@@ -155,7 +155,7 @@ func TestDiagnosticsDisjointMixedLossProductionPaths(t *testing.T) {
 	_ = f.RouteBackendToClient(1, []byte{1}, "192.0.2.1")
 	_ = f.RouteBackendToClient(1, p, "192.0.2.2")
 	_ = f.RouteBackendToClient(2, p, "192.0.2.1")
-	_ = engine.Router().HandlePacket([]byte{1})
+	_ = engine.Router().HandlePacket(outbound(engine, []byte{1}))
 	dev.dropCount.Add(42)
 	time.Sleep(250 * time.Millisecond)
 	var status Status
@@ -205,14 +205,14 @@ func TestAdmissionNoBackendCauseThroughService(t *testing.T) {
 		t.Fatal(err)
 	}
 	router := ingress.NewRouter(resolver, serviceIngressAdmission{svc: svc}, svc.forwarder, nil)
-	if err := router.HandlePacket(ownedIngressPacket("192.0.2.4")); !errors.Is(err, loadbalancer.ErrNoActiveBackends) {
+	if err := router.HandlePacket(outboundFor(resolver, ownedIngressPacket("192.0.2.4"))); !errors.Is(err, loadbalancer.ErrNoActiveBackends) {
 		t.Fatalf("expected typed no-backend rejection, got %v", err)
 	}
 	// A separate generic admission failure remains in the rejection population.
 	generic := ingress.NewRouter(resolver, ingress.AdmissionFunc(func(ingress.PeerOwnership) (ingress.SessionHandle, ingress.BackendHandle, error) {
 		return nil, nil, fmt.Errorf("policy refused")
 	}), svc.forwarder, nil)
-	_ = generic.HandlePacket(ownedIngressPacket("192.0.2.4"))
+	_ = generic.HandlePacket(outboundFor(resolver, ownedIngressPacket("192.0.2.4")))
 	encoded, _ := json.Marshal(router.StatsSnapshot())
 	var fields map[string]any
 	_ = json.Unmarshal(encoded, &fields)
@@ -495,7 +495,7 @@ func TestServiceBackendTrafficAndAllHistoryFromProductionCounters(t *testing.T) 
 func TestServiceStopRetainsEngineLossesWithoutInventingRates(t *testing.T) {
 	svc, _, engine, _, _ := newSingleOwnerFixture(t)
 	svc.running = true
-	_ = engine.Router().HandlePacket([]byte{1})
+	_ = engine.Router().HandlePacket(outbound(engine, []byte{1}))
 	var before Status
 	svc.populateOperationalDiagnostics(&before)
 	if before.DropCategories.ClientMalformed != 1 {

@@ -129,7 +129,7 @@ func TestPeerLifecycleAndClose(t *testing.T) {
 		t.Fatalf("repeat removal: %v", err)
 	}
 	received := make(chan error, 1)
-	go func() { _, err := d.ReceiveOutbound(); received <- err }()
+	go func() { _, err := d.ReceiveOutboundPacket(); received <- err }()
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() { _ = d.Close() })

@@ -83,7 +83,7 @@ func TestRegressionReplacementOwnershipHandoffIsFailClosed(t *testing.T) {
 	}
 	// Mid-transition admission attempt: with the IP unmapped the router
 	// cannot attribute the packet to any identity, the old key included.
-	_ = router.HandlePacket(engineUDPPacket(ip, netip.MustParseAddr("10.0.0.1"), 1))
+	_ = router.HandlePacket(outbound(e, engineUDPPacket(ip, netip.MustParseAddr("10.0.0.1"), 1)))
 	mid := router.StatsSnapshot()
 	if mid.UnmappedSourceIPDrops != before.UnmappedSourceIPDrops+1 {
 		t.Fatalf("mid-transition packet was not dropped as unmapped: %+v", mid)
@@ -108,7 +108,7 @@ func TestRegressionReplacementOwnershipHandoffIsFailClosed(t *testing.T) {
 	}
 	// A packet from the replacement identity is now admitted under the new
 	// key, proving attribution followed the durable swap.
-	if err := router.HandlePacket(engineUDPPacket(ip, netip.MustParseAddr("10.0.0.1"), 2)); err != nil {
+	if err := router.HandlePacket(outbound(e, engineUDPPacket(ip, netip.MustParseAddr("10.0.0.1"), 2))); err != nil {
 		t.Fatalf("post-install admission failed: %v", err)
 	}
 	after := router.StatsSnapshot()
