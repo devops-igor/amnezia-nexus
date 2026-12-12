@@ -233,6 +233,10 @@ func newInteropFixture(t *testing.T, portalPeers []clientawg.Peer, admission *in
 		t.Fatalf("portal device: %v", err)
 	}
 	t.Cleanup(func() { _ = portal.Close() })
+	// The production write-boundary stamper (issue #408): every packet the
+	// upstream engine emits is stamped with its source address's current
+	// authorization, exactly as the ingress engine installs it.
+	portal.SetOutboundAuthorizer(resolver.NewPacketStamper())
 
 	fwd := forwarder.NewForwarder(nil, interopPortalSubnet)
 	be1, be2 := newRecordingDevice(), newRecordingDevice()
@@ -339,11 +343,11 @@ func (f *interopFixture) startPump(t *testing.T) {
 				return
 			default:
 			}
-			pkt, err := f.portal.ReceiveOutbound()
+			pkt, err := f.portal.ReceiveOutboundPacket()
 			if err != nil {
 				return
 			}
-			_ = f.router.HandlePacket(append([]byte(nil), pkt...))
+			_ = f.router.HandlePacket(pkt)
 		}
 	}()
 }
@@ -831,7 +835,7 @@ func TestInteropWrongSourceAndRevokedLeaseDefense(t *testing.T) {
 	// Scenario 3b: a crafted packet from an unowned address is likewise
 	// dropped and counted as unmapped.
 	unowned := interopUDPPacket(netip.MustParseAddr("10.60.0.250"), dst, 0x388000FF)
-	if err := fx.router.HandlePacket(append([]byte(nil), unowned...)); !errors.Is(err, ErrDropUnmapped) {
+	if err := fx.router.HandlePacket(outbound(fx.router, unowned)); !errors.Is(err, ErrDropUnmapped) {
 		t.Fatalf("unowned-source packet = %v, want unmapped drop", err)
 	}
 	stats = fx.router.StatsSnapshot()

@@ -239,7 +239,7 @@ func TestGetStatusDoesNotInvertPeerReconciliationLockOrder(t *testing.T) {
 func TestDiagnosticsConcurrentEngineRetirement(t *testing.T) {
 	svc, _, engine, _, _ := newSingleOwnerFixture(t)
 	svc.running, svc.rollingHistory = true, NewRollingHistory()
-	_ = engine.Router().HandlePacket([]byte{1})
+	_ = engine.Router().HandlePacket(outbound(engine, []byte{1}))
 	start, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)

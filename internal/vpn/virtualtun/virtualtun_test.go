@@ -254,12 +254,12 @@ func TestWrite_BufferIsolation(t *testing.T) {
 		pkt[i] = 0x00 // simulate caller buffer pool reuse
 	}
 
-	got, err := vt.ReceiveOutbound()
+	got, err := vt.ReceiveOutboundPacket()
 	if err != nil {
-		t.Fatalf("ReceiveOutbound: %v", err)
+		t.Fatalf("ReceiveOutboundPacket: %v", err)
 	}
-	if !bytes.Equal(got, orig) {
-		t.Errorf("packet corrupted after caller buffer reuse: got %x, want %x", got, orig)
+	if !bytes.Equal(got.Payload, orig) {
+		t.Errorf("packet corrupted after caller buffer reuse: got %x, want %x", got.Payload, orig)
 	}
 }
 
@@ -277,13 +277,13 @@ func TestWrite_ShortBufferAtOffset(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("Write = (%d, %v), want (1, nil)", n, err)
 	}
-	got, err := vt.ReceiveOutbound()
+	got, err := vt.ReceiveOutboundPacket()
 	if err != nil {
-		t.Fatalf("ReceiveOutbound: %v", err)
+		t.Fatalf("ReceiveOutboundPacket: %v", err)
 	}
 	want := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
-	if !bytes.Equal(got, want) {
-		t.Errorf("got %x, want %x", got, want)
+	if !bytes.Equal(got.Payload, want) {
+		t.Errorf("got %x, want %x", got.Payload, want)
 	}
 }
 
@@ -402,7 +402,7 @@ func TestReceiveOutbound_BlockedUnblocksOnClose(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := vt.ReceiveOutbound()
+		_, err := vt.ReceiveOutboundPacket()
 		done <- err
 	}()
 	if err := vt.Close(); err != nil {
@@ -430,7 +430,7 @@ func TestClose_RejectsNewSubmissions(t *testing.T) {
 	if _, err := vt.Write([][]byte{make([]byte, 4, 8)}, 0); !errors.Is(err, ErrClosed) {
 		t.Errorf("Write after close = %v, want ErrClosed", err)
 	}
-	if _, err := vt.ReceiveOutbound(); !errors.Is(err, ErrClosed) {
+	if _, err := vt.ReceiveOutboundPacket(); !errors.Is(err, ErrClosed) {
 		t.Errorf("ReceiveOutbound after close = %v, want ErrClosed", err)
 	}
 	if _, err := vt.Read([][]byte{make([]byte, 4)}, []int{0}, 0); !errors.Is(err, ErrClosed) {
@@ -463,7 +463,7 @@ func TestClose_AccountsQueuedPackets(t *testing.T) {
 		t.Errorf("DroppedPackets = %d, want 2 (1 inbound + 1 outbound queued at close)", got)
 	}
 	// Queued packets are actually gone.
-	if _, err := vt.ReceiveOutbound(); !errors.Is(err, ErrClosed) {
+	if _, err := vt.ReceiveOutboundPacket(); !errors.Is(err, ErrClosed) {
 		t.Errorf("ReceiveOutbound after close = %v, want ErrClosed", err)
 	}
 }
@@ -541,7 +541,7 @@ func TestConcurrentInjectReadClose(t *testing.T) {
 					return
 				default:
 				}
-				if _, err := vt.ReceiveOutbound(); err != nil {
+				if _, err := vt.ReceiveOutboundPacket(); err != nil {
 					return
 				}
 			}
@@ -648,7 +648,7 @@ func TestStats_QueueDepths(t *testing.T) {
 	}
 
 	// Draining the outbound queue is observable through Stats.
-	if _, err := vt.ReceiveOutbound(); err != nil {
+	if _, err := vt.ReceiveOutboundPacket(); err != nil {
 		t.Fatalf("ReceiveOutbound: %v", err)
 	}
 	if s = vt.Stats(); s.OutboundDepth != 0 {
@@ -1059,7 +1059,7 @@ func TestStats_AfterClose(t *testing.T) {
 	if _, err := vt.Read([][]byte{make([]byte, 4)}, []int{0}, 0); !errors.Is(err, ErrClosed) {
 		t.Errorf("Read after close = %v, want ErrClosed", err)
 	}
-	if _, err := vt.ReceiveOutbound(); !errors.Is(err, ErrClosed) {
+	if _, err := vt.ReceiveOutboundPacket(); !errors.Is(err, ErrClosed) {
 		t.Errorf("ReceiveOutbound after close = %v, want ErrClosed", err)
 	}
 	if post3 := vt.Stats(); post3 != post {

@@ -135,12 +135,30 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 	}
 
 	resolver := ingress.NewResolver()
+	// The write boundary's authorization stamper (issue #408): every plaintext
+	// packet the upstream engine emits toward Nexus is stamped with the
+	// current authorization incarnation of its source address FROM THE SAME
+	// BUFFER being written, before it is accepted into the queue. Installed
+	// here, before the receive loop can run and before the first reconcile
+	// publishes any ownership, so an unauthorized packet is enqueued
+	// unstamped (and dropped at admission) rather than authorized by
+	// whatever later happens to be true when it is consumed.
+	portal.SetOutboundAuthorizer(resolver.NewPacketStamper())
 	// The live-session snapshot is the live side of the Nexus routing cleanup
 	// reconciliation (issue #391 round 4b, S1): a DELETED connection leaves no
 	// user_connections row, so durable enumeration alone would never see its
 	// session. It reads the SessionManager under its own RLock and never
 	// mutates it.
 	peerSync := newPeerSynchronizer(db, portal, resolver, cfg, vpnCfg, s.RevokeUpstreamPeerSession, s.sessionMgr.ListActiveSessionsSnapshot)
+	// Durable session-row deletions a failed teardown left owed are retried by
+	// every pass, outside the runtime locks (issue #408 F408-02B). Wired here,
+	// before the worker starts, so no pass can observe a half-initialized
+	// synchronizer.
+	peerSync.retrySessionCloses = s.retryDurableSessionCloses
+	// The address-scoped projection of that obligation: an address whose
+	// predecessor session row cannot be deleted stays unauthorized even when
+	// the lease has moved to a different peer key (issue #408 F408-02B).
+	peerSync.closeOwedAddresses = s.owedDurableCloseAddresses
 	// The async post-commit reconcile worker, and with it the non-blocking
 	// enqueue path, must exist BEFORE the DB listener is attached: every
 	// later notification is a non-blocking enqueue onto this worker (issue
@@ -171,6 +189,14 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 		_ = portal.Close()
 		return nil, fmt.Errorf("ingress engine: subscribe peer changes: %w", err)
 	}
+	detach := unsubscribe
+	unsubscribe = func() { peerSync.retireReceiptObserver(); detach() }
+	// Every access commit already recorded predates this subscription and will
+	// be installed by the synchronous initial reconciliation below. Claiming
+	// that durable revision as the coverage base keeps a caller whose watermark
+	// lies inside it from waiting for a notification that was never delivered,
+	// while every commit made after this point still notifies the worker.
+	peerSync.claimCoveredRevision(peerSync.authorityRevision())
 	// The initial reconciliation runs DIRECTLY through reconcileNow, never
 	// through the PeerChangeListener entry point: the enqueue path is armed
 	// and the worker is running, so ReconcilePeers would only enqueue and
@@ -179,7 +205,7 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 	// defect). Running it here — after the worker is live, before the
 	// listener is attached — installs the durable peer set synchronously
 	// and keeps a failure fatal to construction.
-	if err := peerSync.reconcileNow(ctx); err != nil {
+	if err := startInitialPeerReconcile(ctx, peerSync); err != nil {
 		unsubscribe()
 		abortWorker()
 		_ = portal.Close()
@@ -218,6 +244,28 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 	s.forwarder.SetReturnRejectClassifier(e.classifyForwarderReject)
 	e.router = ingress.NewRouterWithReturnPath(resolver, serviceIngressAdmission{svc: s, returnPath: e.returnPath}, s.forwarder, liveness, e.returnPath)
 	return e, nil
+}
+
+// startInitialPeerReconcile runs the synchronous initial reconciliation and
+// classifies its outcome.
+//
+// A pass that established state and then refused ONE known credential is a
+// quarantine, not a startup failure: the verified peers were published before
+// the pass returned, the refused credential stays closed and stays visible in
+// the pass status, and the panel must still start. Before this distinction a
+// single durably recorded refusal aborted construction for everyone (issue
+// #408). Every other error — an unreadable authority store, a failed
+// device read, a failed removal — is still returned and still aborts.
+func startInitialPeerReconcile(ctx context.Context, peerSync *peerSynchronizer) error {
+	err := peerSync.reconcileNow(ctx)
+	if err == nil {
+		return nil
+	}
+	if !onlyPeerQuarantines(err) {
+		return err
+	}
+	log.Printf("[vpn/ingress] starting with quarantined peer credentials: %v", err)
+	return nil
 }
 
 // Start launches the receive loop: ClientAWGDevice.ReceiveOutbound ->
@@ -260,18 +308,17 @@ func (e *IngressEngine) Start() error {
 				return
 			default:
 			}
-			pkt, err := e.portal.ReceiveOutbound()
+			pkt, err := e.portal.ReceiveOutboundPacket()
 			if err != nil {
 				// The portal is closed (Stop or external shutdown):
 				// the loop's only exit besides stopCh.
 				return
 			}
-			// ReceiveOutbound hands out the TUN's internal buffer view;
-			// HandlePacket finishes with the packet before the next
-			// receive (the loop is single-goroutine), so no copy is
-			// needed — but one is taken anyway to keep the router's
-			// contract independent of the device's buffer lifetime.
-			_ = e.router.HandlePacket(append([]byte(nil), pkt...))
+			// The envelope owns a private copy of the payload and the
+			// authorization stamp captured when the upstream engine
+			// wrote it; the router consumes both and never re-resolves
+			// the address's owner.
+			_ = e.router.HandlePacket(pkt)
 		}
 	}()
 	return nil
@@ -320,7 +367,10 @@ func (e *IngressEngine) peerSyncLoop(stop <-chan struct{}, done chan<- struct{})
 		case <-stop:
 			return
 		case <-ticker.C:
-			_ = e.peerSync.reconcileNow(context.Background())
+			// A background retry pass: nobody awaits this outcome, so it must
+			// not consume the quarantine attribution a waiting caller needs
+			// (issue #408 F408-06C).
+			_ = e.peerSync.reconcileRetryPass(context.Background())
 		}
 	}
 }
@@ -402,6 +452,7 @@ func (e *IngressEngine) Stop() error {
 	}
 
 	// c) Unsubscribe peer changes & stop peer sync worker.
+	e.peerSync.retireReceiptObserver()
 	if e.unsubscribePeerChanges != nil {
 		e.unsubscribePeerChanges()
 	}

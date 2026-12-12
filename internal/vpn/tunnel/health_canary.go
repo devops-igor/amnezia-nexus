@@ -39,7 +39,7 @@ type CanaryResponseDemuxer interface {
 }
 
 type outboundChannelHolder interface {
-	Outbound() <-chan []byte
+	Outbound() <-chan virtualtun.OutboundPacket
 }
 
 // SetCanaryProbeFunc overrides the canary probe function (useful for deterministic tests).
@@ -384,7 +384,7 @@ func probeSingleICMP(ctx context.Context, dev PacketDevice, timeout time.Duratio
 			if !ok {
 				return errors.New("device outbound channel closed")
 			}
-			if len(out) == 0 {
+			if len(out.Payload) == 0 {
 				return errors.New("empty packet received from device outbound channel")
 			}
 			return nil
@@ -441,7 +441,7 @@ func probeSingleSecondary(ctx context.Context, dev PacketDevice, timeout time.Du
 			if !ok {
 				return errors.New("device outbound channel closed")
 			}
-			if len(out) == 0 {
+			if len(out.Payload) == 0 {
 				return errors.New("empty packet received from device outbound channel")
 			}
 			return nil
@@ -525,7 +525,7 @@ func ProbeVirtualTUN(ctx context.Context, vt *virtualtun.VirtualTUN, timeout tim
 		if !ok {
 			return errors.New("virtual tun closed")
 		}
-		if len(out) == 0 {
+		if len(out.Payload) == 0 {
 			return errors.New("empty packet from virtual tun")
 		}
 		return nil

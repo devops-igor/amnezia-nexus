@@ -654,6 +654,11 @@ func (h *Handlers) ToggleUserHandler(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+	}
+
+	ctx, receipt := h.db.BeginPeerRuntimeChange(ctx)
+	defer receipt.Release()
+	if !req.Enabled {
 		// VLESS/Naive cannot be toggled in place: revoke the remote credential
 		// first (fail closed, user stays enabled), then drop the row like userops does.
 		for i := range conns {
@@ -679,7 +684,7 @@ func (h *Handlers) ToggleUserHandler(w http.ResponseWriter, r *http.Request) {
 	// enforcement, so confirm it converged before reporting success and
 	// before toggling the per-server clients (issue #391 round 4b,
 	// finding 4).
-	if !h.peerChangeConvergedContext(w, ctx) {
+	if !h.peerChangeReceiptConvergedContext(w, ctx, receipt) {
 		return
 	}
 

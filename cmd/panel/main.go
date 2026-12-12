@@ -115,6 +115,8 @@ func startVPNDataPlane(ctx context.Context, vpnSvc *vpn.Service, cfg *config.Con
 	}
 
 	if !cfg.VPNEnabled {
+		// Management-only mode uses the service without requiring a portal
+		// worker. Start marks confirmation required before trying to attach one.
 		return false, false, nil
 	}
 

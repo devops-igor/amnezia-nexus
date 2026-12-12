@@ -115,16 +115,17 @@ func startUpstreamClient(t *testing.T, saved string) (*device.Device, *virtualtu
 	return dev, vt
 }
 
-func packets(t *testing.T, receive func() ([]byte, error)) <-chan []byte {
+func packets(t *testing.T, receive func() (virtualtun.OutboundPacket, error)) <-chan []byte {
 	t.Helper()
 	out := make(chan []byte, 32)
 	go func() {
 		defer close(out)
 		for {
-			packet, err := receive()
+			envelope, err := receive()
 			if err != nil {
 				return
 			}
+			packet := envelope.Payload
 			select {
 			case out <- packet:
 			case <-t.Context().Done():
@@ -223,8 +224,8 @@ func TestUpstreamClientFirstPacketAndUnknownPeer(t *testing.T) {
 	endpoint := fmt.Sprintf("127.0.0.1:%d", status.ListenPort)
 	saved := awg.RenderClientConfig(clientPrivate, ip.String(), public, "", endpoint, "", "", "1280", &awg.AWGParams{}, nil)
 	known, vt := startUpstreamClient(t, saved)
-	received := packets(t, server.ReceiveOutbound)
-	returned := packets(t, vt.ReceiveOutbound)
+	received := packets(t, server.ReceiveOutboundPacket)
+	returned := packets(t, vt.ReceiveOutboundPacket)
 	roundTrip(t, server, vt, received, returned, ip, false)
 	status, err = server.Status()
 	if err != nil || len(status.Peers) != 1 || status.Peers[0].LastHandshake.IsZero() || status.Peers[0].ReceiveBytes == 0 || status.Peers[0].TransmitBytes == 0 {
@@ -356,7 +357,7 @@ func TestNexusGeneratedConfigUnchangedAcrossDatabaseAndDeviceRestart(t *testing.
 			t.Fatal("previously issued config changed")
 		}
 		client, vt := startUpstreamClient(t, string(exact))
-		roundTrip(t, server, vt, packets(t, server.ReceiveOutbound), packets(t, vt.ReceiveOutbound), ip, true)
+		roundTrip(t, server, vt, packets(t, server.ReceiveOutboundPacket), packets(t, vt.ReceiveOutboundPacket), ip, true)
 		client.Close()
 		if err := server.Close(); err != nil {
 			t.Fatal(err)
