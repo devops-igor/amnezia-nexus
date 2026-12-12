@@ -18,7 +18,34 @@ var (
 	ErrNotConnected = errors.New("not connected to SSH server")
 	// ErrCommandTimeout is returned when a command execution exceeds its context deadline.
 	ErrCommandTimeout = errors.New("command execution timed out")
+	// ErrCommandOutcomeUnknown reports that a command was dispatched, or may have
+	// been dispatched, and its terminal status was never read. A caller that sees
+	// this must not report the request as a definite failure: the command may
+	// still be running on the server.
+	ErrCommandOutcomeUnknown = errors.New("remote command outcome unknown")
 )
+
+// CommandOutcomeUnknown reports whether a failed remote command left the remote
+// state unestablished. Two shapes produce that: the caller stopped waiting
+// (context deadline, cancellation, or the transport timeout this package reports
+// for it), or the session ended without the peer's terminal exit status. A
+// command that DID report an exit status is settled even when that status is a
+// failure, so a caller can tell an observed failure from an outcome nobody read.
+func CommandOutcomeUnknown(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrCommandOutcomeUnknown) {
+		return true
+	}
+	if errors.Is(err, ErrCommandTimeout) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return true
+	}
+	var exitMissing *gossh.ExitMissingError
+	return errors.As(err, &exitMissing)
+}
 
 // EscapeShellArg safely quotes a string for use as a single argument in a POSIX shell command line.
 // Null bytes (\x00) are stripped to prevent argument truncation attacks.
@@ -79,7 +106,72 @@ func (s *SafeBuffer) String() string {
 	return s.buf.String()
 }
 
+// commandRejected reports whether the peer answered the exec request with an
+// explicit refusal. x/crypto/ssh reports that answer as this fixed error and
+// reports a transport failure as the failure itself, so only a refusal proves
+// the command certainly never ran.
+func commandRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.HasPrefix(message, "ssh: command ") && strings.HasSuffix(message, " failed")
+}
+
+// commandOutcomeUnknownError marks a command whose terminal status was never
+// read, keeping the cause for the log without turning it into a reported result.
+func commandOutcomeUnknownError(cause error) error {
+	return fmt.Errorf("%w: %w", ErrCommandOutcomeUnknown, cause)
+}
+
+// abandonedCommandResult is the answer for a command whose caller stopped
+// waiting after the request was written: the command may still be running, so
+// only the outcome is unknown. A deadline keeps the transport timeout shape the
+// callers already recognize, with the unknown marker beside it.
+func abandonedCommandResult(ctxErr error) error {
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w: %v", ErrCommandOutcomeUnknown, ErrCommandTimeout, ctxErr)
+	}
+	return commandOutcomeUnknownError(ctxErr)
+}
+
+// classifyRunFailure maps the Wait result of a dispatched command to its exit
+// status. A reported exit status is settled even when it is a failure; a missing
+// or broken one means no terminal status was read and the outcome is unknown.
+func classifyRunFailure(runErr error) (int, error) {
+	if runErr == nil {
+		return 0, nil
+	}
+	var exitErr *gossh.ExitError
+	if errors.As(runErr, &exitErr) {
+		return exitErr.ExitStatus(), nil
+	}
+	var exitMissing *gossh.ExitMissingError
+	if errors.As(runErr, &exitMissing) {
+		return -1, commandOutcomeUnknownError(exitMissing)
+	}
+	return -1, commandOutcomeUnknownError(runErr)
+}
+
+// closeAbandonedSession releases a session whose caller has gone. The signal and
+// the close both write to the SSH transport, and a write to a connection that
+// stopped draining blocks, so they run here rather than in the caller's path.
+func closeAbandonedSession(session *gossh.Session) {
+	_ = session.Signal(gossh.SIGKILL)
+	_ = session.Close()
+}
+
 // RunSession executes a command on an SSH client with context cancellation, stdin support, and exit code capture.
+//
+// The dispatch phase and the terminal phase are tracked apart because they mean
+// different things to the caller. A session that never opened, or a request the
+// peer explicitly refused, proves the command did not run. A request that may
+// have reached the peer is only unknown: the connection can end after the exec
+// request is written and before its acknowledgement, and x/crypto/ssh then
+// reports a plain I/O error from Start rather than an exit status. Reporting
+// such an attempt as a definite failure tells the operator the opposite of what
+// is known and invites a retry beside a command that may still be running, so
+// those attempts carry ErrCommandOutcomeUnknown.
 func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader) (stdout string, stderr string, exitCode int, err error) {
 	if client == nil {
 		return "", "", -1, ErrNotConnected
@@ -89,6 +181,10 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		return "", "", -1, err
 	}
 
+	// The open phase is tracked apart too: NewSession writes to the SSH transport,
+	// which blocks while the connection stops draining, so it runs in its own
+	// goroutine. When the caller stops waiting first, the late session is handed
+	// to an owner that closes it instead of being dropped.
 	type sessionResult struct {
 		session *gossh.Session
 		err     error
@@ -115,7 +211,15 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		}
 		session = res.session
 	}
-	defer session.Close()
+	// The session is closed here instead of from a deferred call so the
+	// cancellation path can hand it to a background goroutine without closing it
+	// twice.
+	abandoned := false
+	defer func() {
+		if !abandoned {
+			_ = session.Close()
+		}
+	}()
 
 	var stdoutBuf SafeBuffer
 	var stderrBuf SafeBuffer
@@ -130,41 +234,55 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		}
 	}
 
-	runCh := make(chan error, 1)
+	// Dispatch is its own phase: what fails before the request is written is
+	// settled, what fails after it is not.
+	startCh := make(chan error, 1)
 	go func() {
-		runCh <- session.Run(cmd)
+		startCh <- session.Start(cmd)
 	}()
 
-	var runErr error
+	var startErr error
 	select {
 	case <-ctx.Done():
-		_ = session.Signal(gossh.SIGKILL)
-		_ = session.Close()
-	case runErr = <-runCh:
+		abandoned = true
+		go closeAbandonedSession(session)
+		return strings.TrimSpace(stdoutBuf.String()), strings.TrimSpace(stderrBuf.String()), -1, abandonedCommandResult(ctx.Err())
+	case startErr = <-startCh:
 	}
 
 	outStr := strings.TrimSpace(stdoutBuf.String())
 	errStr := strings.TrimSpace(stderrBuf.String())
 
+	if startErr != nil {
+		if commandRejected(startErr) {
+			return outStr, errStr, -1, fmt.Errorf("failed to start command: %w", startErr)
+		}
+		// The request may have been written before the transport failed, so the
+		// command may be running even though nothing was read back.
+		return outStr, errStr, -1, commandOutcomeUnknownError(startErr)
+	}
+
+	runCh := make(chan error, 1)
+	go func() {
+		runCh <- session.Wait()
+	}()
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+		abandoned = true
+		go closeAbandonedSession(session)
+	case runErr = <-runCh:
+	}
+
+	outStr = strings.TrimSpace(stdoutBuf.String())
+	errStr = strings.TrimSpace(stderrBuf.String())
+
 	// Check if context was canceled during execution
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		if errors.Is(ctxErr, context.DeadlineExceeded) {
-			return outStr, errStr, -1, fmt.Errorf("%w: %v", ErrCommandTimeout, ctxErr)
-		}
-		return outStr, errStr, -1, ctxErr
+		return outStr, errStr, -1, abandonedCommandResult(ctxErr)
 	}
 
-	if runErr != nil {
-		var exitErr *gossh.ExitError
-		if errors.As(runErr, &exitErr) {
-			return outStr, errStr, exitErr.ExitStatus(), nil
-		}
-		var exitMissing *gossh.ExitMissingError
-		if errors.As(runErr, &exitMissing) {
-			return outStr, errStr, -1, exitMissing
-		}
-		return outStr, errStr, -1, runErr
-	}
-
-	return outStr, errStr, 0, nil
+	code, err := classifyRunFailure(runErr)
+	return outStr, errStr, code, err
 }

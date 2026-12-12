@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -92,6 +93,15 @@ func setupTestHandlers(t *testing.T) (*Handlers, *database.DB, *config.Config) {
 func setupTestHandlersWithMockSSH(t *testing.T, client *testMockSSHClient) (*Handlers, *database.DB, *config.Config) {
 	t.Helper()
 	h, db, cfg := setupTestHandlers(t)
+	// Every DNS host this package models starts with the configuration file both
+	// saved and inside the container that reads it, which is the state a
+	// provisioned host is in. A raw DNS save verifies the container copy before it
+	// reports success, so a fixture that omitted it would model a host the panel
+	// cannot save to at all.
+	if client.uploadedFiles == nil {
+		client.uploadedFiles = make(map[string][]byte)
+	}
+	seedMockDNSHostConfig(client)
 	mockPool := &testMockSSHPool{client: client}
 	h.sshPool = mockPool
 	h.awgMgr = awg.NewAWGManager(mockPool)
@@ -201,6 +211,132 @@ type testMockSSHClient struct {
 	startedContainers map[string]bool
 }
 
+// DNS configuration paths the shared fixture models. A raw DNS save reads and
+// writes the saved file and copies it into the container, so both sides of that
+// copy live in uploadedFiles and behave like a host that starts from whatever
+// this fixture has written.
+const (
+	mockDNSHostConfigPath      = "/opt/amnezia/dns/unbound.conf"
+	mockDNSContainerConfigPath = "/opt/unbound/etc/unbound/unbound.conf"
+	mockDNSContainerTempPath   = "/tmp/nexus-unbound.conf"
+)
+
+// seedMockDNSHostConfig installs the DNS configuration state a provisioned host
+// has, unless the fixture already decided it. It is applied once per mock client
+// so a test may still model an unprovisioned host by seeding its own files first.
+func seedMockDNSHostConfig(client *testMockSSHClient) {
+	const defaultDNSConfig = "server:\n  verbosity: 1\n"
+	for _, path := range []string{mockDNSHostConfigPath, mockDNSContainerConfigPath} {
+		if _, present := client.uploadedFiles[path]; !present {
+			client.uploadedFiles[path] = []byte(defaultDNSConfig)
+		}
+	}
+}
+
+// isDNSConfigCommand reports whether cmd touches the DNS configuration the raw
+// save transaction owns. Commands are matched by prefix because the handler
+// builds them with escaped arguments.
+func isDNSConfigCommand(cmd string) bool {
+	return strings.Contains(cmd, mockDNSHostConfigPath) ||
+		strings.Contains(cmd, mockDNSContainerConfigPath) ||
+		strings.Contains(cmd, mockDNSContainerTempPath)
+}
+
+// unquoteMockShellArg strips the shell quoting the handler adds.
+func unquoteMockShellArg(token string) string {
+	return strings.Trim(token, "'")
+}
+
+// handleDNSConfigCommands models one Docker host's DNS configuration for fixtures
+// that save through the real handler: the saved file, the copy the container
+// serves, the container's own checker and its restart. It reports whether cmd was
+// one of those steps.
+func (m *testMockSSHClient) handleDNSConfigCommands(cmd string) (string, string, int, error, bool) {
+	if strings.HasPrefix(cmd, "base64 ") && isDNSConfigCommand(cmd) {
+		content, ok := m.uploadedFiles[unquoteMockShellArg(strings.TrimSpace(strings.TrimPrefix(cmd, "base64 ")))]
+		if !ok {
+			return "", "no such file", 1, nil, true
+		}
+		return base64.StdEncoding.EncodeToString(content), "", 0, nil, true
+	}
+	if strings.HasPrefix(cmd, "cp -p ") && isDNSConfigCommand(cmd) {
+		fields := strings.Fields(cmd)
+		if len(fields) < 4 {
+			return "", "unsupported cp", 1, nil, true
+		}
+		source := unquoteMockShellArg(fields[2])
+		content, ok := m.uploadedFiles[source]
+		if !ok {
+			return "", "no such predecessor", 1, nil, true
+		}
+		if len(fields) == 8 && fields[4] == "&&" && fields[5] == "mv" {
+			stage := unquoteMockShellArg(fields[3])
+			m.uploadedFiles[unquoteMockShellArg(fields[7])] = content
+			delete(m.uploadedFiles, stage)
+			return "", "", 0, nil, true
+		}
+		m.uploadedFiles[unquoteMockShellArg(fields[3])] = content
+		return "", "", 0, nil, true
+	}
+	if strings.HasPrefix(cmd, "docker cp ") && strings.Contains(cmd, "amnezia-dns") {
+		fields := strings.Fields(cmd)
+		if len(fields) != 4 {
+			return "", "unsupported docker cp", 1, nil, true
+		}
+		source, destination := unquoteMockShellArg(fields[2]), unquoteMockShellArg(fields[3])
+		if containerPath, ok := strings.CutPrefix(source, "amnezia-dns:"); ok {
+			content, exists := m.uploadedFiles[containerPath]
+			if !exists {
+				return "", "no such file or directory", 1, nil, true
+			}
+			m.uploadedFiles[destination] = content
+			return "", "", 0, nil, true
+		}
+		containerPath, ok := strings.CutPrefix(destination, "amnezia-dns:")
+		if !ok {
+			return "", "unsupported docker cp", 1, nil, true
+		}
+		content, exists := m.uploadedFiles[source]
+		if !exists {
+			return "", "no such file or directory", 1, nil, true
+		}
+		m.uploadedFiles[containerPath] = content
+		return "", "", 0, nil, true
+	}
+	if strings.HasPrefix(cmd, "docker exec ") && isDNSConfigCommand(cmd) {
+		fields := strings.Fields(cmd)
+		if len(fields) < 5 {
+			return "", "unsupported docker exec", 1, nil, true
+		}
+		switch fields[3] {
+		case "unbound-checkconf":
+			return "", "", 0, nil, true
+		case "base64":
+			content, ok := m.uploadedFiles[unquoteMockShellArg(fields[4])]
+			if !ok {
+				return "", "no such file", 1, nil, true
+			}
+			return base64.StdEncoding.EncodeToString(content), "", 0, nil, true
+		case "rm":
+			for _, arg := range fields[5:] {
+				delete(m.uploadedFiles, unquoteMockShellArg(arg))
+			}
+			return "", "", 0, nil, true
+		}
+		return "", "unsupported docker exec", 1, nil, true
+	}
+	if strings.HasPrefix(cmd, "docker restart ") && strings.Contains(cmd, "amnezia-dns") {
+		return "amnezia-dns", "", 0, nil, true
+	}
+	if strings.HasPrefix(cmd, "rm -f ") && isDNSConfigCommand(cmd) {
+		for _, arg := range strings.Fields(cmd)[2:] {
+			delete(m.uploadedFiles, unquoteMockShellArg(arg))
+		}
+		return "", "", 0, nil, true
+	}
+	return "", "", 0, nil, false
+}
+
 // awgPublishedPortMap renders the port map Docker reports for the AWG container
 // the panel creates: the listen port the installed configuration names,
 // published on every IPv4 address. A configuration that names no port publishes
@@ -284,6 +420,9 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 	if strings.Contains(cmd, "docker ps") {
 		// Preflight: publish filter finds no existing binding.
 		return "", "", 0, nil
+	}
+	if out, errOut, code, err, handled := m.handleDNSConfigCommands(cmd); handled {
+		return out, errOut, code, err
 	}
 	return "ok", "", 0, nil
 }
@@ -392,6 +531,13 @@ func (m *testMockSSHClient) DownloadSudoFile(ctx context.Context, remotePath str
 func (m *testMockSSHClient) FileExists(ctx context.Context, remotePath string) (bool, error) {
 	if m.fileExistsFn != nil {
 		return m.fileExistsFn(ctx, remotePath)
+	}
+	// A fixture that models the DNS configuration answers for those paths
+	// truthfully, so the raw-save transaction sees the files it has written and
+	// nothing else.
+	if isDNSConfigCommand(remotePath) {
+		_, ok := m.uploadedFiles[remotePath]
+		return ok, nil
 	}
 	return true, nil
 }
