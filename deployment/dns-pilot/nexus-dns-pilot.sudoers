@@ -1,0 +1,7 @@
+# Nexus DNS pilot — sudo grant
+#
+# The enrolled panel account may run exactly one root command: the restricted
+# helper, with no arguments. The helper itself accepts one v1 frame on stdin and
+# has no shell, path, or command parameter.
+nexus-dns-pilot ALL=(root) NOPASSWD: /usr/local/sbin/nexus-dns-v1 ""
+Defaults:nexus-dns-pilot !requiretty
