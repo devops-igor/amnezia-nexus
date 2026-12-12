@@ -183,7 +183,13 @@ func (p *SSHClientPool) GetWithConfig(ctx context.Context, cfg Config) (SSHClien
 func (p *SSHClientPool) getOrCreate(ctx context.Context, key string, cfg Config) (*Client, error) {
 	// This admission dominates every cache lookup, validation and dial. Refusal
 	// parks the entry: it neither closes it nor changes its activity timestamp.
-	if err := checkCheckoutAuthority(ctx, cfg); err != nil {
+	if err := checkProviderPresence(ctx, cfg); err != nil {
+		return nil, err
+	}
+	// The transport's own authority follows the shared admission, still before
+	// the cache is consulted: a pinned checkout must never hand out a warm entry
+	// that another enrollment established.
+	if err := checkPinnedAuthority(ctx, cfg); err != nil {
 		return nil, err
 	}
 	cached, err := p.cachedClient(ctx, key, cfg)
@@ -207,14 +213,25 @@ func (p *SSHClientPool) getOrCreate(ctx context.Context, key string, cfg Config)
 	return p.publishClient(ctx, key, cfg, client)
 }
 
+// checkCheckoutAuthority is the full authority for a checkout that has already
+// done I/O: the shared provider-absence boundary and, for a pinned transport,
+// its own enrollment authority. Both are re-read after every exchange, because
+// that is the only moment a result can be learned to have been retired.
 func checkCheckoutAuthority(ctx context.Context, cfg Config) error {
 	if err := checkProviderPresence(ctx, cfg); err != nil {
 		return err
 	}
-	if cfg.dnsPilot != nil {
-		return checkDNSPilotPin(ctx, cfg.Store, cfg.dnsPilot.binding)
+	return checkPinnedAuthority(ctx, cfg)
+}
+
+// checkPinnedAuthority admits only the transport's own pinned enrollment. It is
+// the part of checkout authority that a cache hit or a fresh dial can invalidate
+// on its own, so getOrCreate applies it before the cache and again after I/O.
+func checkPinnedAuthority(ctx context.Context, cfg Config) error {
+	if cfg.dnsPilot == nil {
+		return nil
 	}
-	return nil
+	return checkDNSPilotPin(ctx, cfg.Store, cfg.dnsPilot.binding)
 }
 
 func (p *SSHClientPool) cachedClient(ctx context.Context, key string, cfg Config) (*Client, error) {

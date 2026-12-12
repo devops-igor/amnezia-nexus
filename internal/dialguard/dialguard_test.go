@@ -32,6 +32,7 @@ import (
 const (
 	sshClientFile     = "internal/manager/ssh/client.go"
 	sshPoolFile       = "internal/manager/ssh/pool.go"
+	sshPilotFile      = "internal/manager/ssh/dns_pilot.go"
 	sshHandshakeFile  = "internal/manager/ssh/handshake.go"
 	tunnelHealthFile  = "internal/vpn/tunnel/health.go"
 	tunnelAbsenceFile = "internal/vpn/tunnel/health_provider_absence.go"
@@ -71,6 +72,7 @@ var dialSites = []dialSite{
 	{sshClientFile, "gossh.NewClient", viaBoundarySSH, "SSH client construction, after the admitted dial"},
 	{sshClientFile, "sftp.NewClient", viaNotAServer, "SFTP client over an SSH connection the transport already admitted"},
 	{sshPoolFile, "ssh.Config{", viaBoundarySSH, "builds the config from the server row, carrying its absence observation"},
+	{sshPilotFile, "ssh.Config{", viaBoundarySSH, "builds a pinned config from the validated enrollment and the row's absence observation, then checks out through the same admitted pool"},
 	{sshPoolFile, "alive", viaBoundarySSH, "checkout and maintenance use refusal-aware validation; refusal parks instead of evicting"},
 	{sshClientFile, "alive", viaBoundarySSH, "public liveness delegates to refusal-aware validation"},
 	{sshClientFile, "ssh.Config{", viaBoundarySSH, "DialFromServer builds the config from the row, carrying its absence observation"},
