@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/pkg/sftp"
 	gossh "golang.org/x/crypto/ssh"
@@ -99,7 +98,7 @@ type Client struct {
 	closed              bool
 	mu                  sync.Mutex
 	// Set only after a successful strict handshake, before pool publication.
-	dnsPilotBinding config.DNSPilotEnrollment
+	dnsPilotBinding DNSPilotBinding
 }
 
 // NewClient initializes an unconnected Client with the given configuration.
@@ -565,6 +564,9 @@ func (c *Client) alive(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		return err == nil, nil
+	case <-ctx.Done():
+		// A caller's shorter budget is not a transport-dead verdict.
+		return false, fmt.Errorf("%w: %w", errLivenessUnknown, ctx.Err())
 	case <-timer.C:
 		select {
 		case <-admitted:

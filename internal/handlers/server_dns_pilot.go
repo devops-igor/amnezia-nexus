@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
@@ -25,6 +24,11 @@ const (
 // here, before a legacy DTO, path resolver, database lookup or checkout runs.
 func (h *Handlers) serverConfigBody(w http.ResponseWriter, r *http.Request, id int64, kind string) ([]byte, bool) {
 	body, fields, err := readServerConfigBody(r.Body)
+	if errors.Is(err, errDNSDuplicateField) {
+		w.Header().Set("Cache-Control", "no-store")
+		h.JSONError(w, http.StatusBadRequest, "dns_invalid", "Ambiguous configuration request")
+		return nil, false
+	}
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		h.JSONError(w, http.StatusBadRequest, "validation_failed", "Invalid request body")
@@ -62,34 +66,30 @@ func readServerConfigBody(body io.ReadCloser) ([]byte, map[string]json.RawMessag
 }
 
 func configSelectors(fields map[string]json.RawMessage) (bool, string, bool) {
-	dns := foldedConfigFieldCount(fields, "dns")
-	protocol := foldedConfigFieldCount(fields, "protocol")
-	config := foldedConfigFieldCount(fields, "config")
-	return dns.count != 0, protocol.value, dns.count > 1 || protocol.count > 1 || config.count > 1
-}
-
-type configField struct {
-	value string
-	count int
-}
-
-func foldedConfigFieldCount(fields map[string]json.RawMessage, selector string) configField {
-	var found configField
+	selected := make(map[string]json.RawMessage, 3)
 	for name, raw := range fields {
-		if strings.EqualFold(name, selector) {
-			found.count++
-			if selector == "protocol" && json.Unmarshal(raw, &found.value) != nil {
-				found.value = "" // Invalid legacy type still fails the legacy DTO.
+		for _, selector := range []string{"dns", "protocol", "config"} {
+			if !strings.EqualFold(name, selector) {
+				continue
 			}
+			if selected[selector] != nil {
+				return false, "", true
+			}
+			selected[selector] = raw
+			break
 		}
 	}
-	return found
+	var protocol string
+	if raw := selected["protocol"]; raw != nil && json.Unmarshal(raw, &protocol) != nil {
+		protocol = "" // Invalid legacy type still fails the legacy DTO.
+	}
+	return selected["dns"] != nil, protocol, false
 }
 
 // Optional on the existing pool dependency; never substitute generic checkout
 // if strict checkout is unavailable.
 type dnsPilotPool interface {
-	GetDNSPilot(context.Context, *models.Server, config.DNSPilotEnrollment) (*ssh.Client, error)
+	GetDNSPilot(context.Context, *models.Server, ssh.DNSPilotBinding) (*ssh.Client, error)
 }
 
 func (h *Handlers) serveDNSPilot(w http.ResponseWriter, r *http.Request, id int64, kind string, fields map[string]json.RawMessage) {

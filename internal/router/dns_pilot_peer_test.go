@@ -28,6 +28,7 @@ type dnsWirePeer struct {
 	connections atomic.Int32
 	auth        atomic.Int32
 	execs       atomic.Int32
+	rejectExec  atomic.Bool
 	authHook    atomic.Pointer[func()]
 	openHook    atomic.Pointer[func()]
 	mu          sync.Mutex
@@ -128,7 +129,7 @@ func (p *dnsWirePeer) serveSession(ch gossh.Channel, requests <-chan *gossh.Requ
 	}
 	p.execs.Add(1)
 	var exec struct{ Command string }
-	if req.Type != "exec" || gossh.Unmarshal(req.Payload, &exec) != nil ||
+	if p.rejectExec.Load() || req.Type != "exec" || gossh.Unmarshal(req.Payload, &exec) != nil ||
 		exec.Command != "/usr/bin/sudo -n -- /usr/local/sbin/nexus-dns-v1" {
 		_ = req.Reply(false, nil)
 		return

@@ -24,10 +24,11 @@ const (
 )
 
 var (
-	errDNSWire    = errors.New("invalid DNS API message")
-	dnsShortToken = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	dnsDigest     = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	dnsRevisionID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	errDNSWire           = errors.New("invalid DNS API message")
+	errDNSDuplicateField = errors.New("duplicate DNS API field")
+	dnsShortToken        = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	dnsDigest            = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	dnsRevisionID        = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
 // dnsObject keeps field names and presence until the variant has been checked.
@@ -59,8 +60,11 @@ func dnsObject(raw []byte) (map[string]json.RawMessage, error) {
 func readDNSField(d *json.Decoder, fields map[string]json.RawMessage) error {
 	token, err := d.Token()
 	key, ok := token.(string)
-	if err != nil || !ok || fields[key] != nil {
+	if err != nil || !ok {
 		return errDNSWire
+	}
+	if fields[key] != nil {
+		return errDNSDuplicateField
 	}
 	var value json.RawMessage
 	if err := d.Decode(&value); err != nil {

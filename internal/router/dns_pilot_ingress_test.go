@@ -36,7 +36,7 @@ func TestDNSPilotRawConfigIngressRefusals(t *testing.T) {
 		{"null tag", pilotSave, `{"protocol":"dns","dns":null,"config":"legacy"}`, "dns_invalid"},
 		{"folded tag", pilotSave, strings.Replace(body, `"dns":`, `"dnſ":`, 1), "dns_invalid"},
 		{"ambiguous tag", pilotSave, `{"DNS":null,` + body[1:], "dns_invalid"},
-		{"duplicate protocol", pilotSave, `{"protocol":"awg",` + body[1:], "validation_failed"},
+		{"duplicate protocol", pilotSave, `{"protocol":"awg",` + body[1:], "dns_invalid"},
 		{"legacy alias collision", pilotSave, `{"protocol":"dns","Protocol":"awg","config":"legacy"}`, "dns_invalid"},
 		{"wrong version", pilotSave, strings.Replace(body, `"version":1`, `"version":2`, 1), "dns_invalid"},
 		{"fraction version", pilotSave, strings.Replace(body, `"version":1`, `"version":1.0`, 1), "dns_invalid"},

@@ -215,6 +215,16 @@ func TestDNSPilotDoesNotInferAdmissionFromSSH(t *testing.T) {
 	}
 }
 
+func TestDNSPilotExplicitExecRefusalIsNotUnknown(t *testing.T) {
+	f := newPilotFixture(t, false)
+	f.peer.rejectExec.Store(true)
+	w := f.call(t, pilotSave, pilotBody(t, "submit", '2', pilotCandidate))
+	checkPilotReply(t, w, 503, "dns_not_submitted", f.row.ID, '2', "error")
+	if frame, admissions := f.peer.observation(); frame != "" || admissions != 0 || f.peer.execs.Load() != 1 {
+		t.Fatal("expected one explicit refusal and zero framed submissions")
+	}
+}
+
 func TestDNSPilotStrictCheckoutRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -254,7 +264,7 @@ func TestDNSPilotStrictCheckoutRefusals(t *testing.T) {
 					f.cfg.DNSPilot.HostKeyPin = pin
 				}
 			}
-			client, err := f.pool.GetDNSPilot(t.Context(), f.row, f.cfg.DNSPilot)
+			client, err := f.pool.GetDNSPilot(t.Context(), f.row, ssh.DNSPilotBinding(f.cfg.DNSPilot))
 			if err == nil || client != nil || f.pool.Len() != 0 || f.peer.auth.Load() != 0 {
 				t.Fatalf("unexpected authentication or publication: err=%v pool=%d auth=%d", err, f.pool.Len(), f.peer.auth.Load())
 			}
@@ -270,7 +280,7 @@ func TestDNSPilotStrictCheckoutRefusals(t *testing.T) {
 	t.Run("alternate key", func(t *testing.T) {
 		f := newPilotFixture(t, false)
 		_, f.row.SSHKey = newDNSFixtureKey(t)
-		if client, err := f.pool.GetDNSPilot(t.Context(), f.row, f.cfg.DNSPilot); err == nil || client != nil || f.peer.connections.Load() != 0 {
+		if client, err := f.pool.GetDNSPilot(t.Context(), f.row, ssh.DNSPilotBinding(f.cfg.DNSPilot)); err == nil || client != nil || f.peer.connections.Load() != 0 {
 			t.Fatalf("alternate key was not refused before dialing: %v", err)
 		}
 	})
@@ -288,7 +298,7 @@ func TestDNSPilotPinChangeDuringHandshakeAndBeforeExec(t *testing.T) {
 			if before == "publish" {
 				f.peer.authHook.Store(&removePin)
 			} else {
-				if _, err := f.pool.GetDNSPilot(t.Context(), f.row, f.cfg.DNSPilot); err != nil {
+				if _, err := f.pool.GetDNSPilot(t.Context(), f.row, ssh.DNSPilotBinding(f.cfg.DNSPilot)); err != nil {
 					t.Fatal(err)
 				}
 				f.peer.openHook.Store(&removePin)

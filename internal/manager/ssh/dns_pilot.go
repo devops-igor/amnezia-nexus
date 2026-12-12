@@ -6,22 +6,34 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	gossh "golang.org/x/crypto/ssh"
 )
 
 var errDNSPilotAuthority = errors.New("SSH DNS pilot authority not established")
 
+// DNSPilotBinding is the SSH projection of the validated startup enrollment.
+// This package does not load startup configuration or read it from the store.
+type DNSPilotBinding struct {
+	ServerID             int64
+	Host                 string
+	Port                 int
+	User                 string
+	ClientKeyFingerprint string
+	HostKeyPin           string
+	Incarnation          string
+}
+
 type dnsPilotDial struct {
-	binding config.DNSPilotEnrollment
+	binding DNSPilotBinding
 	signer  gossh.MultiAlgorithmSigner
 }
 
-func dnsPilotSigner(row *models.Server, e config.DNSPilotEnrollment) (gossh.MultiAlgorithmSigner, error) {
+func dnsPilotSigner(row *models.Server, e DNSPilotBinding) (gossh.MultiAlgorithmSigner, error) {
 	if row == nil || row.ID != e.ServerID || row.Host != e.Host || row.SSHPort != e.Port || row.SSHUser != e.User || row.SSHPass != "" {
 		return nil, errDNSPilotAuthority
 	}
@@ -38,8 +50,8 @@ func dnsPilotSigner(row *models.Server, e config.DNSPilotEnrollment) (gossh.Mult
 
 // GetDNSPilot checks out a distinct key-only transport from this pool. It is
 // never eligible for the generic row key and does not use TOFU.
-func (p *SSHClientPool) GetDNSPilot(ctx context.Context, row *models.Server, e config.DNSPilotEnrollment) (*Client, error) {
-	if !e.Valid() {
+func (p *SSHClientPool) GetDNSPilot(ctx context.Context, row *models.Server, e DNSPilotBinding) (*Client, error) {
+	if !e.usable() {
 		return nil, errDNSPilotAuthority
 	}
 	signer, err := dnsPilotSigner(row, e)
@@ -56,7 +68,13 @@ func (p *SSHClientPool) GetDNSPilot(ctx context.Context, row *models.Server, e c
 	return p.getOrCreate(ctx, key, cfg)
 }
 
-func checkDNSPilotPin(ctx context.Context, store HostKeyStore, e config.DNSPilotEnrollment) error {
+func (e DNSPilotBinding) usable() bool {
+	// Do not let NewClient default missing connection fields or use root.
+	return e.ServerID > 0 && e.Host != "" && e.Port > 0 && e.Port <= 65535 && e.User != "" &&
+		!strings.EqualFold(e.User, "root") && e.Incarnation != "" && e.HostKeyPin != ""
+}
+
+func checkDNSPilotPin(ctx context.Context, store HostKeyStore, e DNSPilotBinding) error {
 	if store == nil {
 		return errDNSPilotAuthority
 	}
@@ -118,7 +136,7 @@ func (c *Client) recordDNSPilotHandshake(proof *dnsPilotProof) error {
 	return nil
 }
 
-func (c *Client) checkDNSPilotOperation(ctx context.Context, binding config.DNSPilotEnrollment) error {
+func (c *Client) checkDNSPilotOperation(ctx context.Context, binding DNSPilotBinding) error {
 	store, ok := c.cfg.Store.(dnsPilotRowStore)
 	if !ok || c.dnsPilotBinding != binding {
 		return errDNSPilotAuthority
@@ -138,7 +156,7 @@ func (c *Client) checkDNSPilotOperation(ctx context.Context, binding config.DNSP
 
 // RunDNSPilot sends a single frame through the usual operation/session path.
 // It is intentionally not a second general-purpose SSH command entry point.
-func (c *Client) RunDNSPilot(ctx context.Context, binding config.DNSPilotEnrollment, frame io.Reader) (string, string, int, error) {
+func (c *Client) RunDNSPilot(ctx context.Context, binding DNSPilotBinding, frame io.Reader) (string, string, int, error) {
 	if binding.ServerID <= 0 || c.dnsPilotBinding != binding {
 		return "", "", -1, errDNSPilotAuthority
 	}
