@@ -153,36 +153,6 @@ func classifyRunFailure(runErr error) (int, error) {
 	return -1, commandOutcomeUnknownError(runErr)
 }
 
-// openSession opens one session, and when the caller stops waiting first, hands
-// the late session to an owner that closes it instead of dropping it.
-func openSession(ctx context.Context, client *gossh.Client) (*gossh.Session, error) {
-	type sessionResult struct {
-		session *gossh.Session
-		err     error
-	}
-	sessCh := make(chan sessionResult, 1)
-	go func() {
-		s, err := client.NewSession()
-		sessCh <- sessionResult{session: s, err: err}
-	}()
-
-	select {
-	case <-ctx.Done():
-		go func() {
-			res := <-sessCh
-			if res.session != nil {
-				_ = res.session.Close()
-			}
-		}()
-		return nil, ctx.Err()
-	case res := <-sessCh:
-		if res.err != nil {
-			return nil, fmt.Errorf("failed to open SSH session: %w", res.err)
-		}
-		return res.session, nil
-	}
-}
-
 // closeAbandonedSession releases a session whose caller has gone. The signal and
 // the close both write to the SSH transport, and a write to a connection that
 // stopped draining blocks, so they run here rather than in the caller's path.
@@ -211,9 +181,35 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		return "", "", -1, err
 	}
 
-	session, err := openSession(ctx, client)
-	if err != nil {
-		return "", "", -1, err
+	// The open phase is tracked apart too: NewSession writes to the SSH transport,
+	// which blocks while the connection stops draining, so it runs in its own
+	// goroutine. When the caller stops waiting first, the late session is handed
+	// to an owner that closes it instead of being dropped.
+	type sessionResult struct {
+		session *gossh.Session
+		err     error
+	}
+	sessCh := make(chan sessionResult, 1)
+	go func() {
+		s, err := client.NewSession()
+		sessCh <- sessionResult{session: s, err: err}
+	}()
+
+	var session *gossh.Session
+	select {
+	case <-ctx.Done():
+		go func() {
+			res := <-sessCh
+			if res.session != nil {
+				_ = res.session.Close()
+			}
+		}()
+		return "", "", -1, ctx.Err()
+	case res := <-sessCh:
+		if res.err != nil {
+			return "", "", -1, fmt.Errorf("failed to open SSH session: %w", res.err)
+		}
+		session = res.session
 	}
 	// The session is closed here instead of from a deferred call so the
 	// cancellation path can hand it to a background goroutine without closing it
