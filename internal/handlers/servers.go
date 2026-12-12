@@ -520,6 +520,7 @@ func (h *Handlers) ServerCheckHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	observation := h.xrayMgr.SnapshotServerStatus(serverID)
 	server, err := h.db.GetServer(ctx, serverID)
 	if err != nil || server == nil {
 		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
@@ -546,8 +547,6 @@ func (h *Handlers) ServerCheckHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Check docker
 	dockerProbe := probeDockerPresence(ctx, client)
-	dockerInstalled := dockerProbe.Installed
-
 	protocolsStatus := h.queryProtocolsStatus(ctx, server)
 	absent, err := h.db.IsServerProviderAbsent(ctx, serverID)
 	if err != nil {
@@ -559,18 +558,12 @@ func (h *Handlers) ServerCheckHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dockerProbe.logFailure(serverID)
-	_ = h.db.UpdateServerReachability(ctx, serverID, models.ReachabilityOnline)
-	if syncDiscoveredProtocols(server, protocolsStatus) {
-		if err := h.db.UpdateServerProtocols(ctx, serverID, server.Protocols); err != nil {
-			slog.Warn("ServerCheckHandler: failed to persist detected protocols", "server_id", serverID, "err", err)
-		}
-	}
-
-	h.JSON(w, http.StatusOK, models.ServerCheckResponse{
+	response := models.ServerCheckResponse{
 		Connection:      "ok",
-		DockerInstalled: dockerInstalled,
+		DockerInstalled: dockerProbe.Installed,
 		Protocols:       protocolsStatus,
-	})
+	}
+	h.JSON(w, http.StatusOK, h.finalizeServerCheck(ctx, server, observation, response))
 }
 
 func setProtocolPortFallback(protoMeta map[string]any, requestPort string) {

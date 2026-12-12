@@ -14,6 +14,7 @@ import (
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
@@ -311,6 +312,36 @@ func (h *Handlers) queryProtocolsStatus(ctx context.Context, server *models.Serv
 		})
 	}
 	return protocolsStatus
+}
+
+// finalizeServerCheck accepts the protocol results for both SQLite and the
+// response under one publication reservation. Once selected, the response can
+// be sent without making a lifecycle writer wait on the client connection.
+func (h *Handlers) finalizeServerCheck(
+	ctx context.Context,
+	server *models.Server,
+	observation xray.ServerStatusSnapshot,
+	response models.ServerCheckResponse,
+) models.ServerCheckResponse {
+	release := observation.BeginPublication()
+	if release == nil {
+		// The server epoch covers host-wide operations too. Do not let any
+		// part of the superseded check imply absence or offer controls.
+		for proto := range response.Protocols {
+			response.Protocols[proto] = map[string]any{protocolStatusUnknownKey: true}
+		}
+		return response
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = h.db.UpdateServerReachability(ctx, server.ID, models.ReachabilityOnline)
+	if syncDiscoveredProtocols(server, response.Protocols) {
+		if err := h.db.UpdateServerProtocols(ctx, server.ID, server.Protocols); err != nil {
+			slog.Warn("ServerCheckHandler: failed to persist detected protocols", "server_id", server.ID, "err", err)
+		}
+	}
+	return response
 }
 
 // syncDiscoveredProtocols updates server.Protocols with running protocol configurations.
