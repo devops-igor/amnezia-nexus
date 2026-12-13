@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -247,6 +248,9 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 		}
 		return out, errOut, code, err
 	}
+	if readCmd, path, ok := remoteFileRead(cmd); ok {
+		return m.answerFileRead(readCmd, path)
+	}
 	if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, "NetworkSettings.Ports") {
 		// Model Docker's publication of the panel's own `docker run -p
 		// port:port/udp`: the host port of the same number forwards to the
@@ -282,6 +286,44 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 		return "", "", 0, nil
 	}
 	return "ok", "", 0, nil
+}
+
+// remoteFileRead reports whether cmd is one of the two remote file reads the
+// panel issues, and returns its verb and target path. Only the reads the config
+// editor performs are modelled here; every other command keeps its own fixture.
+func remoteFileRead(cmd string) (verb, path string, ok bool) {
+	for _, candidate := range []string{"base64", "cat"} {
+		rest, found := strings.CutPrefix(strings.TrimSpace(cmd), candidate+" ")
+		if !found {
+			continue
+		}
+		// The plain read discards stderr inline, so its target is the argument
+		// that precedes the redirection.
+		if arg, _, redirected := strings.Cut(rest, " 2>"); redirected {
+			rest = arg
+		}
+		return candidate, strings.Trim(strings.TrimSpace(rest), `'"`), true
+	}
+	return "", "", false
+}
+
+// answerFileRead answers a remote file read from the fixture's own host contents,
+// which are the bytes an upload stored. A plain `cat` reply is trimmed exactly as
+// the shared command runner trims every reply it returns: modelling that trim
+// keeps the fixture on the real wire shape, so a read path that loses the file's
+// trailing bytes fails here instead of passing on an unrealistically faithful
+// mock.
+func (m *testMockSSHClient) answerFileRead(verb, path string) (string, string, int, error) {
+	content, stored := m.uploadedFiles[path]
+	if !stored {
+		return "", path + ": No such file or directory", 1, nil
+	}
+	if verb == "base64" {
+		// A transport encoding: the shared runner's trim cannot alter it, which
+		// is why the exact read carries the document this way.
+		return base64.StdEncoding.EncodeToString(content), "", 0, nil
+	}
+	return strings.TrimSpace(string(content)), "", 0, nil
 }
 
 // handleAWGProvisioning models the AWG container disk and running interface for
