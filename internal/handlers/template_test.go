@@ -207,12 +207,6 @@ func TestTemplateEngineAndHelpers(t *testing.T) {
 		if protoTitleFn("telemt") != "MTProxyL" {
 			t.Errorf("proto_title(telemt) = %q", protoTitleFn("telemt"))
 		}
-		// A stored record may still name the retired protocol; proto_title keeps
-		// labelling it so the dashboard and connections page render the row
-		// instead of a bare upper-cased key.
-		if protoTitleFn("dns") != "AmneziaDNS" {
-			t.Errorf("proto_title(dns) = %q", protoTitleFn("dns"))
-		}
 		if protoTitleFn("unknown") != "UNKNOWN" {
 			t.Errorf("proto_title(unknown) = %q", protoTitleFn("unknown"))
 		}
@@ -440,9 +434,6 @@ func TestTemplateEngineAndHelpers(t *testing.T) {
 				"container_running": false,
 				"container_exists":  true,
 				"port":              443,
-			},
-			"dns": map[string]any{
-				"installed": false,
 			},
 		},
 	}

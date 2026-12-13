@@ -15,7 +15,7 @@ func TestMultiProtocol_ValidProtocols(t *testing.T) {
 		{"vless canonical", ProtocolVLESS, true},
 		{"naive canonical", ProtocolNaive, true},
 		{"telemt canonical", "telemt", true},
-		// Retired: a stored record may still name it, but no request may use it.
+		// Retired: no request may use it.
 		{"dns retired", "dns", false},
 		{"awg alias awg2", "awg2", true},
 		{"awg alias awg_legacy", "awg_legacy", true},

@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Upgrading requires a quiet handover: let remote operations started by an older panel finish before starting this version. While a gate directory left by an interrupted older operation cannot be proven idle, the panel refuses the operation and names this requirement in the error instead of running alongside work it cannot account for (#222).
 
 ### Removed
-- AmneziaDNS is no longer installed, configured, toggled or uninstalled by the panel: its protocol entry, remote manager, server-page card, Services tab and install/config routes are gone, and an AmneziaWG install no longer creates the DNS bridge it used to join (#1045). A host that already runs the resolver keeps running it; the panel stops managing it, and stored server records and connections that name DNS keep reading back unchanged.
+- AmneziaDNS is no longer installed, configured, toggled or uninstalled by the panel: its protocol entry, remote manager, server-page card, Services tab and install/config routes are gone, and an AmneziaWG install neither creates nor joins `amnezia-dns-net` (#1045). Nothing removes an existing DNS install any more, including the administrator's server clear, which no longer stops that container or deletes its network. The panel also keeps no DNS-specific compatibility path: a stored DNS protocol entry or connection is still stored, but nothing labels it, reads its status or offers help removing it.
 
 ### Fixed
 - A lock gate directory abandoned by an interrupted older operation no longer blocks every later operation on that host; it is reclaimed once it is provably idle (#222).

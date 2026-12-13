@@ -136,13 +136,13 @@ func TestServerConnectionsHandlers(t *testing.T) {
 			t.Fatalf("expected 400, got %d", wBadProto.Code)
 		}
 
-		// Valid protocol but not installed on server
-		uninstalledProto, _ := json.Marshal(models.AddConnectionRequest{Protocol: "dns", Name: "dns client"})
-		reqUninstalled := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/connections/add", serverID), bytes.NewReader(uninstalledProto))
+		sNoTelemtID, _ := db.CreateServer(ctx, &models.Server{Name: "AWG-Only", Host: "192.168.1.106", Protocols: map[string]any{"awg": map[string]any{"installed": true}}})
+		uninstalledProto, _ := json.Marshal(models.AddConnectionRequest{Protocol: "telemt", Name: "telemt client"})
+		reqUninstalled := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/connections/add", sNoTelemtID), bytes.NewReader(uninstalledProto))
 		wUninstalled := httptest.NewRecorder()
 		r.ServeHTTP(wUninstalled, reqUninstalled)
-		if wUninstalled.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400 for uninstalled protocol, got %d", wUninstalled.Code)
+		if wUninstalled.Code != http.StatusBadRequest || !strings.Contains(wUninstalled.Body.String(), "protocol_not_installed") {
+			t.Fatalf("expected the installed guard to refuse telemt on an AWG-only server, got %d: %s", wUninstalled.Code, wUninstalled.Body.String())
 		}
 	})
 

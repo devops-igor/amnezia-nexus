@@ -279,12 +279,6 @@ func roleFuncMap() template.FuncMap {
 				return "AmneziaWG"
 			case "telemt":
 				return "MTProxyL"
-			// AmneziaDNS is no longer a managed protocol, but a stored server
-			// record or connection may still name it, and the dashboard and the
-			// connections page label whatever the row holds. Dropping this case
-			// would print "DNS" for rows this panel keeps on purpose.
-			case "dns":
-				return "AmneziaDNS"
 			default:
 				return strings.ToUpper(p)
 			}

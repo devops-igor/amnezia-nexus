@@ -638,8 +638,8 @@ func TestHandlersHelpers(t *testing.T) {
 				t.Errorf("expected manager registered for %s, got err: %v", p, err)
 			}
 		}
-		// AmneziaDNS is retired: no dependency wires a manager for it, so the
-		// resolver must refuse it rather than hand back a DNS manager.
+		// The DNS protocol is retired: no dependency wires a manager for it, so
+		// the resolver must refuse it rather than hand back a DNS manager.
 		if mgr, err := hAuto.GetProtocolManager("dns"); err == nil || mgr != nil {
 			t.Errorf("expected dns to have no manager, got mgr=%v err=%v", mgr, err)
 		}

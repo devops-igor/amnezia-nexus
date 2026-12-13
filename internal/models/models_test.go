@@ -14,8 +14,8 @@ func TestProtocolValidationAndNormalization(t *testing.T) {
 		{"awg", "awg", true},
 		{"xray", "xray", false},
 		{"telemt", "telemt", true},
-		// AmneziaDNS is retired. Stored rows may still carry the name, so
-		// NormalizeProtocol keeps it verbatim while IsValidProtocol refuses it.
+		// The retired DNS protocol is refused, and normalization does not rewrite
+		// it, so no request can smuggle the value through an alias.
 		{"dns", "dns", false},
 		{"awg2", "awg", true},
 		{"awg_legacy", "awg", true},
@@ -504,8 +504,8 @@ func TestContainerAndConfigPathMapping(t *testing.T) {
 	if _, ok := ContainerNameForProtocol("awg; malicious-cmd"); ok {
 		t.Errorf("ContainerNameForProtocol should reject injection-style input")
 	}
-	// A stored AmneziaDNS row must not yield a container name: nothing in this
-	// build can address a DNS container any more.
+	// The retired DNS protocol must not yield a container name: nothing in this
+	// build can address a DNS container.
 	if got, ok := ContainerNameForProtocol("dns"); ok || got != "" {
 		t.Errorf("ContainerNameForProtocol(\"dns\") = (%q, %v), want (\"\", false)", got, ok)
 	}

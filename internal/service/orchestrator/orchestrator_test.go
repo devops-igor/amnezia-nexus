@@ -1683,7 +1683,6 @@ func TestOrchestrator_SyncTraffic_TeleMTAndProtocols(t *testing.T) {
 		SSHPort: 22,
 		Protocols: map[string]any{
 			"telemt": map[string]any{"port": 443},
-			"dns":    map[string]any{"port": 53},
 		},
 	})
 

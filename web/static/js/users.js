@@ -609,7 +609,6 @@ async function viewUserConnections(userId, username) {
         const protoDisplay = {
             awg: 'AmneziaWG',
             telemt: 'MTProxyL',
-            dns: 'AmneziaDNS', // stored connection rows may still name it
         };
 
         data.connections.forEach(c => {

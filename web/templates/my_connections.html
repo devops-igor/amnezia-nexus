@@ -366,9 +366,6 @@
         const protoDisplay = {
             awg: 'AmneziaWG',
             telemt: 'MTProxyL',
-            // A stored connection may still name the retired protocol; the card
-            // labels the row it holds rather than the capability it no longer has.
-            dns: 'AmneziaDNS',
             vless: 'Xray (VLESS+REALITY)',
             naive: 'NaiveProxy'
         };
@@ -505,9 +502,9 @@
             naive: 'NaiveProxy'
         };
         // Only protocols this build can still serve are offered. A stored server
-        // record may name the retired AmneziaDNS protocol; listing it here would
-        // submit a request every handler refuses. The server enforces the same
-        // set (`models.ValidProtocols`).
+        // record may name a protocol this build has retired, and listing it here
+        // would submit a request every handler refuses. The server enforces the
+        // same set (`models.ValidProtocols`).
         const managedProtocols = ['awg', 'telemt', 'vless', 'naive'];
 
         for (const [proto, info] of Object.entries(protocols)) {

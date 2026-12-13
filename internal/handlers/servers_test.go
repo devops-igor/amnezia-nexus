@@ -34,7 +34,7 @@ func TestServerHandlers(t *testing.T) {
 		SSHPort:   22,
 		SSHUser:   "root",
 		SSHPass:   "pass123",
-		Protocols: map[string]any{"awg": map[string]any{"port": 55424, "installed": true}, "telemt": map[string]any{"port": 443, "installed": true}, "dns": map[string]any{"port": 53, "installed": true}},
+		Protocols: map[string]any{"awg": map[string]any{"port": 55424, "installed": true}, "telemt": map[string]any{"port": 443, "installed": true}},
 		CreatedAt: time.Now(),
 	}
 	serverID, err := db.CreateServer(ctx, srv)
@@ -427,7 +427,7 @@ func TestServerHandlers(t *testing.T) {
 	})
 
 	t.Run("GetServerConfig and SaveServerConfig All Protocols", func(t *testing.T) {
-		sCfg := &models.Server{Name: "Cfg-Server", Host: "1.1.1.4", SSHUser: "root", Protocols: map[string]any{"awg": map[string]any{"installed": true}, "telemt": map[string]any{"installed": true}, "dns": map[string]any{"installed": true}}}
+		sCfg := &models.Server{Name: "Cfg-Server", Host: "1.1.1.4", SSHUser: "root", Protocols: map[string]any{"awg": map[string]any{"installed": true}, "telemt": map[string]any{"installed": true}}}
 		sCfgID, _ := db.CreateServer(ctx, sCfg)
 
 		for _, p := range []string{"awg", "telemt"} {
@@ -674,7 +674,7 @@ func TestServerHandlers(t *testing.T) {
 		}
 
 		// Custom protocol config get & save are now rejected: only whitelisted
-		// protocols (awg/dns/telemt) have config paths.
+		// protocols (awg/telemt) have config paths.
 		bodyCustom, _ := json.Marshal(models.ProtocolRequest{Protocol: "customproto"})
 		reqCustom := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/server_config", sSpeedID), bytes.NewReader(bodyCustom))
 		wCustom := httptest.NewRecorder()
@@ -741,9 +741,6 @@ func TestServerHandlers(t *testing.T) {
 					"installed":  true,
 					"port":       51820,
 					"awg_params": map[string]any{"Jc": 3, "S1": 15},
-				},
-				"dns": map[string]any{
-					"installed": true,
 				},
 			},
 			CreatedAt: time.Now(),

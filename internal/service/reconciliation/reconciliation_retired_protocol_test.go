@@ -11,8 +11,9 @@ import (
 // TestReconcilerKeepsUnmanagedProtocolRowsAndStillPrunesStaleOnes pins the two
 // directions of startup reconciliation once a protocol has been retired:
 //
-//   - a stored row naming a protocol no manager claims (a retired capability such
-//     as AmneziaDNS) is history and must survive, together with its connections;
+//   - a stored row naming a protocol no manager claims (a capability this build
+//     no longer serves) is history and must survive, together with its
+//     connections;
 //   - the same pass must still remove a genuinely stale row whose manager reports
 //     the container is gone, so "preserved" cannot mean "cleanup stopped running".
 func TestReconcilerKeepsUnmanagedProtocolRowsAndStillPrunesStaleOnes(t *testing.T) {

@@ -18,18 +18,16 @@ import (
 )
 
 // clearServerContainers names every protocol container an administrative host
-// wipe stops and removes before the panel deletes /opt/amnezia. "amnezia-dns"
-// stays on this list even though AmneziaDNS is no longer a managed protocol: the
-// wipe deletes the directory that container mounts, so leaving it running would
-// strand a live resolver whose configuration no longer exists. This is teardown
-// of a host the operator is clearing, not DNS management — no other code path
-// names that container.
+// wipe stops and removes before the panel deletes /opt/amnezia. It holds only the
+// containers this build manages: the wipe deletes the directory each one mounts,
+// so leaving one running would strand a process whose configuration no longer
+// exists. A container this build cannot start or address is not listed, because a
+// wipe is not the place to remove a service the panel never installed.
 var clearServerContainers = []string{
 	"amnezia-awg",
 	"amnezia-awg2",
 	"amnezia-awg-legacy",
 	"telemt",
-	"amnezia-dns",
 	"amnezia-xray",
 	"amnezia-caddy",
 }
@@ -65,17 +63,6 @@ func (h *Handlers) teardownServerContainers(ctx context.Context, client ssh.SSHC
 			if !strings.Contains(combined, "no such") {
 				return fmt.Errorf("failed to remove container %s (code %d): %s", c, code, strings.TrimSpace(errOut))
 			}
-		}
-	}
-	// The AmneziaDNS bridge is removed here because a host wipe is expected to
-	// leave no container network behind; it is part of that teardown, not a DNS
-	// capability. `docker network rm` fails while a container is still attached,
-	// which is why the DNS container above stays in the same list.
-	netCmd := "docker network rm amnezia-dns-net"
-	if out, errOut, code, err := client.RunSudoCommand(ctx, netCmd); err != nil || code != 0 {
-		combined := strings.ToLower(out + " " + errOut)
-		if !strings.Contains(combined, "not found") && !strings.Contains(combined, "no such") {
-			return fmt.Errorf("failed to remove DNS network (code %d): %s", code, strings.TrimSpace(errOut))
 		}
 	}
 	return nil

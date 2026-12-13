@@ -17,10 +17,9 @@ const (
 	ProtocolNaive = "naive"
 )
 
-// ValidProtocols lists the protocols this panel manages. AmneziaDNS is
-// deliberately absent: stored records may still name it, and those rows keep
-// reading back, but no install, configuration, toggle or uninstall path accepts
-// it (see docs/architecture/module-ownership-conventions.md).
+// ValidProtocols lists the protocols this panel manages. The retired DNS
+// protocol is deliberately absent: no install, configuration, toggle or uninstall
+// path accepts it (see docs/architecture/module-ownership-conventions.md).
 var ValidProtocols = map[string]bool{
 	ProtocolAWG:   true,
 	"telemt":      true,

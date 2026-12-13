@@ -363,7 +363,7 @@ const d = w.document;
 
     w.switchCategory('protocols');
     assert(!d.getElementById('protocols-grid').classList.contains('hidden') && d.getElementById('management-grid').classList.contains('hidden'), 'protocols view restores the protocol grid');
-    // The retired AmneziaDNS surface must be absent from the page, not merely hidden.
+    // The retired DNS surface must be absent from the page, not merely hidden.
     assert(!d.getElementById('proto-dns') && !d.getElementById('dns-install-btn') && !d.getElementById('tab-services'), 'the retired DNS surface must be absent');
     for (const p of ['awg', 'telemt', 'vless', 'naive']) assert(d.getElementById('proto-' + p), p + ' card must render');
 
