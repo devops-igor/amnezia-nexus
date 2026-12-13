@@ -1,15 +1,18 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/database"
@@ -23,21 +26,28 @@ import (
 const (
 	pilotIncarnation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	pilotOperation   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	pilotBase        = "cccccccccccccccccccccccccccccccc"
-	pilotCandidate   = "  # café\r\nlocal-data: \"fixture.test. A 192.0.2.6\""
+	pilotBase        = "00000000000000000000000000000001"
+	pilotApex        = "192.0.2.6"
 	pilotRead        = "server_config"
 	pilotSave        = "server_config/save"
 )
 
-func pilotBody(t *testing.T, kind string, request byte, candidate string) string {
+type pilotIntent struct {
+	operation   string
+	base        string
+	incarnation string
+	ipv4        string
+}
+
+func defaultPilotIntent() pilotIntent {
+	return pilotIntent{operation: pilotOperation, base: pilotBase, incarnation: pilotIncarnation, ipv4: pilotApex}
+}
+
+func (i pilotIntent) body(t *testing.T, kind string, request byte) string {
 	t.Helper()
 	fields := map[string]any{
-		"version": 1, "kind": kind, "request_id": strings.Repeat(string(request), 32), "incarnation": pilotIncarnation,
-		"operation_id": pilotOperation, "base_token": pilotBase, "candidate_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(candidate))),
-		"expected_ipv4": "192.0.2.6",
-	}
-	if kind == "submit" {
-		fields["candidate"] = candidate
+		"version": 1, "kind": kind, "request_id": strings.Repeat(string(request), 32),
+		"incarnation": i.incarnation, "operation_id": i.operation, "base_token": i.base, "expected_ipv4": i.ipv4,
 	}
 	body, err := json.Marshal(map[string]any{"protocol": "dns", "dns": fields})
 	if err != nil {
@@ -84,15 +94,15 @@ func pilotResponse(t *testing.T, w *httptest.ResponseRecorder, status int, code 
 	return response
 }
 
-func checkPilotReply(t *testing.T, w *httptest.ResponseRecorder, status int, code string, id int64, request byte, result string) map[string]any {
+func checkPilotReply(t *testing.T, w *httptest.ResponseRecorder, status int, code string, id int64, intent pilotIntent, request byte, result string) map[string]any {
 	t.Helper()
 	response := pilotResponse(t, w, status, code)
 	dns, ok := response["dns"].(map[string]any)
-	if !ok || response["server_id"] != strconv.FormatInt(id, 10) || w.Header().Get("Cache-Control") != "no-store" {
+	if !ok || response["server_id"] != fmt.Sprint(id) || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("managed envelope missing or incorrect: %v", response)
 	}
 	want := map[string]any{"version": float64(1), "result": result, "request_id": strings.Repeat(string(request), 32),
-		"operation_id": pilotOperation, "base_token": pilotBase, "incarnation": pilotIncarnation, "expected_ipv4": "192.0.2.6"}
+		"operation_id": intent.operation, "base_token": intent.base, "incarnation": intent.incarnation, "expected_ipv4": intent.ipv4}
 	for key, value := range want {
 		if dns[key] != value {
 			t.Errorf("dns.%s = %v, want %v", key, dns[key], value)
@@ -118,7 +128,7 @@ func pilotPutPin(t *testing.T, db *database.DB, id int64, pin string) {
 }
 
 type pilotFixture struct {
-	peer *dnsWirePeer
+	peer *dnsDockerPeer
 	db   *database.DB
 	r    http.Handler
 	pool *ssh.SSHClientPool
@@ -128,19 +138,32 @@ type pilotFixture struct {
 
 func newPilotFixture(t *testing.T, allowNone bool) pilotFixture {
 	t.Helper()
+	return newPilotFixtureUser(t, allowNone, "dns-fixture")
+}
+
+// newPilotFixtureUser builds the same fixture for a named enrolled account.
+func newPilotFixtureUser(t *testing.T, allowNone bool, user string) pilotFixture {
+	t.Helper()
 	db, cfg := setupTestRouterDB(t)
 	createPilotActors(t, db)
 	signer, private := newDNSFixtureKey(t)
-	peer := startDNSWirePeer(t, signer.PublicKey(), allowNone)
-	row := &models.Server{Name: "pilot", Host: "127.0.0.1", SSHPort: peer.port, SSHUser: "dns-fixture", SSHKey: private}
+	peer := newDNSDockerPeerUser(t, signer.PublicKey(), allowNone, user)
+	row := &models.Server{Name: "pilot", Host: "127.0.0.1", SSHPort: peer.port, SSHUser: user, SSHKey: private}
 	row.ID = createPilotRow(t, db, row)
-	cfg.DNSPilot = config.DNSPilotEnrollment{ServerID: row.ID, Host: row.Host, Port: row.SSHPort, User: row.SSHUser,
-		ClientKeyFingerprint: gossh.FingerprintSHA256(signer.PublicKey()), HostKeyPin: peer.pin, Incarnation: pilotIncarnation}
-	pilotPutPin(t, db, row.ID, peer.pin)
-	pool := ssh.NewSSHClientPool(ssh.PoolConfig{}, db)
-	t.Cleanup(func() { _ = pool.Close() })
-	r := NewRouterWithDeps(handlers.Dependencies{Config: cfg, DB: db, SSHPool: pool})
-	return pilotFixture{peer: peer, db: db, r: r, pool: pool, cfg: cfg, row: row}
+	fixture := pilotFixture{peer: peer, db: db, pool: ssh.NewSSHClientPool(ssh.PoolConfig{}, db), cfg: cfg, row: row}
+	fixture.enroll(t, signer.PublicKey())
+	t.Cleanup(func() { _ = fixture.pool.Close() })
+	fixture.r = NewRouterWithDeps(handlers.Dependencies{Config: cfg, DB: db, SSHPool: fixture.pool})
+	return fixture
+}
+
+// enroll binds the fixture row to the strict pilot enrollment. A fixture that
+// never calls it keeps the pilot's default-off posture.
+func (f pilotFixture) enroll(t *testing.T, key gossh.PublicKey) {
+	t.Helper()
+	f.cfg.DNSPilot = config.DNSPilotEnrollment{ServerID: f.row.ID, Host: f.row.Host, Port: f.row.SSHPort, User: f.row.SSHUser,
+		ClientKeyFingerprint: gossh.FingerprintSHA256(key), HostKeyPin: f.peer.pin, Incarnation: pilotIncarnation}
+	pilotPutPin(t, f.db, f.row.ID, f.peer.pin)
 }
 
 func (f pilotFixture) call(t *testing.T, path, body string) *httptest.ResponseRecorder {
@@ -148,80 +171,364 @@ func (f pilotFixture) call(t *testing.T, path, body string) *httptest.ResponseRe
 	return pilotCall(t, f.r, f.row.ID, path, body, models.RoleAdmin, true)
 }
 
-func TestDNSPilotRealRoutesAndFrames(t *testing.T) {
+func (f pilotFixture) submit(t *testing.T, intent pilotIntent, request byte) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.call(t, pilotSave, intent.body(t, "submit", request))
+}
+
+func (f pilotFixture) receipt(t *testing.T, intent pilotIntent, request byte) *httptest.ResponseRecorder {
+	t.Helper()
+	return f.call(t, pilotRead, intent.body(t, "receipt", request))
+}
+
+func (f pilotFixture) receiptState(t *testing.T, intent pilotIntent, request byte) map[string]any {
+	t.Helper()
+	return checkPilotReply(t, f.receipt(t, intent, request), 200, "", f.row.ID, intent, request, "operation")
+}
+
+func (f pilotFixture) operation(t *testing.T, operationID string) *database.DNSOperation {
+	t.Helper()
+	op, err := f.db.GetDNSOperation(t.Context(), f.row.ID, operationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op == nil {
+		t.Fatalf("operation %s is not recorded", operationID)
+	}
+	return op
+}
+
+func dnsFixtureDigest(zone []byte) string {
+	sum := sha256.Sum256(zone)
+	return hex.EncodeToString(sum[:])
+}
+
+func dnsWriteCommandFixture() []string {
+	return []string{dnsInstallCandidate, dnsCheckCandidate, dnsInstallConfig, dnsPublish, dnsRecreate}
+}
+
+func dnsReadCommandFixture() []string {
+	return []string{dnsReadDigest, dnsReadContainer, dnsReadApex, dnsReadSerial}
+}
+
+func requirePilotCommands(t *testing.T, got, want []string) {
+	t.Helper()
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("commands =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// D1: the operation is committed before the first command, the exact contract
+// commands and bytes are the ones dispatched, and verification is parsed.
+func TestDNSPilotD1CommitsBeforeDispatchAndVerifies(t *testing.T) {
 	f := newPilotFixture(t, false)
 	legacy, err := f.pool.Get(t.Context(), f.row)
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt := pilotBody(t, "receipt", '1', pilotCandidate)
-	w := f.call(t, pilotRead, receipt)
-	checkPilotReply(t, w, 200, "", f.row.ID, '1', "receipt_not_observed")
-	if f.peer.connections.Load() != 2 || f.pool.Len() != 2 {
-		t.Fatal("receipt did not use a separate strict transport beside the warm legacy entry")
+	intent := defaultPilotIntent()
+	committed := make(chan *database.DNSOperation, 1)
+	hook := func() {
+		op, err := f.db.GetDNSOperation(context.Background(), f.row.ID, intent.operation)
+		if err != nil {
+			op = nil
+		}
+		committed <- op
+	}
+	f.peer.firstHook.Store(&hook)
+
+	dns := checkPilotReply(t, f.submit(t, intent, '2'), 202, "", f.row.ID, intent, '2', "accepted")
+	if dns["admission"] != "new" || dns["state"] != nil || dns["serial"] != nil || dns["observed_at"] != nil {
+		t.Fatalf("submit leaked state or misclassified admission: %v", dns)
+	}
+	var op *database.DNSOperation
+	select {
+	case op = <-committed:
+	default:
+		t.Fatal("a command was sent before the operation was committed")
+	}
+	if op == nil {
+		t.Fatal("the operation was not readable before dispatch")
+	}
+	if op.State != database.DNSStatePending || op.Serial != 2 || op.ExpectedIPv4 != intent.ipv4 {
+		t.Fatalf("committed operation = %+v", op)
+	}
+	if op.CandidateSHA256 != dnsFixtureDigest(op.Candidate) {
+		t.Fatal("recorded digest does not describe the recorded bytes")
+	}
+	serial, apex, ok := fixtureRecords(op.Candidate)
+	if !ok || serial != 2 || apex != intent.ipv4 {
+		t.Fatalf("candidate zone = %q", op.Candidate)
+	}
+	commands, published := f.peer.observed()
+	requirePilotCommands(t, commands, append(dnsWriteCommandFixture(), dnsReadCommandFixture()...))
+	if !bytes.Equal(published, op.Candidate) {
+		t.Fatal("published bytes are not the recorded candidate")
+	}
+	if f.pool.Len() != 2 {
+		t.Fatalf("strict checkout did not stay beside the warm legacy entry: %d", f.pool.Len())
 	}
 	if again, err := f.pool.Get(t.Context(), f.row); err != nil || again != legacy {
 		t.Fatal("strict checkout replaced or promoted the legacy entry")
 	}
 
-	for _, step := range []struct {
-		request   byte
-		admission string
-	}{{'2', "new"}, {'3', "replay"}} {
-		w := f.call(t, pilotSave, pilotBody(t, "submit", step.request, pilotCandidate))
-		dns := checkPilotReply(t, w, 202, "", f.row.ID, step.request, "accepted")
-		if dns["admission"] != step.admission || len(dns) != 10 {
-			t.Fatalf("submit leaked a state or misclassified admission: %v", dns)
-		}
-		frame, count := f.peer.observation()
-		want := fmt.Sprintf("NEXUS-DNS/1 submit %s %s %s %s %x 192.0.2.6 %d\n%s", strings.Repeat(string(step.request), 32),
-			pilotIncarnation, pilotOperation, pilotBase, sha256.Sum256([]byte(pilotCandidate)), len(pilotCandidate), pilotCandidate)
-		if frame != want || count != 1 {
-			t.Fatalf("peer observed frame %q and %d admissions", frame, count)
-		}
+	receipt := f.receiptState(t, intent, '3')
+	if receipt["state"] != database.DNSStateVerified || receipt["serial"] != float64(2) {
+		t.Fatalf("receipt = %v", receipt)
 	}
-	w = f.call(t, pilotRead, pilotBody(t, "receipt", '4', pilotCandidate))
-	dns := checkPilotReply(t, w, 200, "", f.row.ID, '4', "operation")
-	if dns["state"] != "verified" || dns["verified_revision"] != "fixture-v1" || dns["admission"] != nil {
-		t.Fatalf("by-ID disposition malformed: %v", dns)
+	observed, _ := receipt["observed_at"].(string)
+	if _, err := time.Parse(time.RFC3339, observed); err != nil || !strings.HasSuffix(observed, "Z") {
+		t.Fatalf("observed_at = %q", observed)
 	}
-	frame, count := f.peer.observation()
-	want := fmt.Sprintf("NEXUS-DNS/1 receipt %s %s %s %s %x 192.0.2.6\n", strings.Repeat("4", 32),
-		pilotIncarnation, pilotOperation, pilotBase, sha256.Sum256([]byte(pilotCandidate)))
-	if frame != want || count != 1 || f.peer.connections.Load() != 2 || f.peer.execs.Load() != 4 {
-		t.Fatalf("receipt was not a single no-payload lookup over the warm strict connection: %q", frame)
+	if receipt["candidate_sha256"] != op.CandidateSHA256 {
+		t.Fatalf("receipt digest = %v", receipt["candidate_sha256"])
 	}
-	w = f.call(t, pilotSave, pilotBody(t, "submit", '5', pilotCandidate+"\n"))
-	checkPilotReply(t, w, 409, "dns_id_conflict", f.row.ID, '5', "refused")
+	stored := f.operation(t, intent.operation)
+	if stored.State != database.DNSStateVerified || stored.ObservedAt.IsZero() {
+		t.Fatalf("stored operation = %+v", stored)
+	}
 }
 
-func TestDNSPilotDoesNotInferAdmissionFromSSH(t *testing.T) {
+// D1/D2: a reachable, healthy-looking result that does not carry the recorded
+// digest, apex address or serial — or a nonzero apply — is never success.
+func TestDNSPilotD1ObservationMustMatch(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		id   byte
+		tune func(*dnsDockerPeer)
 	}{
-		{"unread exit", 'd'}, {"wrong correlation", 'e'}, {"nonzero observed exit", 'f'}, {"submit state", '9'}, {"oversized raw output", '8'},
+		{"stale digest", func(p *dnsDockerPeer) { p.stale = true }},
+		{"wrong apex", func(p *dnsDockerPeer) { p.apex = "198.51.100.7" }},
+		{"wrong serial", func(p *dnsDockerPeer) { p.serial = "9" }},
+		{"apply exit 1", func(p *dnsDockerPeer) { p.failed = 5 }},
+		{"matching A with exit 1", func(p *dnsDockerPeer) { p.failARead = true }},
+		{"unhealthy after apply", func(p *dnsDockerPeer) { p.unhealthy = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPilotFixture(t, false)
-			w := f.call(t, pilotSave, pilotBody(t, "submit", tc.id, pilotCandidate))
-			checkPilotReply(t, w, 503, "dns_outcome_unknown", f.row.ID, tc.id, "error")
-			if _, count := f.peer.observation(); count != 1 || f.peer.execs.Load() != 1 {
-				t.Fatalf("unknown outcome did not correspond to exactly one modeled admission: %d", count)
+			f.peer.configure(tc.tune)
+			intent := defaultPilotIntent()
+			checkPilotReply(t, f.submit(t, intent, '2'), 502, "dns_unresolved", f.row.ID, intent, '2', "refused")
+			if op := f.operation(t, intent.operation); op.State != database.DNSStateUnresolved {
+				t.Fatalf("stored state = %s", op.State)
 			}
-			w = f.call(t, pilotRead, pilotBody(t, "receipt", '7', pilotCandidate))
-			checkPilotReply(t, w, 200, "", f.row.ID, '7', "operation")
+			if receipt := f.receiptState(t, intent, '3'); receipt["state"] == database.DNSStateVerified {
+				t.Fatalf("an unmatched observation became verified: %v", receipt)
+			}
 		})
 	}
 }
 
-func TestDNSPilotExplicitExecRefusalIsNotUnknown(t *testing.T) {
+// D2: the checker's refusal stops before publication, leaves the serving bytes
+// and the prior verified operation alone, and is recorded as a validation
+// refusal — not as a failed or unknown operation.
+func TestDNSPilotD2CheckerRefusalKeepsPublishedState(t *testing.T) {
 	f := newPilotFixture(t, false)
-	f.peer.rejectExec.Store(true)
-	w := f.call(t, pilotSave, pilotBody(t, "submit", '2', pilotCandidate))
-	checkPilotReply(t, w, 503, "dns_not_submitted", f.row.ID, '2', "error")
-	if frame, admissions := f.peer.observation(); frame != "" || admissions != 0 || f.peer.execs.Load() != 1 {
-		t.Fatal("expected one explicit refusal and zero framed submissions")
+	first := defaultPilotIntent()
+	checkPilotReply(t, f.submit(t, first, '2'), 202, "", f.row.ID, first, '2', "accepted")
+	serving := f.peer.publishedZone()
+
+	f.peer.configure(func(p *dnsDockerPeer) { p.failed = 2 })
+	f.peer.reset()
+	second := pilotIntent{operation: strings.Repeat("d", 32), base: fmt.Sprintf("%032x", f.operation(t, first.operation).Serial), incarnation: pilotIncarnation, ipv4: "198.51.100.9"}
+	checkPilotReply(t, f.submit(t, second, '3'), 409, "dns_validation", f.row.ID, second, '3', "refused")
+
+	commands, published := f.peer.observed()
+	requirePilotCommands(t, commands, []string{dnsInstallCandidate, dnsCheckCandidate})
+	if !bytes.Equal(published, serving) {
+		t.Fatal("a refused candidate changed the published bytes")
+	}
+	refused := f.operation(t, second.operation)
+	if refused.State != database.DNSStateRefusedValidation || refused.CandidateSHA256 != dnsFixtureDigest(refused.Candidate) {
+		t.Fatalf("refused operation = %+v", refused)
+	}
+	prior := f.operation(t, first.operation)
+	if prior.State != database.DNSStateVerified {
+		t.Fatalf("prior operation changed: %+v", prior)
+	}
+	if receipt := f.receiptState(t, first, '4'); receipt["state"] != database.DNSStateVerified {
+		t.Fatalf("prior receipt changed: %v", receipt)
+	}
+	// A replay reports the retained refusal rather than a fresh admission.
+	checkPilotReply(t, f.submit(t, second, '5'), 409, "dns_validation", f.row.ID, second, '5', "refused")
+
+	// A refused reservation spends a serial, not the verified base.
+	f.peer.configure(func(p *dnsDockerPeer) { p.failed = 0 })
+	f.peer.reset()
+	corrected := second
+	corrected.operation = strings.Repeat("e", 32)
+	checkPilotReply(t, f.submit(t, corrected, '6'), 202, "", f.row.ID, corrected, '6', "accepted")
+	if op := f.operation(t, corrected.operation); op.State != database.DNSStateVerified || op.Serial != refused.Serial+1 {
+		t.Fatalf("corrected draft did not advance from the refused reservation: %+v", op)
+	}
+}
+
+// D3: a reply lost before publication stays unknown, blocks the next change,
+// is never resent, and a by-ID read that cannot match leaves it unknown.
+func TestDNSPilotD3LostReplyBeforePublication(t *testing.T) {
+	f := newPilotFixture(t, false)
+	serving := f.peer.publishedZone()
+	f.peer.configure(func(p *dnsDockerPeer) { p.dropped = 2 })
+
+	intent := defaultPilotIntent()
+	checkPilotReply(t, f.submit(t, intent, '2'), 503, "dns_outcome_unknown", f.row.ID, intent, '2', "error")
+	if op := f.operation(t, intent.operation); op.State != database.DNSStateUnknown {
+		t.Fatalf("stored state = %s", op.State)
+	}
+	commands, published := f.peer.observed()
+	requirePilotCommands(t, commands, []string{dnsInstallCandidate, dnsCheckCandidate})
+	if !bytes.Equal(published, serving) {
+		t.Fatal("a lost reply published bytes")
+	}
+
+	blocked := pilotIntent{operation: strings.Repeat("7", 32), base: strings.Repeat("6", 32), incarnation: pilotIncarnation, ipv4: "198.51.100.4"}
+	checkPilotReply(t, f.submit(t, blocked, '3'), 409, "dns_busy", f.row.ID, blocked, '3', "refused")
+
+	f.peer.configure(func(p *dnsDockerPeer) { p.dropped = 0 })
+	f.peer.reset()
+	if receipt := f.receiptState(t, intent, '4'); receipt["state"] != database.DNSStateUnknown {
+		t.Fatalf("unmatched read settled the operation: %v", receipt)
+	}
+	commands, _ = f.peer.observed()
+	requirePilotCommands(t, commands, dnsReadCommandFixture())
+	if op := f.operation(t, intent.operation); op.State != database.DNSStateUnknown {
+		t.Fatalf("a read changed durable state to %s", op.State)
+	}
+}
+
+// D3: a reply lost after the apply is unknown, never resent or recreated, and a
+// later matching by-ID read settles that ID with the observation time.
+func TestDNSPilotD3LostApplyReplySettlesOnRead(t *testing.T) {
+	f := newPilotFixture(t, false)
+	f.peer.configure(func(p *dnsDockerPeer) { p.dropped = 5 })
+	intent := defaultPilotIntent()
+	checkPilotReply(t, f.submit(t, intent, '2'), 503, "dns_outcome_unknown", f.row.ID, intent, '2', "error")
+	op := f.operation(t, intent.operation)
+	if op.State != database.DNSStateUnknown {
+		t.Fatalf("stored state = %s", op.State)
+	}
+	commands, published := f.peer.observed()
+	requirePilotCommands(t, commands, dnsWriteCommandFixture())
+	if !bytes.Equal(published, op.Candidate) {
+		t.Fatal("the modelled apply did not publish the candidate")
+	}
+
+	f.peer.configure(func(p *dnsDockerPeer) { p.dropped = 0 })
+	f.peer.reset()
+	receipt := f.receiptState(t, intent, '3')
+	if receipt["state"] != database.DNSStateVerified || receipt["serial"] != float64(op.Serial) {
+		t.Fatalf("receipt = %v", receipt)
+	}
+	if receipt["observed_at"] == nil {
+		t.Fatal("settlement did not record an observation time")
+	}
+	commands, _ = f.peer.observed()
+	requirePilotCommands(t, commands, dnsReadCommandFixture())
+	if stored := f.operation(t, intent.operation); stored.State != database.DNSStateVerified || stored.ObservedAt.IsZero() {
+		t.Fatalf("stored operation = %+v", stored)
+	}
+}
+
+// A replay returns the retained operation without dispatching; changed intent
+// under the same ID conflicts; a new operation after a settled one is accepted
+// with the next reserved serial.
+func TestDNSPilotReplayAndIntentConflict(t *testing.T) {
+	f := newPilotFixture(t, false)
+	intent := defaultPilotIntent()
+	checkPilotReply(t, f.submit(t, intent, '2'), 202, "", f.row.ID, intent, '2', "accepted")
+	f.peer.reset()
+
+	if dns := checkPilotReply(t, f.submit(t, intent, '3'), 202, "", f.row.ID, intent, '3', "accepted"); dns["admission"] != "replay" {
+		t.Fatalf("replay admission = %v", dns["admission"])
+	}
+	changed := intent
+	changed.ipv4 = "198.51.100.7"
+	checkPilotReply(t, f.submit(t, changed, '4'), 409, "dns_id_conflict", f.row.ID, changed, '4', "refused")
+	commands, _ := f.peer.observed()
+	if len(commands) != 0 {
+		t.Fatalf("a replay or conflict dispatched %v", commands)
+	}
+
+	next := pilotIntent{operation: strings.Repeat("9", 32), base: fmt.Sprintf("%032x", f.operation(t, intent.operation).Serial), incarnation: pilotIncarnation, ipv4: "198.51.100.8"}
+	checkPilotReply(t, f.submit(t, next, '5'), 202, "", f.row.ID, next, '5', "accepted")
+	if op := f.operation(t, next.operation); op.Serial != 3 || op.ExpectedIPv4 != next.ipv4 {
+		t.Fatalf("second operation = %+v", op)
+	}
+}
+
+func TestDNSPilotRejectsStaleBase(t *testing.T) {
+	f := newPilotFixture(t, false)
+	first := defaultPilotIntent()
+	checkPilotReply(t, f.submit(t, first, '2'), 202, "", f.row.ID, first, '2', "accepted")
+	prior := f.operation(t, first.operation)
+	if prior.State != database.DNSStateVerified || prior.Serial != 2 {
+		t.Fatalf("expected verified revision 2, got %+v", prior)
+	}
+	serving := f.peer.publishedZone()
+	f.peer.reset()
+	draft := first
+	draft.operation, draft.ipv4 = strings.Repeat("d", 32), "198.51.100.9"
+	dns := checkPilotReply(t, f.submit(t, draft, '3'), 409, "dns_stale", f.row.ID, draft, '3', "refused")
+	if dns["reason"] != "stale" {
+		t.Fatalf("stale refusal = %v", dns)
+	}
+	commands, published := f.peer.observed()
+	requirePilotCommands(t, commands, nil)
+	if !bytes.Equal(published, serving) || !reflect.DeepEqual(prior, f.operation(t, first.operation)) {
+		t.Fatal("stale draft changed the serving zone or verified receipt")
+	}
+	if op, err := f.db.GetDNSOperation(t.Context(), f.row.ID, draft.operation); err != nil || op != nil {
+		t.Fatalf("stale draft reserved an operation: %v, %v", op, err)
+	}
+	draft.base = fmt.Sprintf("%032x", prior.Serial)
+	checkPilotReply(t, f.submit(t, draft, '4'), 202, "", f.row.ID, draft, '4', "accepted")
+	if op := f.operation(t, draft.operation); op.State != database.DNSStateVerified || op.Serial != 3 {
+		t.Fatalf("rebased draft did not verify as revision 3: %+v", op)
+	}
+}
+
+type deadlinePilotPool struct {
+	*ssh.SSHClientPool
+	deadline time.Time
+}
+
+func (p *deadlinePilotPool) GetDNSPilot(ctx context.Context, row *models.Server, binding ssh.DNSPilotBinding) (*ssh.Client, error) {
+	p.deadline, _ = ctx.Deadline()
+	return p.SSHClientPool.GetDNSPilot(ctx, row, binding)
+}
+
+func TestDNSPilotSubmitBudgetThroughRouter(t *testing.T) {
+	f := newPilotFixture(t, false)
+	pool := &deadlinePilotPool{SSHClientPool: f.pool}
+	f.r = NewRouterWithDeps(handlers.Dependencies{Config: f.cfg, DB: f.db, SSHPool: pool})
+	intent := defaultPilotIntent()
+	start := time.Now()
+	checkPilotReply(t, f.submit(t, intent, '2'), 202, "", f.row.ID, intent, '2', "accepted")
+	const want = 160 * time.Second
+	if pool.deadline.Before(start.Add(want)) || pool.deadline.After(time.Now().Add(want)) {
+		t.Fatalf("deadline at DNS checkout was set %v after request start; want %v", pool.deadline.Sub(start), want)
+	}
+}
+
+// D4: an unenrolled panel refuses before any connection is opened.
+func TestDNSPilotD4DefaultOff(t *testing.T) {
+	db, cfg := setupTestRouterDB(t)
+	createPilotActors(t, db)
+	signer, private := newDNSFixtureKey(t)
+	peer := newDNSDockerPeer(t, signer.PublicKey(), false)
+	row := &models.Server{Name: "pilot", Host: "127.0.0.1", SSHPort: peer.port, SSHUser: "dns-fixture", SSHKey: private}
+	row.ID = createPilotRow(t, db, row)
+	pool := ssh.NewSSHClientPool(ssh.PoolConfig{}, db)
+	t.Cleanup(func() { _ = pool.Close() })
+	r := NewRouterWithDeps(handlers.Dependencies{Config: cfg, DB: db, SSHPool: pool})
+
+	intent := defaultPilotIntent()
+	checkPilotReply(t, pilotCall(t, r, row.ID, pilotSave, intent.body(t, "submit", '2'), models.RoleAdmin, true),
+		503, "dns_not_submitted", row.ID, intent, '2', "error")
+	if peer.connections.Load() != 0 {
+		t.Fatal("an unenrolled panel reached the SSH boundary")
+	}
+	if op, err := db.GetDNSOperation(t.Context(), row.ID, intent.operation); err != nil || op != nil {
+		t.Fatalf("an unenrolled panel recorded an operation: %v %v", op, err)
 	}
 }
 
@@ -235,7 +542,6 @@ func TestDNSPilotStrictCheckoutRefusals(t *testing.T) {
 	}{
 		{name: "password even alongside key", mutate: func(row *models.Server) { row.SSHPass = "fixture-only" }},
 		{name: "missing key", mutate: func(row *models.Server) { row.SSHKey = "" }},
-		{name: "root", mutate: func(row *models.Server) { row.SSHUser = "root" }},
 		{name: "different account", mutate: func(row *models.Server) { row.SSHUser = "other" }},
 		{name: "different port", mutate: func(row *models.Server) { row.SSHPort++ }},
 		{name: "provider absent", absent: true},
@@ -286,6 +592,40 @@ func TestDNSPilotStrictCheckoutRefusals(t *testing.T) {
 	})
 }
 
+func TestDNSPilotEnrollsRoot(t *testing.T) {
+	f := newPilotFixtureUser(t, false, "root")
+	intent := defaultPilotIntent()
+	checkPilotReply(t, f.submit(t, intent, '2'), 202, "", f.row.ID, intent, '2', "accepted")
+	if f.peer.auth.Load() == 0 {
+		t.Fatal("root enrollment did not authenticate with the approved signer")
+	}
+	commands, published := f.peer.observed()
+	requirePilotCommands(t, commands, append(dnsWriteCommandFixture(), dnsReadCommandFixture()...))
+	for _, command := range commands {
+		if strings.Contains(command, "sudo") {
+			t.Fatalf("a root command still carries a sudo wrapper: %q", command)
+		}
+	}
+	if op := f.operation(t, intent.operation); op.State != database.DNSStateVerified || !bytes.Equal(published, op.Candidate) {
+		t.Fatalf("root-driven operation = %+v", op)
+	}
+	if receipt := f.receiptState(t, intent, '3'); receipt["state"] != database.DNSStateVerified {
+		t.Fatalf("root receipt = %v", receipt)
+	}
+
+	t.Run("without the pin", func(t *testing.T) {
+		g := newPilotFixtureUser(t, false, "root")
+		if _, err := g.db.DeleteKnownHost(t.Context(), g.row.ID); err != nil {
+			t.Fatal(err)
+		}
+		client, err := g.pool.GetDNSPilot(t.Context(), g.row, ssh.DNSPilotBinding(g.cfg.DNSPilot))
+		if err == nil || client != nil || g.pool.Len() != 0 || g.peer.connections.Load() != 0 {
+			t.Fatalf("root without a pin was not refused before dialing: err=%v client=%v pool=%d connections=%d",
+				err, client != nil, g.pool.Len(), g.peer.connections.Load())
+		}
+	})
+}
+
 func TestDNSPilotPinChangeDuringHandshakeAndBeforeExec(t *testing.T) {
 	for _, before := range []string{"publish", "exec"} {
 		t.Run(before, func(t *testing.T) {
@@ -303,8 +643,8 @@ func TestDNSPilotPinChangeDuringHandshakeAndBeforeExec(t *testing.T) {
 				}
 				f.peer.openHook.Store(&removePin)
 			}
-			w := f.call(t, pilotSave, pilotBody(t, "submit", '2', pilotCandidate))
-			checkPilotReply(t, w, 503, "dns_not_submitted", f.row.ID, '2', "error")
+			intent := defaultPilotIntent()
+			checkPilotReply(t, f.submit(t, intent, '2'), 503, "dns_not_submitted", f.row.ID, intent, '2', "error")
 			select {
 			case err := <-changes:
 				if err != nil {
@@ -316,6 +656,13 @@ func TestDNSPilotPinChangeDuringHandshakeAndBeforeExec(t *testing.T) {
 			stored, err := f.db.GetKnownHostFingerprint(t.Context(), f.row.ID)
 			if err != nil || stored != "" || f.peer.execs.Load() != 0 || (before == "publish" && f.pool.Len() != 0) {
 				t.Fatalf("pin revocation was not preserved or zero exec not enforced: err=%v execs=%d pool=%d", err, f.peer.execs.Load(), f.pool.Len())
+			}
+			if op, err := f.db.GetDNSOperation(t.Context(), f.row.ID, intent.operation); err != nil {
+				t.Fatal(err)
+			} else if before == "publish" && op != nil {
+				t.Fatal("a refused handshake recorded an operation")
+			} else if before == "exec" && (op == nil || op.State != database.DNSStateRefusedValidation) {
+				t.Fatalf("a pre-dispatch authority refusal was recorded as %v", op)
 			}
 		})
 	}

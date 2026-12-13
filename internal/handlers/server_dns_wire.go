@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"regexp"
@@ -16,19 +17,20 @@ import (
 )
 
 const (
-	dnsBodyLimit      = 1 << 20
-	dnsCandidateLimit = 64 << 10
-	dnsStdoutLimit    = 96 << 10
-	dnsStderrLimit    = 4 << 10
-	dnsHeaderLimit    = 256
+	dnsBodyLimit   = 1 << 20
+	dnsOutputLimit = 96 << 10
+)
+
+const (
+	dnsZonePath   = "/srv/nexus-dns/config/poc.nexus.test.zone"
+	dnsZoneOrigin = "poc.nexus.test."
 )
 
 var (
 	errDNSWire           = errors.New("invalid DNS API message")
 	errDNSDuplicateField = errors.New("duplicate DNS API field")
 	dnsShortToken        = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	dnsDigest            = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	dnsRevisionID        = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	dnsDigestPattern     = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // dnsObject keeps field names and presence until the variant has been checked.
@@ -87,24 +89,22 @@ func exactDNSFields(fields map[string]json.RawMessage, groups ...[]string) bool 
 	return len(fields) == count
 }
 
-type dnsExchangeID struct {
-	Version     int    `json:"version"`
-	Kind        string `json:"kind"`
-	RequestID   string `json:"request_id"`
-	Incarnation string `json:"incarnation"`
-	dnsOperationID
-}
-
-type dnsOperationID struct {
-	OperationID     string `json:"operation_id"`
-	BaseToken       string `json:"base_token"`
-	CandidateSHA256 string `json:"candidate_sha256"`
-	ExpectedIPv4    string `json:"expected_ipv4"`
-}
-
+// dnsRequest is one managed DNS request. The panel owns the zone bytes: an
+// operator supplies only the apex address it wants served, and the serial is
+// reserved by the operation record, so no caller-supplied bytes or digest are
+// accepted here.
 type dnsRequest struct {
-	dnsExchangeID
-	Candidate string `json:"candidate"`
+	Version      int    `json:"version"`
+	Kind         string `json:"kind"`
+	RequestID    string `json:"request_id"`
+	Incarnation  string `json:"incarnation"`
+	OperationID  string `json:"operation_id"`
+	BaseToken    string `json:"base_token"`
+	ExpectedIPv4 string `json:"expected_ipv4"`
+}
+
+func dnsRequestFields() []string {
+	return []string{"version", "kind", "request_id", "incarnation", "operation_id", "base_token", "expected_ipv4"}
 }
 
 // No case-folded field is accepted for a managed request, including "dns".
@@ -113,12 +113,11 @@ func decodeDNSRequest(fields map[string]json.RawMessage, kind string) (dnsReques
 	if !exactDNSFields(fields, []string{"protocol", "dns"}) || !dnsProtocol(fields["protocol"]) {
 		return request, errDNSWire
 	}
-	raw := fields["dns"]
-	inner, err := dnsObject(raw)
-	if err != nil || !dnsRequestFields(inner, kind) {
+	inner, err := dnsObject(fields["dns"])
+	if err != nil || !exactDNSFields(inner, dnsRequestFields()) {
 		return request, errDNSWire
 	}
-	if err := json.Unmarshal(raw, &request); err != nil || !request.valid(kind) {
+	if err := json.Unmarshal(fields["dns"], &request); err != nil || !request.valid(kind) {
 		return request, errDNSWire
 	}
 	return request, nil
@@ -129,172 +128,190 @@ func dnsProtocol(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &protocol) == nil && protocol == "dns"
 }
 
-func dnsRequestFields(inner map[string]json.RawMessage, kind string) bool {
-	common := []string{"version", "kind", "request_id", "incarnation", "operation_id", "base_token", "candidate_sha256", "expected_ipv4"}
-	if kind == "submit" {
-		return exactDNSFields(inner, common, []string{"candidate"})
-	}
-	return exactDNSFields(inner, common)
-}
-
 func (r dnsRequest) valid(kind string) bool {
-	if !r.dnsExchangeID.valid(kind) {
-		return false
-	}
-	return kind != "submit" || validDNSCandidate(r.Candidate, r.CandidateSHA256)
+	return r.versionValid(kind) && r.addressValid()
 }
 
-func (id dnsExchangeID) valid(kind string) bool {
-	return id.Version == 1 && id.Kind == kind && id.RequestID != id.OperationID &&
-		dnsShortToken.MatchString(id.RequestID) && dnsShortToken.MatchString(id.Incarnation) && id.dnsOperationID.valid()
+func (r dnsRequest) versionValid(kind string) bool {
+	return r.Version == 1 && r.Kind == kind && r.RequestID != r.OperationID &&
+		dnsShortToken.MatchString(r.RequestID) && dnsShortToken.MatchString(r.Incarnation) &&
+		dnsShortToken.MatchString(r.OperationID) && dnsShortToken.MatchString(r.BaseToken)
 }
 
-func (id dnsOperationID) valid() bool {
-	ip, err := netip.ParseAddr(id.ExpectedIPv4)
-	return dnsShortToken.MatchString(id.OperationID) && dnsShortToken.MatchString(id.BaseToken) &&
-		dnsDigest.MatchString(id.CandidateSHA256) && err == nil && ip.Is4() && ip.String() == id.ExpectedIPv4
+func (r dnsRequest) addressValid() bool {
+	ip, err := netip.ParseAddr(r.ExpectedIPv4)
+	return err == nil && ip.Is4() && ip.String() == r.ExpectedIPv4
 }
 
-func validDNSCandidate(candidate, claimedDigest string) bool {
-	// encoding/json replaces invalid surrogate escapes with U+FFFD. Reject
-	// that character even when literal, rather than hashing repaired bytes.
-	return len(candidate) > 0 && len(candidate) <= dnsCandidateLimit &&
-		!strings.ContainsAny(candidate, "\x00\uFFFD") && dnsCandidateDigest(candidate) == claimedDigest
-}
-
-func dnsCandidateDigest(candidate string) string {
-	digest := sha256.Sum256([]byte(candidate))
-	return hex.EncodeToString(digest[:])
-}
-
-func (r dnsRequest) frame() (io.Reader, error) {
-	digest := r.CandidateSHA256 // Receipt identity comes from the retained handle.
-	if r.Kind == "submit" {
-		digest = dnsCandidateDigest(r.Candidate)
-	}
-	header := strings.Join([]string{"NEXUS-DNS/1", r.Kind, r.RequestID, r.Incarnation,
-		r.OperationID, r.BaseToken, digest, r.ExpectedIPv4}, " ")
-	if r.Kind == "submit" {
-		header += " " + strconv.Itoa(len(r.Candidate))
-	}
-	header += "\n"
-	if len(header) > dnsHeaderLimit {
-		return nil, errDNSWire
-	}
-	return io.MultiReader(strings.NewReader(header), strings.NewReader(r.Candidate)), nil
-}
-
-type dnsResult struct {
-	dnsExchangeID
+// dnsAnswer is the identity every managed reply echoes back to its request.
+type dnsAnswer struct {
+	dnsRequest
 	Result string `json:"result"`
 }
 
+func (r dnsRequest) answer(result string) dnsAnswer {
+	return dnsAnswer{dnsRequest: r, Result: result}
+}
+
 type dnsAccepted struct {
-	dnsResult
+	dnsAnswer
 	Admission string `json:"admission"`
 }
 
 type dnsRefused struct {
-	dnsResult
+	dnsAnswer
 	Reason string `json:"reason"`
 }
 
 type dnsReceipt struct {
-	dnsResult
-	State             string  `json:"state"`
-	ObservedAt        string  `json:"observed_at"`
-	CandidateRevision *string `json:"candidate_revision"`
-	VerifiedRevision  *string `json:"verified_revision"`
-	Reason            *string `json:"reason"`
+	dnsAnswer
+	State           string  `json:"state"`
+	Serial          int64   `json:"serial"`
+	CandidateSHA256 string  `json:"candidate_sha256"`
+	ObservedAt      *string `json:"observed_at"`
+	Reason          *string `json:"reason,omitempty"`
 }
 
-func decodeDNSReply(request dnsExchangeID, stdout, stderr string) (any, error) {
-	if len(stdout) > dnsStdoutLimit || len(stderr) > dnsStderrLimit {
-		return nil, errDNSWire
-	}
-	raw := []byte(stdout)
-	fields, err := dnsObject(raw)
-	var result dnsResult
-	if err != nil || json.Unmarshal(raw, &result) != nil || result.dnsExchangeID != request {
-		return nil, errDNSWire
-	}
-	common := []string{"version", "kind", "request_id", "incarnation", "operation_id", "base_token", "candidate_sha256", "expected_ipv4", "result"}
-	if request.Kind == "submit" {
-		return decodeDNSAdmission(raw, result.Result, fields, common)
-	}
-	return decodeDNSReceipt(raw, result, fields, common)
+// dnsZoneBytes renders the contract's fixed zone shape. The serial was reserved
+// in the operation record before this ran, and the apex address passed request
+// validation, so both interpolations are validated values rather than free text.
+func dnsZoneBytes(serial int64, ipv4 string) []byte {
+	return []byte(fmt.Sprintf("$ORIGIN %s\n$TTL 30\n@ IN SOA ns.%s hostmaster.%s ( %d 60 60 3600 30 )\n"+
+		"@ IN NS ns.%s\nns IN A 127.0.0.1\n@ IN A %s\n",
+		dnsZoneOrigin, dnsZoneOrigin, dnsZoneOrigin, serial, dnsZoneOrigin, ipv4))
 }
 
-func decodeDNSAdmission(raw []byte, result string, fields map[string]json.RawMessage, common []string) (any, error) {
-	switch result {
-	case "accepted":
-		var accepted dnsAccepted
-		if exactDNSFields(fields, common, []string{"admission"}) && json.Unmarshal(raw, &accepted) == nil &&
-			(accepted.Admission == "new" || accepted.Admission == "replay") {
-			return accepted, nil
+func dnsZoneDigest(zone []byte) string {
+	digest := sha256.Sum256(zone)
+	return hex.EncodeToString(digest[:])
+}
+
+// parseDNSDigest reads `sha256sum` output for the published zone file and
+// requires it to name that exact path.
+func parseDNSDigest(out string) (string, bool) {
+	if len(out) > dnsOutputLimit {
+		return "", false
+	}
+	fields := strings.Fields(out)
+	if len(fields) != 2 || !dnsDigestPattern.MatchString(fields[0]) || fields[1] != dnsZonePath {
+		return "", false
+	}
+	return fields[0], true
+}
+
+// The pinned Compose formatter writes one JSON object per service row. Only
+// one row for the pilot service can establish its state.
+func parseDNSContainer(out string) (healthy, observed bool) {
+	var row struct {
+		Service string `json:"Service"`
+		State   string `json:"State"`
+		Health  string `json:"Health"`
+	}
+	if len(out) > dnsOutputLimit || json.Unmarshal([]byte(out), &row) != nil || row.Service != "dns" {
+		return false, false
+	}
+	return row.State == "running" && row.Health == "healthy", true
+}
+
+// dnsAuthoritativeAnswer requires a NOERROR header carrying the authoritative
+// flag and returns the answer-section record lines.
+func dnsAuthoritativeAnswer(out string) ([]string, bool) {
+	if len(out) > dnsOutputLimit {
+		return nil, false
+	}
+	records := dnsAnswerSection(out)
+	if !dnsAnswerHeader(out) || len(records) == 0 {
+		return nil, false
+	}
+	return records, true
+}
+
+// dnsAnswerHeader reports a NOERROR status carrying the authoritative flag. A
+// failed dig has no header at all, so both markers have to be seen.
+func dnsAnswerHeader(out string) bool {
+	header, flags := false, false
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, ";; ->>HEADER<<-"):
+			if !strings.Contains(line, "status: NOERROR") {
+				return false
+			}
+			header = true
+		case strings.HasPrefix(line, ";; flags:"):
+			if !dnsHasFlag(line, "aa") {
+				return false
+			}
+			flags = true
 		}
-	case "refused":
-		var refused dnsRefused
-		if exactDNSFields(fields, common, []string{"reason"}) && json.Unmarshal(raw, &refused) == nil && validDNSRefusal(refused.Reason) {
-			return refused, nil
+	}
+	return header && flags
+}
+
+// dnsAnswerSection returns the record lines of the answer section, if present.
+func dnsAnswerSection(out string) []string {
+	records := []string{}
+	inAnswer := false
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, ";; ANSWER SECTION:"):
+			inAnswer = true
+		case inAnswer && line == "":
+			inAnswer = false
+		case inAnswer && !strings.HasPrefix(line, ";"):
+			records = append(records, line)
 		}
 	}
-	return nil, errDNSWire
+	return records
 }
 
-func validDNSRefusal(reason string) bool {
-	switch reason {
-	case "stale", "busy", "id_conflict", "repair_required", "retired", "capacity":
-		return true
-	default:
-		return false
-	}
-}
-
-func decodeDNSReceipt(raw []byte, result dnsResult, fields map[string]json.RawMessage, common []string) (any, error) {
-	switch result.Result {
-	case "receipt_not_observed":
-		if exactDNSFields(fields, common) {
-			return result, nil
-		}
-	case "operation":
-		var receipt dnsReceipt
-		if exactDNSFields(fields, common, []string{"state", "observed_at", "candidate_revision", "verified_revision", "reason"}) &&
-			json.Unmarshal(raw, &receipt) == nil && receipt.valid() {
-			return receipt, nil
+func dnsHasFlag(line, want string) bool {
+	fields := strings.Fields(strings.TrimPrefix(line, ";; flags:"))
+	for _, field := range fields {
+		for _, flag := range strings.Split(field, ";") {
+			if flag == want {
+				return true
+			}
 		}
 	}
-	return nil, errDNSWire
+	return false
 }
 
-func (r dnsReceipt) valid() bool {
-	observed, err := time.Parse(time.RFC3339, r.ObservedAt)
-	_, offset := observed.Zone()
-	return err == nil && offset == 0 && validDNSRevision(r.CandidateRevision) &&
-		validDNSRevision(r.VerifiedRevision) && r.validState()
-}
-
-func validDNSRevision(revision *string) bool {
-	return revision == nil || dnsRevisionID.MatchString(*revision)
-}
-
-func (r dnsReceipt) validState() bool {
-	switch r.State {
-	case "pending":
-		return r.Reason == nil && r.VerifiedRevision == nil
-	case "verified":
-		return r.Reason == nil && r.CandidateRevision != nil && r.VerifiedRevision != nil && *r.CandidateRevision == *r.VerifiedRevision
-	case "restored":
-		return r.hasReason("verification_failed")
-	case "refused_validation":
-		return r.VerifiedRevision == nil && r.hasReason("validation")
-	case "unresolved":
-		return r.VerifiedRevision == nil && r.hasReason("recovery_unproven")
-	default:
-		return false
+func dnsApexFields(out, kind string) []string {
+	records, ok := dnsAuthoritativeAnswer(out)
+	if !ok || len(records) != 1 {
+		return nil
 	}
+	fields := strings.Fields(records[0])
+	if len(fields) < 4 || fields[0] != dnsZoneOrigin || fields[2] != "IN" || fields[3] != kind {
+		return nil
+	}
+	return fields
 }
 
-func (r dnsReceipt) hasReason(reason string) bool {
-	return r.Reason != nil && *r.Reason == reason
+func parseDNSApexA(out string) (string, bool) {
+	fields := dnsApexFields(out, "A")
+	if len(fields) != 5 {
+		return "", false
+	}
+	ip, err := netip.ParseAddr(fields[4])
+	return fields[4], err == nil && ip.Is4() && ip.String() == fields[4]
+}
+
+func parseDNSApexSOA(out string) (int64, bool) {
+	fields := dnsApexFields(out, "SOA")
+	if len(fields) < 7 {
+		return 0, false
+	}
+	serial, err := strconv.ParseInt(fields[6], 10, 64)
+	return serial, err == nil && serial > 0
+}
+
+func dnsObservedAt(observed time.Time) *string {
+	if observed.IsZero() {
+		return nil
+	}
+	value := observed.UTC().Format(time.RFC3339)
+	return &value
 }

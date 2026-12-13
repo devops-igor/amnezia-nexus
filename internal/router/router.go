@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
@@ -21,6 +20,11 @@ import (
 
 // HealthResponse defines the payload returned by /api/health.
 type HealthResponse = handlers.HealthResponse
+
+const (
+	serversRoute          = "/api/servers"
+	serverConfigSaveRoute = "/{server_id}/server_config/save"
+)
 
 // Options holds dependencies, handlers, and limiters for the HTTP router.
 type Options struct {
@@ -62,6 +66,34 @@ func EnsureAWGStatusProvider(deps handlers.Dependencies) {
 	}
 }
 
+// Select the extended deadline before the shared config-save handler reads the
+// body. Applying it inside the route would inherit the shorter global deadline.
+func operationTimeout(router *chi.Mux) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		standard := middleware.OperationTimeout(middleware.DefaultRequestTimeout)(next)
+		saveConfig := middleware.OperationTimeout(handlers.DNSPilotSubmitTimeout)(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isServerConfigSave(router, r) {
+				saveConfig.ServeHTTP(w, r)
+				return
+			}
+			standard.ServeHTTP(w, r)
+		})
+	}
+}
+
+func isServerConfigSave(router *chi.Mux, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	path := r.URL.RawPath
+	if path == "" {
+		path = r.URL.Path
+	}
+	return strings.HasPrefix(path, serversRoute+"/") &&
+		router.Find(chi.NewRouteContext(), r.Method, path) == serversRoute+serverConfigSaveRoute
+}
+
 // NewRouterWithOptions builds the complete router given explicit Options and dependencies.
 func NewRouterWithOptions(opts Options) *chi.Mux {
 	r := chi.NewRouter()
@@ -88,7 +120,7 @@ func NewRouterWithOptions(opts Options) *chi.Mux {
 	}
 	r.Use(chimiddleware.Logger)
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.OperationTimeout(60 * time.Second))
+	r.Use(operationTimeout(r))
 
 	if cfg != nil && cfg.SecretKey != "" {
 		r.Use(middleware.Session(cfg.SecretKey))
@@ -191,7 +223,7 @@ func NewRouterWithOptions(opts Options) *chi.Mux {
 
 		// Server management API: GET is accessible to any authenticated user (with role-based sanitization),
 		// while administrative mutating endpoints require RequireAdminOrSupport.
-		r.Route("/api/servers", func(r chi.Router) {
+		r.Route(serversRoute, func(r chi.Router) {
 			r.Get("/", h.ListServersHandler)
 
 			r.Group(func(r chi.Router) {
@@ -210,7 +242,7 @@ func NewRouterWithOptions(opts Options) *chi.Mux {
 				r.Post("/{server_id}/uninstall", h.UninstallProtocolHandler)
 				r.Post("/{server_id}/container/toggle", h.ToggleContainerHandler)
 				r.Post("/{server_id}/server_config", h.GetServerConfigHandler)
-				r.Post("/{server_id}/server_config/save", h.SaveServerConfigHandler)
+				r.Post(serverConfigSaveRoute, h.SaveServerConfigHandler)
 				r.Get("/{server_id}/connections", h.GetServerConnectionsHandler)
 				r.Post("/{server_id}/connections/add", h.AddServerConnectionHandler)
 				r.Post("/{server_id}/connections/{client_id}/rotate-mimicry", h.RotateMimicryHandler)
