@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -14,71 +14,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 )
 
-// ErrDNSPilotAuthority reports that the enrolled authority no longer holds:
-// the row, key, pin or incarnation changed before the command could run. It is
-// a refusal taken before dispatch, not an unknown remote outcome.
-var ErrDNSPilotAuthority = errors.New("SSH DNS pilot authority not established")
-
-// The contract's fixed commands for one change and for reading it back. They
-// run on the enrolled server over the pinned key-only transport; candidate
-// bytes only ever travel over stdin.
-//
-// One mechanical adaptation from the contract's text is deliberate: the compose
-// commands carry `cd /srv/nexus-dns &&` because the contract names that working
-// directory and the deployment evidence ran them exactly this way. The commands
-// run directly as the enrolled account, which is root like the rest of the
-// fleet, so no sudo wrapper is applied. No other text is synthesized, and no
-// caller-supplied value is interpolated into a command.
-const (
-	// DNSPilotInstallCandidate writes the candidate to the staging path.
-	DNSPilotInstallCandidate = "install -m 0644 /dev/stdin /srv/nexus-dns/staging/poc.nexus.test.zone.next"
-	// DNSPilotCheckCandidate runs the image's own zone checker in a throwaway
-	// container; the serving container is not touched.
-	DNSPilotCheckCandidate = "cd /srv/nexus-dns && docker compose run --rm --no-deps --pull never --entrypoint named-checkzone -v /srv/nexus-dns/staging:/candidate:ro dns poc.nexus.test. /candidate/poc.nexus.test.zone.next"
-	// DNSPilotInstallConfig copies the checked bytes beside the published file.
-	DNSPilotInstallConfig = "install -m 0644 /srv/nexus-dns/staging/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone.next"
-	// DNSPilotPublishCandidate renames complete bytes into the published path.
-	DNSPilotPublishCandidate = "mv -f /srv/nexus-dns/config/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone"
-	// DNSPilotRecreate is the one Compose apply.
-	DNSPilotRecreate = "cd /srv/nexus-dns && docker compose up -d --no-deps --force-recreate --pull never --wait --wait-timeout 30 dns"
-
-	// DNSPilotPublishedDigest reads the installed bytes' digest.
-	DNSPilotPublishedDigest = "sha256sum /srv/nexus-dns/config/poc.nexus.test.zone"
-	// DNSPilotContainerState reads the container's own state and health.
-	DNSPilotContainerState = "cd /srv/nexus-dns && docker compose ps --all --format json dns"
-	// DNSPilotApexAnswer asks the resolver for the apex A record.
-	DNSPilotApexAnswer = "cd /srv/nexus-dns && docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. A +norecurse +time=1 +tries=1"
-	// DNSPilotSerialAnswer asks the resolver for the apex SOA record.
-	DNSPilotSerialAnswer = "cd /srv/nexus-dns && docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. SOA +norecurse +time=1 +tries=1"
-)
-
-// The contract bounds file/check/read calls at ten seconds and the apply at
-// sixty. A timeout is not cancellation proof: the caller still classifies the
-// outcome through RunSession.
-const (
-	DNSPilotCallTimeout  = 10 * time.Second
-	DNSPilotApplyTimeout = 60 * time.Second
-)
-
-var (
-	dnsPilotWriteSteps = []string{
-		DNSPilotInstallCandidate, DNSPilotCheckCandidate, DNSPilotInstallConfig,
-		DNSPilotPublishCandidate, DNSPilotRecreate,
-	}
-	dnsPilotReadSteps = []string{
-		DNSPilotPublishedDigest, DNSPilotContainerState, DNSPilotApexAnswer, DNSPilotSerialAnswer,
-	}
-)
-
-// DNSPilotWriteCommands returns the fixed commands for one change, in order.
-func DNSPilotWriteCommands() []string { return append([]string(nil), dnsPilotWriteSteps...) }
-
-// DNSPilotReadCommands returns the fixed read-back commands, in order.
-func DNSPilotReadCommands() []string { return append([]string(nil), dnsPilotReadSteps...) }
-
-func dnsPilotCommandAllowed(command string) bool {
-	return slices.Contains(dnsPilotWriteSteps, command) || slices.Contains(dnsPilotReadSteps, command)
-}
+var errDNSPilotAuthority = errors.New("SSH DNS pilot authority not established")
 
 // DNSPilotBinding is the SSH projection of the validated startup enrollment.
 // This package does not load startup configuration or read it from the store.
@@ -98,32 +34,25 @@ type dnsPilotDial struct {
 }
 
 func dnsPilotSigner(row *models.Server, e DNSPilotBinding) (gossh.MultiAlgorithmSigner, error) {
-	if !dnsPilotRowIsEnrolled(row, e) {
-		return nil, ErrDNSPilotAuthority
+	if row == nil || row.ID != e.ServerID || row.Host != e.Host || row.SSHPort != e.Port || row.SSHUser != e.User || row.SSHPass != "" {
+		return nil, errDNSPilotAuthority
 	}
 	signer, err := ParsePrivateKey(row.SSHKey, "")
 	if err != nil || FingerprintSHA256(signer.PublicKey()) != e.ClientKeyFingerprint {
-		return nil, ErrDNSPilotAuthority
+		return nil, errDNSPilotAuthority
 	}
 	multi, ok := signer.(gossh.MultiAlgorithmSigner)
 	if !ok {
-		return nil, ErrDNSPilotAuthority
+		return nil, errDNSPilotAuthority
 	}
 	return multi, nil
-}
-
-// dnsPilotRowIsEnrolled reports whether the stored row is exactly the enrolled
-// identity: same row, host, port, key-only account, and no password.
-func dnsPilotRowIsEnrolled(row *models.Server, e DNSPilotBinding) bool {
-	return row != nil && row.ID == e.ServerID && row.Host == e.Host && row.SSHPort == e.Port &&
-		row.SSHUser == e.User && row.SSHPass == ""
 }
 
 // GetDNSPilot checks out a distinct key-only transport from this pool. It is
 // never eligible for the generic row key and does not use TOFU.
 func (p *SSHClientPool) GetDNSPilot(ctx context.Context, row *models.Server, e DNSPilotBinding) (*Client, error) {
 	if !e.usable() {
-		return nil, ErrDNSPilotAuthority
+		return nil, errDNSPilotAuthority
 	}
 	signer, err := dnsPilotSigner(row, e)
 	if err != nil {
@@ -140,20 +69,18 @@ func (p *SSHClientPool) GetDNSPilot(ctx context.Context, row *models.Server, e D
 }
 
 func (e DNSPilotBinding) usable() bool {
-	// Every connection field must be named, so NewClient cannot default one.
-	// The account itself is not restricted: the fleet's managed servers run as
-	// root, and root is enrolled on the same terms as any other account.
+	// Do not let NewClient default missing connection fields or use root.
 	return e.ServerID > 0 && e.Host != "" && e.Port > 0 && e.Port <= 65535 && e.User != "" &&
-		e.Incarnation != "" && e.HostKeyPin != ""
+		!strings.EqualFold(e.User, "root") && e.Incarnation != "" && e.HostKeyPin != ""
 }
 
 func checkDNSPilotPin(ctx context.Context, store HostKeyStore, e DNSPilotBinding) error {
 	if store == nil {
-		return ErrDNSPilotAuthority
+		return errDNSPilotAuthority
 	}
 	pin, err := store.GetKnownHostFingerprint(ctx, e.ServerID)
 	if err != nil || pin != e.HostKeyPin {
-		return ErrDNSPilotAuthority
+		return errDNSPilotAuthority
 	}
 	return nil
 }
@@ -186,7 +113,7 @@ func (d *dnsPilotDial) clientConfig(proof *dnsPilotProof, timeout time.Duration)
 		Auth: []gossh.AuthMethod{gossh.PublicKeys(proof)},
 		HostKeyCallback: func(_ string, _ net.Addr, key gossh.PublicKey) error {
 			if FingerprintSHA256(key) != d.binding.HostKeyPin {
-				return ErrDNSPilotAuthority
+				return errDNSPilotAuthority
 			}
 			proof.pinned.Store(true)
 			return nil
@@ -203,7 +130,7 @@ func (c *Client) recordDNSPilotHandshake(proof *dnsPilotProof) error {
 		return nil
 	}
 	if !proof.pinned.Load() || !proof.signed.Load() {
-		return ErrDNSPilotAuthority
+		return errDNSPilotAuthority
 	}
 	c.dnsPilotBinding = c.cfg.dnsPilot.binding
 	return nil
@@ -212,11 +139,11 @@ func (c *Client) recordDNSPilotHandshake(proof *dnsPilotProof) error {
 func (c *Client) checkDNSPilotOperation(ctx context.Context, binding DNSPilotBinding) error {
 	store, ok := c.cfg.Store.(dnsPilotRowStore)
 	if !ok || c.dnsPilotBinding != binding {
-		return ErrDNSPilotAuthority
+		return errDNSPilotAuthority
 	}
 	row, err := store.GetServer(ctx, binding.ServerID)
 	if err != nil || row == nil {
-		return ErrDNSPilotAuthority
+		return errDNSPilotAuthority
 	}
 	if row.ProviderAbsent() {
 		return ErrProviderAbsent
@@ -227,14 +154,11 @@ func (c *Client) checkDNSPilotOperation(ctx context.Context, binding DNSPilotBin
 	return checkDNSPilotPin(ctx, c.cfg.Store, binding)
 }
 
-// RunDNSPilotStep runs one of the contract's fixed commands over the pinned
-// pilot transport. It is deliberately not a second general-purpose command
-// entry point: the command must be one of the enumerated contract steps, and
-// the per-operation row/key/pin authority check still runs before exec. stdin
-// carries candidate bytes; the command text never contains them.
-func (c *Client) RunDNSPilotStep(ctx context.Context, binding DNSPilotBinding, command string, stdin io.Reader) (string, string, int, error) {
-	if binding.ServerID <= 0 || c.dnsPilotBinding != binding || !dnsPilotCommandAllowed(command) {
-		return "", "", -1, ErrDNSPilotAuthority
+// RunDNSPilot sends a single frame through the usual operation/session path.
+// It is intentionally not a second general-purpose SSH command entry point.
+func (c *Client) RunDNSPilot(ctx context.Context, binding DNSPilotBinding, frame io.Reader) (string, string, int, error) {
+	if binding.ServerID <= 0 || c.dnsPilotBinding != binding {
+		return "", "", -1, errDNSPilotAuthority
 	}
 	ctx, err := c.operationContext(ctx)
 	if err != nil {
@@ -244,7 +168,7 @@ func (c *Client) RunDNSPilotStep(ctx context.Context, binding DNSPilotBinding, c
 	c.mu.Lock()
 	transport := c.sshClient
 	c.mu.Unlock()
-	return RunSession(ctx, transport, command, stdin, sessionPolicy{
+	return RunSession(ctx, transport, "/usr/bin/sudo -n -- /usr/local/sbin/nexus-dns-v1", frame, sessionPolicy{
 		rawOutput: true,
 		beforeExec: func(ctx context.Context) error {
 			return c.checkDNSPilotOperation(ctx, binding)

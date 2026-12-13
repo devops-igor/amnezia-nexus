@@ -289,26 +289,3 @@ CREATE TABLE IF NOT EXISTS peer_credential_principals (
     user_id TEXT NOT NULL,
     authorized_at TEXT NOT NULL
 );
-
--- One durable record per managed DNS change (EPIC #1045 Docker pilot). The
--- exact candidate bytes, their digest, the reserved SOA serial and the fixed
--- commands are committed before anything is dispatched, so a crash leaves a
--- recoverable operation instead of an unreported change. The partial unique
--- index is what refuses a second operation while one is unsettled: pending and
--- unknown are the only states a later by-ID read may still resolve.
-CREATE TABLE IF NOT EXISTS dns_operations (
-    operation_id TEXT PRIMARY KEY,
-    server_id INTEGER NOT NULL,
-    base_token TEXT NOT NULL,
-    incarnation TEXT NOT NULL,
-    state TEXT NOT NULL,
-    expected_ipv4 TEXT NOT NULL,
-    serial INTEGER NOT NULL,
-    candidate_sha256 TEXT NOT NULL,
-    candidate BLOB NOT NULL,
-    reason TEXT NOT NULL DEFAULT '',
-    observed_at TEXT DEFAULT NULL,
-    UNIQUE(server_id, serial)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_dns_operations_unsettled
-    ON dns_operations(server_id) WHERE state IN ('pending', 'unknown');

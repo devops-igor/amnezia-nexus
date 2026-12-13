@@ -53,11 +53,9 @@ func pilotFingerprint(value string) bool {
 }
 
 // Valid checks a nonempty binding without normalizing any authority value.
-// The account is not restricted: root is a valid enrolled account for this
-// pilot, on the same terms as any other.
 func (e DNSPilotEnrollment) Valid() bool {
 	return e.ServerID > 0 && e.Port > 0 && e.Port <= 65535 && canonicalPilotHost(e.Host) &&
-		pilotAccount.MatchString(e.User) && pilotFingerprint(e.ClientKeyFingerprint) &&
+		pilotAccount.MatchString(e.User) && e.User != "root" && pilotFingerprint(e.ClientKeyFingerprint) &&
 		pilotFingerprint(e.HostKeyPin) && pilotToken.MatchString(e.Incarnation)
 }
 

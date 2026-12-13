@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,19 +10,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
 const (
-	dnsFileBudget  = ssh.DNSPilotCallTimeout
-	dnsApplyBudget = ssh.DNSPilotApplyTimeout
-	dnsReadBudget  = 4 * dnsFileBudget
-
-	// DNSPilotSubmitTimeout covers five write steps and four read-back calls
-	// (140s), plus 20s for SSH checkout, local admission and settlement.
-	DNSPilotSubmitTimeout = 4*dnsFileBudget + dnsApplyBudget + dnsReadBudget + 20*time.Second
+	dnsSubmitBudget = 20 * time.Second
+	dnsReadBudget   = 8 * time.Second
 )
 
 // serverConfigBody returns bytes only for well-framed legacy requests. A
@@ -122,251 +115,23 @@ func (h *Handlers) serveDNSPilot(w http.ResponseWriter, r *http.Request, id int6
 	h.writeDNSResult(w, r, id, request, payload)
 }
 
-func dnsUnavailable(kind string) string {
-	if kind == "submit" {
-		return "dns_not_submitted"
-	}
-	return "dns_status_unavailable"
-}
-
 func (h *Handlers) exchangeDNSPilot(ctx context.Context, id int64, request dnsRequest) (any, string) {
+	budget := dnsReadBudget
 	if request.Kind == "submit" {
-		return h.submitDNSPilot(ctx, id, request)
+		budget = dnsSubmitBudget
 	}
-	return h.readDNSPilot(ctx, id, request)
-}
-
-func (h *Handlers) submitDNSPilot(ctx context.Context, id int64, request dnsRequest) (any, string) {
-	ctx, cancel := context.WithTimeout(ctx, DNSPilotSubmitTimeout)
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	op := request.operation(id)
-	client, err := h.prepareDNSOperation(ctx, op)
-	switch {
-	case errors.Is(err, database.ErrDNSOperationIDConflict):
-		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "id_conflict"}, ""
-	case errors.Is(err, database.ErrDNSOperationUnsettled):
-		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "busy"}, ""
-	case errors.Is(err, database.ErrDNSOperationStale):
-		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "stale"}, ""
-	case err != nil:
-		return nil, "dns_not_submitted"
-	case client == nil:
-		return dnsSubmitAnswer(request, op, "replay")
-	}
-	state, reason := h.dispatchDNSOperation(ctx, client, op)
-	if !h.settleDNSOperation(ctx, op, state, reason) {
-		return nil, "dns_outcome_unknown"
-	}
-	return dnsSubmitAnswer(request, op, "new")
-}
-
-// A retained ID is a local decision. Only new intent needs strict SSH, and
-// reservation rechecks the ID atomically in case another submit won the race.
-func (h *Handlers) prepareDNSOperation(ctx context.Context, op *database.DNSOperation) (*ssh.Client, error) {
-	if h.db == nil {
-		return nil, errors.New("DNS operation store unavailable")
-	}
-	retained, err := h.db.ReplayDNSOperation(ctx, op)
+	frame, err := request.frame()
 	if err != nil {
-		return nil, err
+		return nil, dnsUnavailable(request.Kind)
 	}
-	if retained != nil {
-		*op = *retained
-		return nil, nil
-	}
-	client, err := h.checkoutDNSPilot(ctx, op.ServerID)
+	client, err := h.checkoutDNSPilot(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, dnsUnavailable(request.Kind)
 	}
-	replay, err := h.db.ReserveDNSOperation(ctx, op, func(serial int64) ([]byte, string) {
-		zone := dnsZoneBytes(serial, op.ExpectedIPv4)
-		return zone, dnsZoneDigest(zone)
-	})
-	if replay || err != nil {
-		return nil, err
-	}
-	return client, nil
-}
-
-func (r dnsRequest) operation(id int64) *database.DNSOperation {
-	return &database.DNSOperation{OperationID: r.OperationID, ServerID: id, BaseToken: r.BaseToken,
-		Incarnation: r.Incarnation, ExpectedIPv4: r.ExpectedIPv4}
-}
-
-const (
-	dnsReasonValidation     = "validation"
-	dnsReasonPublication    = "publication_failure"
-	dnsReasonPrepublication = "prepublication"
-)
-
-func dnsSubmitAnswer(request dnsRequest, op *database.DNSOperation, admission string) (any, string) {
-	switch op.State {
-	case database.DNSStateRefusedValidation:
-		if op.Reason == dnsReasonPrepublication && admission == "new" {
-			return nil, "dns_not_submitted"
-		}
-		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: dnsReasonValidation}, ""
-	case database.DNSStateUnresolved:
-		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "unresolved"}, ""
-	case database.DNSStateUnknown:
-		if admission == "new" {
-			return nil, "dns_outcome_unknown"
-		}
-	}
-	return dnsAccepted{dnsAnswer: request.answer("accepted"), Admission: admission}, ""
-}
-
-// Stop at the first failed write. In particular, a refused apply cannot undo
-// a successful publish, and a lost reply is not permission to resend.
-func (h *Handlers) dispatchDNSOperation(ctx context.Context, client *ssh.Client, op *database.DNSOperation) (string, string) {
-	for _, command := range ssh.DNSPilotWriteCommands() {
-		budget := dnsFileBudget
-		if command == ssh.DNSPilotRecreate {
-			budget = dnsApplyBudget
-		}
-		var stdin io.Reader
-		if command == ssh.DNSPilotInstallCandidate {
-			stdin = bytes.NewReader(op.Candidate)
-		}
-		stepCtx, cancel := context.WithTimeout(ctx, budget)
-		_, _, exit, err := client.RunDNSPilotStep(stepCtx, h.dnsPilot, command, stdin)
-		cancel()
-		if err != nil || exit != 0 {
-			return dnsWriteFailure(command, err)
-		}
-	}
-	return h.observeDNSOperation(ctx, client, op)
-}
-
-func dnsWriteFailure(command string, err error) (string, string) {
-	switch {
-	case ssh.CommandOutcomeUnknown(err):
-		return database.DNSStateUnknown, ""
-	case command == ssh.DNSPilotRecreate:
-		return database.DNSStateUnresolved, dnsReasonPublication // The rename already succeeded.
-	case errors.Is(err, ssh.ErrDNSPilotAuthority), errors.Is(err, ssh.ErrProviderAbsent):
-		return database.DNSStateRefusedValidation, dnsReasonPrepublication // Refused before executing this step.
-	case command == ssh.DNSPilotPublishCandidate:
-		return database.DNSStateUnresolved, dnsReasonPublication
-	default:
-		return database.DNSStateRefusedValidation, dnsReasonValidation
-	}
-}
-
-// observeDNSOperation keeps missing status separate from a completed command
-// that failed or returned nonmatching evidence. Stop on lost status; a zero
-// exit is necessary but never enough to verify an operation.
-func (h *Handlers) observeDNSOperation(ctx context.Context, client *ssh.Client, op *database.DNSOperation) (string, string) {
-	matches := true
-	for _, command := range ssh.DNSPilotReadCommands() {
-		stepCtx, cancel := context.WithTimeout(ctx, dnsFileBudget)
-		out, _, exit, err := client.RunDNSPilotStep(stepCtx, h.dnsPilot, command, nil)
-		cancel()
-		if err != nil || exit < 0 {
-			return database.DNSStateUnknown, ""
-		}
-		if exit != 0 {
-			matches = false
-			continue
-		}
-		observed, match := matchDNSObservation(command, out, op)
-		if !observed {
-			return database.DNSStateUnknown, ""
-		}
-		matches = matches && match
-	}
-	if !matches {
-		return database.DNSStateUnresolved, dnsReasonPublication
-	}
-	return database.DNSStateVerified, ""
-}
-
-func matchDNSObservation(command, out string, op *database.DNSOperation) (observed, match bool) {
-	switch command {
-	case ssh.DNSPilotPublishedDigest:
-		digest, ok := parseDNSDigest(out)
-		return ok, ok && digest == op.CandidateSHA256
-	case ssh.DNSPilotContainerState:
-		healthy, ok := parseDNSContainer(out)
-		return ok, healthy
-	case ssh.DNSPilotApexAnswer:
-		apex, ok := parseDNSApexA(out)
-		return true, ok && apex == op.ExpectedIPv4
-	case ssh.DNSPilotSerialAnswer:
-		serial, ok := parseDNSApexSOA(out)
-		return true, ok && serial == op.Serial
-	default:
-		return false, false
-	}
-}
-
-func (h *Handlers) readDNSPilot(ctx context.Context, id int64, request dnsRequest) (any, string) {
-	ctx, cancel := context.WithTimeout(ctx, dnsReadBudget)
-	defer cancel()
-	if h.db == nil {
-		return nil, "dns_status_unavailable"
-	}
-	op, err := h.db.GetDNSOperation(ctx, id, request.OperationID)
-	if err != nil {
-		return nil, "dns_status_unavailable"
-	}
-	if op == nil || !op.MatchesIntent(request.operation(id)) {
-		return request.answer("receipt_not_observed"), ""
-	}
-	if op.State == database.DNSStatePending || op.State == database.DNSStateUnknown {
-		// Mixed or unavailable evidence never clears the outstanding slot.
-		if !h.resolveDNSOperation(ctx, op) {
-			return nil, "dns_status_unavailable"
-		}
-	}
-	return dnsReceiptFrom(request, op), ""
-}
-
-func (h *Handlers) resolveDNSOperation(ctx context.Context, op *database.DNSOperation) bool {
-	client, err := h.checkoutDNSPilot(ctx, op.ServerID)
-	if err != nil {
-		return true
-	}
-	state, reason := h.observeDNSOperation(ctx, client, op)
-	return state != database.DNSStateVerified || h.settleDNSOperation(ctx, op, state, reason)
-}
-
-func dnsReceiptFrom(request dnsRequest, op *database.DNSOperation) dnsReceipt {
-	receipt := dnsReceipt{
-		dnsAnswer: request.answer("operation"),
-		State:     op.State, Serial: op.Serial, CandidateSHA256: op.CandidateSHA256,
-	}
-	receipt.ObservedAt = dnsObservedAt(op.ObservedAt)
-	if op.Reason != "" {
-		reason := op.Reason
-		receipt.Reason = &reason
-	}
-	return receipt
-}
-
-// Save locally even when the caller stops waiting for SSH. This budget is
-// only for SQLite; no further remote work runs outside the request context.
-func (h *Handlers) settleDNSOperation(ctx context.Context, op *database.DNSOperation, state, reason string) bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	var observed time.Time
-	if state != database.DNSStateUnknown {
-		observed = time.Now().UTC().Truncate(time.Second)
-	}
-	changed, err := h.db.SettleDNSOperation(ctx, op, state, reason, observed)
-	if err != nil {
-		return false
-	}
-	if changed {
-		op.State, op.Reason, op.ObservedAt = state, reason, observed
-		return true
-	}
-	stored, err := h.db.GetDNSOperation(ctx, op.ServerID, op.OperationID)
-	if err != nil || stored == nil {
-		return false
-	}
-	*op = *stored // A concurrent by-ID observation may have settled first.
-	return true
+	stdout, stderr, exit, err := client.RunDNSPilot(ctx, h.dnsPilot, frame)
+	return dnsExchangeResult(request, stdout, stderr, exit, err)
 }
 
 func (h *Handlers) checkoutDNSPilot(ctx context.Context, id int64) (*ssh.Client, error) {
@@ -379,6 +144,29 @@ func (h *Handlers) checkoutDNSPilot(ctx context.Context, id int64) (*ssh.Client,
 		return nil, err
 	}
 	return pool.GetDNSPilot(ctx, server, h.dnsPilot)
+}
+
+func dnsUnavailable(kind string) string {
+	if kind == "submit" {
+		return "dns_not_submitted"
+	}
+	return "dns_status_unavailable"
+}
+
+func dnsExchangeResult(request dnsRequest, stdout, stderr string, exit int, err error) (any, string) {
+	if err != nil && !errors.Is(err, ssh.ErrCommandOutcomeUnknown) {
+		return nil, dnsUnavailable(request.Kind)
+	}
+	if err == nil && exit == 0 {
+		if reply, decodeErr := decodeDNSReply(request.dnsExchangeID, stdout, stderr); decodeErr == nil {
+			return reply, ""
+		}
+	}
+	// A nonzero exit can settle the SSH command without settling admission.
+	if request.Kind == "submit" {
+		return nil, "dns_outcome_unknown"
+	}
+	return nil, "dns_status_unavailable"
 }
 
 type dnsHTTPReply struct {
@@ -396,7 +184,7 @@ func (h *Handlers) writeDNSFailure(w http.ResponseWriter, r *http.Request, id in
 		h.auditDNSSubmit(r, id, request.OperationID, classification, code)
 	}
 	h.JSON(w, http.StatusServiceUnavailable, dnsHTTPReply{
-		ServerID: strconv.FormatInt(id, 10), Error: code, DNS: request.answer("error"),
+		ServerID: strconv.FormatInt(id, 10), Error: code, DNS: dnsResult{dnsExchangeID: request.dnsExchangeID, Result: "error"},
 	})
 }
 
@@ -409,20 +197,10 @@ func (h *Handlers) writeDNSResult(w http.ResponseWriter, r *http.Request, id int
 		h.auditDNSSubmit(r, id, request.OperationID, "accepted", reply.Admission)
 	case dnsRefused:
 		status = http.StatusConflict
-		if reply.Reason == "unresolved" {
-			status = http.StatusBadGateway
-		}
 		response.Error = "dns_" + reply.Reason
-		h.auditDNSSubmit(r, id, request.OperationID, dnsAuditResult(reply.Reason), reply.Reason)
+		h.auditDNSSubmit(r, id, request.OperationID, "refused", reply.Reason)
 	}
 	h.JSON(w, status, response)
-}
-
-func dnsAuditResult(reason string) string {
-	if reason == "unresolved" {
-		return "unresolved"
-	}
-	return "refused"
 }
 
 func (h *Handlers) auditDNSSubmit(r *http.Request, id int64, operationID, result, reason string) {

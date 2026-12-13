@@ -3,7 +3,6 @@ package router
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -27,8 +26,7 @@ func createPilotActors(t *testing.T, db *database.DB) {
 
 func TestDNSPilotRawConfigIngressRefusals(t *testing.T) {
 	f := newPilotFixture(t, false)
-	intent := defaultPilotIntent()
-	body := intent.body(t, "submit", '2')
+	body := pilotBody(t, "submit", '2', pilotCandidate)
 	for _, tc := range []struct {
 		name string
 		path string
@@ -43,17 +41,19 @@ func TestDNSPilotRawConfigIngressRefusals(t *testing.T) {
 		{"wrong version", pilotSave, strings.Replace(body, `"version":1`, `"version":2`, 1), "dns_invalid"},
 		{"fraction version", pilotSave, strings.Replace(body, `"version":1`, `"version":1.0`, 1), "dns_invalid"},
 		{"null field", pilotSave, strings.Replace(body, `"expected_ipv4":"192.0.2.6"`, `"expected_ipv4":null`, 1), "dns_invalid"},
-		{"client candidate", pilotSave, strings.Replace(body, `"expected_ipv4"`, `"candidate":"zone","expected_ipv4"`, 1), "dns_invalid"},
-		{"client digest", pilotSave, strings.Replace(body, `"expected_ipv4"`, `"candidate_sha256":"`+strings.Repeat("a", 64)+`","expected_ipv4"`, 1), "dns_invalid"},
 		{"wrong route", pilotRead, body, "dns_invalid"},
 		{"snapshot cut", pilotRead, `{"protocol":"dns","dns":{"version":1,"kind":"snapshot","request_id":"` + strings.Repeat("1", 32) + `"}}`, "dns_invalid"},
 		{"top-level config", pilotSave, `{"config":"legacy",` + body[1:], "dns_invalid"},
 		{"duplicate nested field", pilotSave, strings.Replace(body, `"version":1`, `"version":1,"version":1`, 1), "dns_invalid"},
 		{"case nested field", pilotSave, strings.Replace(body, `"kind"`, `"Kind"`, 1), "dns_invalid"},
+		{"unpaired surrogate", pilotSave, strings.Replace(pilotBody(t, "submit", '2', "\uFFFD"), "\uFFFD", `\ud800`, 1), "dns_invalid"},
+		{"NUL", pilotSave, pilotBody(t, "submit", '2', "a\x00b"), "dns_invalid"},
+		{"empty candidate", pilotSave, pilotBody(t, "submit", '2', ""), "dns_invalid"},
+		{"over-limit candidate", pilotSave, pilotBody(t, "submit", '2', strings.Repeat("é", (64<<10)/2+1)), "dns_invalid"},
+		{"bad digest", pilotSave, strings.Replace(body, "café", "cafe", 1), "dns_invalid"},
 		{"request ID reused as operation ID", pilotSave, strings.Replace(body, strings.Repeat("2", 32), pilotOperation, 1), "dns_invalid"},
-		{"invalid apex address", pilotSave, strings.Replace(body, `"expected_ipv4":"192.0.2.6"`, `"expected_ipv4":"203.0.113.999"`, 1), "dns_invalid"},
 		{"trailing object", pilotSave, body + `{}`, "validation_failed"},
-		{"invalid UTF-8", pilotSave, body + "\xff", "validation_failed"},
+		{"invalid UTF-8", pilotSave, strings.Replace(body, "café", "caf\xff", 1), "validation_failed"},
 		{"body over limit", pilotSave, body + strings.Repeat(" ", 1<<20), "validation_failed"},
 		{"not an object", pilotRead, `null`, "validation_failed"},
 	} {
@@ -66,19 +66,16 @@ func TestDNSPilotRawConfigIngressRefusals(t *testing.T) {
 		pilotResponse(t, w, 409, "dns_editor_refresh_required")
 	}
 	w := pilotCall(t, f.r, f.row.ID+1, pilotSave, body, models.RoleAdmin, true)
-	checkPilotReply(t, w, 503, "dns_not_submitted", f.row.ID+1, intent, '2', "error")
-	wrongIncarnation := intent
-	wrongIncarnation.incarnation = strings.Repeat("3", 32)
-	w = f.call(t, pilotRead, wrongIncarnation.body(t, "receipt", '2'))
-	checkPilotReply(t, w, 503, "dns_status_unavailable", f.row.ID, wrongIncarnation, '2', "error")
+	checkPilotReply(t, w, 503, "dns_not_submitted", f.row.ID+1, '2', "error")
+	w = f.call(t, pilotRead, strings.Replace(pilotBody(t, "receipt", '2', pilotCandidate), pilotIncarnation, strings.Repeat("3", 32), 1))
+	pilotResponse(t, w, 503, "dns_status_unavailable")
 	if f.peer.connections.Load() != 0 {
-		t.Fatal("a refused request reached the SSH peer")
+		t.Fatal("refused body reached the SSH peer")
 	}
 }
 
 func TestDNSPilotAuthAndLegacySibling(t *testing.T) {
 	f := newPilotFixture(t, false)
-	intent := defaultPilotIntent()
 	for _, tc := range []struct {
 		role   models.UserRole
 		csrf   bool
@@ -89,12 +86,12 @@ func TestDNSPilotAuthAndLegacySibling(t *testing.T) {
 			if kind == "submit" {
 				path = pilotSave
 			}
-			w := pilotCall(t, f.r, f.row.ID, path, intent.body(t, kind, '2'), tc.role, tc.csrf)
+			w := pilotCall(t, f.r, f.row.ID, path, pilotBody(t, kind, '2', pilotCandidate), tc.role, tc.csrf)
 			pilotResponse(t, w, tc.status, "")
 		}
 	}
 	if f.peer.connections.Load() != 0 {
-		t.Fatal("a refused actor reached the SSH peer")
+		t.Fatal("refused actor reached the SSH peer")
 	}
 	sibling := createPilotRow(t, f.db, &models.Server{Name: "legacy", Host: "192.0.2.30", SSHPort: 22, SSHUser: "root"})
 	remote := &rbacMockSSH{files: make(map[string][]byte)}
@@ -112,7 +109,7 @@ func TestDNSPilotAuthAndLegacySibling(t *testing.T) {
 	w = pilotCall(t, r, f.row.ID, pilotRead, `{"protocol":"telemt"}`, models.RoleSupport, true)
 	pilotResponse(t, w, 200, "")
 	var old models.ServerConfigSaveRequest
-	if err := json.Unmarshal([]byte(intent.body(t, "submit", '2')), &old); err != nil || old.Validate() == nil {
+	if err := json.Unmarshal([]byte(pilotBody(t, "submit", '2', pilotCandidate)), &old); err != nil || old.Validate() == nil {
 		t.Fatal("old DTO would not independently reject managed submit")
 	}
 }
@@ -147,22 +144,21 @@ func TestDNSPilotAuditUsesSafeClassifications(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(file, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-
-	intent := defaultPilotIntent()
-	pilotResponse(t, f.call(t, pilotSave, intent.body(t, "submit", '2')), 202, "")
-	f.peer.configure(func(p *dnsDockerPeer) { p.dropped = 1 })
-	unknown := pilotIntent{operation: strings.Repeat("d", 32), base: fmt.Sprintf("%032x", f.operation(t, intent.operation).Serial), incarnation: pilotIncarnation, ipv4: "198.51.100.5"}
-	pilotResponse(t, f.call(t, pilotSave, unknown.body(t, "submit", '3')), 503, "dns_outcome_unknown")
-	changed := intent
-	changed.ipv4 = "198.51.100.6"
-	pilotResponse(t, f.call(t, pilotSave, changed.body(t, "submit", '4')), 409, "dns_id_conflict")
-	pilotResponse(t, f.call(t, pilotRead, intent.body(t, "receipt", '5')), 200, "")
-
+	for _, tc := range []struct {
+		id         byte
+		text, code string
+		status     int
+	}{
+		{'d', pilotCandidate, "dns_outcome_unknown", 503}, {'2', pilotCandidate, "", 202},
+		{'3', pilotCandidate + "\n", "dns_id_conflict", 409},
+	} {
+		pilotResponse(t, f.call(t, pilotSave, pilotBody(t, "submit", tc.id, tc.text)), tc.status, tc.code)
+	}
+	pilotResponse(t, f.call(t, pilotRead, pilotBody(t, "receipt", '4', pilotCandidate)), 200, "")
 	log, err := os.ReadFile(file.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
-	known := map[string]bool{intent.operation: true, unknown.operation: true}
 	var results []string
 	for _, entry := range bytes.Split(bytes.TrimSpace(log), []byte("\n")) {
 		var fields map[string]any
@@ -172,20 +168,19 @@ func TestDNSPilotAuditUsesSafeClassifications(t *testing.T) {
 		if fields["event"] != "server.dns_config_submit" {
 			continue
 		}
-		operation, _ := fields["operation_id"].(string)
-		if fields["actor"] != "pilot-admin" || !known[operation] || fields["server_id"] != float64(f.row.ID) {
+		if fields["actor"] != "pilot-admin" || fields["operation_id"] != pilotOperation || fields["server_id"] != float64(f.row.ID) {
 			t.Fatalf("audit lost attribution: %s", entry)
 		}
-		for _, forbidden := range []string{"candidate", "expected_ipv4", "198.51.100", "192.0.2.6"} {
+		for _, forbidden := range []string{"café", "candidate", "fixture.test", "192.0.2.6", "expected_ipv4"} {
 			if bytes.Contains(entry, []byte(forbidden)) {
-				t.Fatalf("audit included configuration data: %s", entry)
+				t.Fatal("audit included configuration data")
 			}
 		}
 		result, _ := fields["result"].(string)
 		reason, _ := fields["reason"].(string)
 		results = append(results, result+":"+reason)
 	}
-	if got := strings.Join(results, ","); got != "accepted:new,unknown:dns_outcome_unknown,refused:id_conflict" {
+	if got := strings.Join(results, ","); got != "unknown:dns_outcome_unknown,accepted:replay,refused:id_conflict" {
 		t.Fatalf("wrong audit sequence: %s", got)
 	}
 }

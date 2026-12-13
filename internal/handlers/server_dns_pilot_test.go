@@ -3,7 +3,6 @@ package handlers
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -31,33 +30,18 @@ func TestDNSPilotCheckoutSharesExchangeBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A receipt only reaches the transport for an operation the panel retained;
-	// its identity is the one dnsTestRequest carries.
-	if _, err := db.ReserveDNSOperation(t.Context(), dnsBudgetRequest("receipt").operation(rowID), func(int64) ([]byte, string) {
-		return []byte("fixture zone"), strings.Repeat("a", 64)
-	}); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		kind string
 		want time.Duration
-	}{
-		{"submit", DNSPilotSubmitTimeout},
-		{"receipt", dnsReadBudget},
-	} {
+	}{{"submit", 20 * time.Second}, {"receipt", 8 * time.Second}} {
 		t.Run(tc.kind, func(t *testing.T) {
 			pool := &dnsBudgetPool{}
 			h.sshPool = pool
 			before := time.Now()
-			request := dnsBudgetRequest(tc.kind)
-			wantCode := ""
-			if tc.kind == "submit" {
-				request.OperationID = strings.Repeat("5", 32) // New intent reaches SSH, a replay does not.
-				wantCode = dnsUnavailable(tc.kind)
-			}
+			request := dnsRequest{dnsExchangeID: dnsTestIdentity(tc.kind), Candidate: "fixture"}
 			_, code := h.exchangeDNSPilot(t.Context(), rowID, request)
 			after := time.Now()
-			if code != wantCode || pool.rowID != rowID || pool.deadline.Before(before.Add(tc.want)) || pool.deadline.After(after.Add(tc.want)) {
+			if code != dnsUnavailable(tc.kind) || pool.rowID != rowID || pool.deadline.Before(before.Add(tc.want)) || pool.deadline.After(after.Add(tc.want)) {
 				t.Fatalf("checkout did not inherit the %s exchange budget: %v, row %d, code %s", tc.kind, pool.deadline, pool.rowID, code)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -68,22 +52,5 @@ func TestDNSPilotCheckoutSharesExchangeBudget(t *testing.T) {
 				t.Fatal("checkout extended the caller's earlier deadline")
 			}
 		})
-	}
-}
-
-func dnsBudgetRequest(kind string) dnsRequest {
-	r := dnsTestRequest(kind)
-	r.BaseToken = "00000000000000000000000000000001"
-	return r
-}
-
-// Four bounded file steps, the bounded apply, and four reads, plus checkout
-// and panel bookkeeping. The read route uses only the four read-call bounds.
-func TestDNSPilotBudgetsFollowTheContract(t *testing.T) {
-	if dnsFileBudget != 10*time.Second || dnsApplyBudget != 60*time.Second {
-		t.Fatalf("step budgets = %s / %s, want 10s / 60s", dnsFileBudget, dnsApplyBudget)
-	}
-	if DNSPilotSubmitTimeout != 160*time.Second || dnsReadBudget != 40*time.Second {
-		t.Fatalf("exchange budgets = %s / %s, want 160s / 40s", DNSPilotSubmitTimeout, dnsReadBudget)
 	}
 }
