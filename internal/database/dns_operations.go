@@ -9,16 +9,18 @@ import (
 )
 
 const (
-	DNSStatePending           = "pending"
-	DNSStateVerified          = "verified"
-	DNSStateRefusedValidation = "refused_validation"
-	DNSStateUnresolved        = "unresolved"
-	DNSStateUnknown           = "unknown"
-	dnsBaselineSerial         = 1
+	DNSStatePending              = "pending"
+	DNSStateVerified             = "verified"
+	DNSStateRefusedValidation    = "refused_validation"
+	DNSStateRefusedSerial        = "refused_serial"
+	DNSStateUnresolved           = "unresolved"
+	DNSStateUnknown              = "unknown"
+	DNSReasonSerialNotIncreasing = "serial_not_increasing"
+	dnsInitialBaseSerial         = 1 // Initial API base token, not a zone observation.
 )
 
 var (
-	ErrDNSOperationUnsettled  = errors.New("dns: another operation is unsettled")
+	ErrDNSOperationUnsettled  = errors.New("dns: another operation holds or took the publication slot")
 	ErrDNSOperationIDConflict = errors.New("dns: operation id reused with different intent")
 	ErrDNSOperationStale      = errors.New("dns: base token differs from the current verified revision")
 )
@@ -44,14 +46,20 @@ func (op *DNSOperation) MatchesIntent(intent *DNSOperation) bool {
 		op.BaseToken == intent.BaseToken && op.Incarnation == intent.Incarnation && op.ExpectedIPv4 == intent.ExpectedIPv4
 }
 
-// ReplayDNSOperation looks for retained intent without reserving or dispatching.
-func (d *DB) ReplayDNSOperation(ctx context.Context, intent *DNSOperation) (*DNSOperation, error) {
-	return replayDNSOperation(ctx, d.sqlDB, intent)
+// CheckDNSOperation returns a retained receipt or the current journal position
+// before host I/O. Reservation rejects a read that crossed another reservation.
+func (d *DB) CheckDNSOperation(ctx context.Context, intent *DNSOperation) (*DNSOperation, int64, error) {
+	stored, err := replayDNSOperation(ctx, d.sqlDB, intent)
+	if err != nil || stored != nil {
+		return stored, 0, err
+	}
+	_, lastRow, err := checkDNSOperationAdmission(ctx, d.sqlDB, intent)
+	return nil, lastRow, err
 }
 
 // ReserveDNSOperation rechecks replay and reserves before dispatch in one write
-// transaction. render must be pure; its serial belongs to the committed row.
-func (d *DB) ReserveDNSOperation(ctx context.Context, op *DNSOperation, render func(int64) ([]byte, string)) (bool, error) {
+// transaction. The caller provides the host-derived candidate or terminal refusal.
+func (d *DB) ReserveDNSOperation(ctx context.Context, op *DNSOperation, beforeRead int64) (bool, error) {
 	replay := false
 	err := d.WithTransaction(ctx, func(tx *sql.Tx) error {
 		stored, err := replayDNSOperation(ctx, tx, op)
@@ -62,37 +70,49 @@ func (d *DB) ReserveDNSOperation(ctx context.Context, op *DNSOperation, render f
 			*op, replay = *stored, true
 			return nil
 		}
-		return insertDNSOperation(ctx, tx, op, render)
+		return insertDNSOperation(ctx, tx, op, beforeRead)
 	})
 	return replay, err
 }
 
-func insertDNSOperation(ctx context.Context, tx *sql.Tx, op *DNSOperation, render func(int64) ([]byte, string)) error {
+func checkDNSOperationAdmission(ctx context.Context, q dnsOperationQuerier, op *DNSOperation) (verified, lastRow int64, err error) {
 	var busy bool
-	var verifiedSerial int64
-	err := tx.QueryRowContext(ctx, `SELECT
-		(SELECT COALESCE(MAX(serial), ?) + 1 FROM dns_operations WHERE server_id = ?),
-		(SELECT COALESCE(MAX(serial), ?) FROM dns_operations WHERE server_id = ? AND state = ?),
+	err = q.QueryRowContext(ctx, `SELECT
+		(SELECT COALESCE(MAX(serial), 0) FROM dns_operations WHERE server_id = ? AND state = 'verified'),
+		(SELECT COALESCE(MAX(rowid), 0) FROM dns_operations WHERE server_id = ?),
 		EXISTS(SELECT 1 FROM dns_operations WHERE server_id = ? AND state IN (?, ?))`,
-		dnsBaselineSerial, op.ServerID, dnsBaselineSerial, op.ServerID, DNSStateVerified,
-		op.ServerID, DNSStatePending, DNSStateUnknown).Scan(&op.Serial, &verifiedSerial, &busy)
+		op.ServerID, op.ServerID, op.ServerID, DNSStatePending, DNSStateUnknown).Scan(&verified, &lastRow, &busy)
 	if err != nil {
-		return fmt.Errorf("dns operation reservation: %w", err)
+		return 0, 0, fmt.Errorf("dns operation admission: %w", err)
 	}
 	if busy {
+		return 0, 0, ErrDNSOperationUnsettled
+	}
+	if op.BaseToken != fmt.Sprintf("%032x", max(dnsInitialBaseSerial, verified)) {
+		return 0, 0, ErrDNSOperationStale
+	}
+	return verified, lastRow, nil
+}
+
+func insertDNSOperation(ctx context.Context, tx *sql.Tx, op *DNSOperation, beforeRead int64) error {
+	verifiedSerial, lastRow, err := checkDNSOperationAdmission(ctx, tx, op)
+	if err != nil {
+		return err
+	}
+	// A completed but unverified apply may have changed the served serial
+	// without changing the verified base. A read from before it is stale too.
+	if beforeRead != lastRow {
 		return ErrDNSOperationUnsettled
 	}
-	// The by-ID receipt already exposes the verified serial. Refusals may
-	// consume a reserved serial, but only verification advances the base.
-	if op.BaseToken != fmt.Sprintf("%032x", verifiedSerial) {
-		return ErrDNSOperationStale
+	// A restored host must not reuse a verified revision token. Never bump
+	// the host-derived candidate to get around this check.
+	if op.State == DNSStatePending && verifiedSerial > 0 && op.Serial <= verifiedSerial {
+		op.State, op.Reason = DNSStateRefusedSerial, DNSReasonSerialNotIncreasing
 	}
-	op.Candidate, op.CandidateSHA256 = render(op.Serial)
-	op.State = DNSStatePending
 	_, err = tx.ExecContext(ctx, `INSERT INTO dns_operations
-		(operation_id, server_id, base_token, incarnation, state, expected_ipv4, serial, candidate_sha256, candidate)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, op.OperationID, op.ServerID, op.BaseToken, op.Incarnation,
-		op.State, op.ExpectedIPv4, op.Serial, op.CandidateSHA256, op.Candidate)
+		(operation_id, server_id, base_token, incarnation, state, expected_ipv4, serial, candidate_sha256, candidate, reason)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, X''), ?)`, op.OperationID, op.ServerID, op.BaseToken, op.Incarnation,
+		op.State, op.ExpectedIPv4, op.Serial, op.CandidateSHA256, op.Candidate, op.Reason)
 	if err != nil {
 		return fmt.Errorf("dns operation insert: %w", err)
 	}

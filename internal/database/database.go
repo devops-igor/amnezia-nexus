@@ -386,6 +386,9 @@ func (d *DB) runSchemaInitAttempt(ctx context.Context, timeout time.Duration) er
 	if _, err := d.sqlDB.ExecContext(attemptCtx, SchemaSQL); err != nil {
 		return schemaInitStep{"failed to execute schema DDL", "schema DDL (schema.sql)"}.wrap(err)
 	}
+	if err := d.migrateDNSOperationSerial(attemptCtx); err != nil {
+		return err
+	}
 
 	if err := d.ensureDefaultSettingsLocked(attemptCtx); err != nil {
 		return err

@@ -172,9 +172,8 @@ type dnsReceipt struct {
 	Reason          *string `json:"reason,omitempty"`
 }
 
-// dnsZoneBytes renders the contract's fixed zone shape. The serial was reserved
-// in the operation record before this ran, and the apex address passed request
-// validation, so both interpolations are validated values rather than free text.
+// dnsZoneBytes renders the fixed zone from the observed serial's successor and
+// the validated apex IPv4. The bytes are committed before any host write.
 func dnsZoneBytes(serial int64, ipv4 string) []byte {
 	return []byte(fmt.Sprintf("$ORIGIN %s\n$TTL 30\n@ IN SOA ns.%s hostmaster.%s ( %d 60 60 3600 30 )\n"+
 		"@ IN NS ns.%s\nns IN A 127.0.0.1\n@ IN A %s\n",
@@ -301,11 +300,11 @@ func parseDNSApexA(out string) (string, bool) {
 
 func parseDNSApexSOA(out string) (int64, bool) {
 	fields := dnsApexFields(out, "SOA")
-	if len(fields) < 7 {
+	if len(fields) != 11 {
 		return 0, false
 	}
-	serial, err := strconv.ParseInt(fields[6], 10, 64)
-	return serial, err == nil && serial > 0
+	serial, err := strconv.ParseUint(fields[6], 10, 32)
+	return int64(serial), err == nil && serial > 0
 }
 
 func dnsObservedAt(observed time.Time) *string {

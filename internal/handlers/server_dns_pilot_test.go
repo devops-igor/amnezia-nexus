@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
@@ -26,18 +27,6 @@ func (p *dnsBudgetPool) GetDNSPilot(ctx context.Context, row *models.Server, _ s
 }
 
 func TestDNSPilotCheckoutSharesExchangeBudget(t *testing.T) {
-	h, db, _ := setupTestHandlers(t)
-	rowID, err := db.CreateServer(t.Context(), &models.Server{Name: "DNS budget fixture", Host: "192.0.2.9"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A receipt only reaches the transport for an operation the panel retained;
-	// its identity is the one dnsTestRequest carries.
-	if _, err := db.ReserveDNSOperation(t.Context(), dnsBudgetRequest("receipt").operation(rowID), func(int64) ([]byte, string) {
-		return []byte("fixture zone"), strings.Repeat("a", 64)
-	}); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		kind string
 		want time.Duration
@@ -46,10 +35,24 @@ func TestDNSPilotCheckoutSharesExchangeBudget(t *testing.T) {
 		{"receipt", dnsReadBudget},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
+			h, db, _ := setupTestHandlers(t)
+			rowID, err := db.CreateServer(t.Context(), &models.Server{Name: "DNS budget fixture", Host: "192.0.2.9"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := dnsBudgetRequest(tc.kind)
+			if tc.kind == "receipt" {
+				// Only a retained, unsettled receipt reaches SSH.
+				op := request.operation(rowID)
+				op.State, op.Serial = database.DNSStatePending, 2
+				op.Candidate, op.CandidateSHA256 = []byte("fixture zone"), strings.Repeat("a", 64)
+				if replay, err := db.ReserveDNSOperation(t.Context(), op, 0); err != nil || replay {
+					t.Fatalf("reserve receipt fixture: replay=%v err=%v", replay, err)
+				}
+			}
 			pool := &dnsBudgetPool{}
 			h.sshPool = pool
 			before := time.Now()
-			request := dnsBudgetRequest(tc.kind)
 			wantCode := ""
 			if tc.kind == "submit" {
 				request.OperationID = strings.Repeat("5", 32) // New intent reaches SSH, a replay does not.
@@ -77,13 +80,13 @@ func dnsBudgetRequest(kind string) dnsRequest {
 	return r
 }
 
-// Four bounded file steps, the bounded apply, and four reads, plus checkout
-// and panel bookkeeping. The read route uses only the four read-call bounds.
+// Two prepublication reads, four file steps, the apply, and four read-back
+// calls, plus checkout and bookkeeping. Receipt uses only read-back calls.
 func TestDNSPilotBudgetsFollowTheContract(t *testing.T) {
 	if dnsFileBudget != 10*time.Second || dnsApplyBudget != 60*time.Second {
 		t.Fatalf("step budgets = %s / %s, want 10s / 60s", dnsFileBudget, dnsApplyBudget)
 	}
-	if DNSPilotSubmitTimeout != 160*time.Second || dnsReadBudget != 40*time.Second {
-		t.Fatalf("exchange budgets = %s / %s, want 160s / 40s", DNSPilotSubmitTimeout, dnsReadBudget)
+	if DNSPilotSubmitTimeout != 180*time.Second || dnsReadBudget != 40*time.Second {
+		t.Fatalf("exchange budgets = %s / %s, want 180s / 40s", DNSPilotSubmitTimeout, dnsReadBudget)
 	}
 }

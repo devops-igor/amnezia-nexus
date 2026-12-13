@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,9 +22,9 @@ const (
 	dnsApplyBudget = ssh.DNSPilotApplyTimeout
 	dnsReadBudget  = 4 * dnsFileBudget
 
-	// DNSPilotSubmitTimeout covers five write steps and four read-back calls
-	// (140s), plus 20s for SSH checkout, local admission and settlement.
-	DNSPilotSubmitTimeout = 4*dnsFileBudget + dnsApplyBudget + dnsReadBudget + 20*time.Second
+	// DNSPilotSubmitTimeout covers two prepublication SOA reads, five write
+	// steps, four read-back calls, and 20s for checkout and panel bookkeeping.
+	DNSPilotSubmitTimeout = 6*dnsFileBudget + dnsApplyBudget + dnsReadBudget + 20*time.Second
 )
 
 // serverConfigBody returns bytes only for well-framed legacy requests. A
@@ -153,6 +154,9 @@ func (h *Handlers) submitDNSPilot(ctx context.Context, id int64, request dnsRequ
 	case client == nil:
 		return dnsSubmitAnswer(request, op, "replay")
 	}
+	if op.State == database.DNSStateRefusedSerial {
+		return dnsSubmitAnswer(request, op, "new")
+	}
 	state, reason := h.dispatchDNSOperation(ctx, client, op)
 	if !h.settleDNSOperation(ctx, op, state, reason) {
 		return nil, "dns_outcome_unknown"
@@ -160,13 +164,13 @@ func (h *Handlers) submitDNSPilot(ctx context.Context, id int64, request dnsRequ
 	return dnsSubmitAnswer(request, op, "new")
 }
 
-// A retained ID is a local decision. Only new intent needs strict SSH, and
-// reservation rechecks the ID atomically in case another submit won the race.
+// Replays and ineligible drafts never read the host. Reservation rechecks
+// admission atomically after the live read in case another submit won the race.
 func (h *Handlers) prepareDNSOperation(ctx context.Context, op *database.DNSOperation) (*ssh.Client, error) {
 	if h.db == nil {
 		return nil, errors.New("DNS operation store unavailable")
 	}
-	retained, err := h.db.ReplayDNSOperation(ctx, op)
+	retained, beforeRead, err := h.db.CheckDNSOperation(ctx, op)
 	if err != nil {
 		return nil, err
 	}
@@ -178,14 +182,43 @@ func (h *Handlers) prepareDNSOperation(ctx context.Context, op *database.DNSOper
 	if err != nil {
 		return nil, err
 	}
-	replay, err := h.db.ReserveDNSOperation(ctx, op, func(serial int64) ([]byte, string) {
-		zone := dnsZoneBytes(serial, op.ExpectedIPv4)
-		return zone, dnsZoneDigest(zone)
-	})
+	h.prepareDNSCandidate(ctx, client, op)
+	if op.State == database.DNSStateRefusedSerial {
+		// The read cannot have changed the host. Keep its refusal even if
+		// the request ended, with the same local-only budget as settlement.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+	}
+	replay, err := h.db.ReserveDNSOperation(ctx, op, beforeRead)
 	if replay || err != nil {
 		return nil, err
 	}
 	return client, nil
+}
+
+func (h *Handlers) prepareDNSCandidate(ctx context.Context, client *ssh.Client, op *database.DNSOperation) {
+	serial, ok := h.readDNSSerial(ctx, client)
+	switch {
+	case !ok:
+		op.State, op.Reason = database.DNSStateRefusedSerial, dnsReasonSerialUnavailable
+	case serial == math.MaxUint32:
+		op.State, op.Reason = database.DNSStateRefusedSerial, database.DNSReasonSerialNotIncreasing
+	default:
+		op.State, op.Serial = database.DNSStatePending, serial+1
+		op.Candidate = dnsZoneBytes(op.Serial, op.ExpectedIPv4)
+		op.CandidateSHA256 = dnsZoneDigest(op.Candidate)
+	}
+}
+
+func (h *Handlers) readDNSSerial(ctx context.Context, client *ssh.Client) (int64, bool) {
+	stepCtx, cancel := context.WithTimeout(ctx, dnsFileBudget)
+	defer cancel()
+	out, _, exit, err := client.RunDNSPilotStep(stepCtx, h.dnsPilot, ssh.DNSPilotSerialAnswer, nil)
+	if err != nil || exit != 0 {
+		return 0, false
+	}
+	return parseDNSApexSOA(out)
 }
 
 func (r dnsRequest) operation(id int64) *database.DNSOperation {
@@ -194,9 +227,10 @@ func (r dnsRequest) operation(id int64) *database.DNSOperation {
 }
 
 const (
-	dnsReasonValidation     = "validation"
-	dnsReasonPublication    = "publication_failure"
-	dnsReasonPrepublication = "prepublication"
+	dnsReasonValidation        = "validation"
+	dnsReasonPublication       = "publication_failure"
+	dnsReasonPrepublication    = "prepublication"
+	dnsReasonSerialUnavailable = "serial_unavailable"
 )
 
 func dnsSubmitAnswer(request dnsRequest, op *database.DNSOperation, admission string) (any, string) {
@@ -208,6 +242,8 @@ func dnsSubmitAnswer(request dnsRequest, op *database.DNSOperation, admission st
 		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: dnsReasonValidation}, ""
 	case database.DNSStateUnresolved:
 		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "unresolved"}, ""
+	case database.DNSStateRefusedSerial:
+		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: op.Reason}, ""
 	case database.DNSStateUnknown:
 		if admission == "new" {
 			return nil, "dns_outcome_unknown"
@@ -220,6 +256,17 @@ func dnsSubmitAnswer(request dnsRequest, op *database.DNSOperation, admission st
 // a successful publish, and a lost reply is not permission to resend.
 func (h *Handlers) dispatchDNSOperation(ctx context.Context, client *ssh.Client, op *database.DNSOperation) (string, string) {
 	for _, command := range ssh.DNSPilotWriteCommands() {
+		if command == ssh.DNSPilotPublishCandidate {
+			// Read the running zone just before the rename, while this
+			// operation still owns the panel's only publication slot.
+			serial, ok := h.readDNSSerial(ctx, client)
+			if !ok {
+				return database.DNSStateRefusedSerial, dnsReasonSerialUnavailable
+			}
+			if op.Serial <= serial {
+				return database.DNSStateRefusedSerial, database.DNSReasonSerialNotIncreasing
+			}
+		}
 		budget := dnsFileBudget
 		if command == ssh.DNSPilotRecreate {
 			budget = dnsApplyBudget
@@ -409,8 +456,11 @@ func (h *Handlers) writeDNSResult(w http.ResponseWriter, r *http.Request, id int
 		h.auditDNSSubmit(r, id, request.OperationID, "accepted", reply.Admission)
 	case dnsRefused:
 		status = http.StatusConflict
-		if reply.Reason == "unresolved" {
+		switch reply.Reason {
+		case "unresolved":
 			status = http.StatusBadGateway
+		case dnsReasonSerialUnavailable:
+			status = http.StatusServiceUnavailable
 		}
 		response.Error = "dns_" + reply.Reason
 		h.auditDNSSubmit(r, id, request.OperationID, dnsAuditResult(reply.Reason), reply.Reason)

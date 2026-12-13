@@ -55,33 +55,34 @@ func dnsWriteStep(command string) int {
 // contract's fixed commands so the panel's parsing and sequencing are exercised
 // end to end over a real SSH transport.
 type dnsDockerPeer struct {
-	connections atomic.Int32
-	auth        atomic.Int32
-	execs       atomic.Int32
-	rejectExec  atomic.Bool
-	firstHook   atomic.Pointer[func()]
-	firstFired  atomic.Bool
-	authHook    atomic.Pointer[func()]
-	openHook    atomic.Pointer[func()]
-	replyHook   atomic.Pointer[func(string)]
-	pin         string
-	port        int
+	connections   atomic.Int32
+	auth          atomic.Int32
+	execs         atomic.Int32
+	rejectExec    atomic.Bool
+	beforeInstall atomic.Pointer[func()]
+	firstFired    atomic.Bool
+	authHook      atomic.Pointer[func()]
+	openHook      atomic.Pointer[func()]
+	replyHook     atomic.Pointer[func(string)]
+	pin           string
+	port          int
 
-	mu        sync.Mutex
-	published []byte
-	served    []byte
-	staging   []byte
-	config    []byte
-	healthy   bool
-	commands  []string
-	dropped   int
-	failed    int
-	loseRead  string
-	failARead bool
-	unhealthy bool
-	stale     bool
-	apex      string // answer override for the apex A record
-	serial    string // answer override for the SOA serial
+	mu          sync.Mutex
+	published   []byte
+	served      []byte
+	staging     []byte
+	config      []byte
+	healthy     bool
+	commands    []string
+	dropped     int
+	failed      int
+	loseRead    string
+	failARead   bool
+	failSOARead bool
+	unhealthy   bool
+	stale       bool
+	apex        string // answer override for the apex A record
+	serial      string // answer override for the SOA serial
 }
 
 // configure mutates the double's model between requests under the same lock the
@@ -205,7 +206,7 @@ func (p *dnsDockerPeer) serveSession(ch gossh.Channel, requests <-chan *gossh.Re
 		_ = req.Reply(false, nil)
 		return
 	}
-	if hook := p.firstHook.Load(); hook != nil && !p.firstFired.Swap(true) {
+	if hook := p.beforeInstall.Load(); hook != nil && exec.Command == dnsInstallCandidate && !p.firstFired.Swap(true) {
 		(*hook)()
 	}
 	if err := req.Reply(true, nil); err != nil {
@@ -262,7 +263,11 @@ func (p *dnsDockerPeer) execute(command, stdin string) (string, string) {
 		}
 		return out, mode
 	case dnsReadSerial:
-		return p.answer("SOA")
+		out, mode := p.answer("SOA")
+		if p.failSOARead {
+			mode = failReply
+		}
+		return out, mode
 	}
 	return "", failReply
 }
@@ -320,9 +325,6 @@ func (p *dnsDockerPeer) answer(kind string) (string, string) {
 	if !ok {
 		return "", failReply
 	}
-	if p.serial != "" {
-		serial, _ = strconv.ParseInt(p.serial, 10, 64)
-	}
 	if p.apex != "" {
 		apex = p.apex
 	}
@@ -330,7 +332,11 @@ func (p *dnsDockerPeer) answer(kind string) (string, string) {
 	if kind == "A" {
 		record += apex
 	} else {
-		record += fmt.Sprintf("ns.poc.nexus.test. hostmaster.poc.nexus.test. %d 60 60 3600 30", serial)
+		serialText := strconv.FormatInt(serial, 10)
+		if p.serial != "" {
+			serialText = p.serial
+		}
+		record += "ns.poc.nexus.test. hostmaster.poc.nexus.test. " + serialText + " 60 60 3600 30"
 	}
 	return fmt.Sprintf("; <<>> DiG 9.20 <<>> @127.0.0.1 poc.nexus.test. %s +norecurse\n"+
 		";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 4242\n"+

@@ -17,7 +17,12 @@ func TestDNSPilotD3LostReadReplySettlesByID(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newPilotFixture(t, false)
 			intent := defaultPilotIntent()
-			f.peer.configure(func(p *dnsDockerPeer) { p.loseRead = reads[i] })
+			hook := func(command string) {
+				if command == dnsRecreate {
+					f.peer.configure(func(p *dnsDockerPeer) { p.loseRead = reads[i] })
+				}
+			}
+			f.peer.replyHook.Store(&hook)
 			checkPilotReply(t, f.submit(t, intent, '2'), 503, "dns_outcome_unknown", f.row.ID, intent, '2', "error")
 			op := f.operation(t, intent.operation)
 			if op.State != database.DNSStateUnknown || !op.ObservedAt.IsZero() {
@@ -27,7 +32,7 @@ func TestDNSPilotD3LostReadReplySettlesByID(t *testing.T) {
 			next.operation = strings.Repeat("d", 32)
 			checkPilotReply(t, f.submit(t, next, '3'), 409, "dns_busy", f.row.ID, next, '3', "refused")
 			commands, _ := f.peer.observed()
-			requirePilotCommands(t, commands, append(dnsWriteCommandFixture(), reads[:i+1]...))
+			requirePilotCommands(t, commands, append(dnsApplyCommandFixture(), reads[:i+1]...))
 
 			f.peer.configure(func(p *dnsDockerPeer) { p.loseRead = "" })
 			f.peer.reset()
@@ -46,7 +51,7 @@ func TestDNSPilotD3LostRenameLeavesMixedEvidence(t *testing.T) {
 	f.peer.configure(func(p *dnsDockerPeer) { p.dropped = 4 })
 	checkPilotReply(t, f.submit(t, intent, '2'), 503, "dns_outcome_unknown", f.row.ID, intent, '2', "error")
 	commands, published := f.peer.observed()
-	requirePilotCommands(t, commands, dnsWriteCommandFixture()[:4])
+	requirePilotCommands(t, commands, dnsApplyCommandFixture()[:6])
 	if !bytes.Equal(published, f.operation(t, intent.operation).Candidate) {
 		t.Fatal("rename did not publish the candidate")
 	}
@@ -63,7 +68,7 @@ func TestDNSPilotD2AuthorityStopsApplyAfterPublish(t *testing.T) {
 	intent := defaultPilotIntent()
 	var opened atomic.Int32
 	hook := func() {
-		if opened.Add(1) == 5 {
+		if opened.Add(1) == 7 {
 			if _, err := f.db.DeleteKnownHost(context.Background(), f.row.ID); err != nil {
 				t.Error(err)
 			}
@@ -72,7 +77,7 @@ func TestDNSPilotD2AuthorityStopsApplyAfterPublish(t *testing.T) {
 	f.peer.openHook.Store(&hook)
 	checkPilotReply(t, f.submit(t, intent, '2'), 502, "dns_unresolved", f.row.ID, intent, '2', "refused")
 	commands, published := f.peer.observed()
-	requirePilotCommands(t, commands, dnsWriteCommandFixture()[:4])
+	requirePilotCommands(t, commands, dnsApplyCommandFixture()[:6])
 	if op := f.operation(t, intent.operation); op.State != database.DNSStateUnresolved || !bytes.Equal(published, op.Candidate) {
 		t.Fatalf("published change not retained as unresolved: %+v", op)
 	}
@@ -96,7 +101,7 @@ func TestDNSPilotD3CanceledSubmitSavesUnknown(t *testing.T) {
 	w := pilotCall(t, wrapped, f.row.ID, pilotSave, intent.body(t, "submit", '2'), "admin", true)
 	checkPilotReply(t, w, 503, "dns_outcome_unknown", f.row.ID, intent, '2', "error")
 	commands, _ := f.peer.observed()
-	requirePilotCommands(t, commands, dnsWriteCommandFixture()[:2])
+	requirePilotCommands(t, commands, dnsApplyCommandFixture()[:3])
 	if op := f.operation(t, intent.operation); op.State != database.DNSStateUnknown {
 		t.Fatalf("canceled submit stored %s; want unknown", op.State)
 	}
@@ -111,7 +116,7 @@ func TestDNSPilotD3FailedSettlementCannotReportAdmission(t *testing.T) {
 	}
 	checkPilotReply(t, f.submit(t, intent, '2'), 503, "dns_outcome_unknown", f.row.ID, intent, '2', "error")
 	commands, _ := f.peer.observed()
-	requirePilotCommands(t, commands, append(dnsWriteCommandFixture(), dnsReadCommandFixture()...))
+	requirePilotCommands(t, commands, append(dnsApplyCommandFixture(), dnsReadCommandFixture()...))
 	if op := f.operation(t, intent.operation); op.State != database.DNSStatePending {
 		t.Fatalf("failed update changed state to %s", op.State)
 	}
