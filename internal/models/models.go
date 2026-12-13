@@ -17,6 +17,31 @@ const (
 	ProtocolNaive = "naive"
 )
 
+// Container lifecycle states a protocol manager reports about its own
+// container. A running-list miss proves only "not running", so a manager that
+// also reads the all-container inventory can tell an ordinary stop from a
+// container that no longer exists; both are different facts from a probe that
+// could not answer, which is reported as an error rather than a state.
+const (
+	ContainerStateRunning = "running"
+	ContainerStateStopped = "stopped"
+	ContainerStateAbsent  = "absent"
+)
+
+// ContainerStateFor derives the reported container state from the two
+// observations a manager can make: whether the container appears in the
+// all-container inventory, and whether it is running.
+func ContainerStateFor(exists, running bool) string {
+	switch {
+	case running:
+		return ContainerStateRunning
+	case exists:
+		return ContainerStateStopped
+	default:
+		return ContainerStateAbsent
+	}
+}
+
 // ValidProtocols lists the protocols this panel manages. The retired DNS
 // protocol is deliberately absent: no install, configuration, toggle or uninstall
 // path accepts it (see docs/architecture/module-ownership-conventions.md).
