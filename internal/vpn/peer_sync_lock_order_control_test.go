@@ -27,16 +27,15 @@ const (
 // len(buf), so a cut dump cannot show a missing waiter; growth repeats the
 // observation up to peerSyncDumpMax. fixedDump keeps the pre-growth buffer.
 func peerSyncParkedDump(fixedDump bool) (parked, complete bool) {
-	for size := peerSyncDumpInitial; ; size *= 2 {
-		buf := make([]byte, size)
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			return bytes.Contains(buf[:n], peerSyncWaitFrame), true
-		}
-		if fixedDump || size >= peerSyncDumpMax {
-			return false, false // cut dump: the waiter is unproven, not absent
-		}
+	max := peerSyncDumpMax
+	if fixedDump {
+		max = peerSyncDumpInitial // one fixed buffer: the blind observation
 	}
+	dump, complete := goroutineDump(peerSyncDumpInitial, max)
+	if !complete {
+		return false, false // cut dump: the waiter is unproven, not absent
+	}
+	return bytes.Contains(dump, peerSyncWaitFrame), true
 }
 
 // peerSyncLockOrderRun holds a real status caller against a real reconciliation
