@@ -139,8 +139,9 @@ func (h *Handlers) ConfirmFingerprintHandler(w http.ResponseWriter, r *http.Requ
 
 // DeleteServerHandler removes a server and all its associated connections.
 func (h *Handlers) DeleteServerHandler(w http.ResponseWriter, r *http.Request) {
-	serverID, ok := h.parseMutableServerID(w, r)
-	if !ok {
+	serverID, err := parseServerID(r)
+	if err != nil {
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
 		return
 	}
 
@@ -242,8 +243,9 @@ func (h *Handlers) RenameServerHandler(w http.ResponseWriter, r *http.Request) {
 
 // UpdateServerHostHandler updates the host / IP address of a server.
 func (h *Handlers) UpdateServerHostHandler(w http.ResponseWriter, r *http.Request) {
-	serverID, ok := h.parseMutableServerID(w, r)
-	if !ok {
+	serverID, err := parseServerID(r)
+	if err != nil {
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
 		return
 	}
 
@@ -381,8 +383,9 @@ func (h *Handlers) ClearServerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	serverID, ok := h.parseMutableServerID(w, r)
-	if !ok {
+	serverID, err := parseServerID(r)
+	if err != nil {
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
 		return
 	}
 
@@ -509,8 +512,9 @@ func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 
 // ServerCheckHandler checks connectivity and Docker protocol status on the server.
 func (h *Handlers) ServerCheckHandler(w http.ResponseWriter, r *http.Request) {
-	serverID, ok := h.parseCheckServerID(w, r)
-	if !ok {
+	serverID, err := parseServerID(r)
+	if err != nil {
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
 		return
 	}
 
@@ -714,8 +718,13 @@ func (h *Handlers) InstallProtocolHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if !h.allowLegacyProtocolAction(w, r, serverID, models.NormalizeProtocol(req.Protocol)) {
-		return
+	normProto := models.NormalizeProtocol(req.Protocol)
+	if normProto == models.ProtocolVLESS || normProto == models.ProtocolNaive {
+		session := h.GetSession(r)
+		if session == nil || !session.IsAdmin() {
+			h.JSONError(w, http.StatusForbidden, "forbidden", "Admin privileges required")
+			return
+		}
 	}
 
 	rc := http.NewResponseController(w)
@@ -789,8 +798,13 @@ func (h *Handlers) UninstallProtocolHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if !h.allowLegacyProtocolAction(w, r, serverID, models.NormalizeProtocol(req.Protocol)) {
-		return
+	normProto := models.NormalizeProtocol(req.Protocol)
+	if normProto == models.ProtocolVLESS || normProto == models.ProtocolNaive {
+		session := h.GetSession(r)
+		if session == nil || !session.IsAdmin() {
+			h.JSONError(w, http.StatusForbidden, "forbidden", "Admin privileges required")
+			return
+		}
 	}
 
 	rc := http.NewResponseController(w)

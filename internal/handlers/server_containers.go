@@ -182,8 +182,12 @@ func (h *Handlers) ToggleContainerHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if !h.allowLegacyProtocolAction(w, r, serverID, req.Protocol) {
-		return
+	if req.Protocol == models.ProtocolVLESS || req.Protocol == models.ProtocolNaive {
+		session := h.GetSession(r)
+		if session == nil || !session.IsAdmin() {
+			h.JSONError(w, http.StatusForbidden, "forbidden", "Admin privileges required")
+			return
+		}
 	}
 
 	containerName, ok := models.ContainerNameForProtocol(req.Protocol)
