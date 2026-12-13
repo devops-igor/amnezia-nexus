@@ -14,11 +14,13 @@ const (
 	DNSStateRefusedValidation = "refused_validation"
 	DNSStateUnresolved        = "unresolved"
 	DNSStateUnknown           = "unknown"
+	dnsBaselineSerial         = 1
 )
 
 var (
 	ErrDNSOperationUnsettled  = errors.New("dns: another operation is unsettled")
 	ErrDNSOperationIDConflict = errors.New("dns: operation id reused with different intent")
+	ErrDNSOperationStale      = errors.New("dns: base token differs from the current verified revision")
 )
 
 // DNSOperation is the panel's durable intent and receipt for one zone change.
@@ -67,15 +69,23 @@ func (d *DB) ReserveDNSOperation(ctx context.Context, op *DNSOperation, render f
 
 func insertDNSOperation(ctx context.Context, tx *sql.Tx, op *DNSOperation, render func(int64) ([]byte, string)) error {
 	var busy bool
+	var verifiedSerial int64
 	err := tx.QueryRowContext(ctx, `SELECT
-		(SELECT COALESCE(MAX(serial), 1) + 1 FROM dns_operations WHERE server_id = ?),
+		(SELECT COALESCE(MAX(serial), ?) + 1 FROM dns_operations WHERE server_id = ?),
+		(SELECT COALESCE(MAX(serial), ?) FROM dns_operations WHERE server_id = ? AND state = ?),
 		EXISTS(SELECT 1 FROM dns_operations WHERE server_id = ? AND state IN (?, ?))`,
-		op.ServerID, op.ServerID, DNSStatePending, DNSStateUnknown).Scan(&op.Serial, &busy)
+		dnsBaselineSerial, op.ServerID, dnsBaselineSerial, op.ServerID, DNSStateVerified,
+		op.ServerID, DNSStatePending, DNSStateUnknown).Scan(&op.Serial, &verifiedSerial, &busy)
 	if err != nil {
 		return fmt.Errorf("dns operation reservation: %w", err)
 	}
 	if busy {
 		return ErrDNSOperationUnsettled
+	}
+	// The by-ID receipt already exposes the verified serial. Refusals may
+	// consume a reserved serial, but only verification advances the base.
+	if op.BaseToken != fmt.Sprintf("%032x", verifiedSerial) {
+		return ErrDNSOperationStale
 	}
 	op.Candidate, op.CandidateSHA256 = render(op.Serial)
 	op.State = DNSStatePending

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +26,7 @@ import (
 const (
 	pilotIncarnation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	pilotOperation   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	pilotBase        = "cccccccccccccccccccccccccccccccc"
+	pilotBase        = "00000000000000000000000000000001"
 	pilotApex        = "192.0.2.6"
 	pilotRead        = "server_config"
 	pilotSave        = "server_config/save"
@@ -328,7 +329,7 @@ func TestDNSPilotD2CheckerRefusalKeepsPublishedState(t *testing.T) {
 
 	f.peer.configure(func(p *dnsDockerPeer) { p.failed = 2 })
 	f.peer.reset()
-	second := pilotIntent{operation: strings.Repeat("d", 32), base: strings.Repeat("e", 32), incarnation: pilotIncarnation, ipv4: "198.51.100.9"}
+	second := pilotIntent{operation: strings.Repeat("d", 32), base: fmt.Sprintf("%032x", f.operation(t, first.operation).Serial), incarnation: pilotIncarnation, ipv4: "198.51.100.9"}
 	checkPilotReply(t, f.submit(t, second, '3'), 409, "dns_validation", f.row.ID, second, '3', "refused")
 
 	commands, published := f.peer.observed()
@@ -349,6 +350,16 @@ func TestDNSPilotD2CheckerRefusalKeepsPublishedState(t *testing.T) {
 	}
 	// A replay reports the retained refusal rather than a fresh admission.
 	checkPilotReply(t, f.submit(t, second, '5'), 409, "dns_validation", f.row.ID, second, '5', "refused")
+
+	// A refused reservation spends a serial, not the verified base.
+	f.peer.configure(func(p *dnsDockerPeer) { p.failed = 0 })
+	f.peer.reset()
+	corrected := second
+	corrected.operation = strings.Repeat("e", 32)
+	checkPilotReply(t, f.submit(t, corrected, '6'), 202, "", f.row.ID, corrected, '6', "accepted")
+	if op := f.operation(t, corrected.operation); op.State != database.DNSStateVerified || op.Serial != refused.Serial+1 {
+		t.Fatalf("corrected draft did not advance from the refused reservation: %+v", op)
+	}
 }
 
 // D3: a reply lost before publication stays unknown, blocks the next change,
@@ -437,10 +448,64 @@ func TestDNSPilotReplayAndIntentConflict(t *testing.T) {
 		t.Fatalf("a replay or conflict dispatched %v", commands)
 	}
 
-	next := pilotIntent{operation: strings.Repeat("9", 32), base: strings.Repeat("8", 32), incarnation: pilotIncarnation, ipv4: "198.51.100.8"}
+	next := pilotIntent{operation: strings.Repeat("9", 32), base: fmt.Sprintf("%032x", f.operation(t, intent.operation).Serial), incarnation: pilotIncarnation, ipv4: "198.51.100.8"}
 	checkPilotReply(t, f.submit(t, next, '5'), 202, "", f.row.ID, next, '5', "accepted")
 	if op := f.operation(t, next.operation); op.Serial != 3 || op.ExpectedIPv4 != next.ipv4 {
 		t.Fatalf("second operation = %+v", op)
+	}
+}
+
+func TestDNSPilotRejectsStaleBase(t *testing.T) {
+	f := newPilotFixture(t, false)
+	first := defaultPilotIntent()
+	checkPilotReply(t, f.submit(t, first, '2'), 202, "", f.row.ID, first, '2', "accepted")
+	prior := f.operation(t, first.operation)
+	if prior.State != database.DNSStateVerified || prior.Serial != 2 {
+		t.Fatalf("expected verified revision 2, got %+v", prior)
+	}
+	serving := f.peer.publishedZone()
+	f.peer.reset()
+	draft := first
+	draft.operation, draft.ipv4 = strings.Repeat("d", 32), "198.51.100.9"
+	dns := checkPilotReply(t, f.submit(t, draft, '3'), 409, "dns_stale", f.row.ID, draft, '3', "refused")
+	if dns["reason"] != "stale" {
+		t.Fatalf("stale refusal = %v", dns)
+	}
+	commands, published := f.peer.observed()
+	requirePilotCommands(t, commands, nil)
+	if !bytes.Equal(published, serving) || !reflect.DeepEqual(prior, f.operation(t, first.operation)) {
+		t.Fatal("stale draft changed the serving zone or verified receipt")
+	}
+	if op, err := f.db.GetDNSOperation(t.Context(), f.row.ID, draft.operation); err != nil || op != nil {
+		t.Fatalf("stale draft reserved an operation: %v, %v", op, err)
+	}
+	draft.base = fmt.Sprintf("%032x", prior.Serial)
+	checkPilotReply(t, f.submit(t, draft, '4'), 202, "", f.row.ID, draft, '4', "accepted")
+	if op := f.operation(t, draft.operation); op.State != database.DNSStateVerified || op.Serial != 3 {
+		t.Fatalf("rebased draft did not verify as revision 3: %+v", op)
+	}
+}
+
+type deadlinePilotPool struct {
+	*ssh.SSHClientPool
+	deadline time.Time
+}
+
+func (p *deadlinePilotPool) GetDNSPilot(ctx context.Context, row *models.Server, binding ssh.DNSPilotBinding) (*ssh.Client, error) {
+	p.deadline, _ = ctx.Deadline()
+	return p.SSHClientPool.GetDNSPilot(ctx, row, binding)
+}
+
+func TestDNSPilotSubmitBudgetThroughRouter(t *testing.T) {
+	f := newPilotFixture(t, false)
+	pool := &deadlinePilotPool{SSHClientPool: f.pool}
+	f.r = NewRouterWithDeps(handlers.Dependencies{Config: f.cfg, DB: f.db, SSHPool: pool})
+	intent := defaultPilotIntent()
+	start := time.Now()
+	checkPilotReply(t, f.submit(t, intent, '2'), 202, "", f.row.ID, intent, '2', "accepted")
+	const want = 160 * time.Second
+	if pool.deadline.Before(start.Add(want)) || pool.deadline.After(time.Now().Add(want)) {
+		t.Fatalf("deadline at DNS checkout was set %v after request start; want %v", pool.deadline.Sub(start), want)
 	}
 }
 

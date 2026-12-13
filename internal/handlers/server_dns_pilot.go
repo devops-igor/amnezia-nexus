@@ -17,13 +17,13 @@ import (
 )
 
 const (
-	// The contract bounds each file/check/read call at ten seconds and the one
-	// apply at sixty. One submit dispatches five commands and then four reads,
-	// so its budget is their sum and not a single call's timeout.
-	dnsFileBudget   = ssh.DNSPilotCallTimeout
-	dnsApplyBudget  = ssh.DNSPilotApplyTimeout
-	dnsReadBudget   = 4 * dnsFileBudget
-	dnsSubmitBudget = 4*dnsFileBudget + dnsApplyBudget + dnsReadBudget
+	dnsFileBudget  = ssh.DNSPilotCallTimeout
+	dnsApplyBudget = ssh.DNSPilotApplyTimeout
+	dnsReadBudget  = 4 * dnsFileBudget
+
+	// DNSPilotSubmitTimeout covers five write steps and four read-back calls
+	// (140s), plus 20s for SSH checkout, local admission and settlement.
+	DNSPilotSubmitTimeout = 4*dnsFileBudget + dnsApplyBudget + dnsReadBudget + 20*time.Second
 )
 
 // serverConfigBody returns bytes only for well-framed legacy requests. A
@@ -137,7 +137,7 @@ func (h *Handlers) exchangeDNSPilot(ctx context.Context, id int64, request dnsRe
 }
 
 func (h *Handlers) submitDNSPilot(ctx context.Context, id int64, request dnsRequest) (any, string) {
-	ctx, cancel := context.WithTimeout(ctx, dnsSubmitBudget)
+	ctx, cancel := context.WithTimeout(ctx, DNSPilotSubmitTimeout)
 	defer cancel()
 	op := request.operation(id)
 	client, err := h.prepareDNSOperation(ctx, op)
@@ -146,6 +146,8 @@ func (h *Handlers) submitDNSPilot(ctx context.Context, id int64, request dnsRequ
 		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "id_conflict"}, ""
 	case errors.Is(err, database.ErrDNSOperationUnsettled):
 		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "busy"}, ""
+	case errors.Is(err, database.ErrDNSOperationStale):
+		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "stale"}, ""
 	case err != nil:
 		return nil, "dns_not_submitted"
 	case client == nil:

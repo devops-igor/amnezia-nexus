@@ -3,6 +3,7 @@ package router
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -150,7 +151,7 @@ func TestDNSPilotAuditUsesSafeClassifications(t *testing.T) {
 	intent := defaultPilotIntent()
 	pilotResponse(t, f.call(t, pilotSave, intent.body(t, "submit", '2')), 202, "")
 	f.peer.configure(func(p *dnsDockerPeer) { p.dropped = 1 })
-	unknown := pilotIntent{operation: strings.Repeat("d", 32), base: strings.Repeat("e", 32), incarnation: pilotIncarnation, ipv4: "198.51.100.5"}
+	unknown := pilotIntent{operation: strings.Repeat("d", 32), base: fmt.Sprintf("%032x", f.operation(t, intent.operation).Serial), incarnation: pilotIncarnation, ipv4: "198.51.100.5"}
 	pilotResponse(t, f.call(t, pilotSave, unknown.body(t, "submit", '3')), 503, "dns_outcome_unknown")
 	changed := intent
 	changed.ipv4 = "198.51.100.6"

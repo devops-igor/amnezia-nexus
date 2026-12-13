@@ -33,7 +33,7 @@ func TestDNSPilotCheckoutSharesExchangeBudget(t *testing.T) {
 	}
 	// A receipt only reaches the transport for an operation the panel retained;
 	// its identity is the one dnsTestRequest carries.
-	if _, err := db.ReserveDNSOperation(t.Context(), dnsTestRequest("receipt").operation(rowID), func(int64) ([]byte, string) {
+	if _, err := db.ReserveDNSOperation(t.Context(), dnsBudgetRequest("receipt").operation(rowID), func(int64) ([]byte, string) {
 		return []byte("fixture zone"), strings.Repeat("a", 64)
 	}); err != nil {
 		t.Fatal(err)
@@ -42,14 +42,14 @@ func TestDNSPilotCheckoutSharesExchangeBudget(t *testing.T) {
 		kind string
 		want time.Duration
 	}{
-		{"submit", dnsSubmitBudget},
+		{"submit", DNSPilotSubmitTimeout},
 		{"receipt", dnsReadBudget},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			pool := &dnsBudgetPool{}
 			h.sshPool = pool
 			before := time.Now()
-			request := dnsTestRequest(tc.kind)
+			request := dnsBudgetRequest(tc.kind)
 			wantCode := ""
 			if tc.kind == "submit" {
 				request.OperationID = strings.Repeat("5", 32) // New intent reaches SSH, a replay does not.
@@ -71,13 +71,19 @@ func TestDNSPilotCheckoutSharesExchangeBudget(t *testing.T) {
 	}
 }
 
-// The submit budget is the sum of the contract's per-call bounds, not one
-// call's timeout: four bounded commands, the bounded apply and four reads.
+func dnsBudgetRequest(kind string) dnsRequest {
+	r := dnsTestRequest(kind)
+	r.BaseToken = "00000000000000000000000000000001"
+	return r
+}
+
+// Four bounded file steps, the bounded apply, and four reads, plus checkout
+// and panel bookkeeping. The read route uses only the four read-call bounds.
 func TestDNSPilotBudgetsFollowTheContract(t *testing.T) {
 	if dnsFileBudget != 10*time.Second || dnsApplyBudget != 60*time.Second {
 		t.Fatalf("step budgets = %s / %s, want 10s / 60s", dnsFileBudget, dnsApplyBudget)
 	}
-	if dnsSubmitBudget != 140*time.Second || dnsReadBudget != 40*time.Second {
-		t.Fatalf("exchange budgets = %s / %s, want 140s / 40s", dnsSubmitBudget, dnsReadBudget)
+	if DNSPilotSubmitTimeout != 160*time.Second || dnsReadBudget != 40*time.Second {
+		t.Fatalf("exchange budgets = %s / %s, want 160s / 40s", DNSPilotSubmitTimeout, dnsReadBudget)
 	}
 }
