@@ -51,9 +51,6 @@ systemctl start docker; docker --version
 func prepareHostAndContainers(ctx context.Context, client ssh.SSHClient, opts ...bool) error {
 	prepScript := `
 mkdir -p /opt/amnezia/amnezia-awg2 /opt/amnezia/awg
-if ! docker network ls | grep -q amnezia-dns-net; then
-  docker network create --driver bridge --subnet=172.29.172.0/24 --opt com.docker.network.bridge.name=amn0 amnezia-dns-net || true
-fi
 `
 	if _, _, _, err := client.RunSudoScript(ctx, prepScript); err != nil {
 		return fmt.Errorf("failed to prepare host: %w", err)
@@ -130,7 +127,6 @@ ENTRYPOINT [ "dumb-init", "/opt/amnezia/start.sh" ]
 		return fmt.Errorf("failed to run container (code %d): %s, %w", rCode, errOut, err)
 	}
 
-	_, _, _, _ = client.RunSudoCommand(ctx, fmt.Sprintf("docker network connect amnezia-dns-net %s 2>/dev/null || true", ssh.EscapeShellArg(cName)))
 	return nil
 }
 

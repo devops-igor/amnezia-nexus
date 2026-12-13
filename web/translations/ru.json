@@ -118,7 +118,6 @@
   "description_label": "Описание (опционально)",
   "disabled": "Отключено",
   "disabling": "Отключение",
-  "dns_desc": "Персональный DNS сервер для блокировки рекламы и защиты приватности ваших запросов.",
   "docker_not_installed": "Docker не установлен",
   "docker_ok": "Docker",
   "domain_label": "Доменное имя",

@@ -8,8 +8,9 @@ let connectionsTableInstance = null;
 
 // Protocols that can be chosen as a connection target. This list answers one
 // question only - which protocols the selector may offer - and must not be
-// reused to decide whether a check measured everything it asked for: a service
-// such as DNS is part of the check without being selectable.
+// reused to decide whether a check measured everything it asked for: that
+// question is answered from the check response itself, so the completion claim
+// cannot be narrowed to the protocols the selector happens to offer.
 const SELECTOR_PROTOCOLS = ['awg', 'telemt', 'vless', 'naive'];
 
 // protocolsMeasuredUnknown returns every protocol in a check response whose
@@ -245,19 +246,12 @@ async function checkServer() {
 
 function updateStatusCounts(protocols) {
     const protos = SELECTOR_PROTOCOLS;
-    const servs = ['dns'];
     let pRunning = 0, pTotal = protos.length;
-    let sRunning = 0, sTotal = servs.length;
     protos.forEach(p => {
         if (protocols && protocols[p] && protocols[p].container_running) pRunning++;
     });
-    servs.forEach(s => {
-        if (protocols && protocols[s] && protocols[s].container_running) sRunning++;
-    });
     const protoCountEl = document.getElementById('protocols-count');
     if (protoCountEl) protoCountEl.textContent = `${pRunning}/${pTotal}`;
-    const servCountEl = document.getElementById('services-count');
-    if (servCountEl) servCountEl.textContent = `${sRunning}/${sTotal}`;
 }
 
 function updateProtocolCard(proto, info) {
@@ -289,14 +283,10 @@ function updateProtocolCard(proto, info) {
             if (infoEl) infoEl.classList.remove('hidden');
             let grid = '';
             if (info.port) {
-                if (proto === 'dns') {
-                    grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('port')}</span><span class="protocol-info-value">172.29.172.254:53 (Internal)</span></div>`;
-                } else {
-                    let transport = 'UDP';
-                    if (proto === 'telemt' || proto === 'vless') transport = 'TCP';
-                    else if (proto === 'naive') transport = 'TCP/UDP';
-                    grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('port')}</span><span class="protocol-info-value">${info.port}/${transport}</span></div>`;
-                }
+                let transport = 'UDP';
+                if (proto === 'telemt' || proto === 'vless') transport = 'TCP';
+                else if (proto === 'naive') transport = 'TCP/UDP';
+                grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('port')}</span><span class="protocol-info-value">${info.port}/${transport}</span></div>`;
             }
             if (info.clients_count !== undefined) grid += `<div class="protocol-info-item"><span class="protocol-info-label">${_('connections')}</span><span class="protocol-info-value">${info.clients_count}</span></div>`;
             // AWG obfuscation params
@@ -324,43 +314,27 @@ function updateProtocolCard(proto, info) {
             if (infoGrid) infoGrid.innerHTML = grid;
         }
         if (actionsEl) {
-            if (proto === 'dns') {
-                actionsEl.innerHTML = `
-                    <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')" style="flex:1">
-                        <svg class="icon"><use href="#icon-trash"></use></svg> ${_('uninstall')}
-                    </button>
-                `;
-            } else {
-                actionsEl.innerHTML = `
-                    <button class="btn btn-secondary btn-sm" onclick="selectProtocolForConns('${proto}')" style="flex:1">
-                        <svg class="icon"><use href="#icon-network"></use></svg> ${_('connections')}
-                    </button>
-                    <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')">
-                        <svg class="icon"><use href="#icon-trash"></use></svg> ${_('uninstall')}
-                    </button>
-                `;
-                showConnectionsSection();
-            }
+            actionsEl.innerHTML = `
+                <button class="btn btn-secondary btn-sm" onclick="selectProtocolForConns('${proto}')" style="flex:1">
+                    <svg class="icon"><use href="#icon-network"></use></svg> ${_('connections')}
+                </button>
+                <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')">
+                    <svg class="icon"><use href="#icon-trash"></use></svg> ${_('uninstall')}
+                </button>
+            `;
+            showConnectionsSection();
         }
         // Show control buttons (stop + config)
         if (ctrlEl) {
             ctrlEl.style.cssText = '';
-            if (proto === 'dns') {
-                ctrlEl.innerHTML = `
-                    <button class="btn btn-danger btn-sm" onclick="toggleContainer('${proto}', true)" title="${_('stop_container_confirm').replace('{}', '')}">
-                        <svg class="icon"><use href="#icon-x"></use></svg> ${_('stop_btn')}
-                    </button>
-                `;
-            } else {
-                ctrlEl.innerHTML = `
-                    <button class="btn btn-secondary btn-sm" onclick="showServerConfig('${proto}')" title="${_('server_config')}">
-                        <svg class="icon"><use href="#icon-settings"></use></svg> ${_('config_btn')}
-                    </button>
-                    <button class="btn btn-danger btn-sm" onclick="toggleContainer('${proto}', true)" title="${_('stop_container_confirm').replace('{}', '')}">
-                        <svg class="icon"><use href="#icon-x"></use></svg> ${_('stop_btn')}
-                    </button>
-                `;
-            }
+            ctrlEl.innerHTML = `
+                <button class="btn btn-secondary btn-sm" onclick="showServerConfig('${proto}')" title="${_('server_config')}">
+                    <svg class="icon"><use href="#icon-settings"></use></svg> ${_('config_btn')}
+                </button>
+                <button class="btn btn-danger btn-sm" onclick="toggleContainer('${proto}', true)" title="${_('stop_container_confirm').replace('{}', '')}">
+                    <svg class="icon"><use href="#icon-x"></use></svg> ${_('stop_btn')}
+                </button>
+            `;
         }
     } else if (info && (info.container_exists === true || info.container_state === 'stopped')) {
         // Present but not running - including a stopped installation, whose
@@ -369,42 +343,26 @@ function updateProtocolCard(proto, info) {
         installedProtocols[proto] = false;
         if (statusEl) statusEl.innerHTML = `<span class="badge badge-danger"><span class="badge-dot"></span> ${_('stop')}</span>`;
         if (actionsEl) {
-            if (proto === 'dns') {
-                actionsEl.innerHTML = `
-                    <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')" style="flex:1">
-                        <svg class="icon"><use href="#icon-trash"></use></svg> ${_('uninstall')}
-                    </button>
-                `;
-            } else {
-                actionsEl.innerHTML = `
-                    <button class="btn btn-primary btn-sm" onclick="openInstallModal('${proto}')" style="flex:1">
-                        <svg class="icon"><use href="#icon-refresh"></use></svg> ${_('reinstall')}
-                    </button>
-                    <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')">
-                        <svg class="icon"><use href="#icon-trash"></use></svg> ${_('uninstall')}
-                    </button>
-                `;
-            }
+            actionsEl.innerHTML = `
+                <button class="btn btn-primary btn-sm" onclick="openInstallModal('${proto}')" style="flex:1">
+                    <svg class="icon"><use href="#icon-refresh"></use></svg> ${_('reinstall')}
+                </button>
+                <button class="btn btn-danger btn-sm" onclick="uninstallProtocol('${proto}')">
+                    <svg class="icon"><use href="#icon-trash"></use></svg> ${_('uninstall')}
+                </button>
+            `;
         }
         // Show control buttons (start + config)
         if (ctrlEl) {
             ctrlEl.style.cssText = '';
-            if (proto === 'dns') {
-                ctrlEl.innerHTML = `
-                    <button class="btn btn-primary btn-sm" onclick="toggleContainer('${proto}', false)" title="${_('start_container_confirm').replace('{}', '')}">
-                        <svg class="icon"><use href="#icon-refresh"></use></svg> ${_('start_btn')}
-                    </button>
-                `;
-            } else {
-                ctrlEl.innerHTML = `
-                    <button class="btn btn-secondary btn-sm" onclick="showServerConfig('${proto}')" title="${_('server_config')}">
-                        <svg class="icon"><use href="#icon-settings"></use></svg> ${_('config_btn')}
-                    </button>
-                    <button class="btn btn-primary btn-sm" onclick="toggleContainer('${proto}', false)" title="${_('start_container_confirm').replace('{}', '')}">
-                        <svg class="icon"><use href="#icon-refresh"></use></svg> ${_('start_btn')}
-                    </button>
-                `;
-            }
+            ctrlEl.innerHTML = `
+                <button class="btn btn-secondary btn-sm" onclick="showServerConfig('${proto}')" title="${_('server_config')}">
+                    <svg class="icon"><use href="#icon-settings"></use></svg> ${_('config_btn')}
+                </button>
+                <button class="btn btn-primary btn-sm" onclick="toggleContainer('${proto}', false)" title="${_('start_container_confirm').replace('{}', '')}">
+                    <svg class="icon"><use href="#icon-refresh"></use></svg> ${_('start_btn')}
+                </button>
+            `;
         }
     } else {
         installedProtocols[proto] = false;

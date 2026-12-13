@@ -155,14 +155,14 @@ func TestConnectionsHandlers(t *testing.T) {
 			t.Errorf("expected 400 for bad protocol, got %d", wBadProto.Code)
 		}
 
-		// Valid protocol but not installed on this server
-		bodyUninstalled, _ := json.Marshal(models.MyAddConnectionRequest{ServerID: sID, Protocol: "dns", Name: "DNS Conn"})
+		// Valid protocol but not installed: awg-only server, telemt has a manager.
+		sNoTelemtID, _ := db.CreateServer(ctx, &models.Server{Name: "AWG-Only", Host: "192.168.1.51", Protocols: map[string]any{"awg": map[string]any{"installed": true}}})
+		bodyUninstalled, _ := json.Marshal(models.MyAddConnectionRequest{ServerID: sNoTelemtID, Protocol: "telemt", Name: "Telemt Conn"})
 		reqUninstalled := httptest.NewRequest(http.MethodPost, "/api/connections/add", bytes.NewReader(bodyUninstalled))
-		reqUninstalledCtx := middleware.WithSession(reqUninstalled.Context(), sess)
 		wUninstalled := httptest.NewRecorder()
-		r.ServeHTTP(wUninstalled, reqUninstalled.WithContext(reqUninstalledCtx))
-		if wUninstalled.Code != http.StatusBadRequest {
-			t.Errorf("expected 400 for uninstalled protocol, got %d", wUninstalled.Code)
+		r.ServeHTTP(wUninstalled, reqUninstalled.WithContext(middleware.WithSession(reqUninstalled.Context(), sess)))
+		if wUninstalled.Code != http.StatusBadRequest || !strings.Contains(wUninstalled.Body.String(), "protocol_not_installed") {
+			t.Errorf("expected the installed guard to refuse, got %d: %s", wUninstalled.Code, wUninstalled.Body.String())
 		}
 
 		// ExpirationDate-based expiry check

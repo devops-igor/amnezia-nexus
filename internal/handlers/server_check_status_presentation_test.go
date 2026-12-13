@@ -51,9 +51,8 @@ type serverCheckView struct {
 }
 
 // presentationProtocols is the card order the renderer mounts for this fixture.
-// DNS is included because it is a measurement the check returns although the
-// connection selector cannot offer it.
-var presentationProtocols = []string{"vless", "naive", "dns"}
+// It matches the protocol population the check reports.
+var presentationProtocols = []string{"vless", "naive"}
 
 // serverCardCaptureJS reads one rendered protocol card out of the page. Both
 // renderer regressions use it, so the controls they assert on cannot drift into
@@ -121,9 +120,9 @@ const dom = new JSDOM(
   '<div id="serverStatus" class="hidden"></div><div id="statusBadges"></div>' +
   '<button id="checkBtn"></button><span id="checkBtnText"></span>' +
   '<span id="checkSpinner" class="hidden"></span><span id="checkIcon"></span>' +
-  '<span id="protocols-count"></span><span id="services-count"></span>' +
+  '<span id="protocols-count"></span>' +
   '<section id="connectionsSection"><select id="connProtoSelect"></select></section>' +
-  ['vless', 'naive', 'dns'].map(p => '<div id="' + p + '-status"></div>' +
+  ['vless', 'naive'].map(p => '<div id="' + p + '-status"></div>' +
     '<div id="' + p + '-info" class="hidden"></div><div id="' + p + '-info-grid"></div>' +
     '<div id="' + p + '-actions"></div><div id="' + p + '-ctrl"></div>').join(''),
   {runScripts: 'outside-only'});
@@ -156,7 +155,7 @@ w.eval(moduleSource);
     views.push({
       state: step.state,
       preselect: step.preselect || '',
-      cards: ['vless', 'naive', 'dns'].map(card),
+      cards: ['vless', 'naive'].map(card),
       count: byID('protocols-count').textContent,
       choices: Array.from(byID('connProtoSelect').options, o => ({value: o.value, disabled: Boolean(o.disabled)})),
       selected: byID('connProtoSelect').value,
@@ -356,42 +355,18 @@ func TestServerCheckHandler_StatusPresentationOnTheServerPage(t *testing.T) {
 		}
 	})
 
-	t.Run("DNSOnlyUnknownWithholdsTheCompletionClaim", func(t *testing.T) {
-		view := views["dnsOnlyUnknown"]
-		card := view.card("dns")
-		if card.Healthy || card.Stop || card.Start || card.Install || card.Uninstall {
-			t.Errorf("the unmeasured DNS service offers an action on a state nobody measured: %+v", card)
-		}
-		if card.Title != dict["container_status_unknown"] {
-			t.Errorf("the unmeasured DNS service is labelled %q, want %q", card.Title, dict["container_status_unknown"])
-		}
-		// The answering protocols are unaffected: the failure belongs to one
-		// measurement, and the selector keeps offering the ones that answered.
-		for _, proto := range []string{"vless", "naive"} {
-			sibling := view.card(proto)
-			if !sibling.Healthy || !sibling.Stop {
-				t.Errorf("%s beside an unmeasured DNS service = %+v, want its running card preserved", proto, sibling)
-			}
-		}
-		if len(view.Choices) != 2 || view.Section != "block" {
-			t.Errorf("an unmeasured DNS service changed the connection choices: %+v section %q", view.Choices, view.Section)
-		}
-		// The whole-check completion claim covers every measurement the response
-		// carries, not only the selectable ones: this check could not measure DNS,
-		// so it did not complete.
+	t.Run("PartialUnknownWithholdsTheCompletionClaim", func(t *testing.T) {
+		// One protocol failed and its sibling answered. The completion claim
+		// covers every measurement the response carries, so a check that could
+		// not measure one of them did not complete - while the answering
+		// protocol keeps the card it earned.
+		view := views["siblingUnknown"]
 		if got := toastOf(view); got != dict["check_partial_unknown"] {
-			t.Errorf("a check that could not measure DNS toasted %q, want %q", got, dict["check_partial_unknown"])
+			t.Errorf("a partially measured check toasted %q, want %q", got, dict["check_partial_unknown"])
 		}
-	})
-
-	t.Run("DNSAnsweredAbsenceStillCompletes", func(t *testing.T) {
-		view := views["dnsAnsweredAbsent"]
-		card := view.card("dns")
-		if card.Title != dict["not_installed"] || !card.Install || card.Start || card.Stop {
-			t.Errorf("an answered DNS absence = %+v, want the ordinary Not installed presentation", card)
-		}
-		if got := toastOf(view); got != dict["check_done"] {
-			t.Errorf("a check that measured every protocol toasted %q, want %q", got, dict["check_done"])
+		sibling := view.card("naive")
+		if !sibling.Healthy || !sibling.Stop {
+			t.Errorf("the answering protocol beside an unmeasured one = %+v, want its running card preserved", sibling)
 		}
 	})
 

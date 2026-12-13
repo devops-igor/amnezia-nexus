@@ -163,10 +163,6 @@
         <svg class="icon" aria-hidden="true"><use href="#icon-shield"></use></svg> {{ _ "protocols" }}
         <span id="protocols-count" class="nav-tab-count">0/2</span>
     </button>
-    <button class="nav-tab" id="tab-services" onclick="switchCategory('services')">
-        <svg class="icon" aria-hidden="true"><use href="#icon-network"></use></svg> {{ _ "services" }}
-        <span id="services-count" class="nav-tab-count">0/1</span>
-    </button>
     <button class="nav-tab" id="tab-management" onclick="switchCategory('management')">
         <svg class="icon" aria-hidden="true"><use href="#icon-settings"></use></svg> {{ _ "management" }}
     </button>
@@ -231,23 +227,6 @@
         <div id="naive-info" class="hidden"><div class="protocol-info" id="naive-info-grid"></div></div>
         <div class="flex gap-sm" id="naive-actions">
             <button class="btn btn-primary btn-sm" onclick="openInstallModal('naive')" id="naive-install-btn" style="flex:1">{{ _ "install" }}</button>
-        </div>
-    </div>
-</div>
-
-<div class="protocol-cards hidden" id="services-grid">
-    <!-- DNS Card -->
-    <div class="card card-hover protocol-card protocol-dns" id="proto-dns">
-        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:var(--space-sm);">
-            <div class="protocol-icon"><svg class="icon" style="width:24px;height:24px;color:var(--accent);"><use href="#icon-search"></use></svg></div>
-            <div class="flex gap-sm" id="dns-ctrl" style="display:none!important;"></div>
-        </div>
-        <div class="protocol-name">AmneziaDNS</div>
-        <div class="protocol-desc">{{ _ "dns_desc" }}</div>
-        <div class="protocol-status" id="dns-status"><span class="badge badge-warn"><span class="badge-dot"></span> {{ _ "not_checked" }}</span></div>
-        <div id="dns-info" class="hidden"><div class="protocol-info" id="dns-info-grid"></div></div>
-        <div class="flex gap-sm" id="dns-actions">
-            <button class="btn btn-primary btn-sm" onclick="openInstallModal('dns')" id="dns-install-btn" style="flex:1">{{ _ "install" }}</button>
         </div>
     </div>
 </div>

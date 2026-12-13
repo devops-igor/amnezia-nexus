@@ -18,7 +18,44 @@ var (
 	ErrNotConnected = errors.New("not connected to SSH server")
 	// ErrCommandTimeout is returned when a command execution exceeds its context deadline.
 	ErrCommandTimeout = errors.New("command execution timed out")
+	// ErrCommandOutcomeUnknown reports that this package read no usable terminal
+	// result for a command the peer may have received, so the remote state is
+	// unestablished. It is not a report that the command failed and it is not a
+	// license to retry or to compensate: the command may still be running, and
+	// only the caller that knows the remote effect can decide what to do.
+	ErrCommandOutcomeUnknown = errors.New("remote command outcome unknown")
 )
+
+// CommandOutcomeUnknown reports whether a failed remote command left its
+// terminal result unread. Three shapes produce that: the dispatch phase failed
+// after the exec request may have been written, the session ended without the
+// peer's exit status, or the caller stopped waiting before any result arrived.
+// A command that DID report an exit status is settled even when that status is a
+// failure, so a caller can tell an observed failure from an outcome nobody read.
+//
+// Two levels of answer exist here, and they differ on purpose. Testing the
+// returned error against ErrCommandOutcomeUnknown is exact: that marker is only
+// present when RunSession knows the request may have reached the peer and no
+// terminal result was read. This predicate is the conservative reading for
+// composite callers that wrap their own operations: a bare
+// context.Canceled/DeadlineExceeded (or this package's timeout error) can also
+// mean nothing was dispatched, and from the outside this package cannot tell
+// which, so the answer is "unestablished" rather than "certainly nothing ran".
+func CommandOutcomeUnknown(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrCommandOutcomeUnknown) {
+		return true
+	}
+	if errors.Is(err, ErrCommandTimeout) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return true
+	}
+	var exitMissing *gossh.ExitMissingError
+	return errors.As(err, &exitMissing)
+}
 
 // EscapeShellArg safely quotes a string for use as a single argument in a POSIX shell command line.
 // Null bytes (\x00) are stripped to prevent argument truncation attacks.
@@ -79,7 +116,146 @@ func (s *SafeBuffer) String() string {
 	return s.buf.String()
 }
 
+// commandRejected reports whether the peer answered the exec request with an
+// explicit refusal. x/crypto/ssh formats that answer as the fixed message
+// "ssh: command <cmd> failed" and reports a transport failure as the failure
+// itself, so only a refusal proves the command certainly never ran. The message
+// shape is pinned by the refusal fixture beside this file; a library change to
+// it fails that fixture loudly instead of silently reclassifying a refusal.
+func commandRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.HasPrefix(message, "ssh: command ") && strings.HasSuffix(message, " failed")
+}
+
+// commandOutcomeUnknownError marks a command whose terminal result was never
+// read, keeping the cause for the log without turning it into a reported result.
+func commandOutcomeUnknownError(cause error) error {
+	return fmt.Errorf("%w: %w", ErrCommandOutcomeUnknown, cause)
+}
+
+// abandonedCommandResult is the answer for a command whose caller stopped
+// waiting after the request was written: no terminal result was read, so the
+// outcome is unknown. A deadline keeps the transport timeout shape the callers
+// already recognize, with the unknown marker beside it.
+func abandonedCommandResult(ctxErr error) error {
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w: %v", ErrCommandOutcomeUnknown, ErrCommandTimeout, ctxErr)
+	}
+	return commandOutcomeUnknownError(ctxErr)
+}
+
+// classifyRunFailure maps the Wait result of a dispatched command to its exit
+// status. A reported exit status is settled even when it is a failure; a missing
+// or unreadable one means no terminal result was available to the caller and the
+// outcome is unknown.
+//
+// A plain I/O error belongs in the unknown case even when the command may have
+// exited zero: the library returns a stdin/stdout/stderr copy error instead of
+// the exit status it read, so neither a status nor a definite failure can be
+// reported from it.
+func classifyRunFailure(runErr error) (int, error) {
+	if runErr == nil {
+		return 0, nil
+	}
+	var exitErr *gossh.ExitError
+	if errors.As(runErr, &exitErr) {
+		return exitErr.ExitStatus(), nil
+	}
+	var exitMissing *gossh.ExitMissingError
+	if errors.As(runErr, &exitMissing) {
+		return -1, commandOutcomeUnknownError(exitMissing)
+	}
+	return -1, commandOutcomeUnknownError(runErr)
+}
+
+// awaitResult reports whether a phase result was read from resCh. A result that
+// has already arrived wins over a caller that stopped waiting at the same
+// moment: the unknown marker means "no usable result", so returning it for an
+// answer this package did read would be a false unknown that hides a settled
+// command — or, for the dispatch phase, a definite refusal — from an
+// operator-facing answer.
+func awaitResult(ctx context.Context, resCh <-chan error) (error, bool) {
+	select {
+	case res := <-resCh:
+		return res, true
+	case <-ctx.Done():
+		select {
+		case res := <-resCh:
+			return res, true
+		default:
+			return nil, false
+		}
+	}
+}
+
+// closeAbandonedSession releases a session whose caller has gone. The signal and
+// the close both write to the SSH transport, and a write to a connection that
+// stopped draining blocks, so they run here rather than in the caller's path.
+func closeAbandonedSession(session *gossh.Session) {
+	_ = session.Signal(gossh.SIGKILL)
+	_ = session.Close()
+}
+
+// executeOnSession writes the command to a started session and reads its terminal
+// result. It reports whether it abandoned the session, in which case the session
+// has been handed to an owner that closes it and the caller must not close it
+// again.
+//
+// The dispatch phase and the terminal phase are tracked apart because they mean
+// different things to the caller. A request the peer explicitly refused proves
+// the command did not run. A request that may have reached the peer is only
+// unknown: the connection can end after the exec request is written and before
+// its acknowledgement, and x/crypto/ssh then reports a plain I/O error from Start
+// rather than an exit status. Reporting such an attempt as a definite failure
+// tells the operator the opposite of what is known and invites a retry beside a
+// command that may still be running, so those attempts carry
+// ErrCommandOutcomeUnknown.
+func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (int, error, bool) {
+	startCh := make(chan error, 1)
+	go func() {
+		startCh <- session.Start(cmd)
+	}()
+
+	startErr, dispatched := awaitResult(ctx, startCh)
+	if !dispatched {
+		go closeAbandonedSession(session)
+		return -1, abandonedCommandResult(ctx.Err()), true
+	}
+	if startErr != nil {
+		if commandRejected(startErr) {
+			return -1, fmt.Errorf("failed to start command: %w", startErr), false
+		}
+		return -1, commandOutcomeUnknownError(startErr), false
+	}
+
+	runCh := make(chan error, 1)
+	go func() {
+		runCh <- session.Wait()
+	}()
+
+	runErr, settled := awaitResult(ctx, runCh)
+	if !settled {
+		go closeAbandonedSession(session)
+		return -1, abandonedCommandResult(ctx.Err()), true
+	}
+
+	code, err := classifyRunFailure(runErr)
+	return code, err, false
+}
+
 // RunSession executes a command on an SSH client with context cancellation, stdin support, and exit code capture.
+//
+// The command is opened, dispatched and awaited as separate phases, and the
+// error that comes back says which of them answered. A session that never opened,
+// or a request the peer explicitly refused, is a definite failure. A command
+// whose terminal status was read reports that status, including a nonzero one. A
+// command that may have been dispatched without ever producing a terminal result
+// carries ErrCommandOutcomeUnknown: the remote state is unestablished, and the
+// caller must not report it as a definite failure or treat it as a safe automatic
+// retry or compensation signal.
 func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader) (stdout string, stderr string, exitCode int, err error) {
 	if client == nil {
 		return "", "", -1, ErrNotConnected
@@ -89,6 +265,10 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		return "", "", -1, err
 	}
 
+	// The open phase is tracked apart too: NewSession writes to the SSH transport,
+	// which blocks while the connection stops draining, so it runs in its own
+	// goroutine. When the caller stops waiting first, the late session is handed
+	// to an owner that closes it instead of being dropped.
 	type sessionResult struct {
 		session *gossh.Session
 		err     error
@@ -115,7 +295,16 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		}
 		session = res.session
 	}
-	defer session.Close()
+
+	// The session is closed here instead of from a deferred call so the
+	// cancellation path can hand it to a background owner without closing it
+	// twice.
+	abandoned := false
+	defer func() {
+		if !abandoned {
+			_ = session.Close()
+		}
+	}()
 
 	var stdoutBuf SafeBuffer
 	var stderrBuf SafeBuffer
@@ -130,41 +319,6 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		}
 	}
 
-	runCh := make(chan error, 1)
-	go func() {
-		runCh <- session.Run(cmd)
-	}()
-
-	var runErr error
-	select {
-	case <-ctx.Done():
-		_ = session.Signal(gossh.SIGKILL)
-		_ = session.Close()
-	case runErr = <-runCh:
-	}
-
-	outStr := strings.TrimSpace(stdoutBuf.String())
-	errStr := strings.TrimSpace(stderrBuf.String())
-
-	// Check if context was canceled during execution
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		if errors.Is(ctxErr, context.DeadlineExceeded) {
-			return outStr, errStr, -1, fmt.Errorf("%w: %v", ErrCommandTimeout, ctxErr)
-		}
-		return outStr, errStr, -1, ctxErr
-	}
-
-	if runErr != nil {
-		var exitErr *gossh.ExitError
-		if errors.As(runErr, &exitErr) {
-			return outStr, errStr, exitErr.ExitStatus(), nil
-		}
-		var exitMissing *gossh.ExitMissingError
-		if errors.As(runErr, &exitMissing) {
-			return outStr, errStr, -1, exitMissing
-		}
-		return outStr, errStr, -1, runErr
-	}
-
-	return outStr, errStr, 0, nil
+	exitCode, err, abandoned = executeOnSession(ctx, session, cmd)
+	return strings.TrimSpace(stdoutBuf.String()), strings.TrimSpace(stderrBuf.String()), exitCode, err
 }

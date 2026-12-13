@@ -553,6 +553,9 @@ func (c *Client) alive(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		return err == nil, nil
+	case <-ctx.Done():
+		// A caller's shorter budget is not a transport-dead verdict.
+		return false, fmt.Errorf("%w: %w", errLivenessUnknown, ctx.Err())
 	case <-timer.C:
 		select {
 		case <-admitted:

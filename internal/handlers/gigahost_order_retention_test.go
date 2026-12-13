@@ -50,7 +50,7 @@ func newHandlersOverDB(t *testing.T, db *database.DB) *Handlers {
 	reg := manager.NewRegistry()
 	reg.Register(&mockProtocolManager{protocol: "awg"})
 	reg.Register(&mockProtocolManager{protocol: "telemt"})
-	reg.Register(&mockProtocolManager{protocol: "dns"})
+	reg.Register(&mockProtocolManager{protocol: "vless"})
 	vpnSvc, _ := vpn.NewVPNService(db, nil)
 	sshPool := ssh.NewSSHClientPool(ssh.PoolConfig{IdleTimeout: time.Minute}, db)
 	// This constructor creates its own pool and VPN service, so it owns their

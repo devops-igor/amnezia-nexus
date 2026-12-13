@@ -19,7 +19,6 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/manager"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/dns"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
@@ -53,7 +52,6 @@ type Dependencies struct {
 	SSHPool             SSHPoolProvider
 	AWGManager          *awg.AWGManager
 	MTProxyLManager     *mtproxyl.MTProxyLManager
-	DNSManager          *dns.DNSManager
 	XrayManager         *xray.XrayManager
 	NaiveManager        *naive.NaiveManager
 	VPNService          *vpn.Service
@@ -71,7 +69,6 @@ type Handlers struct {
 	sshPool         SSHPoolProvider
 	awgMgr          *awg.AWGManager
 	mtproxylMgr     *mtproxyl.MTProxyLManager
-	dnsMgr          *dns.DNSManager
 	xrayMgr         *xray.XrayManager
 	naiveMgr        *naive.NaiveManager
 	vpnSvc          *vpn.Service
@@ -173,7 +170,6 @@ func NewHandlers(deps Dependencies) *Handlers {
 		sshPool:         deps.SSHPool,
 		awgMgr:          deps.AWGManager,
 		mtproxylMgr:     deps.MTProxyLManager,
-		dnsMgr:          deps.DNSManager,
 		xrayMgr:         deps.XrayManager,
 		naiveMgr:        deps.NaiveManager,
 		vpnSvc:          deps.VPNService,
@@ -206,9 +202,6 @@ func NewHandlers(deps Dependencies) *Handlers {
 	}
 	if h.mtproxylMgr != nil {
 		h.registry.Register(h.mtproxylMgr)
-	}
-	if h.dnsMgr != nil {
-		h.registry.Register(h.dnsMgr)
 	}
 	if h.xrayMgr != nil {
 		h.registry.Register(h.xrayMgr)
@@ -396,10 +389,6 @@ func (h *Handlers) GetProtocolManager(proto string) (manager.ProtocolManager, er
 	case "telemt":
 		if h.mtproxylMgr != nil {
 			return h.mtproxylMgr, nil
-		}
-	case "dns":
-		if h.dnsMgr != nil {
-			return h.dnsMgr, nil
 		}
 	case "vless":
 		if h.xrayMgr != nil {

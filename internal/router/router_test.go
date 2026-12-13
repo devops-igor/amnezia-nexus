@@ -421,9 +421,6 @@ func TestRouterServersRoleBasedAccess(t *testing.T) {
 			"port":       51820,
 			"awg_params": map[string]any{"Jc": 3, "S1": 15},
 		},
-		"dns": map[string]any{
-			"installed": true,
-		},
 	})
 	_ = db.UpdateServerReachability(ctx, sID, models.ReachabilityOnline)
 

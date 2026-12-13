@@ -12,8 +12,8 @@ let renameServerId = null;
 let editHostServerId = null;
 
 function switchCategory(cat) {
-    const grids = ['protocols-grid', 'services-grid', 'management-grid'];
-    const tabs = ['tab-protocols', 'tab-services', 'tab-management'];
+    const grids = ['protocols-grid', 'management-grid'];
+    const tabs = ['tab-protocols', 'tab-management'];
 
     grids.forEach(g => {
         const el = document.getElementById(g);
@@ -47,7 +47,6 @@ function getProtoTitle(proto) {
     switch (proto) {
         case 'awg': return 'AmneziaWG';
         case 'telemt': return 'MTProxyL';
-        case 'dns': return 'AmneziaDNS';
         case 'vless': return 'Xray (VLESS+REALITY)';
         case 'naive': return 'NaiveProxy';
         default: return proto;
@@ -142,12 +141,7 @@ function openInstallModal(proto) {
     if (vlessOpts) vlessOpts.style.display = 'none';
     if (naiveOpts) naiveOpts.style.display = 'none';
 
-    if (proto === 'dns') {
-        portLabel.textContent = _('port') + ' (Internal)';
-        portInput.value = '53';
-        portInput.disabled = true;
-        portHint.textContent = _('internal_network_hint');
-    } else if (proto === 'telemt') {
+    if (proto === 'telemt') {
         portLabel.textContent = _('port') + ' (TCP)';
         portInput.value = '443';
         portInput.disabled = false;

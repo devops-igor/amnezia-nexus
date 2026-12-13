@@ -14,7 +14,9 @@ func TestProtocolValidationAndNormalization(t *testing.T) {
 		{"awg", "awg", true},
 		{"xray", "xray", false},
 		{"telemt", "telemt", true},
-		{"dns", "dns", true},
+		// The retired DNS protocol is refused, and normalization does not rewrite
+		// it, so no request can smuggle the value through an alias.
+		{"dns", "dns", false},
 		{"awg2", "awg", true},
 		{"awg_legacy", "awg", true},
 		{"unknown_proto", "unknown_proto", false},
@@ -492,7 +494,7 @@ func TestAdditionalRequestModelsValidation(t *testing.T) {
 
 func TestContainerAndConfigPathMapping(t *testing.T) {
 	for proto, wantContainer := range map[string]string{
-		"awg": "amnezia-awg", "awg2": "amnezia-awg", "telemt": "telemt", "dns": "amnezia-dns",
+		"awg": "amnezia-awg", "awg2": "amnezia-awg", "telemt": "telemt",
 	} {
 		got, ok := ContainerNameForProtocol(proto)
 		if !ok || got != wantContainer {
@@ -502,9 +504,14 @@ func TestContainerAndConfigPathMapping(t *testing.T) {
 	if _, ok := ContainerNameForProtocol("awg; malicious-cmd"); ok {
 		t.Errorf("ContainerNameForProtocol should reject injection-style input")
 	}
+	// The retired DNS protocol must not yield a container name: nothing in this
+	// build can address a DNS container.
+	if got, ok := ContainerNameForProtocol("dns"); ok || got != "" {
+		t.Errorf("ContainerNameForProtocol(\"dns\") = (%q, %v), want (\"\", false)", got, ok)
+	}
 
 	for proto, wantPath := range map[string]string{
-		"awg": "/opt/amnezia/awg/awg0.conf", "dns": "/opt/amnezia/dns/unbound.conf", "telemt": "/opt/mtproxyl/settings.conf",
+		"awg": "/opt/amnezia/awg/awg0.conf", "telemt": "/opt/mtproxyl/settings.conf",
 	} {
 		got, ok := ConfigPathForProtocol(proto)
 		if !ok || got != wantPath {
@@ -513,6 +520,9 @@ func TestContainerAndConfigPathMapping(t *testing.T) {
 	}
 	if _, ok := ConfigPathForProtocol("../../etc/shadow"); ok {
 		t.Errorf("ConfigPathForProtocol should reject path-injection input")
+	}
+	if got, ok := ConfigPathForProtocol("dns"); ok || got != "" {
+		t.Errorf("ConfigPathForProtocol(\"dns\") = (%q, %v), want (\"\", false)", got, ok)
 	}
 }
 

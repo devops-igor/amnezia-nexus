@@ -54,7 +54,7 @@ deployment.
 
 The server page's width contract is panel-side as well: the harness seeds one
 server row, and the suite measures the page the panel renders at three viewports,
-in both themes, for each of the three panels. No protocol installation or SSH
+in both themes, for every panel the page hosts. No protocol installation or SSH
 endpoint participates in the measurement, so a local fixture is the whole
 contract rather than a weaker version of it.
 

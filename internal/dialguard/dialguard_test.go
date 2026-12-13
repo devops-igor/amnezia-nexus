@@ -113,8 +113,6 @@ var dialSites = []dialSite{
 	{"internal/handlers/gigahost.go", "gigahost.NewClient", viaNotAServer, "provider REST API client, not a host connection"},
 	{"internal/manager/awg/health/probe.go", "net.Dialer", viaNotAServer, "AWG handshake sender: takes an endpoint string and holds no server identity; every caller is a guarded loop or the guarded dispatch"},
 	{"internal/manager/awg/health/probe.go", "DialContext", viaNotAServer, "same handshake sender"},
-	{"internal/manager/dns/unbound.go", "net.Dialer", viaNotAServer, "UDP check against the configured resolver, not a managed server"},
-	{"internal/manager/dns/unbound.go", "DialContext", viaNotAServer, "same resolver check"},
 	{"internal/manager/xray/scanner/probe.go", "net.Dialer", viaNotAServer, "reality candidate scan against public domains, not a managed server"},
 	{"internal/manager/xray/scanner/probe.go", "Dialer", viaNotAServer, "candidate scan dialer field"},
 	{"internal/manager/xray/scanner/probe.go", "DialContext", viaNotAServer, "candidate scan dial"},
