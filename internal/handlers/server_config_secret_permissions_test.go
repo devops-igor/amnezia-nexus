@@ -34,7 +34,7 @@ func TestSaveServerConfigHandlerSecretPermissions(t *testing.T) {
 	}{
 		{protocol: models.ProtocolVLESS, wantMode: 0600},
 		{protocol: models.ProtocolNaive, wantMode: 0600},
-		{protocol: "dns", wantMode: 0644},
+		{protocol: "telemt", wantMode: 0644},
 	}
 	for _, tt := range tests {
 		t.Run(tt.protocol, func(t *testing.T) {

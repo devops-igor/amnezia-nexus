@@ -356,20 +356,20 @@ const d = w.document;
     await w.submitEditHost();
     assert(apiCalls.some(c => c.url === '/api/servers/42/host' && c.body && c.body.host === 'vpn.newhost.net'), 'submitEditHost with valid host must post updated host');
 
-    // Flow 4.5: switchCategory
-    w.switchCategory('services');
-    assert(!d.getElementById('services-grid').classList.contains('hidden'), 'services-grid must be visible');
-    assert(d.getElementById('protocols-grid').classList.contains('hidden'), 'protocols-grid must be hidden');
-    assert(d.getElementById('tab-services').classList.contains('active'), 'tab-services must be active');
+    // Flow 4.5: switchCategory between the two remaining categories
+    w.switchCategory('management');
+    assert(!d.getElementById('management-grid').classList.contains('hidden') && d.getElementById('protocols-grid').classList.contains('hidden'), 'management view shows management and hides protocols');
+    assert(d.getElementById('tab-management').classList.contains('active'), 'tab-management must be active');
 
     w.switchCategory('protocols');
-    assert(!d.getElementById('protocols-grid').classList.contains('hidden'), 'protocols-grid must be visible');
-    assert(d.getElementById('services-grid').classList.contains('hidden'), 'services-grid must be hidden');
+    assert(!d.getElementById('protocols-grid').classList.contains('hidden') && d.getElementById('management-grid').classList.contains('hidden'), 'protocols view restores the protocol grid');
+    // The retired AmneziaDNS surface must be absent from the page, not merely hidden.
+    assert(!d.getElementById('proto-dns') && !d.getElementById('dns-install-btn') && !d.getElementById('tab-services'), 'the retired DNS surface must be absent');
+    for (const p of ['awg', 'telemt', 'vless', 'naive']) assert(d.getElementById('proto-' + p), p + ' card must render');
 
     // Flow 4.6: getProtoTitle
     assert.strictEqual(w.getProtoTitle('awg'), 'AmneziaWG');
     assert.strictEqual(w.getProtoTitle('telemt'), 'MTProxyL');
-    assert.strictEqual(w.getProtoTitle('dns'), 'AmneziaDNS');
     assert.strictEqual(w.getProtoTitle('other'), 'other');
 
     // Flow 4.7: server telemetry & reachability execution

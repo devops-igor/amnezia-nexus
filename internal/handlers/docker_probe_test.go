@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/dns"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
@@ -314,5 +313,4 @@ func TestDockerPresenceProbe_LogFailureSkipsSuccess(t *testing.T) {
 // vacuous.
 var (
 	_ = awg.AWGContainerNames
-	_ = dns.DNSContainerName
 )

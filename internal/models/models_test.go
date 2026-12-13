@@ -14,7 +14,9 @@ func TestProtocolValidationAndNormalization(t *testing.T) {
 		{"awg", "awg", true},
 		{"xray", "xray", false},
 		{"telemt", "telemt", true},
-		{"dns", "dns", true},
+		// AmneziaDNS is retired. Stored rows may still carry the name, so
+		// NormalizeProtocol keeps it verbatim while IsValidProtocol refuses it.
+		{"dns", "dns", false},
 		{"awg2", "awg", true},
 		{"awg_legacy", "awg", true},
 		{"unknown_proto", "unknown_proto", false},
@@ -492,7 +494,7 @@ func TestAdditionalRequestModelsValidation(t *testing.T) {
 
 func TestContainerAndConfigPathMapping(t *testing.T) {
 	for proto, wantContainer := range map[string]string{
-		"awg": "amnezia-awg", "awg2": "amnezia-awg", "telemt": "telemt", "dns": "amnezia-dns",
+		"awg": "amnezia-awg", "awg2": "amnezia-awg", "telemt": "telemt",
 	} {
 		got, ok := ContainerNameForProtocol(proto)
 		if !ok || got != wantContainer {
@@ -502,9 +504,14 @@ func TestContainerAndConfigPathMapping(t *testing.T) {
 	if _, ok := ContainerNameForProtocol("awg; malicious-cmd"); ok {
 		t.Errorf("ContainerNameForProtocol should reject injection-style input")
 	}
+	// A stored AmneziaDNS row must not yield a container name: nothing in this
+	// build can address a DNS container any more.
+	if got, ok := ContainerNameForProtocol("dns"); ok || got != "" {
+		t.Errorf("ContainerNameForProtocol(\"dns\") = (%q, %v), want (\"\", false)", got, ok)
+	}
 
 	for proto, wantPath := range map[string]string{
-		"awg": "/opt/amnezia/awg/awg0.conf", "dns": "/opt/amnezia/dns/unbound.conf", "telemt": "/opt/mtproxyl/settings.conf",
+		"awg": "/opt/amnezia/awg/awg0.conf", "telemt": "/opt/mtproxyl/settings.conf",
 	} {
 		got, ok := ConfigPathForProtocol(proto)
 		if !ok || got != wantPath {
@@ -513,6 +520,9 @@ func TestContainerAndConfigPathMapping(t *testing.T) {
 	}
 	if _, ok := ConfigPathForProtocol("../../etc/shadow"); ok {
 		t.Errorf("ConfigPathForProtocol should reject path-injection input")
+	}
+	if got, ok := ConfigPathForProtocol("dns"); ok || got != "" {
+		t.Errorf("ConfigPathForProtocol(\"dns\") = (%q, %v), want (\"\", false)", got, ok)
 	}
 }
 

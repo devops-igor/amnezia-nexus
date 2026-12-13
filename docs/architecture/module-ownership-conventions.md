@@ -90,7 +90,7 @@ the new value.
 | `internal/manager/` | Manager interfaces and shared helpers (`manager.go`). |
 | `internal/manager/awg/` | Low-level WireGuard / AmneziaWG management on a remote host: CLI execution, interface and peer config generation (`peer_config.go`), remote server lock (`awg_lock.go`). Subpackages: `health/` (probes), `cps/` (obfuscation packet framing). |
 | `internal/manager/ssh/` | SSH transport used by all remote managers. |
-| `internal/manager/dns/`, `internal/manager/mtproxyl/` | DNS and MTProxy remote service managers. |
+| `internal/manager/mtproxyl/` | MTProxy remote service manager. |
 
 Managers are device abstractions. They talk to hosts; they do not know about HTTP, sessions, or the VPN service.
 
@@ -157,7 +157,7 @@ internal/service/*        internal/vpn  (and its subpackages)
   |                          |
   +------------+-------------+
                v
-internal/manager/*   (awg, dns, mtproxyl, ssh)
+internal/manager/*   (awg, mtproxyl, ssh)
                |
                v
 internal/database

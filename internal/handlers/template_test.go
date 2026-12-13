@@ -207,6 +207,9 @@ func TestTemplateEngineAndHelpers(t *testing.T) {
 		if protoTitleFn("telemt") != "MTProxyL" {
 			t.Errorf("proto_title(telemt) = %q", protoTitleFn("telemt"))
 		}
+		// A stored record may still name the retired protocol; proto_title keeps
+		// labelling it so the dashboard and connections page render the row
+		// instead of a bare upper-cased key.
 		if protoTitleFn("dns") != "AmneziaDNS" {
 			t.Errorf("proto_title(dns) = %q", protoTitleFn("dns"))
 		}

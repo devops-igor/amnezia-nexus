@@ -116,7 +116,6 @@
   "description_label": "Description (opt.)",
   "disabled": "Disabled",
   "disabling": "Disabling",
-  "dns_desc": "Personal DNS server to block ads and protect the privacy of your queries.",
   "docker_not_installed": "Docker not installed",
   "docker_ok": "Docker",
   "domain_label": "Domain name",

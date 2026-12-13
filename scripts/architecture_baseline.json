@@ -162,9 +162,6 @@
     "internal/manager/awg/remote_lock_hardening_test.go": 1624,
     "internal/manager/awg/shell_escape_test.go": 1000,
     "internal/manager/awg/timing_ranges_review_34_test.go": 1000,
-    "internal/manager/dns/dns.go": 1000,
-    "internal/manager/dns/dns_test.go": 1000,
-    "internal/manager/dns/unbound.go": 1000,
     "internal/manager/manager.go": 1000,
     "internal/manager/manager_test.go": 1000,
     "internal/manager/mtproxyl/mtproxyl.go": 1000,
@@ -1942,33 +1939,6 @@
       "ceiling": 1000,
       "bytes": 1465,
       "component": "Test Suites",
-      "language": "Go",
-      "churn_30d": 0,
-      "churn_90d": 1
-    },
-    "internal/manager/dns/dns.go": {
-      "lines": 198,
-      "ceiling": 1000,
-      "bytes": 7238,
-      "component": "Go Production (WireGuard Manager)",
-      "language": "Go",
-      "churn_30d": 0,
-      "churn_90d": 3
-    },
-    "internal/manager/dns/dns_test.go": {
-      "lines": 532,
-      "ceiling": 1000,
-      "bytes": 15521,
-      "component": "Test Suites",
-      "language": "Go",
-      "churn_30d": 1,
-      "churn_90d": 4
-    },
-    "internal/manager/dns/unbound.go": {
-      "lines": 134,
-      "ceiling": 1000,
-      "bytes": 3124,
-      "component": "Go Production (WireGuard Manager)",
       "language": "Go",
       "churn_30d": 0,
       "churn_90d": 1

@@ -465,7 +465,7 @@ Amnezia Nexus targets compliance with a strict Content Security Policy (`default
 2. **`web/templates/server.html`**:
    - *Static Actions*:
      * Header Actions: Rename server button (`onclick="openRenameServerModal({{ .server.ID }}, '{{ .server.Name }}')"`), Edit host button (`onclick="openEditHostModal({{ .server.ID }}, '{{ .server.Host }}')"`), Check server button (`onclick="checkServer()"`).
-     * Navigation Tabs: Category tabs (`onclick="switchCategory('protocols')"` / `'services'` / `'management'`).
+     * Navigation Tabs: Category tabs (`onclick="switchCategory('protocols')"` / `'management'`).
      * Management Action Buttons: `rebootServer()`, `clearServer()`, `removeServer()`, `checkServer()`.
      * Connection Controls: `#connProtoSelect` (`onchange="loadConnections()"`), `#openAddConnectionModal()`.
      * Modals & Wizards: `#installModal` cancel/submit (`onclick="installProtocol()"`), `#addConnectionModal` cancel/submit (`onclick="addConnection()"`), `#configModal` tabs (`onclick="switchConfigTab('conf')"` / `'vpn'` / `'qr'`), copy/download buttons (`UI.copy`, `UI.downloadFile`), `#serverConfigModal` save/copy/download (`onclick="saveServerConfig()"`), rename/edit host modal cancel/submit.

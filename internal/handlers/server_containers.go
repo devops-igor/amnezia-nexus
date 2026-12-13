@@ -17,6 +17,13 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
+// clearServerContainers names every protocol container an administrative host
+// wipe stops and removes before the panel deletes /opt/amnezia. "amnezia-dns"
+// stays on this list even though AmneziaDNS is no longer a managed protocol: the
+// wipe deletes the directory that container mounts, so leaving it running would
+// strand a live resolver whose configuration no longer exists. This is teardown
+// of a host the operator is clearing, not DNS management — no other code path
+// names that container.
 var clearServerContainers = []string{
 	"amnezia-awg",
 	"amnezia-awg2",
@@ -60,6 +67,10 @@ func (h *Handlers) teardownServerContainers(ctx context.Context, client ssh.SSHC
 			}
 		}
 	}
+	// The AmneziaDNS bridge is removed here because a host wipe is expected to
+	// leave no container network behind; it is part of that teardown, not a DNS
+	// capability. `docker network rm` fails while a container is still attached,
+	// which is why the DNS container above stays in the same list.
 	netCmd := "docker network rm amnezia-dns-net"
 	if out, errOut, code, err := client.RunSudoCommand(ctx, netCmd); err != nil || code != 0 {
 		combined := strings.ToLower(out + " " + errOut)
@@ -273,11 +284,6 @@ func (h *Handlers) queryProtocolsStatus(ctx context.Context, server *models.Serv
 	if h.mtproxylMgr != nil {
 		if status, err := h.mtproxylMgr.GetServerStatus(ctx, server); err == nil {
 			protocolsStatus["telemt"] = status
-		}
-	}
-	if h.dnsMgr != nil {
-		if status, err := h.dnsMgr.GetServerStatus(ctx, server); err == nil {
-			protocolsStatus["dns"] = status
 		}
 	}
 	if h.xrayMgr != nil {

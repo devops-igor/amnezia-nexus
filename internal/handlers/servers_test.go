@@ -258,7 +258,7 @@ func TestServerHandlers(t *testing.T) {
 		sAll := &models.Server{Name: "All-Proto-Server", Host: "1.1.1.3", SSHUser: "root", Protocols: make(map[string]any)}
 		sAllID, _ := db.CreateServer(ctx, sAll)
 
-		for _, p := range []string{"awg", "telemt", "dns"} {
+		for _, p := range []string{"awg", "telemt"} {
 			body, _ := json.Marshal(models.InstallProtocolRequest{Protocol: p, Port: "443"})
 			req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/install", sAllID), bytes.NewReader(body))
 			w := httptest.NewRecorder()
@@ -430,7 +430,7 @@ func TestServerHandlers(t *testing.T) {
 		sCfg := &models.Server{Name: "Cfg-Server", Host: "1.1.1.4", SSHUser: "root", Protocols: map[string]any{"awg": map[string]any{"installed": true}, "telemt": map[string]any{"installed": true}, "dns": map[string]any{"installed": true}}}
 		sCfgID, _ := db.CreateServer(ctx, sCfg)
 
-		for _, p := range []string{"awg", "telemt", "dns"} {
+		for _, p := range []string{"awg", "telemt"} {
 			bodyGet, _ := json.Marshal(models.ProtocolRequest{Protocol: p})
 			reqGet := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/server_config", sCfgID), bytes.NewReader(bodyGet))
 			wGet := httptest.NewRecorder()

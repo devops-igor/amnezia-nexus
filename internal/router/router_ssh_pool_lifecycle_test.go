@@ -16,7 +16,6 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/handlers"
 	"github.com/devops-igor/amnezia-nexus/internal/manager"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/dns"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
@@ -69,14 +68,12 @@ func newTestRouterWithPool(
 		awgMgr.SetIPAllocator(db)
 	}
 	mtproxylMgr := mtproxyl.NewMTProxyLManager(pool)
-	dnsMgr := dns.NewDNSManager(pool)
 	xrayMgr := xray.NewXrayManager(pool)
 	naiveMgr := naive.NewNaiveManager(pool)
 
 	reg := manager.NewRegistry()
 	reg.Register(awgMgr)
 	reg.Register(mtproxylMgr)
-	reg.Register(dnsMgr)
 	reg.Register(xrayMgr)
 	reg.Register(naiveMgr)
 
@@ -88,7 +85,6 @@ func newTestRouterWithPool(
 		SSHPool:         pool,
 		AWGManager:      awgMgr,
 		MTProxyLManager: mtproxylMgr,
-		DNSManager:      dnsMgr,
 		XrayManager:     xrayMgr,
 		NaiveManager:    naiveMgr,
 		VPNService:      vpnSvc,

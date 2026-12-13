@@ -29,7 +29,7 @@ NARROW_PHONE = (320, 640)
 WIDE = [(1024, 768), (1440, 900)]
 VIEWPORTS = [PHONE, NARROW_PHONE, *WIDE]
 
-PANELS = ("protocols", "services", "management")
+PANELS = ("protocols", "management")
 THEMES = ("dark", "light")
 LOCALES = ("en", "ru", "fr", "zh", "fa")
 
@@ -168,7 +168,7 @@ ROW_PROBE = r"""() => {
     grid: grid,
     activeCount: row.querySelectorAll('button.active').length,
     currentCount: row.querySelectorAll('[aria-current="true"]').length,
-    visiblePanels: ['protocols-grid', 'services-grid', 'management-grid']
+    visiblePanels: ['protocols-grid', 'management-grid']
       .filter(id => {
         const el = document.getElementById(id);
         return el && !el.classList.contains('hidden');
@@ -549,7 +549,7 @@ def test_server_focused_tab_stays_clear_of_the_shell_bars(
         )
 
     # Enter and Space select the focused tab and leave focus on the control.
-    for key, expected in (("Enter", "services"), (" ", "management")):
+    for key, expected in (("Enter", "management"), (" ", "protocols")):
         page.focus(f"#tab-{expected}")
         page.keyboard.press(key)
         page.wait_for_function(
@@ -685,7 +685,7 @@ def test_server_tab_state_change_is_immediate_under_reduced_motion(
     page.emulate_media(reduced_motion="no-preference")
     open_server_page(page, base_url)
     settle(page)
-    allowed = page.evaluate(SWITCH_PROBE, "tab-services")
+    allowed = page.evaluate(SWITCH_PROBE, "tab-management")
     assert allowed["reducedMotion"] is False, allowed
     assert allowed["panelVisible"] is True, allowed
     assert allowed["before"]["fontWeight"] != allowed["settled"]["fontWeight"], allowed
@@ -698,7 +698,7 @@ def test_server_tab_state_change_is_immediate_under_reduced_motion(
     for tab in PANELS:
         open_server_page(page, base_url)  # a fresh page rests on Protocols
         if tab == "protocols":
-            select_panel(page, "services")  # so the probe starts from a resting tab
+            select_panel(page, "management")  # so the probe starts from a resting tab
         settle(page)
         probe = page.evaluate(SWITCH_PROBE, f"tab-{tab}")
         where = f"{width}/{tab}"

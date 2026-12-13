@@ -304,6 +304,14 @@ func TestInstall_CreatesAWG2Container_CommandsAndConfig(t *testing.T) {
 	ctx := context.Background()
 	client := newMockAWGSSHClient()
 	var commandsRun []string
+	// The prep step runs as a script, so the DNS bridge would have been created
+	// there rather than in a recorded command; capture scripts too so the
+	// absence assertion below can see the whole install.
+	var scriptsRun []string
+	client.sudoScriptHandler = func(script string) (string, string, int, error) {
+		scriptsRun = append(scriptsRun, script)
+		return "OK", "", 0, nil
+	}
 
 	client.sudoCmdHandler = func(cmd string) (string, string, int, error) {
 		commandsRun = append(commandsRun, cmd)
@@ -383,8 +391,13 @@ func TestInstall_CreatesAWG2Container_CommandsAndConfig(t *testing.T) {
 	if !foundRun {
 		t.Errorf("expected docker run command with --name amnezia-awg2")
 	}
-	if !foundNetwork {
-		t.Errorf("expected docker network connect command targeting amnezia-awg2")
+	if foundNetwork {
+		t.Errorf("AWG install must not create or join the retired amnezia-dns-net bridge; found a docker network command")
+	}
+	for _, script := range scriptsRun {
+		if strings.Contains(script, "amnezia-dns") {
+			t.Errorf("AWG install script still references the retired DNS bridge: %s", script)
+		}
 	}
 	if !foundKeygen {
 		t.Errorf("expected keygen docker exec command targeting amnezia-awg2")

@@ -10,7 +10,6 @@
   "internal/manager/awg": 49.8,
   "internal/manager/awg/cps": 1.0,
   "internal/manager/awg/health": 9.9,
-  "internal/manager/dns": 1.0,
   "internal/manager/mtproxyl": 1.0,
   "internal/manager/naive": 2.0,
   "internal/manager/ssh": 7.8,

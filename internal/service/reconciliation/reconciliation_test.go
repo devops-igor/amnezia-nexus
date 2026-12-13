@@ -452,7 +452,7 @@ func TestReconciler_AdditionalBranches(t *testing.T) {
 	_ = sIDEmpty
 }
 
-func TestReconciler_DNSTeleMTErrorsPreserveProtocols(t *testing.T) {
+func TestReconciler_UnmanagedDNSAndFailingTelemtPreserveProtocols(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
@@ -493,8 +493,8 @@ func TestReconciler_DNSTeleMTErrorsPreserveProtocols(t *testing.T) {
 	})
 
 	reg := newMockRegistry()
-	// Both managers report transient errors (e.g. docker daemon stopped / CLI error)
-	reg.Register(&mockStatusProtocolManager{proto: "dns", returnError: true})
+	// No manager claims the retired protocol, so no remote check can retire it;
+	// the live protocol's check fails transiently (e.g. docker daemon stopped).
 	reg.Register(&mockStatusProtocolManager{proto: "telemt", returnError: true})
 
 	r := New(db, reg)
@@ -511,7 +511,7 @@ func TestReconciler_DNSTeleMTErrorsPreserveProtocols(t *testing.T) {
 	// Protocols must be preserved
 	srv, _ := db.GetServer(ctx, sID)
 	if _, ok := srv.Protocols["dns"]; !ok {
-		t.Errorf("expected dns protocol to be preserved on error")
+		t.Errorf("expected the retired dns row to be preserved: no manager claims it")
 	}
 	if _, ok := srv.Protocols["telemt"]; !ok {
 		t.Errorf("expected telemt protocol to be preserved on error")

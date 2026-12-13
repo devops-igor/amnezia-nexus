@@ -18,7 +18,6 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/manager"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/dns"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -76,7 +75,6 @@ func setupTestHandlers(t *testing.T) (*Handlers, *database.DB, *config.Config) {
 	reg := manager.NewRegistry()
 	reg.Register(&mockProtocolManager{protocol: "awg"})
 	reg.Register(&mockProtocolManager{protocol: "telemt"})
-	reg.Register(&mockProtocolManager{protocol: "dns"})
 
 	h := NewHandlers(Dependencies{
 		Config:     cfg,
@@ -96,11 +94,9 @@ func setupTestHandlersWithMockSSH(t *testing.T, client *testMockSSHClient) (*Han
 	h.sshPool = mockPool
 	h.awgMgr = awg.NewAWGManager(mockPool)
 	h.mtproxylMgr = mtproxyl.NewMTProxyLManager(mockPool)
-	h.dnsMgr = dns.NewDNSManager(mockPool)
 	h.registry = manager.NewRegistry()
 	h.registry.Register(h.awgMgr)
 	h.registry.Register(h.mtproxylMgr)
-	h.registry.Register(h.dnsMgr)
 	if h.vpnSvc != nil {
 		h.vpnSvc.SetAWGStatusProvider(h.awgMgr)
 	}
@@ -633,15 +629,19 @@ func TestHandlersHelpers(t *testing.T) {
 			SSHPool:         mockPool,
 			AWGManager:      awg.NewAWGManager(mockPool),
 			MTProxyLManager: mtproxyl.NewMTProxyLManager(mockPool),
-			DNSManager:      dns.NewDNSManager(mockPool),
 		})
 		if hAuto.registry == nil {
 			t.Fatalf("expected registry to be auto-created")
 		}
-		for _, p := range []string{"awg", "telemt", "dns"} {
+		for _, p := range []string{"awg", "telemt"} {
 			if _, err := hAuto.GetProtocolManager(p); err != nil {
 				t.Errorf("expected manager registered for %s, got err: %v", p, err)
 			}
+		}
+		// AmneziaDNS is retired: no dependency wires a manager for it, so the
+		// resolver must refuse it rather than hand back a DNS manager.
+		if mgr, err := hAuto.GetProtocolManager("dns"); err == nil || mgr != nil {
+			t.Errorf("expected dns to have no manager, got mgr=%v err=%v", mgr, err)
 		}
 
 		// NewHandlers with nothing set
@@ -658,8 +658,8 @@ func TestHandlersHelpers(t *testing.T) {
 		if mgr, err := h.GetProtocolManager("telemt"); err != nil || mgr == nil {
 			t.Errorf("expected telemt manager, got err: %v", err)
 		}
-		if mgr, err := h.GetProtocolManager("dns"); err != nil || mgr == nil {
-			t.Errorf("expected dns manager, got err: %v", err)
+		if mgr, err := h.GetProtocolManager("dns"); err == nil || mgr != nil {
+			t.Errorf("expected dns to be refused, got mgr=%v err=%v", mgr, err)
 		}
 		if _, err := h.GetProtocolManager("unknown_proto"); err == nil {
 			t.Errorf("expected error for unknown protocol")
@@ -677,7 +677,6 @@ func TestHandlersHelpers(t *testing.T) {
 	hNoReg := &Handlers{
 		awgMgr:      awg.NewAWGManager(nil),
 		mtproxylMgr: mtproxyl.NewMTProxyLManager(nil),
-		dnsMgr:      dns.NewDNSManager(nil),
 	}
 	if _, err := hNoReg.GetProtocolManager("awg"); err != nil {
 		t.Errorf("expected awg without registry, got err: %v", err)
@@ -685,8 +684,8 @@ func TestHandlersHelpers(t *testing.T) {
 	if _, err := hNoReg.GetProtocolManager("telemt"); err != nil {
 		t.Errorf("expected telemt without registry, got err: %v", err)
 	}
-	if _, err := hNoReg.GetProtocolManager("dns"); err != nil {
-		t.Errorf("expected dns without registry, got err: %v", err)
+	if _, err := hNoReg.GetProtocolManager("dns"); err == nil {
+		t.Errorf("expected dns to be refused without registry")
 	}
 
 	// GetSSHClient with nil sshPool or nil server
