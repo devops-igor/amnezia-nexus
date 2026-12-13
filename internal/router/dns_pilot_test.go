@@ -137,11 +137,17 @@ type pilotFixture struct {
 
 func newPilotFixture(t *testing.T, allowNone bool) pilotFixture {
 	t.Helper()
+	return newPilotFixtureUser(t, allowNone, "dns-fixture")
+}
+
+// newPilotFixtureUser builds the same fixture for a named enrolled account.
+func newPilotFixtureUser(t *testing.T, allowNone bool, user string) pilotFixture {
+	t.Helper()
 	db, cfg := setupTestRouterDB(t)
 	createPilotActors(t, db)
 	signer, private := newDNSFixtureKey(t)
-	peer := newDNSDockerPeer(t, signer.PublicKey(), allowNone)
-	row := &models.Server{Name: "pilot", Host: "127.0.0.1", SSHPort: peer.port, SSHUser: "dns-fixture", SSHKey: private}
+	peer := newDNSDockerPeerUser(t, signer.PublicKey(), allowNone, user)
+	row := &models.Server{Name: "pilot", Host: "127.0.0.1", SSHPort: peer.port, SSHUser: user, SSHKey: private}
 	row.ID = createPilotRow(t, db, row)
 	fixture := pilotFixture{peer: peer, db: db, pool: ssh.NewSSHClientPool(ssh.PoolConfig{}, db), cfg: cfg, row: row}
 	fixture.enroll(t, signer.PublicKey())
@@ -471,7 +477,6 @@ func TestDNSPilotStrictCheckoutRefusals(t *testing.T) {
 	}{
 		{name: "password even alongside key", mutate: func(row *models.Server) { row.SSHPass = "fixture-only" }},
 		{name: "missing key", mutate: func(row *models.Server) { row.SSHKey = "" }},
-		{name: "root", mutate: func(row *models.Server) { row.SSHUser = "root" }},
 		{name: "different account", mutate: func(row *models.Server) { row.SSHUser = "other" }},
 		{name: "different port", mutate: func(row *models.Server) { row.SSHPort++ }},
 		{name: "provider absent", absent: true},
@@ -518,6 +523,40 @@ func TestDNSPilotStrictCheckoutRefusals(t *testing.T) {
 		_, f.row.SSHKey = newDNSFixtureKey(t)
 		if client, err := f.pool.GetDNSPilot(t.Context(), f.row, ssh.DNSPilotBinding(f.cfg.DNSPilot)); err == nil || client != nil || f.peer.connections.Load() != 0 {
 			t.Fatalf("alternate key was not refused before dialing: %v", err)
+		}
+	})
+}
+
+func TestDNSPilotEnrollsRoot(t *testing.T) {
+	f := newPilotFixtureUser(t, false, "root")
+	intent := defaultPilotIntent()
+	checkPilotReply(t, f.submit(t, intent, '2'), 202, "", f.row.ID, intent, '2', "accepted")
+	if f.peer.auth.Load() == 0 {
+		t.Fatal("root enrollment did not authenticate with the approved signer")
+	}
+	commands, published := f.peer.observed()
+	requirePilotCommands(t, commands, append(dnsWriteCommandFixture(), dnsReadCommandFixture()...))
+	for _, command := range commands {
+		if strings.Contains(command, "sudo") {
+			t.Fatalf("a root command still carries a sudo wrapper: %q", command)
+		}
+	}
+	if op := f.operation(t, intent.operation); op.State != database.DNSStateVerified || !bytes.Equal(published, op.Candidate) {
+		t.Fatalf("root-driven operation = %+v", op)
+	}
+	if receipt := f.receiptState(t, intent, '3'); receipt["state"] != database.DNSStateVerified {
+		t.Fatalf("root receipt = %v", receipt)
+	}
+
+	t.Run("without the pin", func(t *testing.T) {
+		g := newPilotFixtureUser(t, false, "root")
+		if _, err := g.db.DeleteKnownHost(t.Context(), g.row.ID); err != nil {
+			t.Fatal(err)
+		}
+		client, err := g.pool.GetDNSPilot(t.Context(), g.row, ssh.DNSPilotBinding(g.cfg.DNSPilot))
+		if err == nil || client != nil || g.pool.Len() != 0 || g.peer.connections.Load() != 0 {
+			t.Fatalf("root without a pin was not refused before dialing: err=%v client=%v pool=%d connections=%d",
+				err, client != nil, g.pool.Len(), g.peer.connections.Load())
 		}
 	})
 }

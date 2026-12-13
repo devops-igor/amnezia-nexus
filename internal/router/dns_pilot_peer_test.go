@@ -27,15 +27,15 @@ import (
 // the package constants: a drift in the dispatched text has to fail the test,
 // not follow it.
 const (
-	dnsInstallCandidate = "/usr/bin/sudo -n -- install -m 0644 /dev/stdin /srv/nexus-dns/staging/poc.nexus.test.zone.next"
-	dnsCheckCandidate   = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose run --rm --no-deps --pull never --entrypoint named-checkzone -v /srv/nexus-dns/staging:/candidate:ro dns poc.nexus.test. /candidate/poc.nexus.test.zone.next"
-	dnsInstallConfig    = "/usr/bin/sudo -n -- install -m 0644 /srv/nexus-dns/staging/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone.next"
-	dnsPublish          = "/usr/bin/sudo -n -- mv -f /srv/nexus-dns/config/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone"
-	dnsRecreate         = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose up -d --no-deps --force-recreate --pull never --wait --wait-timeout 30 dns"
+	dnsInstallCandidate = "install -m 0644 /dev/stdin /srv/nexus-dns/staging/poc.nexus.test.zone.next"
+	dnsCheckCandidate   = "cd /srv/nexus-dns && docker compose run --rm --no-deps --pull never --entrypoint named-checkzone -v /srv/nexus-dns/staging:/candidate:ro dns poc.nexus.test. /candidate/poc.nexus.test.zone.next"
+	dnsInstallConfig    = "install -m 0644 /srv/nexus-dns/staging/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone.next"
+	dnsPublish          = "mv -f /srv/nexus-dns/config/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone"
+	dnsRecreate         = "cd /srv/nexus-dns && docker compose up -d --no-deps --force-recreate --pull never --wait --wait-timeout 30 dns"
 	dnsReadDigest       = "sha256sum /srv/nexus-dns/config/poc.nexus.test.zone"
-	dnsReadContainer    = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose ps --all --format json dns"
-	dnsReadApex         = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. A +norecurse +time=1 +tries=1"
-	dnsReadSerial       = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. SOA +norecurse +time=1 +tries=1"
+	dnsReadContainer    = "cd /srv/nexus-dns && docker compose ps --all --format json dns"
+	dnsReadApex         = "cd /srv/nexus-dns && docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. A +norecurse +time=1 +tries=1"
+	dnsReadSerial       = "cd /srv/nexus-dns && docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. SOA +norecurse +time=1 +tries=1"
 
 	dnsZoneFixturePath = "/srv/nexus-dns/config/poc.nexus.test.zone"
 )
@@ -113,6 +113,13 @@ func newDNSFixtureKey(t *testing.T) (gossh.Signer, string) {
 // published zone (serial 1, apex 203.0.113.10) and a healthy container.
 func newDNSDockerPeer(t *testing.T, key gossh.PublicKey, allowNone bool) *dnsDockerPeer {
 	t.Helper()
+	return newDNSDockerPeerUser(t, key, allowNone, "dns-fixture")
+}
+
+// newDNSDockerPeerUser pins the account the double accepts. Root is a normal
+// enrolled account here; only the key and the pin carry authority.
+func newDNSDockerPeerUser(t *testing.T, key gossh.PublicKey, allowNone bool, user string) *dnsDockerPeer {
+	t.Helper()
 	hostSigner, _ := newDNSFixtureKey(t)
 	p := &dnsDockerPeer{
 		pin:       gossh.FingerprintSHA256(hostSigner.PublicKey()),
@@ -126,7 +133,7 @@ func newDNSDockerPeer(t *testing.T, key gossh.PublicKey, allowNone bool) *dnsDoc
 			if hook := p.authHook.Load(); hook != nil {
 				(*hook)()
 			}
-			if conn.User() != "dns-fixture" || !bytes.Equal(offered.Marshal(), key.Marshal()) {
+			if conn.User() != user || !bytes.Equal(offered.Marshal(), key.Marshal()) {
 				return nil, errors.New("wrong fixture account or signer")
 			}
 			return nil, nil

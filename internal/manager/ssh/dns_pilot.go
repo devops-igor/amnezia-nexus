@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -24,34 +23,33 @@ var ErrDNSPilotAuthority = errors.New("SSH DNS pilot authority not established")
 // run on the enrolled server over the pinned key-only transport; candidate
 // bytes only ever travel over stdin.
 //
-// Two mechanical adaptations from the contract's text are deliberate. The
-// `/usr/bin/sudo -n --` prefix supplies the installation-authorized privilege
-// because the pilot enrollment refuses a root account and password auth; the
-// compose commands carry `cd /srv/nexus-dns &&` because the contract names that
-// working directory and the deployment evidence ran them exactly this way. No
-// other text is synthesized, and no caller-supplied value is interpolated into
-// a command.
+// One mechanical adaptation from the contract's text is deliberate: the compose
+// commands carry `cd /srv/nexus-dns &&` because the contract names that working
+// directory and the deployment evidence ran them exactly this way. The commands
+// run directly as the enrolled account, which is root like the rest of the
+// fleet, so no sudo wrapper is applied. No other text is synthesized, and no
+// caller-supplied value is interpolated into a command.
 const (
 	// DNSPilotInstallCandidate writes the candidate to the staging path.
-	DNSPilotInstallCandidate = "/usr/bin/sudo -n -- install -m 0644 /dev/stdin /srv/nexus-dns/staging/poc.nexus.test.zone.next"
+	DNSPilotInstallCandidate = "install -m 0644 /dev/stdin /srv/nexus-dns/staging/poc.nexus.test.zone.next"
 	// DNSPilotCheckCandidate runs the image's own zone checker in a throwaway
 	// container; the serving container is not touched.
-	DNSPilotCheckCandidate = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose run --rm --no-deps --pull never --entrypoint named-checkzone -v /srv/nexus-dns/staging:/candidate:ro dns poc.nexus.test. /candidate/poc.nexus.test.zone.next"
+	DNSPilotCheckCandidate = "cd /srv/nexus-dns && docker compose run --rm --no-deps --pull never --entrypoint named-checkzone -v /srv/nexus-dns/staging:/candidate:ro dns poc.nexus.test. /candidate/poc.nexus.test.zone.next"
 	// DNSPilotInstallConfig copies the checked bytes beside the published file.
-	DNSPilotInstallConfig = "/usr/bin/sudo -n -- install -m 0644 /srv/nexus-dns/staging/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone.next"
+	DNSPilotInstallConfig = "install -m 0644 /srv/nexus-dns/staging/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone.next"
 	// DNSPilotPublishCandidate renames complete bytes into the published path.
-	DNSPilotPublishCandidate = "/usr/bin/sudo -n -- mv -f /srv/nexus-dns/config/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone"
+	DNSPilotPublishCandidate = "mv -f /srv/nexus-dns/config/poc.nexus.test.zone.next /srv/nexus-dns/config/poc.nexus.test.zone"
 	// DNSPilotRecreate is the one Compose apply.
-	DNSPilotRecreate = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose up -d --no-deps --force-recreate --pull never --wait --wait-timeout 30 dns"
+	DNSPilotRecreate = "cd /srv/nexus-dns && docker compose up -d --no-deps --force-recreate --pull never --wait --wait-timeout 30 dns"
 
 	// DNSPilotPublishedDigest reads the installed bytes' digest.
 	DNSPilotPublishedDigest = "sha256sum /srv/nexus-dns/config/poc.nexus.test.zone"
 	// DNSPilotContainerState reads the container's own state and health.
-	DNSPilotContainerState = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose ps --all --format json dns"
+	DNSPilotContainerState = "cd /srv/nexus-dns && docker compose ps --all --format json dns"
 	// DNSPilotApexAnswer asks the resolver for the apex A record.
-	DNSPilotApexAnswer = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. A +norecurse +time=1 +tries=1"
+	DNSPilotApexAnswer = "cd /srv/nexus-dns && docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. A +norecurse +time=1 +tries=1"
 	// DNSPilotSerialAnswer asks the resolver for the apex SOA record.
-	DNSPilotSerialAnswer = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. SOA +norecurse +time=1 +tries=1"
+	DNSPilotSerialAnswer = "cd /srv/nexus-dns && docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. SOA +norecurse +time=1 +tries=1"
 )
 
 // The contract bounds file/check/read calls at ten seconds and the apply at
@@ -142,9 +140,11 @@ func (p *SSHClientPool) GetDNSPilot(ctx context.Context, row *models.Server, e D
 }
 
 func (e DNSPilotBinding) usable() bool {
-	// Do not let NewClient default missing connection fields or use root.
+	// Every connection field must be named, so NewClient cannot default one.
+	// The account itself is not restricted: the fleet's managed servers run as
+	// root, and root is enrolled on the same terms as any other account.
 	return e.ServerID > 0 && e.Host != "" && e.Port > 0 && e.Port <= 65535 && e.User != "" &&
-		!strings.EqualFold(e.User, "root") && e.Incarnation != "" && e.HostKeyPin != ""
+		e.Incarnation != "" && e.HostKeyPin != ""
 }
 
 func checkDNSPilotPin(ctx context.Context, store HostKeyStore, e DNSPilotBinding) error {
