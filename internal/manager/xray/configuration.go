@@ -26,7 +26,7 @@ func (m *XrayManager) WriteConfiguration(ctx context.Context, server *models.Ser
 	if err != nil {
 		return err
 	}
-	unlock, err := m.lockServer(ctx, client, server.ID)
+	unlock, err := m.lockServer(ctx, client, server)
 	if err != nil {
 		return err
 	}
