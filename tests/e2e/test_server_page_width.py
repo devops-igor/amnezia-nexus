@@ -1,6 +1,6 @@
 """The server page must fit the viewport it is rendered in (#975).
 
-At 390 px the three page tabs kept a single line, so the row measured wider than
+At 390 px the page tabs kept a single line, so the row measured wider than
 the page and the document scrolled sideways with the last label wholly off
 screen. The Management panel added a second, independent overflow: its grid track
 had an unconditional 400 px minimum, wider than the 358 px content area.
@@ -154,6 +154,7 @@ ROW_PROBE = r"""() => {
     docScroll: docEl.scrollWidth,
     bodyClient: body.clientWidth,
     bodyScroll: body.scrollWidth,
+    lang: docEl.getAttribute('lang'),
     theme: docEl.getAttribute('data-theme'),
     dir: docEl.getAttribute('dir') || 'ltr',
     row: {
@@ -231,6 +232,25 @@ def translations(locale: str) -> dict[str, str]:
     """The shipped tab labels, read from the locale bundle rather than pinned here."""
     bundle = json.loads((TRANSLATIONS_DIR / f"{locale}.json").read_text(encoding="utf-8"))
     return {name: bundle[name] for name in PANELS}
+
+
+def assert_shipped_tab_row(measurement: dict, where: str) -> list[dict]:
+    """Assert the row is exactly the shipped tabs, and return its buttons.
+
+    The claim is the ordered (id, label) pairs, joined from the panels the page
+    hosts and the labels its bundle ships for the language the page rendered in.
+    A bare count passes for a row that lost one tab and gained an unrelated one,
+    and cannot say which tab is missing when it fails; the pair comparison names
+    both what was expected and what was seen, so a tab that disappears for the
+    wrong reason is a diagnosis rather than a number.
+    """
+    labels = translations(measurement.get("lang") or "en")
+    expected = [(f"tab-{panel}", labels[panel]) for panel in PANELS]
+    seen = [(button["id"], button["labelText"]) for button in measurement["buttons"]]
+    assert seen == expected, (
+        f"{where}: the tab row is not the shipped one; expected {expected}, saw {seen}"
+    )
+    return measurement["buttons"]
 
 
 def rgb(hex_colour: str) -> str:
@@ -322,7 +342,7 @@ def test_server_page_has_no_horizontal_overflow(
 def test_server_tabs_keep_every_label_visible_and_switchable(
     authenticated_page: Page, base_url: str
 ) -> None:
-    """At 390 the three tabs stay readable, target-sized and operable as buttons."""
+    """At 390 every shipped tab stays readable, target-sized and operable as a button."""
     page = authenticated_page
     page.set_viewport_size({"width": PHONE[0], "height": PHONE[1]})
     open_server_page(page, base_url)
@@ -335,7 +355,7 @@ def test_server_tabs_keep_every_label_visible_and_switchable(
             where = f"{theme}/{panel}"
             assert m.get("error") is None, m
             assert m["scrollX"] == 0, f"{where}: measuring must not pan the page: {m['scrollX']}"
-            assert len(m["buttons"]) == 3, f"{where}: expected three tabs: {m['buttons']}"
+            assert_shipped_tab_row(m, where)
             assert m["visiblePanels"] == [f"{panel}-grid"], (
                 f"{where}: exactly the selected panel renders: {m['visiblePanels']}"
             )
@@ -478,8 +498,7 @@ def test_server_tab_row_keeps_the_desktop_treatment(
         m = measure(page)
         where = f"{width}/{theme}"
         assert m["docScroll"] <= m["docClient"] + RECT_TOLERANCE, f"{where}: {overflow_row(m)}"
-        buttons = m["buttons"]
-        assert len(buttons) == 3, where
+        buttons = assert_shipped_tab_row(m, where)
 
         # One line: every button shares the row's baseline and height.
         tops = {round(button["top"], 2) for button in buttons}
