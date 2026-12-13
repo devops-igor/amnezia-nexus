@@ -50,6 +50,26 @@ func TestOperationAndQualificationCoverage(t *testing.T) {
 	if !mentions(channel, "presenceChannel") {
 		t.Error("opened sessions must retain request admission")
 	}
+	// The SFTP subsystem's open path is registered below as a reviewed route. It
+	// is safe for the same reason the seam above is asserted: it opens its
+	// session on the transport connect built over presenceConn, so the channel
+	// open and the sftp subsystem request each pass a presence admission. It
+	// carries no command. Bind the registration to that receiver, so a session
+	// opened on anything else fails here instead of inheriting the exemption.
+	openBody := functionBody(t, root, "internal/manager/ssh/sftp.go", "*sftpSubsystem", "open")
+	opensOnTransport := false
+	ast.Inspect(openBody, func(node ast.Node) bool {
+		sel, ok := node.(*ast.SelectorExpr)
+		if ok && sel.Sel.Name == "NewSession" {
+			if receiver, ok := sel.X.(*ast.Ident); ok && receiver.Name == "transport" {
+				opensOnTransport = true
+			}
+		}
+		return true
+	})
+	if !opensOnTransport {
+		t.Error("the registered SFTP new-session route must open its session on the transport parameter")
+	}
 	body := functionBody(t, root, sshClientFile, "*Client", "connect")
 	wrappers := map[string]bool{}
 	ast.Inspect(body, func(node ast.Node) bool {
@@ -122,13 +142,17 @@ func isPresenceAdmission(stmt ast.Stmt) bool {
 func checkNewExchangeRoutes(t *testing.T, rel string, fn *ast.FuncDecl) {
 	t.Helper()
 	allowed := map[string]bool{
-		"internal/manager/ssh/client_channel.go:OpenChannel:OpenChannel":                              true,
-		"internal/manager/ssh/client_channel.go:SendRequest:SendRequest":                              true,
-		"internal/manager/ssh/client_channel.go:SendGatedRequest:SendRequest":                         true,
-		"internal/manager/ssh/client_channel.go:SendRequest:SendGatedRequest":                         true,
-		"internal/manager/ssh/client.go:alive:SendGatedRequest":                                       true,
-		"internal/manager/ssh/client.go:alive:SendRequest":                                            true,
-		"internal/manager/ssh/exec.go:RunSession:NewSession":                                          true,
+		"internal/manager/ssh/client_channel.go:OpenChannel:OpenChannel":      true,
+		"internal/manager/ssh/client_channel.go:SendRequest:SendRequest":      true,
+		"internal/manager/ssh/client_channel.go:SendGatedRequest:SendRequest": true,
+		"internal/manager/ssh/client_channel.go:SendRequest:SendGatedRequest": true,
+		"internal/manager/ssh/client.go:alive:SendGatedRequest":               true,
+		"internal/manager/ssh/client.go:alive:SendRequest":                    true,
+		"internal/manager/ssh/exec.go:RunSession:NewSession":                  true,
+		// One SFTP subsystem opens one session on the transport connect built
+		// over presenceConn; the channel open and the sftp subsystem request each
+		// pass a presence admission, and the route carries no command.
+		"internal/manager/ssh/sftp.go:open:NewSession":                                                true,
 		"internal/vpn/tunnel/health_qualify.go:QualifyProxyTraffic:qualifyProxyTraffic":               true,
 		"internal/vpn/tunnel/health_qualify.go:qualifyProxyTraffic:qualifyVLESS":                      true,
 		"internal/vpn/tunnel/health_qualify.go:qualifyVLESS:ProbeVLESSTraffic":                        true,
