@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
 
 func dnsTestRequest(kind string) dnsRequest {
@@ -123,15 +124,15 @@ func TestDNSParsersReadRecordedShapes(t *testing.T) {
 		if healthy, ok := parseDNSContainer(`{"Service":"dns","State":"running","Health":"healthy"}`); !ok || !healthy {
 			t.Fatal("healthy container not parsed")
 		}
-		if healthy, ok := parseDNSContainer(`[{"Service":"dns","State":"running","Health":"healthy"}]`); !ok || !healthy {
-			t.Fatal("array shape not parsed")
-		}
+
 		if healthy, ok := parseDNSContainer(`{"Service":"dns","State":"running","Health":"starting"}`); !ok || healthy {
 			t.Fatal("an unhealthy container must parse but not be healthy")
 		}
 		for _, bad := range []string{
 			`{"Service":"other","State":"running","Health":"healthy"}`,
+			`[{"Service":"dns","State":"running","Health":"healthy"}]`,
 			`[{"Service":"dns","State":"running","Health":"healthy"},{"Service":"dns","State":"running","Health":"healthy"}]`,
+			"{\"Service\":\"dns\"}\n{\"Service\":\"dns\"}\n",
 			`{"Service":`,
 			`[{"Service":`,
 			"",
@@ -146,34 +147,19 @@ func TestDNSParsersReadRecordedShapes(t *testing.T) {
 func TestDNSEvidenceNeedsEveryObservation(t *testing.T) {
 	zone := dnsZoneBytes(4, "203.0.113.30")
 	op := &database.DNSOperation{Serial: 4, ExpectedIPv4: "203.0.113.30", CandidateSHA256: dnsZoneDigest(zone)}
-	digest := dnsZoneDigest(zone)
-	outputs := []string{
-		digest + "  " + dnsZonePath + "\n",
-		`{"Service":"dns","State":"running","Health":"healthy"}`,
-		";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; flags: qr aa ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n\n;; ANSWER SECTION:\npoc.nexus.test.\t30\tIN\tA\t203.0.113.30\n",
-		";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; flags: qr aa ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n\n;; ANSWER SECTION:\npoc.nexus.test.\t30\tIN\tSOA\tns.poc.nexus.test. hostmaster.poc.nexus.test. 4 60 60 3600 30\n",
-	}
-	evidence := parseDNSEvidence(outputs)
-	apex, apexOK := parseDNSApexA(outputs[2])
-	evidence.apexOK = apexOK && apex == op.ExpectedIPv4
-	if !evidence.readable() || !dnsEvidenceMatches(op, evidence) {
-		t.Fatalf("complete evidence did not match: %+v", evidence)
-	}
-	for name, mutate := range map[string]func([]string){
-		"digest": func(out []string) { out[0] = strings.Repeat("0", 64) + "  " + dnsZonePath + "\n" },
-		"health": func(out []string) { out[1] = `{"Service":"dns","State":"running","Health":"starting"}` },
-		"apex":   func(out []string) { out[2] = strings.Replace(out[2], "203.0.113.30", "203.0.113.31", 1) },
-		"serial": func(out []string) { out[3] = strings.Replace(out[3], " 4 60", " 5 60", 1) },
+	header := ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; flags: qr aa ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n\n;; ANSWER SECTION:\n"
+	for _, tc := range []struct{ name, command, out, before, after string }{
+		{"digest", ssh.DNSPilotPublishedDigest, op.CandidateSHA256 + "  " + dnsZonePath + "\n", op.CandidateSHA256, strings.Repeat("0", 64)},
+		{"health", ssh.DNSPilotContainerState, `{"Service":"dns","State":"running","Health":"healthy"}`, "healthy", "starting"},
+		{"apex", ssh.DNSPilotApexAnswer, header + "poc.nexus.test.	30	IN	A	203.0.113.30\n", "203.0.113.30", "203.0.113.31"},
+		{"serial", ssh.DNSPilotSerialAnswer, header + "poc.nexus.test.	30	IN	SOA	ns.poc.nexus.test. hostmaster.poc.nexus.test. 4 60 60 3600 30\n", " 4 60", " 5 60"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			mutated := append([]string(nil), outputs...)
-			mutate(mutated)
-			observed := parseDNSEvidence(mutated)
-			if apex, ok := parseDNSApexA(mutated[2]); ok {
-				observed.apexOK = apex == op.ExpectedIPv4
+		t.Run(tc.name, func(t *testing.T) {
+			if observed, match := matchDNSObservation(tc.command, tc.out, op); !observed || !match {
+				t.Fatal("matching evidence not observed")
 			}
-			if dnsEvidenceMatches(op, observed) {
-				t.Fatal("mismatched evidence matched")
+			if observed, match := matchDNSObservation(tc.command, strings.Replace(tc.out, tc.before, tc.after, 1), op); !observed || match {
+				t.Fatal("expected an observed mismatch")
 			}
 		})
 	}

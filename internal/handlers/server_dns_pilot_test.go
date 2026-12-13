@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
@@ -34,11 +33,8 @@ func TestDNSPilotCheckoutSharesExchangeBudget(t *testing.T) {
 	}
 	// A receipt only reaches the transport for an operation the panel retained;
 	// its identity is the one dnsTestRequest carries.
-	if _, err := db.ReserveDNSOperation(t.Context(), &database.DNSOperation{
-		OperationID: strings.Repeat("3", 32), ServerID: rowID, BaseToken: strings.Repeat("4", 32),
-		Incarnation: strings.Repeat("2", 32), ExpectedIPv4: "192.0.2.6", Commands: []string{"fixture step"},
-	}, func(int64) ([]byte, string, error) {
-		return []byte("fixture zone"), strings.Repeat("a", 64), nil
+	if _, err := db.ReserveDNSOperation(t.Context(), dnsTestRequest("receipt").operation(rowID), func(int64) ([]byte, string) {
+		return []byte("fixture zone"), strings.Repeat("a", 64)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -54,12 +50,13 @@ func TestDNSPilotCheckoutSharesExchangeBudget(t *testing.T) {
 			h.sshPool = pool
 			before := time.Now()
 			request := dnsTestRequest(tc.kind)
-			_, code := h.exchangeDNSPilot(t.Context(), rowID, request)
-			after := time.Now()
 			wantCode := ""
 			if tc.kind == "submit" {
+				request.OperationID = strings.Repeat("5", 32) // New intent reaches SSH, a replay does not.
 				wantCode = dnsUnavailable(tc.kind)
 			}
+			_, code := h.exchangeDNSPilot(t.Context(), rowID, request)
+			after := time.Now()
 			if code != wantCode || pool.rowID != rowID || pool.deadline.Before(before.Add(tc.want)) || pool.deadline.After(after.Add(tc.want)) {
 				t.Fatalf("checkout did not inherit the %s exchange budget: %v, row %d, code %s", tc.kind, pool.deadline, pool.rowID, code)
 			}

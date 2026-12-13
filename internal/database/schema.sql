@@ -306,12 +306,9 @@ CREATE TABLE IF NOT EXISTS dns_operations (
     serial INTEGER NOT NULL,
     candidate_sha256 TEXT NOT NULL,
     candidate BLOB NOT NULL,
-    commands TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
     observed_at TEXT DEFAULT NULL,
-    created_at TEXT NOT NULL,
     UNIQUE(server_id, serial)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_dns_operations_unsettled
     ON dns_operations(server_id) WHERE state IN ('pending', 'unknown');
-CREATE INDEX IF NOT EXISTS idx_dns_operations_server ON dns_operations(server_id, created_at);

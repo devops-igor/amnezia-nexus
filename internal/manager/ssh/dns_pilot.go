@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -53,11 +54,6 @@ const (
 	DNSPilotSerialAnswer = "cd /srv/nexus-dns && /usr/bin/sudo -n -- docker compose exec -T dns dig @127.0.0.1 poc.nexus.test. SOA +norecurse +time=1 +tries=1"
 )
 
-// DNSPilotPublishStep is the index of the rename that publishes bytes. A
-// failure before it leaves the previous bytes published; a failure at or after
-// it is a post-publication outcome.
-const DNSPilotPublishStep = 3
-
 // The contract bounds file/check/read calls at ten seconds and the apply at
 // sixty. A timeout is not cancellation proof: the caller still classifies the
 // outcome through RunSession.
@@ -83,17 +79,7 @@ func DNSPilotWriteCommands() []string { return append([]string(nil), dnsPilotWri
 func DNSPilotReadCommands() []string { return append([]string(nil), dnsPilotReadSteps...) }
 
 func dnsPilotCommandAllowed(command string) bool {
-	for _, known := range dnsPilotWriteSteps {
-		if command == known {
-			return true
-		}
-	}
-	for _, known := range dnsPilotReadSteps {
-		if command == known {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(dnsPilotWriteSteps, command) || slices.Contains(dnsPilotReadSteps, command)
 }
 
 // DNSPilotBinding is the SSH projection of the validated startup enrollment.

@@ -63,17 +63,21 @@ type dnsDockerPeer struct {
 	firstFired  atomic.Bool
 	authHook    atomic.Pointer[func()]
 	openHook    atomic.Pointer[func()]
+	replyHook   atomic.Pointer[func(string)]
 	pin         string
 	port        int
 
 	mu        sync.Mutex
 	published []byte
+	served    []byte
 	staging   []byte
 	config    []byte
 	healthy   bool
 	commands  []string
 	dropped   int
 	failed    int
+	loseRead  string
+	failARead bool
 	unhealthy bool
 	stale     bool
 	apex      string // answer override for the apex A record
@@ -113,6 +117,7 @@ func newDNSDockerPeer(t *testing.T, key gossh.PublicKey, allowNone bool) *dnsDoc
 	p := &dnsDockerPeer{
 		pin:       gossh.FingerprintSHA256(hostSigner.PublicKey()),
 		published: fixtureZone(1, "203.0.113.10"),
+		served:    fixtureZone(1, "203.0.113.10"),
 		healthy:   true,
 	}
 	cfg := &gossh.ServerConfig{NoClientAuth: allowNone,
@@ -204,6 +209,9 @@ func (p *dnsDockerPeer) serveSession(ch gossh.Channel, requests <-chan *gossh.Re
 		return
 	}
 	output, mode := p.execute(exec.Command, string(stdin))
+	if hook := p.replyHook.Load(); hook != nil {
+		(*hook)(exec.Command)
+	}
 	if mode == dropReply {
 		return // The effect happened; the terminal result never arrives.
 	}
@@ -232,13 +240,20 @@ func (p *dnsDockerPeer) execute(command, stdin string) (string, string) {
 	if step := dnsWriteStep(command); step != 0 {
 		return p.write(step, stdin)
 	}
+	if command == p.loseRead {
+		return "", dropReply
+	}
 	switch command {
 	case dnsReadDigest:
 		return p.digest()
 	case dnsReadContainer:
 		return p.container()
 	case dnsReadApex:
-		return p.answer("A")
+		out, mode := p.answer("A")
+		if p.failARead {
+			mode = failReply // Keep convincing stdout but report a nonzero exit.
+		}
+		return out, mode
 	case dnsReadSerial:
 		return p.answer("SOA")
 	}
@@ -261,6 +276,7 @@ func (p *dnsDockerPeer) write(step int, stdin string) (string, string) {
 	case 4:
 		p.published = append([]byte(nil), p.config...)
 	case 5:
+		p.served = p.published // Rename replaces the slice, not the running answers.
 		p.healthy = !p.unhealthy
 	}
 	if p.dropped == step {
@@ -293,7 +309,7 @@ func (p *dnsDockerPeer) answer(kind string) (string, string) {
 	if !p.healthy {
 		return "container is not running\n", failReply
 	}
-	serial, apex, ok := fixtureRecords(p.published)
+	serial, apex, ok := fixtureRecords(p.served)
 	if !ok {
 		return "", failReply
 	}

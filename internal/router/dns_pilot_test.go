@@ -253,8 +253,6 @@ func TestDNSPilotD1CommitsBeforeDispatchAndVerifies(t *testing.T) {
 	if !ok || serial != 2 || apex != intent.ipv4 {
 		t.Fatalf("candidate zone = %q", op.Candidate)
 	}
-	requirePilotCommands(t, op.Commands, dnsWriteCommandFixture())
-
 	commands, published := f.peer.observed()
 	requirePilotCommands(t, commands, append(dnsWriteCommandFixture(), dnsReadCommandFixture()...))
 	if !bytes.Equal(published, op.Candidate) {
@@ -295,6 +293,7 @@ func TestDNSPilotD1ObservationMustMatch(t *testing.T) {
 		{"wrong apex", func(p *dnsDockerPeer) { p.apex = "198.51.100.7" }},
 		{"wrong serial", func(p *dnsDockerPeer) { p.serial = "9" }},
 		{"apply exit 1", func(p *dnsDockerPeer) { p.failed = 5 }},
+		{"matching A with exit 1", func(p *dnsDockerPeer) { p.failARead = true }},
 		{"unhealthy after apply", func(p *dnsDockerPeer) { p.unhealthy = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -136,28 +136,11 @@ func (h *Handlers) exchangeDNSPilot(ctx context.Context, id int64, request dnsRe
 	return h.readDNSPilot(ctx, id, request)
 }
 
-// submitDNSPilot commits one operation and only then dispatches it. The strict
-// transport is checked out first because a failed checkout has sent nothing: it
-// is a refusal, not a committed operation that the next attempt must sit behind.
 func (h *Handlers) submitDNSPilot(ctx context.Context, id int64, request dnsRequest) (any, string) {
 	ctx, cancel := context.WithTimeout(ctx, dnsSubmitBudget)
 	defer cancel()
-	client, err := h.checkoutDNSPilot(ctx, id)
-	if err != nil {
-		return nil, "dns_not_submitted"
-	}
-	if h.db == nil {
-		return nil, "dns_not_submitted"
-	}
-	op := &database.DNSOperation{
-		OperationID: request.OperationID, ServerID: id, BaseToken: request.BaseToken,
-		Incarnation: request.Incarnation, ExpectedIPv4: request.ExpectedIPv4,
-		Commands: ssh.DNSPilotWriteCommands(),
-	}
-	replay, err := h.db.ReserveDNSOperation(ctx, op, func(serial int64) ([]byte, string, error) {
-		zone := dnsZoneBytes(serial, request.ExpectedIPv4)
-		return zone, dnsZoneDigest(zone), nil
-	})
+	op := request.operation(id)
+	client, err := h.prepareDNSOperation(ctx, op)
 	switch {
 	case errors.Is(err, database.ErrDNSOperationIDConflict):
 		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "id_conflict"}, ""
@@ -165,74 +148,47 @@ func (h *Handlers) submitDNSPilot(ctx context.Context, id int64, request dnsRequ
 		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "busy"}, ""
 	case err != nil:
 		return nil, "dns_not_submitted"
+	case client == nil:
+		return dnsSubmitAnswer(request, op, "replay")
 	}
-	if replay {
-		return retainedDNSAnswer(request, op), ""
+	state, reason := h.dispatchDNSOperation(ctx, client, op)
+	if !h.settleDNSOperation(ctx, op, state, reason) {
+		return nil, "dns_outcome_unknown"
 	}
-	return h.dispatchDNSOperation(ctx, client, request, op)
+	return dnsSubmitAnswer(request, op, "new")
 }
 
-// retainedDNSAnswer reports what the retained operation already is. A replay
-// never dispatches again, so a terminal refusal is answered as itself instead
-// of as a fresh admission.
-func retainedDNSAnswer(request dnsRequest, op *database.DNSOperation) any {
-	switch op.State {
-	case database.DNSStateRefusedValidation:
-		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "validation"}
-	case database.DNSStateUnresolved:
-		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "unresolved"}
-	default:
-		return dnsAccepted{dnsAnswer: request.answer("accepted"), Admission: "replay"}
+// A retained ID is a local decision. Only new intent needs strict SSH, and
+// reservation rechecks the ID atomically in case another submit won the race.
+func (h *Handlers) prepareDNSOperation(ctx context.Context, op *database.DNSOperation) (*ssh.Client, error) {
+	if h.db == nil {
+		return nil, errors.New("DNS operation store unavailable")
 	}
+	retained, err := h.db.ReplayDNSOperation(ctx, op)
+	if err != nil {
+		return nil, err
+	}
+	if retained != nil {
+		*op = *retained
+		return nil, nil
+	}
+	client, err := h.checkoutDNSPilot(ctx, op.ServerID)
+	if err != nil {
+		return nil, err
+	}
+	replay, err := h.db.ReserveDNSOperation(ctx, op, func(serial int64) ([]byte, string) {
+		zone := dnsZoneBytes(serial, op.ExpectedIPv4)
+		return zone, dnsZoneDigest(zone)
+	})
+	if replay || err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
-// dispatchDNSOperation runs the contract's commands in order and stops on the
-// first failure. A lost reply is never retried, recreated or compensated: the
-// operation is recorded unknown and only a later by-ID read may settle it.
-func (h *Handlers) dispatchDNSOperation(ctx context.Context, client *ssh.Client, request dnsRequest, op *database.DNSOperation) (any, string) {
-	for step, command := range op.Commands {
-		stepCtx, cancel := context.WithTimeout(ctx, dnsStepBudget(step))
-		var stdin io.Reader
-		if step == 0 {
-			stdin = bytes.NewReader(op.Candidate)
-		}
-		_, _, exit, err := client.RunDNSPilotStep(stepCtx, h.dnsPilot, command, stdin)
-		cancel()
-		if err == nil && exit == 0 {
-			continue
-		}
-		if errors.Is(err, ssh.ErrDNSPilotAuthority) || errors.Is(err, ssh.ErrProviderAbsent) {
-			// The authority check refused before exec: nothing was dispatched.
-			h.settleDNSOperation(ctx, op, database.DNSStateRefusedValidation, dnsReasonPrepublication, time.Now().UTC(), false)
-			return nil, "dns_not_submitted"
-		}
-		if ssh.CommandOutcomeUnknown(err) {
-			h.settleDNSOperation(ctx, op, database.DNSStateUnknown, "", time.Time{}, false)
-			return nil, "dns_outcome_unknown"
-		}
-		return h.failedDNSOperation(ctx, request, op, step)
-	}
-	return h.verifyDNSOperation(ctx, client, request, op)
-}
-
-func dnsStepBudget(step int) time.Duration {
-	if step == len(ssh.DNSPilotWriteCommands())-1 {
-		return dnsApplyBudget
-	}
-	return dnsFileBudget
-}
-
-// failedDNSOperation records an observed failure at the contract's boundary:
-// before the publish rename the previous bytes are still serving, so the change
-// was refused; at or after it the panel has no rollback to claim.
-func (h *Handlers) failedDNSOperation(ctx context.Context, request dnsRequest, op *database.DNSOperation, step int) (any, string) {
-	now := time.Now().UTC()
-	if step < ssh.DNSPilotPublishStep {
-		h.settleDNSOperation(ctx, op, database.DNSStateRefusedValidation, dnsReasonValidation, now, false)
-		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: dnsReasonValidation}, ""
-	}
-	h.settleDNSOperation(ctx, op, database.DNSStateUnresolved, dnsReasonPublication, now, false)
-	return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "unresolved"}, ""
+func (r dnsRequest) operation(id int64) *database.DNSOperation {
+	return &database.DNSOperation{OperationID: r.OperationID, ServerID: id, BaseToken: r.BaseToken,
+		Incarnation: r.Incarnation, ExpectedIPv4: r.ExpectedIPv4}
 }
 
 const (
@@ -241,53 +197,107 @@ const (
 	dnsReasonPrepublication = "prepublication"
 )
 
-// verifyDNSOperation reads the result back and parses it rather than trusting
-// exit codes. Only all four observations identify the requested record.
-func (h *Handlers) verifyDNSOperation(ctx context.Context, client *ssh.Client, request dnsRequest, op *database.DNSOperation) (any, string) {
-	evidence := h.readDNSEvidence(ctx, client, op.ExpectedIPv4)
-	if !evidence.readable() {
-		h.settleDNSOperation(ctx, op, database.DNSStateUnknown, "", time.Time{}, false)
-		return nil, "dns_outcome_unknown"
-	}
-	if !dnsEvidenceMatches(op, evidence) {
-		h.settleDNSOperation(ctx, op, database.DNSStateUnresolved, dnsReasonPublication, time.Now().UTC(), false)
+func dnsSubmitAnswer(request dnsRequest, op *database.DNSOperation, admission string) (any, string) {
+	switch op.State {
+	case database.DNSStateRefusedValidation:
+		if op.Reason == dnsReasonPrepublication && admission == "new" {
+			return nil, "dns_not_submitted"
+		}
+		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: dnsReasonValidation}, ""
+	case database.DNSStateUnresolved:
 		return dnsRefused{dnsAnswer: request.answer("refused"), Reason: "unresolved"}, ""
+	case database.DNSStateUnknown:
+		if admission == "new" {
+			return nil, "dns_outcome_unknown"
+		}
 	}
-	h.settleDNSOperation(ctx, op, database.DNSStateVerified, "", time.Now().UTC(), true)
-	return dnsAccepted{dnsAnswer: request.answer("accepted"), Admission: "new"}, ""
+	return dnsAccepted{dnsAnswer: request.answer("accepted"), Admission: admission}, ""
 }
 
-// readDNSEvidence runs the contract's four read commands. A command that could
-// not be run leaves zero evidence, which is reported as unreadable rather than
-// as a mismatch: not observing the server is not observing a bad answer.
-func (h *Handlers) readDNSEvidence(ctx context.Context, client *ssh.Client, expectedIPv4 string) dnsEvidence {
-	outputs := make([]string, 0, len(ssh.DNSPilotReadCommands()))
-	for _, command := range ssh.DNSPilotReadCommands() {
-		stepCtx, cancel := context.WithTimeout(ctx, dnsFileBudget)
-		stdout, _, exit, err := client.RunDNSPilotStep(stepCtx, h.dnsPilot, command, nil)
+// Stop at the first failed write. In particular, a refused apply cannot undo
+// a successful publish, and a lost reply is not permission to resend.
+func (h *Handlers) dispatchDNSOperation(ctx context.Context, client *ssh.Client, op *database.DNSOperation) (string, string) {
+	for _, command := range ssh.DNSPilotWriteCommands() {
+		budget := dnsFileBudget
+		if command == ssh.DNSPilotRecreate {
+			budget = dnsApplyBudget
+		}
+		var stdin io.Reader
+		if command == ssh.DNSPilotInstallCandidate {
+			stdin = bytes.NewReader(op.Candidate)
+		}
+		stepCtx, cancel := context.WithTimeout(ctx, budget)
+		_, _, exit, err := client.RunDNSPilotStep(stepCtx, h.dnsPilot, command, stdin)
 		cancel()
 		if err != nil || exit != 0 {
-			// A read command that could not answer contributes no observation;
-			// whether that is "could not observe" or "observed the wrong thing"
-			// is decided by the reads that did answer.
-			stdout = ""
+			return dnsWriteFailure(command, err)
 		}
-		outputs = append(outputs, stdout)
 	}
-	evidence := parseDNSEvidence(outputs)
-	apex, apexOK := parseDNSApexA(outputs[2])
-	evidence.apexOK = apexOK && apex == expectedIPv4
-	return evidence
+	return h.observeDNSOperation(ctx, client, op)
 }
 
-func dnsEvidenceMatches(op *database.DNSOperation, evidence dnsEvidence) bool {
-	return evidence.digest == op.CandidateSHA256 && evidence.healthy &&
-		evidence.apexOK && evidence.serial == op.Serial
+func dnsWriteFailure(command string, err error) (string, string) {
+	switch {
+	case ssh.CommandOutcomeUnknown(err):
+		return database.DNSStateUnknown, ""
+	case command == ssh.DNSPilotRecreate:
+		return database.DNSStateUnresolved, dnsReasonPublication // The rename already succeeded.
+	case errors.Is(err, ssh.ErrDNSPilotAuthority), errors.Is(err, ssh.ErrProviderAbsent):
+		return database.DNSStateRefusedValidation, dnsReasonPrepublication // Refused before executing this step.
+	case command == ssh.DNSPilotPublishCandidate:
+		return database.DNSStateUnresolved, dnsReasonPublication
+	default:
+		return database.DNSStateRefusedValidation, dnsReasonValidation
+	}
 }
 
-// readDNSPilot answers a by-ID receipt. An unsettled operation is resolved by a
-// read-back that matches the recorded intent; any other outcome leaves the
-// record as it is, because mixed, absent or unavailable evidence proves nothing.
+// observeDNSOperation keeps missing status separate from a completed command
+// that failed or returned nonmatching evidence. Stop on lost status; a zero
+// exit is necessary but never enough to verify an operation.
+func (h *Handlers) observeDNSOperation(ctx context.Context, client *ssh.Client, op *database.DNSOperation) (string, string) {
+	matches := true
+	for _, command := range ssh.DNSPilotReadCommands() {
+		stepCtx, cancel := context.WithTimeout(ctx, dnsFileBudget)
+		out, _, exit, err := client.RunDNSPilotStep(stepCtx, h.dnsPilot, command, nil)
+		cancel()
+		if err != nil || exit < 0 {
+			return database.DNSStateUnknown, ""
+		}
+		if exit != 0 {
+			matches = false
+			continue
+		}
+		observed, match := matchDNSObservation(command, out, op)
+		if !observed {
+			return database.DNSStateUnknown, ""
+		}
+		matches = matches && match
+	}
+	if !matches {
+		return database.DNSStateUnresolved, dnsReasonPublication
+	}
+	return database.DNSStateVerified, ""
+}
+
+func matchDNSObservation(command, out string, op *database.DNSOperation) (observed, match bool) {
+	switch command {
+	case ssh.DNSPilotPublishedDigest:
+		digest, ok := parseDNSDigest(out)
+		return ok, ok && digest == op.CandidateSHA256
+	case ssh.DNSPilotContainerState:
+		healthy, ok := parseDNSContainer(out)
+		return ok, healthy
+	case ssh.DNSPilotApexAnswer:
+		apex, ok := parseDNSApexA(out)
+		return true, ok && apex == op.ExpectedIPv4
+	case ssh.DNSPilotSerialAnswer:
+		serial, ok := parseDNSApexSOA(out)
+		return true, ok && serial == op.Serial
+	default:
+		return false, false
+	}
+}
+
 func (h *Handlers) readDNSPilot(ctx context.Context, id int64, request dnsRequest) (any, string) {
 	ctx, cancel := context.WithTimeout(ctx, dnsReadBudget)
 	defer cancel()
@@ -298,35 +308,25 @@ func (h *Handlers) readDNSPilot(ctx context.Context, id int64, request dnsReques
 	if err != nil {
 		return nil, "dns_status_unavailable"
 	}
-	if op == nil || !dnsOperationMatches(op, request) {
+	if op == nil || !op.MatchesIntent(request.operation(id)) {
 		return request.answer("receipt_not_observed"), ""
 	}
 	if op.State == database.DNSStatePending || op.State == database.DNSStateUnknown {
-		op = h.resolveDNSOperation(ctx, id, op)
+		// Mixed or unavailable evidence never clears the outstanding slot.
+		if !h.resolveDNSOperation(ctx, op) {
+			return nil, "dns_status_unavailable"
+		}
 	}
 	return dnsReceiptFrom(request, op), ""
 }
 
-func dnsOperationMatches(op *database.DNSOperation, request dnsRequest) bool {
-	return op.BaseToken == request.BaseToken && op.Incarnation == request.Incarnation &&
-		op.ExpectedIPv4 == request.ExpectedIPv4
-}
-
-func (h *Handlers) resolveDNSOperation(ctx context.Context, id int64, op *database.DNSOperation) *database.DNSOperation {
-	client, err := h.checkoutDNSPilot(ctx, id)
+func (h *Handlers) resolveDNSOperation(ctx context.Context, op *database.DNSOperation) bool {
+	client, err := h.checkoutDNSPilot(ctx, op.ServerID)
 	if err != nil {
-		return op
+		return true
 	}
-	evidence := h.readDNSEvidence(ctx, client, op.ExpectedIPv4)
-	if !evidence.readable() || !dnsEvidenceMatches(op, evidence) {
-		return op
-	}
-	if h.settleDNSOperation(ctx, op, database.DNSStateVerified, "", time.Now().UTC(), true) {
-		if settled, err := h.db.GetDNSOperation(ctx, id, op.OperationID); err == nil && settled != nil {
-			return settled
-		}
-	}
-	return op
+	state, reason := h.observeDNSOperation(ctx, client, op)
+	return state != database.DNSStateVerified || h.settleDNSOperation(ctx, op, state, reason)
 }
 
 func dnsReceiptFrom(request dnsRequest, op *database.DNSOperation) dnsReceipt {
@@ -334,9 +334,7 @@ func dnsReceiptFrom(request dnsRequest, op *database.DNSOperation) dnsReceipt {
 		dnsAnswer: request.answer("operation"),
 		State:     op.State, Serial: op.Serial, CandidateSHA256: op.CandidateSHA256,
 	}
-	if op.ObservedAt != (time.Time{}) {
-		receipt.ObservedAt = dnsObservedAt(op.ObservedAt)
-	}
+	receipt.ObservedAt = dnsObservedAt(op.ObservedAt)
 	if op.Reason != "" {
 		reason := op.Reason
 		receipt.Reason = &reason
@@ -344,22 +342,29 @@ func dnsReceiptFrom(request dnsRequest, op *database.DNSOperation) dnsReceipt {
 	return receipt
 }
 
-// settleDNSOperation applies a state transition and mirrors it onto the
-// in-memory record. A concurrent transition that already answered is not an
-// error: the durable row is the authority the caller must read back.
-func (h *Handlers) settleDNSOperation(ctx context.Context, op *database.DNSOperation, state, reason string, observed time.Time, fromUnknown bool) bool {
-	from := []string{database.DNSStatePending}
-	if fromUnknown {
-		from = append(from, database.DNSStateUnknown)
+// Save locally even when the caller stops waiting for SSH. This budget is
+// only for SQLite; no further remote work runs outside the request context.
+func (h *Handlers) settleDNSOperation(ctx context.Context, op *database.DNSOperation, state, reason string) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var observed time.Time
+	if state != database.DNSStateUnknown {
+		observed = time.Now().UTC().Truncate(time.Second)
 	}
-	changed, err := h.db.SettleDNSOperation(ctx, op.ServerID, op.OperationID, from, state, reason, observed)
+	changed, err := h.db.SettleDNSOperation(ctx, op, state, reason, observed)
 	if err != nil {
 		return false
 	}
 	if changed {
 		op.State, op.Reason, op.ObservedAt = state, reason, observed
+		return true
 	}
-	return changed
+	stored, err := h.db.GetDNSOperation(ctx, op.ServerID, op.OperationID)
+	if err != nil || stored == nil {
+		return false
+	}
+	*op = *stored // A concurrent by-ID observation may have settled first.
+	return true
 }
 
 func (h *Handlers) checkoutDNSPilot(ctx context.Context, id int64) (*ssh.Client, error) {

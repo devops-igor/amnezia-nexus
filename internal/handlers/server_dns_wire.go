@@ -145,19 +145,12 @@ func (r dnsRequest) addressValid() bool {
 
 // dnsAnswer is the identity every managed reply echoes back to its request.
 type dnsAnswer struct {
-	Version      int    `json:"version"`
-	Kind         string `json:"kind"`
-	RequestID    string `json:"request_id"`
-	Incarnation  string `json:"incarnation"`
-	OperationID  string `json:"operation_id"`
-	BaseToken    string `json:"base_token"`
-	ExpectedIPv4 string `json:"expected_ipv4"`
-	Result       string `json:"result"`
+	dnsRequest
+	Result string `json:"result"`
 }
 
 func (r dnsRequest) answer(result string) dnsAnswer {
-	return dnsAnswer{Version: r.Version, Kind: r.Kind, RequestID: r.RequestID, Incarnation: r.Incarnation,
-		OperationID: r.OperationID, BaseToken: r.BaseToken, ExpectedIPv4: r.ExpectedIPv4, Result: result}
+	return dnsAnswer{dnsRequest: r, Result: result}
 }
 
 type dnsAccepted struct {
@@ -193,35 +186,6 @@ func dnsZoneDigest(zone []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// dnsEvidence is what the contract's four read commands must show for one
-// operation. Each field carries whether its own read produced a usable answer:
-// an unparsed read is not evidence of absence, and the caller must distinguish
-// "could not observe" from "observed something else".
-type dnsEvidence struct {
-	digest   string
-	digestOK bool
-	healthy  bool
-	healthOK bool
-	apexOK   bool
-	serial   int64
-	serialOK bool
-}
-
-func (e dnsEvidence) readable() bool { return e.digestOK && e.healthOK }
-
-// parseDNSEvidence parses the four read outputs in contract order.
-func parseDNSEvidence(outputs []string) dnsEvidence {
-	if len(outputs) != 4 {
-		return dnsEvidence{}
-	}
-	evidence := dnsEvidence{}
-	evidence.digest, evidence.digestOK = parseDNSDigest(outputs[0])
-	evidence.healthy, evidence.healthOK = parseDNSContainer(outputs[1])
-	_, evidence.apexOK = parseDNSApexA(outputs[2])
-	evidence.serial, evidence.serialOK = parseDNSApexSOA(outputs[3])
-	return evidence
-}
-
 // parseDNSDigest reads `sha256sum` output for the published zone file and
 // requires it to name that exact path.
 func parseDNSDigest(out string) (string, bool) {
@@ -235,36 +199,18 @@ func parseDNSDigest(out string) (string, bool) {
 	return fields[0], true
 }
 
-// parseDNSContainer reads `docker compose ps --format json` for the one pilot
-// service. Compose emits either a single object or an array of them depending
-// on the number of rows, so both shapes are accepted, but exactly one service
-// row that is running and healthy is required.
-func parseDNSContainer(out string) (bool, bool) {
-	trimmed := strings.TrimSpace(out)
-	if trimmed == "" || len(trimmed) > dnsOutputLimit {
-		return false, false
-	}
-	type container struct {
+// The pinned Compose formatter writes one JSON object per service row. Only
+// one row for the pilot service can establish its state.
+func parseDNSContainer(out string) (healthy, observed bool) {
+	var row struct {
 		Service string `json:"Service"`
 		State   string `json:"State"`
 		Health  string `json:"Health"`
 	}
-	rows := []container{}
-	if strings.HasPrefix(trimmed, "[") {
-		if json.Unmarshal([]byte(trimmed), &rows) != nil {
-			return false, false
-		}
-	} else {
-		var one container
-		if json.Unmarshal([]byte(trimmed), &one) != nil {
-			return false, false
-		}
-		rows = append(rows, one)
-	}
-	if len(rows) != 1 || rows[0].Service != "dns" {
+	if len(out) > dnsOutputLimit || json.Unmarshal([]byte(out), &row) != nil || row.Service != "dns" {
 		return false, false
 	}
-	return rows[0].State == "running" && rows[0].Health == "healthy", true
+	return row.State == "running" && row.Health == "healthy", true
 }
 
 // dnsAuthoritativeAnswer requires a NOERROR header carrying the authoritative
@@ -332,45 +278,34 @@ func dnsHasFlag(line, want string) bool {
 	return false
 }
 
-// parseDNSApexA requires exactly one authoritative A answer for the apex and
-// returns its address.
-func parseDNSApexA(out string) (string, bool) {
+func dnsApexFields(out, kind string) []string {
 	records, ok := dnsAuthoritativeAnswer(out)
 	if !ok || len(records) != 1 {
-		return "", false
+		return nil
 	}
-	return dnsARecord(records[0])
+	fields := strings.Fields(records[0])
+	if len(fields) < 4 || fields[0] != dnsZoneOrigin || fields[2] != "IN" || fields[3] != kind {
+		return nil
+	}
+	return fields
 }
 
-// dnsARecord returns the address of one apex A record line.
-func dnsARecord(record string) (string, bool) {
-	fields := strings.Fields(record)
-	if len(fields) != 5 || fields[0] != dnsZoneOrigin || fields[2] != "IN" || fields[3] != "A" {
+func parseDNSApexA(out string) (string, bool) {
+	fields := dnsApexFields(out, "A")
+	if len(fields) != 5 {
 		return "", false
 	}
 	ip, err := netip.ParseAddr(fields[4])
-	if err != nil || !ip.Is4() || ip.String() != fields[4] {
-		return "", false
-	}
-	return fields[4], true
+	return fields[4], err == nil && ip.Is4() && ip.String() == fields[4]
 }
 
-// parseDNSApexSOA requires exactly one authoritative SOA answer for the apex
-// and returns its serial.
 func parseDNSApexSOA(out string) (int64, bool) {
-	records, ok := dnsAuthoritativeAnswer(out)
-	if !ok || len(records) != 1 {
-		return 0, false
-	}
-	fields := strings.Fields(records[0])
-	if len(fields) < 7 || fields[0] != dnsZoneOrigin || fields[2] != "IN" || fields[3] != "SOA" {
+	fields := dnsApexFields(out, "SOA")
+	if len(fields) < 7 {
 		return 0, false
 	}
 	serial, err := strconv.ParseInt(fields[6], 10, 64)
-	if err != nil || serial <= 0 {
-		return 0, false
-	}
-	return serial, true
+	return serial, err == nil && serial > 0
 }
 
 func dnsObservedAt(observed time.Time) *string {
