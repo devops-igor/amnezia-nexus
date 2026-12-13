@@ -239,8 +239,99 @@ func (c *Client) buildClientConfig(ctx context.Context) (*gossh.ClientConfig, er
 	}, nil
 }
 
+// retireSFTPSubsystem clears one cached subsystem and closes it, so the next
+// operation opens a fresh channel instead of queueing behind a request the peer
+// stopped answering.
+//
+// A subsystem that carries an unanswered request holds the pkg/sftp client's
+// request bookkeeping until its channel closes, so the close is bounded by the
+// retirement budget. When even that does not settle, the transport owning the
+// channel is the only thing left that can release it.
+func (c *Client) retireSFTPSubsystem(subsystem *sftp.Client) {
+	if subsystem == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.sftpClient == subsystem {
+		c.sftpClient = nil
+	}
+	transport := c.sshClient
+	c.mu.Unlock()
+
+	released := make(chan struct{})
+	go func() {
+		_ = subsystem.Close()
+		close(released)
+	}()
+	select {
+	case <-released:
+		return
+	case <-time.After(sftpRetireBudget):
+	}
+	c.retireTransport(transport)
+}
+
+// retireTransport marks one pooled connection unusable and closes it. A channel
+// request the peer never answers belongs to the connection that opened it, so
+// the connection is the only owner that can release it; the pool replaces the
+// entry on its next checkout.
+func (c *Client) retireTransport(transport *gossh.Client) {
+	if transport == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.sshClient == transport {
+		c.closed = true
+		c.sftpClient = nil
+		c.sshClient = nil
+		c.presence = nil
+	}
+	c.mu.Unlock()
+	_ = transport.Close()
+}
+
+// usableSFTPSubsystem reports whether the cached subsystem still answers its
+// probe. A caller that has gone is reported separately: it proves nothing about
+// the subsystem, so nothing is retired on its behalf until the peer stays silent
+// past the retirement budget.
+func (c *Client) usableSFTPSubsystem(ctx context.Context, cached *sftp.Client) (bool, error) {
+	if _, err := awaitSFTPCall(ctx, cached.Getwd, nil, func() { c.retireSFTPSubsystem(cached) }); err == nil {
+		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	go c.retireSFTPSubsystem(cached)
+	return false, nil
+}
+
+// adoptSFTPSubsystem installs a freshly opened subsystem, or hands back the one
+// another operation installed first. A candidate nobody adopts is released
+// without holding this caller.
+func (c *Client) adoptSFTPSubsystem(candidate, cached *sftp.Client, transport *gossh.Client) (*sftp.Client, error) {
+	c.mu.Lock()
+	if c.closed || c.sshClient != transport {
+		c.mu.Unlock()
+		closeLateSFTPSubsystem(candidate)
+		return nil, ErrNotConnected
+	}
+	if current := c.sftpClient; current != nil && current != cached {
+		c.mu.Unlock()
+		closeLateSFTPSubsystem(candidate)
+		return current, nil
+	}
+	c.sftpClient = candidate
+	c.mu.Unlock()
+	return candidate, nil
+}
+
 // getSFTP returns an initialized SFTP client instance, creating one if not present or refreshing if stale.
-func (c *Client) getSFTP() (*sftp.Client, error) {
+//
+// Both round trips it can make — probing the cached subsystem and opening a new
+// one — are bounded by the caller's context, because a peer that stops answering
+// either of them holds the pooled transport until the channel or the transport
+// carrying it is closed.
+func (c *Client) getSFTP(ctx context.Context) (*sftp.Client, error) {
 	c.mu.Lock()
 	cached, transport, closed := c.sftpClient, c.sshClient, c.closed
 	c.mu.Unlock()
@@ -248,29 +339,22 @@ func (c *Client) getSFTP() (*sftp.Client, error) {
 		return nil, ErrNotConnected
 	}
 	if cached != nil {
-		if _, err := cached.Getwd(); err == nil {
+		usable, err := c.usableSFTPSubsystem(ctx, cached)
+		if err != nil {
+			return nil, err
+		}
+		if usable {
 			return cached, nil
 		}
-		_ = cached.Close()
 	}
-	candidate, err := sftp.NewClient(transport)
+	candidate, err := awaitSFTPCall(ctx,
+		func() (*sftp.Client, error) { return sftp.NewClient(transport) },
+		closeLateSFTPSubsystem,
+		func() { c.retireTransport(transport) })
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize sftp client: %w", err)
 	}
-	c.mu.Lock()
-	if c.closed || c.sshClient != transport {
-		c.mu.Unlock()
-		_ = candidate.Close()
-		return nil, ErrNotConnected
-	}
-	if current := c.sftpClient; current != nil && current != cached {
-		c.mu.Unlock()
-		_ = candidate.Close()
-		return current, nil
-	}
-	c.sftpClient = candidate
-	c.mu.Unlock()
-	return candidate, nil
+	return c.adoptSFTPSubsystem(candidate, cached, transport)
 }
 
 // RunCommand executes a command remotely and returns stdout, stderr, and exit code.
@@ -374,11 +458,11 @@ func (c *Client) UploadFile(ctx context.Context, remotePath string, content []by
 		return err
 	}
 	defer c.startOp()()
-	sftpClient, err := c.getSFTP()
+	sftpClient, err := c.getSFTP(ctx)
 	if err != nil {
 		return err
 	}
-	return SFTPUpload(ctx, sftpClient, remotePath, content, mode)
+	return uploadOverSFTP(ctx, sftpClient, func() { c.retireSFTPSubsystem(sftpClient) }, remotePath, content, mode)
 }
 
 // UploadSudoFile uploads content to a root-owned remote path via atomic temp write and sudo move.
@@ -445,11 +529,11 @@ func (c *Client) DownloadFile(ctx context.Context, remotePath string) ([]byte, e
 		return nil, err
 	}
 	defer c.startOp()()
-	sftpClient, err := c.getSFTP()
+	sftpClient, err := c.getSFTP(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return SFTPDownload(ctx, sftpClient, remotePath)
+	return downloadOverSFTP(ctx, sftpClient, func() { c.retireSFTPSubsystem(sftpClient) }, remotePath)
 }
 
 // DownloadSudoFile downloads a root-owned remote file, elevating reads for non-root SSH users.
@@ -479,11 +563,11 @@ func (c *Client) FileExists(ctx context.Context, remotePath string) (bool, error
 		return false, err
 	}
 	defer c.startOp()()
-	sftpClient, err := c.getSFTP()
+	sftpClient, err := c.getSFTP(ctx)
 	if err != nil {
 		return false, err
 	}
-	return SFTPFileExists(ctx, sftpClient, remotePath)
+	return pathExistsOverSFTP(ctx, sftpClient, func() { c.retireSFTPSubsystem(sftpClient) }, remotePath)
 }
 
 // TestConnection verifies connectivity and returns OS and kernel details.
