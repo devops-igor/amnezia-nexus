@@ -17,12 +17,17 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
+// clearServerContainers names every protocol container an administrative host
+// wipe stops and removes before the panel deletes /opt/amnezia. It holds only the
+// containers this build manages: the wipe deletes the directory each one mounts,
+// so leaving one running would strand a process whose configuration no longer
+// exists. A container this build cannot start or address is not listed, because a
+// wipe is not the place to remove a service the panel never installed.
 var clearServerContainers = []string{
 	"amnezia-awg",
 	"amnezia-awg2",
 	"amnezia-awg-legacy",
 	"telemt",
-	"amnezia-dns",
 	"amnezia-xray",
 	"amnezia-caddy",
 }
@@ -58,13 +63,6 @@ func (h *Handlers) teardownServerContainers(ctx context.Context, client ssh.SSHC
 			if !strings.Contains(combined, "no such") {
 				return fmt.Errorf("failed to remove container %s (code %d): %s", c, code, strings.TrimSpace(errOut))
 			}
-		}
-	}
-	netCmd := "docker network rm amnezia-dns-net"
-	if out, errOut, code, err := client.RunSudoCommand(ctx, netCmd); err != nil || code != 0 {
-		combined := strings.ToLower(out + " " + errOut)
-		if !strings.Contains(combined, "not found") && !strings.Contains(combined, "no such") {
-			return fmt.Errorf("failed to remove DNS network (code %d): %s", code, strings.TrimSpace(errOut))
 		}
 	}
 	return nil
@@ -182,8 +180,12 @@ func (h *Handlers) ToggleContainerHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if !h.allowLegacyProtocolAction(w, r, serverID, req.Protocol) {
-		return
+	if req.Protocol == models.ProtocolVLESS || req.Protocol == models.ProtocolNaive {
+		session := h.GetSession(r)
+		if session == nil || !session.IsAdmin() {
+			h.JSONError(w, http.StatusForbidden, "forbidden", "Admin privileges required")
+			return
+		}
 	}
 
 	containerName, ok := models.ContainerNameForProtocol(req.Protocol)
@@ -269,11 +271,6 @@ func (h *Handlers) queryProtocolsStatus(ctx context.Context, server *models.Serv
 	if h.mtproxylMgr != nil {
 		if status, err := h.mtproxylMgr.GetServerStatus(ctx, server); err == nil {
 			protocolsStatus["telemt"] = status
-		}
-	}
-	if h.dnsMgr != nil {
-		if status, err := h.dnsMgr.GetServerStatus(ctx, server); err == nil {
-			protocolsStatus["dns"] = status
 		}
 	}
 	if h.xrayMgr != nil {

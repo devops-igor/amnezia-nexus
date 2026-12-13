@@ -678,7 +678,10 @@ func TestResourceRBACClosureRemoveUsesRecordedProtocol(t *testing.T) {
 			}
 			createResourceRBACConnection(t, db, "forged-remove", "closure-user", serverID, models.ProtocolVLESS, "vless-secret")
 			var removals []string
-			for _, protocol := range []string{models.ProtocolVLESS, "dns"} {
+			// The forged name is a protocol this build still accepts but that the
+			// recorded connection does not use, so validation passes and the
+			// authorization decision has to come from the recorded protocol.
+			for _, protocol := range []string{models.ProtocolVLESS, "telemt"} {
 				h.registry.Register(&mockProtocolManager{
 					protocol: protocol,
 					removeClientFn: func(context.Context, *models.Server, string) error {
@@ -690,7 +693,7 @@ func TestResourceRBACClosureRemoveUsesRecordedProtocol(t *testing.T) {
 
 			path := fmt.Sprintf("/api/servers/%d/connections/remove", serverID)
 			w := resourceRBACRequest(t, setupFullServerConnectionsRouter(h), http.MethodPost, path, resourceRBACSession(tc.role), models.ConnectionActionRequest{
-				Protocol: "dns",
+				Protocol: "telemt",
 				ClientID: "vless-secret",
 			})
 			if w.Code != tc.want {

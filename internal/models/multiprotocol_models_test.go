@@ -15,7 +15,8 @@ func TestMultiProtocol_ValidProtocols(t *testing.T) {
 		{"vless canonical", ProtocolVLESS, true},
 		{"naive canonical", ProtocolNaive, true},
 		{"telemt canonical", "telemt", true},
-		{"dns canonical", "dns", true},
+		// Retired: no request may use it.
+		{"dns retired", "dns", false},
 		{"awg alias awg2", "awg2", true},
 		{"awg alias awg_legacy", "awg_legacy", true},
 		{"vless alias hyphen", "vless-reality", true},
@@ -49,7 +50,9 @@ func TestMultiProtocol_ContainerNameAndConfigPath(t *testing.T) {
 		{ProtocolNaive, "amnezia-caddy", "/opt/amnezia/caddy/Caddyfile", true},
 		{"naiveproxy", "amnezia-caddy", "/opt/amnezia/caddy/Caddyfile", true},
 		{"telemt", "telemt", "/opt/mtproxyl/settings.conf", true},
-		{"dns", "amnezia-dns", "/opt/amnezia/dns/unbound.conf", true},
+		// Both mappings must refuse the retired protocol, so no request path can
+		// derive a container name or a remote path for it.
+		{"dns", "", "", false},
 		{"invalid", "", "", false},
 		{"", "", "", false},
 	}

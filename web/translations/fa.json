@@ -116,7 +116,6 @@
   "description_label": "توضیحات (اختیاری)",
   "disabled": "غیرفعال",
   "disabling": "در حال غیرفعال‌سازی",
-  "dns_desc": "سرور DNS شخصی برای مسدود کردن تبلیغات و حفظ حریم خصوصی.",
   "docker_not_installed": "داکر نصب نیست",
   "docker_ok": "داکر نصب است",
   "domain_label": "نام دامنه",

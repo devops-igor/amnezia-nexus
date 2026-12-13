@@ -116,7 +116,6 @@
   "description_label": "备注 (可选)",
   "disabled": "已禁用",
   "disabling": "禁用中",
-  "dns_desc": "防止广告和保护隐私的个人 DNS 服务器。",
   "docker_not_installed": "Docker 未安装",
   "docker_ok": "Docker 正常",
   "domain_label": "域名",

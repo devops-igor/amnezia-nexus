@@ -305,10 +305,10 @@ function updateProtocols(serverId, selectId, groupId = null) {
     let count = 0;
 
     for (const [key, info] of Object.entries(protocols)) {
-        if (info && info.installed) {
+        if (info && info.installed && ['awg', 'telemt', 'vless', 'naive'].includes(key)) { // a retired protocol is never offered; models.ValidProtocols
             const opt = document.createElement('option');
             opt.value = key;
-            opt.textContent = key === 'awg' ? 'AmneziaWG' : (key === 'telemt' ? 'MTProxyL' : (key === 'dns' ? 'AmneziaDNS' : key.toUpperCase()));
+            opt.textContent = key === 'awg' ? 'AmneziaWG' : (key === 'telemt' ? 'MTProxyL' : key.toUpperCase());
             select.appendChild(opt);
             count++;
         }
@@ -609,7 +609,6 @@ async function viewUserConnections(userId, username) {
         const protoDisplay = {
             awg: 'AmneziaWG',
             telemt: 'MTProxyL',
-            dns: 'AmneziaDNS',
         };
 
         data.connections.forEach(c => {

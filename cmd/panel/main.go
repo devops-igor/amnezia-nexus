@@ -18,7 +18,6 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/handlers"
 	"github.com/devops-igor/amnezia-nexus/internal/manager"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/dns"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
@@ -292,14 +291,12 @@ func run(ctx context.Context) error {
 		awgMgr.SetIPAllocator(db)
 	}
 	mtproxylMgr := mtproxyl.NewMTProxyLManager(sshPool)
-	dnsMgr := dns.NewDNSManager(sshPool)
 	xrayMgr := xray.NewXrayManager(sshPool)
 	naiveMgr := naive.NewNaiveManager(sshPool)
 
 	reg := manager.NewRegistry()
 	reg.Register(awgMgr)
 	reg.Register(mtproxylMgr)
-	reg.Register(dnsMgr)
 	reg.Register(xrayMgr)
 	reg.Register(naiveMgr)
 
@@ -386,7 +383,6 @@ func run(ctx context.Context) error {
 		SSHPool:             sshPool,
 		AWGManager:          awgMgr,
 		MTProxyLManager:     mtproxylMgr,
-		DNSManager:          dnsMgr,
 		XrayManager:         xrayMgr,
 		NaiveManager:        naiveMgr,
 		VPNService:          vpnSvc,

@@ -17,10 +17,12 @@ const (
 	ProtocolNaive = "naive"
 )
 
+// ValidProtocols lists the protocols this panel manages. The retired DNS
+// protocol is deliberately absent: no install, configuration, toggle or uninstall
+// path accepts it (see docs/architecture/module-ownership-conventions.md).
 var ValidProtocols = map[string]bool{
 	ProtocolAWG:   true,
 	"telemt":      true,
-	"dns":         true,
 	ProtocolVLESS: true,
 	ProtocolNaive: true,
 }
@@ -56,8 +58,6 @@ func ContainerNameForProtocol(proto string) (string, bool) {
 		return "amnezia-awg", true
 	case "telemt":
 		return "telemt", true
-	case "dns":
-		return "amnezia-dns", true
 	case ProtocolVLESS:
 		return "amnezia-xray", true
 	case ProtocolNaive:
@@ -73,8 +73,6 @@ func ConfigPathForProtocol(proto string) (string, bool) {
 	switch NormalizeProtocol(proto) {
 	case ProtocolAWG:
 		return "/opt/amnezia/awg/awg0.conf", true
-	case "dns":
-		return "/opt/amnezia/dns/unbound.conf", true
 	case "telemt":
 		return "/opt/mtproxyl/settings.conf", true
 	case ProtocolVLESS:

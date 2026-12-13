@@ -452,19 +452,19 @@ func TestReconciler_AdditionalBranches(t *testing.T) {
 	_ = sIDEmpty
 }
 
-func TestReconciler_DNSTeleMTErrorsPreserveProtocols(t *testing.T) {
+func TestReconciler_UnmanagedProtocolAndFailingTelemtPreserveProtocols(t *testing.T) {
 	db, cleanup := setupTestDB(t)
 	defer cleanup()
 
 	ctx := context.Background()
 
 	sID, _ := db.CreateServer(ctx, &models.Server{
-		Name:    "DNS and TeleMT Server",
+		Name:    "Unmanaged and TeleMT Server",
 		Host:    "10.0.0.50",
 		SSHPort: 22,
 		Protocols: map[string]any{
-			"dns":    map[string]any{"port": 53},
-			"telemt": map[string]any{"port": 443},
+			"retired": map[string]any{"port": 53},
+			"telemt":  map[string]any{"port": 443},
 		},
 	})
 
@@ -474,12 +474,12 @@ func TestReconciler_DNSTeleMTErrorsPreserveProtocols(t *testing.T) {
 	})
 
 	_, _ = db.CreateConnection(ctx, &models.UserConnection{
-		ID:        "conn-dns",
+		ID:        "conn-retired",
 		UserID:    uID,
 		ServerID:  sID,
-		Protocol:  "dns",
-		ClientID:  "cid-dns",
-		Name:      "u_dns",
+		Protocol:  "retired",
+		ClientID:  "cid-retired",
+		Name:      "u_retired",
 		CreatedAt: time.Now().UTC(),
 	})
 	_, _ = db.CreateConnection(ctx, &models.UserConnection{
@@ -493,8 +493,8 @@ func TestReconciler_DNSTeleMTErrorsPreserveProtocols(t *testing.T) {
 	})
 
 	reg := newMockRegistry()
-	// Both managers report transient errors (e.g. docker daemon stopped / CLI error)
-	reg.Register(&mockStatusProtocolManager{proto: "dns", returnError: true})
+	// No manager claims the retired protocol, so no remote check can retire it;
+	// the live protocol's check fails transiently (e.g. docker daemon stopped).
 	reg.Register(&mockStatusProtocolManager{proto: "telemt", returnError: true})
 
 	r := New(db, reg)
@@ -505,13 +505,13 @@ func TestReconciler_DNSTeleMTErrorsPreserveProtocols(t *testing.T) {
 	// Connections must be preserved
 	conns, _ := db.GetConnectionsByServerID(ctx, sID)
 	if len(conns) != 2 {
-		t.Fatalf("expected 2 connections preserved for DNS and TeleMT, got %d", len(conns))
+		t.Fatalf("expected 2 connections preserved for the unmanaged protocol and TeleMT, got %d", len(conns))
 	}
 
 	// Protocols must be preserved
 	srv, _ := db.GetServer(ctx, sID)
-	if _, ok := srv.Protocols["dns"]; !ok {
-		t.Errorf("expected dns protocol to be preserved on error")
+	if _, ok := srv.Protocols["retired"]; !ok {
+		t.Errorf("expected the unmanaged row to be preserved: no manager claims it")
 	}
 	if _, ok := srv.Protocols["telemt"]; !ok {
 		t.Errorf("expected telemt protocol to be preserved on error")

@@ -32,7 +32,6 @@ import (
 const (
 	sshClientFile     = "internal/manager/ssh/client.go"
 	sshPoolFile       = "internal/manager/ssh/pool.go"
-	sshPilotFile      = "internal/manager/ssh/dns_pilot.go"
 	sshHandshakeFile  = "internal/manager/ssh/handshake.go"
 	tunnelHealthFile  = "internal/vpn/tunnel/health.go"
 	tunnelAbsenceFile = "internal/vpn/tunnel/health_provider_absence.go"
@@ -72,7 +71,6 @@ var dialSites = []dialSite{
 	{sshClientFile, "gossh.NewClient", viaBoundarySSH, "SSH client construction, after the admitted dial"},
 	{sshClientFile, "sftp.NewClient", viaNotAServer, "SFTP client over an SSH connection the transport already admitted"},
 	{sshPoolFile, "ssh.Config{", viaBoundarySSH, "builds the config from the server row, carrying its absence observation"},
-	{sshPilotFile, "ssh.Config{", viaBoundarySSH, "builds a pinned config from the validated enrollment and the row's absence observation, then checks out through the same admitted pool"},
 	{sshPoolFile, "alive", viaBoundarySSH, "checkout and maintenance use refusal-aware validation; refusal parks instead of evicting"},
 	{sshClientFile, "alive", viaBoundarySSH, "public liveness delegates to refusal-aware validation"},
 	{sshClientFile, "ssh.Config{", viaBoundarySSH, "DialFromServer builds the config from the row, carrying its absence observation"},
@@ -115,8 +113,6 @@ var dialSites = []dialSite{
 	{"internal/handlers/gigahost.go", "gigahost.NewClient", viaNotAServer, "provider REST API client, not a host connection"},
 	{"internal/manager/awg/health/probe.go", "net.Dialer", viaNotAServer, "AWG handshake sender: takes an endpoint string and holds no server identity; every caller is a guarded loop or the guarded dispatch"},
 	{"internal/manager/awg/health/probe.go", "DialContext", viaNotAServer, "same handshake sender"},
-	{"internal/manager/dns/unbound.go", "net.Dialer", viaNotAServer, "UDP check against the configured resolver, not a managed server"},
-	{"internal/manager/dns/unbound.go", "DialContext", viaNotAServer, "same resolver check"},
 	{"internal/manager/xray/scanner/probe.go", "net.Dialer", viaNotAServer, "reality candidate scan against public domains, not a managed server"},
 	{"internal/manager/xray/scanner/probe.go", "Dialer", viaNotAServer, "candidate scan dialer field"},
 	{"internal/manager/xray/scanner/probe.go", "DialContext", viaNotAServer, "candidate scan dial"},

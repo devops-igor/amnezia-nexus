@@ -279,8 +279,6 @@ func roleFuncMap() template.FuncMap {
 				return "AmneziaWG"
 			case "telemt":
 				return "MTProxyL"
-			case "dns":
-				return "AmneziaDNS"
 			default:
 				return strings.ToUpper(p)
 			}
