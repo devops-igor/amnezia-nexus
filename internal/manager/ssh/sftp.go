@@ -11,9 +11,11 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/sftp"
+	gossh "golang.org/x/crypto/ssh"
 )
 
 var (
@@ -34,6 +36,132 @@ const sftpRetireBudget = 3 * time.Second
 type sftpCallResult[T any] struct {
 	value T
 	err   error
+}
+
+// sftpSubsystem is one SFTP channel opened on a pooled SSH transport: the
+// library client and the SSH session that carries it. It owns exactly one
+// multiplexed channel, and that channel is the whole reach of an SFTP stall —
+// closing it releases every request and file handle outstanding on it, and it
+// cannot touch the transport that unrelated commands share.
+//
+// The session is held here because pkg/sftp keeps its own private. Without it a
+// request the peer stops answering could only be released by closing the pooled
+// connection under whatever else is using it.
+type sftpSubsystem struct {
+	mu      sync.Mutex
+	session *gossh.Session
+	client  *sftp.Client
+	closed  bool
+}
+
+// errSFTPSubsystemRetired reports that a subsystem was retired while its channel
+// was still being opened. Only an abandoned open is ever told this: the caller
+// that wanted the subsystem has already gone.
+var errSFTPSubsystemRetired = errors.New("sftp subsystem was retired before it opened")
+
+// open opens this subsystem on transport, which stays shared with everything
+// else the transport carries.
+//
+// The channel is recorded as soon as the peer confirms it, so an owner that
+// gives up while the subsystem request is outstanding closes the channel it owns
+// instead of leaving the request with the connection. Every later step runs under
+// that same ownership: a close during the open releases what has been created so
+// far and refuses to keep what arrives afterwards.
+func (s *sftpSubsystem) open(transport *gossh.Client) (*sftpSubsystem, error) {
+	session, err := transport.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	if !s.attach(session) {
+		return nil, errSFTPSubsystemRetired
+	}
+	client, err := startSFTP(session)
+	if err != nil {
+		s.close()
+		return nil, err
+	}
+	if !s.install(client) {
+		return nil, errSFTPSubsystemRetired
+	}
+	return s, nil
+}
+
+// startSFTP requests the sftp subsystem on one session channel and returns the
+// library client that speaks over it. The peer's stderr is drained because it is
+// extended channel data: unread, it would fill the channel window and stall the
+// subsystem itself.
+func startSFTP(session *gossh.Session) (*sftp.Client, error) {
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if stderr, err := session.StderrPipe(); err == nil {
+		go func() { _, _ = io.Copy(io.Discard, stderr) }()
+	}
+	if err := session.RequestSubsystem("sftp"); err != nil {
+		return nil, err
+	}
+	return sftp.NewClientPipe(stdout, stdin)
+}
+
+// attach records the channel. A subsystem already retired closes it at once, so
+// a channel that arrives after its owner gave up is released rather than kept.
+func (s *sftpSubsystem) attach(session *gossh.Session) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = session.Close()
+		return false
+	}
+	s.session = session
+	s.mu.Unlock()
+	return true
+}
+
+// install records the library client, or releases it when the subsystem was
+// retired while it was being built.
+func (s *sftpSubsystem) install(client *sftp.Client) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = client.Close()
+		return false
+	}
+	s.client = client
+	s.mu.Unlock()
+	return true
+}
+
+// close retires the subsystem: closing the channel releases the requests and
+// file handles still carried by it. It is what makes the library's own close
+// return as well, because that close waits for its receiver, which only ends when
+// the channel does; the release is therefore the channel close and never a wait
+// on the answer the peer withheld.
+func (s *sftpSubsystem) close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	session, client := s.session, s.client
+	s.mu.Unlock()
+
+	if session != nil {
+		_ = session.Close()
+	}
+	if client != nil {
+		// Reaping the library's own receiver costs nothing and holds no caller:
+		// the channel close above is what released the peer and the requests.
+		go func() { _ = client.Close() }()
+	}
 }
 
 // awaitSFTPCall runs one blocking SFTP round trip and stops waiting when ctx ends
@@ -103,11 +231,12 @@ func awaitSFTPError(ctx context.Context, call func() error, interrupt func()) er
 	return err
 }
 
-// closeSFTPLate releases a resource whose caller has already gone. The wait is
-// bounded by the retirement budget and does not consult the context that just
-// ended, because asking it for permission is exactly what left the peer holding
-// the resource.
-func closeSFTPLate(release func() error) {
+// closeSFTPLate releases a resource whose caller has already gone. Only the
+// release is bounded here, and it is bounded from the moment the caller left: a
+// peer that has not acknowledged it by then is holding a resource it will not
+// return on its own. The owner is invoked to retire the subsystem that owns the
+// resource, which releases the request without closing the shared transport.
+func closeSFTPLate(release func() error, interrupt func()) {
 	released := make(chan struct{})
 	go func() {
 		_ = release()
@@ -116,42 +245,50 @@ func closeSFTPLate(release func() error) {
 	select {
 	case <-released:
 	case <-time.After(sftpRetireBudget):
-		// The subsystem or transport this resource belongs to releases it when
-		// its own retirement fence expires.
+		if interrupt != nil {
+			interrupt()
+		}
 	}
 }
 
 // closeSFTPHandle releases one remote file handle. A caller that is still live
-// waits for the close, bounded by its own context; a caller that has already
-// gone hands the handle to an owner with its own budget.
-func closeSFTPHandle(ctx context.Context, file *sftp.File, interrupt func()) {
+// waits for the close, bounded by its own context, and keeps today's meaning: the
+// transfer's own result stands. What it reports is the case that result cannot
+// carry — the context ended before the peer acknowledged the release, so the
+// handle went to an owner with its own budget and the caller is told that no
+// settled release was seen rather than being told one happened.
+func closeSFTPHandle(ctx context.Context, file *sftp.File, interrupt func()) error {
 	if file == nil {
-		return
+		return nil
 	}
-	if ctx.Err() != nil {
-		go closeSFTPLate(file.Close)
-		return
+	if err := ctx.Err(); err != nil {
+		go closeSFTPLate(file.Close, interrupt)
+		return err
 	}
-	_ = awaitSFTPError(ctx, file.Close, interrupt)
+	if err := awaitSFTPError(ctx, file.Close, interrupt); err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
 }
 
 // closeLateSFTPFile releases a handle that finished opening after its caller
 // left, so the peer is not left holding a file nobody will ever read or write.
-func closeLateSFTPFile(file *sftp.File) {
+func closeLateSFTPFile(file *sftp.File, interrupt func()) {
 	if file == nil {
 		return
 	}
-	go closeSFTPLate(file.Close)
+	go closeSFTPLate(file.Close, interrupt)
 }
 
-// closeLateSFTPSubsystem releases a subsystem that finished opening after its
-// caller left: it was never installed, so nothing else would release it while the
-// pooled transport stays alive.
-func closeLateSFTPSubsystem(late *sftp.Client) {
-	if late == nil {
-		return
+// settleTransfer reports a release beside the transfer's own result. A transfer
+// that failed is already reporting the reason it stopped; a transfer that read or
+// wrote what it asked for is only unsettled if the peer never acknowledged the
+// release, and that is what its caller has to be told.
+func settleTransfer(transferErr, closeErr error) error {
+	if transferErr != nil {
+		return transferErr
 	}
-	go closeSFTPLate(late.Close)
+	return closeErr
 }
 
 // sftpPathAbsent reports whether a stat failure means the path is absent rather
@@ -221,7 +358,7 @@ func SFTPUpload(ctx context.Context, client *sftp.Client, remotePath string, con
 // uploadOverSFTP is SFTPUpload for a channel with an owning side, so a caller
 // that stops waiting neither stays held by the peer's answer nor abandons the
 // handle and channel it opened.
-func uploadOverSFTP(ctx context.Context, client *sftp.Client, interrupt func(), remotePath string, content []byte, mode os.FileMode) error {
+func uploadOverSFTP(ctx context.Context, client *sftp.Client, interrupt func(), remotePath string, content []byte, mode os.FileMode) (err error) {
 	if client == nil {
 		return ErrSFTPNotAvailable
 	}
@@ -240,12 +377,15 @@ func uploadOverSFTP(ctx context.Context, client *sftp.Client, interrupt func(), 
 
 	file, err := awaitSFTPCall(ctx,
 		func() (*sftp.File, error) { return client.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC) },
-		closeLateSFTPFile,
+		func(late *sftp.File) { closeLateSFTPFile(late, interrupt) },
 		interrupt)
 	if err != nil {
 		return fmt.Errorf("failed to open remote file %s: %w", remotePath, err)
 	}
-	defer closeSFTPHandle(ctx, file, interrupt)
+	// A close the caller never saw settle is reported, not swallowed: the peer may
+	// still hold the handle, so returning success would attest to a release that
+	// did not happen.
+	defer func() { err = settleTransfer(err, closeSFTPHandle(ctx, file, interrupt)) }()
 
 	// Chmod the still-empty file BEFORE writing the payload: the server creates it with its
 	// default umask (typically 0644), so a failed chmod must abort before secret bytes reach disk.
@@ -266,7 +406,7 @@ func SFTPDownload(ctx context.Context, client *sftp.Client, remotePath string) (
 }
 
 // downloadOverSFTP is SFTPDownload for a channel with an owning side.
-func downloadOverSFTP(ctx context.Context, client *sftp.Client, interrupt func(), remotePath string) ([]byte, error) {
+func downloadOverSFTP(ctx context.Context, client *sftp.Client, interrupt func(), remotePath string) (data []byte, err error) {
 	if client == nil {
 		return nil, ErrSFTPNotAvailable
 	}
@@ -280,14 +420,14 @@ func downloadOverSFTP(ctx context.Context, client *sftp.Client, interrupt func()
 
 	file, err := awaitSFTPCall(ctx,
 		func() (*sftp.File, error) { return client.Open(remotePath) },
-		closeLateSFTPFile,
+		func(late *sftp.File) { closeLateSFTPFile(late, interrupt) },
 		interrupt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open remote file %s: %w", remotePath, err)
 	}
-	defer closeSFTPHandle(ctx, file, interrupt)
+	defer func() { err = settleTransfer(err, closeSFTPHandle(ctx, file, interrupt)) }()
 
-	data, err := awaitSFTPCall(ctx, func() ([]byte, error) { return io.ReadAll(file) }, nil, interrupt)
+	data, err = awaitSFTPCall(ctx, func() ([]byte, error) { return io.ReadAll(file) }, nil, interrupt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read remote file %s: %w", remotePath, err)
 	}

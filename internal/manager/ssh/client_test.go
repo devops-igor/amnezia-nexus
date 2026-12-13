@@ -695,7 +695,7 @@ func TestClient_StaleSFTPRefresh(t *testing.T) {
 	// 2. Force close internal sftp client to make it stale
 	client.mu.Lock()
 	if client.sftpClient != nil {
-		_ = client.sftpClient.Close()
+		client.sftpClient.close()
 	}
 	client.mu.Unlock()
 
