@@ -6,6 +6,12 @@ let currentConfig = '';
 let currentVpnLink = '';
 let currentConfigName = 'connection';
 let serverConfigFilename = 'server.conf';
+// The last byte-faithful config read, kept as the server sent it. An HTML
+// textarea cannot represent CR: its value getter rewrites CRLF and lone CR as
+// LF, so what the control hands back is not the document that was read. An
+// unchanged editor must still submit the bytes the file holds, not that LF copy.
+// Null whenever the open document is not one read byte-for-byte.
+let serverConfigSource = null;
 let isEditingConn = false;
 let editingClientId = null;
 let renameServerId = null;
@@ -85,12 +91,20 @@ async function toggleContainer(proto, isRunning) {
 // View server-side config
 async function showServerConfig(proto) {
     const name = getProtoTitle(proto);
+    serverConfigSource = null;
     try {
         UI.toast(_('loading'), 'info');
         const res = await API.post(`/api/servers/${SERVER_ID}/server_config`, { protocol: proto });
+        const config = res.config || '';
         document.getElementById('serverConfigModalTitle').textContent = `${_('server_config')} — ${name}`;
         document.getElementById('serverConfigProto').value = proto;
-        document.getElementById('serverConfigText').value = res.config || '';
+        document.getElementById('serverConfigText').value = config;
+        // Telemt's read returns the stored bytes, so remember them beside the
+        // form the control will hand back for them. The save path submits the
+        // remembered bytes while the text is unchanged.
+        if (proto === 'telemt') {
+            serverConfigSource = { raw: config, editable: asEditableText(config) };
+        }
         serverConfigFilename = `server_${proto}.conf`;
         openModal('serverConfigModal');
     } catch (err) {
@@ -102,6 +116,7 @@ async function showServerConfig(proto) {
 async function saveServerConfig() {
     const proto = document.getElementById('serverConfigProto').value;
     const newConfig = document.getElementById('serverConfigText').value;
+    const config = configTextToSave(newConfig);
     const btn = document.getElementById('saveServerConfigBtn');
     const oldText = btn.textContent;
     btn.disabled = true;
@@ -110,7 +125,7 @@ async function saveServerConfig() {
     try {
         await API.post(`/api/servers/${SERVER_ID}/server_config/save`, {
             protocol: proto,
-            config: newConfig
+            config: config
         });
         UI.toast(_('success'), 'success');
         closeModal('serverConfigModal');
@@ -120,6 +135,39 @@ async function saveServerConfig() {
         btn.disabled = false;
         btn.textContent = oldText;
     }
+}
+
+/**
+ * The form a textarea hands back for a document: the control normalises CRLF
+ * and lone CR to LF in its value, so this is what an unmodified editor returns
+ * for that document.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function asEditableText(text) {
+    return String(text).replace(/\r\n?/g, '\n');
+}
+
+/**
+ * The config string to submit for the editor text `editable`.
+ *
+ * A textarea cannot hold CR, so submitting what it returns rewrites every CRLF
+ * and lone CR in a document the operator never changed. While the editor still
+ * holds the document that was read, the read bytes are submitted instead. Once
+ * the text differs, the operator's edit is the submitted value.
+ *
+ * Only a byte-faithful read sets serverConfigSource, so other protocols keep
+ * submitting exactly what the control holds.
+ *
+ * @param {string} editable
+ * @returns {string}
+ */
+function configTextToSave(editable) {
+    if (serverConfigSource !== null && editable === serverConfigSource.editable) {
+        return serverConfigSource.raw;
+    }
+    return editable;
 }
 
 // ========== Protocol Installation ==========

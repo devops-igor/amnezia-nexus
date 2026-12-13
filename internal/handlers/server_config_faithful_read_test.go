@@ -28,15 +28,21 @@ const telemtSettingsPath = "/opt/mtproxyl/settings.conf"
 // syntax.
 var telemtStoredSettings = []byte("stand-in settings document\nanother line\n")
 
-// storedSettingsShapes are the two documents the read must return unchanged. Only
-// the first one can show the defect: the second has no trailing whitespace for
-// the trimmed reply to lose, so it is a control that must pass on both revisions.
+// storedSettingsShapes are the documents the read must return unchanged, and the
+// save of an unchanged read must leave as they are. Three of them end in
+// whitespace the trimmed plain reply loses; `no trailing newline` has none, so it
+// is a control that must pass on both revisions. The CR-bearing shapes belong
+// here because the two losses are separate: a read may be byte-exact and the save
+// still rewrite the file if the editor normalises what it hands back, which the
+// shipped-control test in the web package covers.
 var storedSettingsShapes = []struct {
 	name   string
 	stored []byte
 }{
 	{"newline terminated last line", []byte("stand-in line one\nstand-in line two\n")},
 	{"no trailing newline", []byte("stand-in line one\nstand-in line two")},
+	{"crlf terminated lines", []byte("stand-in line one\r\nstand-in line two\r\n")},
+	{"mixed line endings", []byte("stand-in one\r\nstand-in two\nstand-in three\rstand-in four\r\n")},
 }
 
 // telemtReadFixture seeds a host that holds one telemt settings document and
