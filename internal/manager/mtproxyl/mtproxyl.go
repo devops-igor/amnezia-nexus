@@ -23,6 +23,9 @@ const (
 	DefaultSecretsPath  = "/opt/mtproxyl/secrets.conf"
 	DefaultSettingsPath = "/opt/mtproxyl/settings.conf"
 	trailingLinkCutset  = ".,;:!?'\"`()[]{}<>\r\n\t "
+
+	installScriptURL  = "https://raw.githubusercontent.com/Liafanx/MTProxyL/main/install.sh"
+	installScriptPath = "/tmp/mtproxyl-install.sh"
 )
 
 var (
@@ -77,6 +80,47 @@ func (m *MTProxyLManager) getSSHClient(ctx context.Context, server *models.Serve
 	return m.sshPool.Get(ctx, server)
 }
 
+// installDownloadCommand returns the command that fetches the upstream install
+// script to installScriptPath. wget is preferred when present (existing hosts
+// already use it); curl is used when wget is absent.
+func installDownloadCommand(ctx context.Context, client ssh.SSHClient) (string, error) {
+	hasWget, err := ssh.CheckCommandExists(ctx, client, "wget")
+	if err != nil {
+		return "", fmt.Errorf("failed to check for wget: %w", err)
+	}
+	if hasWget {
+		return fmt.Sprintf("wget -qO %s %s", installScriptPath, installScriptURL), nil
+	}
+	hasCurl, err := ssh.CheckCommandExists(ctx, client, "curl")
+	if err != nil {
+		return "", fmt.Errorf("failed to check for curl: %w", err)
+	}
+	if hasCurl {
+		return fmt.Sprintf("curl -fsSL -o %s %s", installScriptPath, installScriptURL), nil
+	}
+	return "", errors.New("neither wget nor curl is available on the server to download the install script")
+}
+
+// ensureBinaryInstalled downloads and runs the upstream installer when the
+// mtproxyl CLI is not present on the host.
+func ensureBinaryInstalled(ctx context.Context, client ssh.SSHClient) error {
+	out, _, _, _ := client.RunCommand(ctx, fmt.Sprintf("test -f %s && echo found || echo not_found", DefaultCLIPath))
+	if !strings.Contains(out, "not_found") && strings.Contains(out, "found") {
+		return nil
+	}
+	downloadCmd, err := installDownloadCommand(ctx, client)
+	if err != nil {
+		return fmt.Errorf("failed to install MTProxyL: %w", err)
+	}
+	if _, errOut, code, err := client.RunSudoCommand(ctx, downloadCmd); err != nil || code != 0 {
+		return fmt.Errorf("failed to download MTProxyL install script (code %d): %s, %w", code, errOut, err)
+	}
+	if _, errOut, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("bash %s", installScriptPath)); err != nil || code != 0 {
+		return fmt.Errorf("failed to install MTProxyL (code %d): %s, %w", code, errOut, err)
+	}
+	return nil
+}
+
 // Install installs MTProxyL CLI if missing, sets port, FakeTLS domain, and starts the service.
 func (m *MTProxyLManager) Install(ctx context.Context, server *models.Server, params map[string]any) error {
 	client, err := m.getSSHClient(ctx, server)
@@ -92,13 +136,9 @@ func (m *MTProxyLManager) Install(ctx context.Context, server *models.Server, pa
 		port = fmt.Sprint(p)
 	}
 
-	// 1. Check if MTProxyL binary exists
-	out, _, _, _ := client.RunCommand(ctx, fmt.Sprintf("test -f %s && echo found || echo not_found", DefaultCLIPath))
-	if strings.Contains(out, "not_found") || !strings.Contains(out, "found") {
-		installScript := "wget -qO /tmp/mtproxyl-install.sh https://raw.githubusercontent.com/Liafanx/MTProxyL/main/install.sh && bash /tmp/mtproxyl-install.sh"
-		if _, errOut, code, err := client.RunSudoCommand(ctx, installScript); err != nil || code != 0 {
-			return fmt.Errorf("failed to install MTProxyL (code %d): %s, %w", code, errOut, err)
-		}
+	// 1. Check if MTProxyL binary exists; install it when missing
+	if err := ensureBinaryInstalled(ctx, client); err != nil {
+		return err
 	}
 
 	// 2. Check for BunkerWeb conflict on port 443
