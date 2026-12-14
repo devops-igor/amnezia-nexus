@@ -349,6 +349,23 @@ func remoteOutcomeUnread(err error) bool {
 	return errors.Is(err, ssh.ErrCommandOutcomeUnknown)
 }
 
+// saveReplaceOutcomeUnread reports whether a raw configuration save may have
+// replaced the destination file, which is the only thing that makes its outcome
+// unknown.
+//
+// The save is not one command: the upload creates a private staging directory,
+// pre-creates the staging file, transfers the bytes into it, creates the
+// destination directory, and only then moves the file into place. A lost reply for
+// any of the earlier steps proves the destination still holds what it held — the
+// staged bytes are not at the destination, and the deferred cleanup deletes
+// staging instead of promoting it — so answering "it may have been saved" there
+// would tell the operator that settings which never left the panel may be live.
+// ssh marks the move alone with ErrReplaceOutcomeUnknown, so this predicate keys on
+// that boundary rather than on the command-level marker every step can carry.
+func saveReplaceOutcomeUnread(err error) bool {
+	return errors.Is(err, ssh.ErrReplaceOutcomeUnknown)
+}
+
 // writeRemoteOutcomeUnread answers a mutating remote operation whose terminal
 // result was never read. 202 says the request was accepted and the panel cannot
 // say what became of it; the body says the same thing in the record the operator
@@ -400,10 +417,12 @@ func (h *Handlers) saveRawServerConfig(
 	configPath, _ := models.ConfigPathForProtocol(req.Protocol)
 	serverID, _ := parseServerID(r)
 	if err := client.UploadSudoFile(r.Context(), configPath, []byte(req.Config), rawConfigMode(req.Protocol)); err != nil {
-		// A lost acknowledgement may mean the file was already replaced, so the
-		// answer says unknown and records the attempt as unknown rather than
-		// reporting a failure the panel did not observe.
-		if remoteOutcomeUnread(err) {
+		// Only a lost reply for the move into place may mean the file was
+		// already replaced; the earlier staging steps fail before anything
+		// reaches the destination. The answer says unknown for that case and
+		// records the attempt as unknown rather than reporting a failure the
+		// panel did not observe.
+		if saveReplaceOutcomeUnread(err) {
 			h.audit(r, "server.config_save", map[string]any{"server_id": serverID, "protocol": req.Protocol, "error": err, remoteOutcomeUnknownAuditKey: remoteOutcomeUnknownAuditValue})
 			h.writeRemoteOutcomeUnread(w, configSaveOutcomeUnknownCode, configSaveOutcomeUnknownDetail)
 			return

@@ -272,13 +272,14 @@ func TestRebootSuccessIsUnchanged(t *testing.T) {
 }
 
 // TestRawConfigSaveUnreadOutcomeIsUnknown is the raw-save acceptance proof: a
-// write whose acknowledgement was lost is reported as unknown, and recorded as
-// unknown rather than as a failed or completed save.
+// write whose acknowledgement was lost at the move into place is reported as
+// unknown, and recorded as unknown rather than as a failed or completed save. The
+// error is the shape client_unread_outcome_test.go records from the real uploader
+// for that step.
 func TestRawConfigSaveUnreadOutcomeIsUnknown(t *testing.T) {
 	_, server, host, router := newUnreadOutcomeHandlers(t)
 	capture := captureRemoteAudit(t)
-	host.uploadErr = fmt.Errorf("failed to move file to %s (code %d, err: %s): %w",
-		"/opt/mtproxyl/settings.conf", -1, "", fmt.Errorf("%w: %w", ssh.ErrCommandOutcomeUnknown, io.ErrUnexpectedEOF))
+	host.uploadErr = replaceOutcomeUnknownError("/opt/mtproxyl/settings.conf")
 
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, rawSaveRequest(t, server.ID))
@@ -288,6 +289,73 @@ func TestRawConfigSaveUnreadOutcomeIsUnknown(t *testing.T) {
 	}
 	assertUnknownAnswer(t, rec, configSaveOutcomeUnknownCode, configSaveOutcomeUnknownDetail)
 	assertAuditSaysUnknown(t, capture, "server.config_save")
+}
+
+// TestRawConfigSaveStagingLossStaysFailure is the boundary regression: the upload
+// runs several privileged steps before it can touch the destination, and a lost
+// reply at any of them proves the file was not replaced. Reporting those as unknown
+// would tell an operator that settings which never left the panel may be live, so
+// each stays the save failure it always was and no save outcome is recorded.
+//
+// The error shapes are the ones client_unread_outcome_test.go observes from the
+// real uploader for these steps: the transport's unknown marker with no
+// replacement marker, and the step named in the wrapper.
+func TestRawConfigSaveStagingLossStaysFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "staging directory",
+			err:  uploadStepUnknownError("failed to create secure staging directory /tmp/_stage_1 (code -1)", nil),
+		},
+		{
+			name: "staging file",
+			err:  uploadStepUnknownError("failed to pre-create secure staging file /tmp/_stage_1/payload (code -1)", nil),
+		},
+		{
+			name: "destination directory",
+			err:  uploadStepUnknownError("failed to create target directory /opt/mtproxyl (code -1)", nil),
+		},
+		{
+			name: "staging transfer",
+			err:  uploadStepUnknownError("failed to upload temporary file", io.ErrUnexpectedEOF),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, server, host, router := newUnreadOutcomeHandlers(t)
+			capture := captureRemoteAudit(t)
+			host.uploadErr = tc.err
+
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, rawSaveRequest(t, server.ID))
+
+			if _, uploads := host.counts(); uploads != 1 {
+				t.Fatalf("config write attempted %d times, want 1", uploads)
+			}
+			assertFailedAnswer(t, rec, "save_failed")
+			assertNoAuditEvent(t, capture, "server.config_save")
+		})
+	}
+}
+
+// replaceOutcomeUnknownError is the error the uploader returns when the move into
+// place lost its reply: the replacement marker, the step that was in flight and the
+// transport's unknown marker, in that order.
+func replaceOutcomeUnknownError(remotePath string) error {
+	return fmt.Errorf("%w: %w", ssh.ErrReplaceOutcomeUnknown,
+		fmt.Errorf("failed to move file to %s (code -1, err: ): %w", remotePath,
+			fmt.Errorf("%w: %w", ssh.ErrCommandOutcomeUnknown, io.ErrUnexpectedEOF)))
+}
+
+// uploadStepUnknownError is the error the uploader returns when a step before the
+// move lost its reply: the transport's unknown marker and the step, with no
+// replacement marker, because the destination was not touched.
+func uploadStepUnknownError(step string, cause error) error {
+	if cause == nil {
+		cause = io.ErrUnexpectedEOF
+	}
+	return fmt.Errorf("%s: %w", step, fmt.Errorf("%w: %w", ssh.ErrCommandOutcomeUnknown, cause))
 }
 
 // TestRawConfigSaveObservedAnswersStayFailures pairs it: a refusal, a nonzero
