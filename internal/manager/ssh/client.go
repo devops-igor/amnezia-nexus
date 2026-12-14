@@ -3,6 +3,7 @@ package ssh
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/pkg/sftp"
@@ -470,6 +472,46 @@ func (c *Client) DownloadSudoFile(ctx context.Context, remotePath string) ([]byt
 		return nil, fmt.Errorf("failed to download sudo file %s (code %d): %s", remotePath, code, stderr)
 	}
 	return []byte(stdout), nil
+}
+
+// ReadFileExact returns the exact bytes a root-owned remote file stores.
+//
+// The shared command runner trims every reply it returns, so a plain `cat` read
+// hands the caller a document that differs from the stored one whenever the file
+// ends in whitespace — and a save built from that text writes the trimmed
+// document back over the file. This read carries the bytes in a base64 envelope,
+// which the trim cannot alter, so the caller receives the stored bytes or an
+// error. An unreadable file returns an error with no content: placeholder text
+// would be indistinguishable from a real document and could be saved back.
+func ReadFileExact(ctx context.Context, client SSHClient, remotePath string) ([]byte, error) {
+	if client == nil {
+		return nil, ErrNotConnected
+	}
+	envelope, stderr, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("base64 %s", EscapeShellArg(remotePath)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", remotePath, err)
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("failed to read %s (code %d): %s", remotePath, code, stderr)
+	}
+	return decodeBase64Envelope(envelope)
+}
+
+// decodeBase64Envelope decodes a base64 envelope whose encoder may have wrapped
+// its lines. Any character that is not part of the encoding is an error rather
+// than something to skip: a partially decoded document is a different document.
+func decodeBase64Envelope(envelope string) ([]byte, error) {
+	compact := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, envelope)
+	data, err := base64.StdEncoding.DecodeString(compact)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode file envelope: %w", err)
+	}
+	return data, nil
 }
 
 // FileExists checks if a remote file or directory exists via SFTP.
