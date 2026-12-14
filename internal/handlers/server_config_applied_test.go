@@ -127,7 +127,7 @@ func TestTelemtSaveReportsAppliedFromListeningSocket(t *testing.T) {
 
 	answer, body := performTelemtSave(t, router, serverID, config)
 	saved := persistedTelemtSave(t, db, serverID)
-	assertTelemtSavedOutcome(t, answer, saved, "applied", "MTProto listener on port 8443 with process mtproxyl-telemt")
+	assertTelemtSavedOutcome(t, answer, saved, "applied", "MTProto listener on *:8443 with process mtproxyl-telemt")
 
 	if got := string(client.uploadedFiles[telemtSettingsPath]); got != config {
 		t.Fatalf("stored bytes = %q, want the submitted settings %q", got, config)
@@ -150,8 +150,8 @@ func TestTelemtSaveReportsAppliedForWebTransport(t *testing.T) {
 
 	answer, _ := performTelemtSave(t, router, serverID, config)
 	saved := persistedTelemtSave(t, db, serverID)
-	assertTelemtSavedOutcome(t, answer, saved, "applied", "WEB public listener on port 8443")
-	if !strings.Contains(answer.Reason, "WEB engine listener on port 15081 with process mtproxyl-telemt") {
+	assertTelemtSavedOutcome(t, answer, saved, "applied", "WEB public listener on *:8443 with process nginx")
+	if !strings.Contains(answer.Reason, "WEB engine listener on 127.0.0.1:15081 with process mtproxyl-telemt") {
 		t.Fatalf("applied reason omits the WEB engine listener: %s", answer.Reason)
 	}
 }
@@ -169,7 +169,7 @@ func TestTelemtSaveStaleListenerIsNotApplied(t *testing.T) {
 
 	answer, _ := performTelemtSave(t, router, serverID, config)
 	saved := persistedTelemtSave(t, db, serverID)
-	assertTelemtSavedOutcome(t, answer, saved, "not_applied", "no listener on intended MTProto listener port 8443")
+	assertTelemtSavedOutcome(t, answer, saved, "not_applied", "no listener on intended MTProto listener *:8443")
 
 	// The save's file-writing semantics are unchanged: the submitted bytes were
 	// written even though the running service was not shown to use them.
@@ -277,6 +277,126 @@ func TestTelemtSavePersistsTheLatestOutcome(t *testing.T) {
 	second, _ := performTelemtSave(t, router, serverID, "PROXY_PORT='8443'\n")
 	secondSaved := persistedTelemtSave(t, db, serverID)
 	assertTelemtSavedOutcome(t, second, secondSaved, "unknown", "readable service view")
+}
+
+func TestTelemtSaveStaleBindContradictionIsNotApplied(t *testing.T) {
+	config := "PROXY_PORT='443'\nPROXY_BIND_IP='192.0.2.18'\n"
+	client := telemtVerifyMock(telemtVerifyResponses{
+		status: `{"status":"running","port":443}`,
+		web:    `{"enabled":false,"proxy_mode":"mtproto","mtproto_enabled":true,"frontend":"nginx","layout":"shared","public_port":443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`,
+		ss:     telemtSSHeader + `LISTEN 0 4096 192.0.2.17:443 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=6))` + "\n",
+	})
+	router, db, serverID := setupTelemtAppliedHandlerTest(t, client)
+
+	answer, _ := performTelemtSave(t, router, serverID, config)
+	saved := persistedTelemtSave(t, db, serverID)
+	assertTelemtSavedOutcome(t, answer, saved, "not_applied", "intended MTProto listener 192.0.2.18:443 is bound at 192.0.2.17:443")
+	if !strings.Contains(answer.Reason, "settings file was written") {
+		t.Fatalf("not-applied detail does not state the next step: %s", answer.Reason)
+	}
+	if got := string(client.uploadedFiles[telemtSettingsPath]); got != config {
+		t.Fatalf("stored bytes = %q, want the submitted settings %q", got, config)
+	}
+}
+
+func TestTelemtSaveSamePortRuntimeSettingIsUnknown(t *testing.T) {
+	config := "PROXY_PORT='443'\nPROXY_DOMAIN='new.example.test'\n"
+	client := telemtVerifyMock(telemtVerifyResponses{
+		status: `{"status":"running","port":443,"domain":"new.example.test"}`,
+		web:    `{"enabled":false,"proxy_mode":"mtproto","mtproto_enabled":true,"frontend":"nginx","layout":"shared","public_port":443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`,
+		ss:     telemtSSHeader + `LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=6))` + "\n",
+	})
+	router, db, serverID := setupTelemtAppliedHandlerTest(t, client)
+
+	answer, _ := performTelemtSave(t, router, serverID, config)
+	saved := persistedTelemtSave(t, db, serverID)
+	assertTelemtSavedOutcome(t, answer, saved, "unknown", "PROXY_DOMAIN")
+	if !strings.Contains(answer.Reason, "which the listening sockets cannot certify") {
+		t.Fatalf("unknown detail does not say what could not be verified: %s", answer.Reason)
+	}
+	if !strings.Contains(answer.Reason, "restart MTProxyL") {
+		t.Fatalf("unknown detail does not state the next step: %s", answer.Reason)
+	}
+}
+
+func TestTelemtSaveUnrelatedWebOwnerIsNotApplied(t *testing.T) {
+	config := "PROXY_MODE='web'\nWEB_DOMAIN='web.example.test'\nWEB_PUBLIC_PORT='8443'\n"
+	client := telemtVerifyMock(telemtVerifyResponses{
+		status: `{"status":"running","port":443}`,
+		web:    `{"enabled":true,"proxy_mode":"web","mtproto_enabled":false,"frontend":"nginx","layout":"web","public_port":8443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`,
+		ss: telemtSSHeader +
+			`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("caddy",pid=23,fd=8))` + "\n" +
+			`LISTEN 0 4096 0.0.0.0:9443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
+			`LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n",
+	})
+	router, db, serverID := setupTelemtAppliedHandlerTest(t, client)
+
+	answer, _ := performTelemtSave(t, router, serverID, config)
+	saved := persistedTelemtSave(t, db, serverID)
+	assertTelemtSavedOutcome(t, answer, saved, "not_applied", `intended WEB public listener *:8443 is held by caddy, not the intended process "nginx"`)
+}
+
+func TestTelemtSaveOutcomePersistenceFailureIsVisible(t *testing.T) {
+	config := "PROXY_PORT='443'\n"
+	client := telemtVerifyMock(telemtVerifyResponses{
+		status: `{"status":"stopped","port":443}`,
+	})
+	h, db, _ := setupTestHandlersWithMockSSH(t, client)
+	serverID, err := db.CreateServer(context.Background(), &models.Server{
+		Name:    "telemt-write-failure",
+		Host:    "192.0.2.70",
+		SSHUser: "root",
+		Protocols: map[string]any{"telemt": map[string]any{
+			"installed": true,
+			"last_config_save": map[string]any{
+				"outcome":    "applied",
+				"reason":     "previous recorded outcome",
+				"checked_at": "2026-12-13T00:00:00Z",
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	h.updateServerProtocolsHook = func(_ context.Context, _ int64, _ map[string]any) error {
+		return errors.New("fixture refused outcome write")
+	}
+
+	w := performServerConfigSave(t, setupFullServerRouter(h), serverID, "telemt", config)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("save with an unrecorded outcome = %d %s, want 500", w.Code, w.Body.String())
+	}
+	var body struct {
+		Status    string `json:"status"`
+		Error     string `json:"error"`
+		Detail    string `json:"detail"`
+		Outcome   string `json:"outcome"`
+		Reason    string `json:"reason"`
+		Persisted *bool  `json:"persisted"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response %q: %v", w.Body.String(), err)
+	}
+	if body.Status != "error" || body.Error != "config_save_outcome_not_recorded" {
+		t.Fatalf("response does not name the recording failure: %s", w.Body.String())
+	}
+	if body.Outcome != "not_applied" || !strings.Contains(body.Reason, "not running") {
+		t.Fatalf("response lost the measured runtime outcome: %s", w.Body.String())
+	}
+	if body.Persisted == nil || *body.Persisted {
+		t.Fatalf("response does not report persisted=false: %s", w.Body.String())
+	}
+	if !strings.Contains(body.Detail, "could not record") || !strings.Contains(body.Detail, "not_applied") {
+		t.Fatalf("detail does not report both the failure and the runtime outcome: %q", body.Detail)
+	}
+
+	saved := persistedTelemtSave(t, db, serverID)
+	if saved["outcome"] != "applied" || saved["reason"] != "previous recorded outcome" {
+		t.Fatalf("stored outcome changed despite the refused write: %v", saved)
+	}
+	if got := string(client.uploadedFiles[telemtSettingsPath]); got != config {
+		t.Fatalf("stored bytes = %q, want the submitted settings %q", got, config)
+	}
 }
 
 func TestRawSaveForOtherProtocolsKeepsTheUnchangedAnswer(t *testing.T) {

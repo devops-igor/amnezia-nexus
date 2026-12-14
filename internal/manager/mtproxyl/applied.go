@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"sort"
 	"strconv"
@@ -34,18 +35,21 @@ type AppliedState struct {
 }
 
 // listenerExpectation is one listening socket the saved settings require.
-// requiresProcess is true for the engine listeners, whose owner distinguishes
-// the proxy from any other process that may bind the same port; the public WEB
-// listener is proved by the socket on the public port alone.
+// address is the intended local bind: empty means any wildcard address (the
+// upstream default when no explicit bind is configured), "0.0.0.0" and "::"
+// are the family-specific wildcards, and any other value is the exact IP.
+// process is the owner the socket must show: the managed engine for transport
+// listeners and the managed nginx frontend for the public WEB listener.
 type listenerExpectation struct {
-	label           string
-	port            int
-	process         string
-	requiresProcess bool
+	label   string
+	address string
+	port    int
+	process string
 }
 
 // socketListener is one TCP listener parsed from `ss -ltnp`.
 type socketListener struct {
+	address   string
 	port      int
 	processes []string
 }
@@ -55,6 +59,37 @@ var (
 	settingsNamePattern        = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 	ssProcessPattern           = regexp.MustCompile(`\("([^"]+)",pid=[0-9]+`)
 )
+
+// runtimeSettingsKeys are the saved settings that change the engine's runtime
+// input without moving a listener. The raw save writes settings.conf only and
+// does not regenerate the engine file or restart the service, so a matching
+// socket table cannot certify these values. A save that sets any of them is
+// reported unknown rather than certified applied from unchanged listeners.
+var runtimeSettingsKeys = []string{
+	"PROXY_DOMAIN",
+	"MASKING_ENABLED",
+	"MASKING_HOST",
+	"MASKING_PORT",
+	"MASKING_RELAY_MAX_BYTES",
+	"UNKNOWN_SNI_ACTION",
+	"FAKE_CERT_LEN",
+	"PROXY_PROTOCOL",
+	"PROXY_PROTOCOL_TRUSTED_CIDRS",
+	"PROXY_CONCURRENCY",
+	"PROXY_LOG_LEVEL",
+	"AD_TAG",
+	"PROXY_SECRET_URL",
+	"PROXY_CONFIG_V4_URL",
+	"PROXY_CONFIG_V6_URL",
+	"MTPROXYL_CLIENT_HANDSHAKE",
+	"MTPROXYL_CLIENT_KEEPALIVE",
+	"MTPROXYL_TG_CONNECT",
+}
+
+// publicWebProcess is the managed frontend that owns the public WEB listener
+// in every supported layout (WEB-only, combined shared and combined split);
+// haproxy frontends are refused as unsupported before expectations are built.
+const publicWebProcess = "nginx"
 
 // requiredWebViewFields are the fields of `mtproxyl web json` this check
 // reads; a missing one means the service view is not readable, not a mismatch.
@@ -96,7 +131,20 @@ func VerifyApplied(ctx context.Context, client ssh.SSHClient, settingsText strin
 		return state
 	}
 
-	return verifyListeners(ctx, client, expectations)
+	state = verifyListeners(ctx, client, expectations)
+	if state.Outcome != OutcomeApplied {
+		return state
+	}
+	// The socket table proves listener placement only. A save that also sets
+	// engine runtime options (SNI, masking, limits) cannot be certified from
+	// unchanged listeners, so it is reported unknown instead of applied.
+	if keys := intended.uncertifiableRuntimeSettings(); len(keys) > 0 {
+		return AppliedState{
+			Outcome: OutcomeUnknown,
+			Reason:  state.Reason + ", but the saved settings also set " + strings.Join(keys, ", ") + ", which the listening sockets cannot certify",
+		}
+	}
+	return state
 }
 
 // parseIntendedSettings reproduces the parts of MTProxyL's load_settings that
@@ -108,39 +156,99 @@ func parseIntendedSettings(settingsText string) intendedSettings {
 	values := parseSettingsValues(settingsText)
 	mode, webEnabled := resolveTransportMode(values)
 	kind := resolveVocabulary(values, "ENGINE_KIND", "telemt", "telemt", "mtdd")
+	proxyBindIP, proxyBindProblem := resolveProxyBindIP(values)
 	return intendedSettings{
-		mode:           mode,
-		webEnabled:     webEnabled,
-		layout:         resolveVocabulary(values, "WEB_LAYOUT", "shared", "shared", "split"),
-		proxyPort:      settingsPortValue(values, "PROXY_PORT", 443),
-		webPublicPort:  settingsPortValue(values, "WEB_PUBLIC_PORT", 443),
-		webListenPort:  settingsPortValue(values, "WEB_LISTEN_PORT", 15080),
-		webMtproxyPort: settingsPortValue(values, "WEB_MTPROXY_PORT", 15443),
-		engineKind:     kind,
-		engineBackend:  resolveVocabulary(values, "ENGINE_BACKEND", "binary", "docker", "binary"),
-		engineProcess:  resolveEngineProcess(values, kind),
-		managerMode:    resolveVocabulary(values, "MTPROXYL_MODE", "manager", "manager", "reanimator"),
-		webFrontend:    resolveVocabulary(values, "WEB_FRONTEND", "nginx", "nginx", "haproxy", "haproxy-nginx"),
-		mtddNativeWeb:  kind == "mtdd" && (values["MTDD_OWN_TLS"] == "true" || values["MTDD_WEB_DIRECT"] == "true"),
+		mode:             mode,
+		webEnabled:       webEnabled,
+		layout:           resolveVocabulary(values, "WEB_LAYOUT", "shared", "shared", "split"),
+		proxyPort:        settingsPortValue(values, "PROXY_PORT", 443),
+		webPublicPort:    settingsPortValue(values, "WEB_PUBLIC_PORT", 443),
+		webListenPort:    settingsPortValue(values, "WEB_LISTEN_PORT", 15080),
+		webMtproxyPort:   settingsPortValue(values, "WEB_MTPROXY_PORT", 15443),
+		proxyBindIP:      proxyBindIP,
+		proxyBindProblem: proxyBindProblem,
+		webListenAddr:    resolveWebListenAddress(values),
+		engineKind:       kind,
+		engineBackend:    resolveVocabulary(values, "ENGINE_BACKEND", "binary", "docker", "binary"),
+		engineProcess:    resolveEngineProcess(values, kind),
+		managerMode:      resolveVocabulary(values, "MTPROXYL_MODE", "manager", "manager", "reanimator"),
+		webFrontend:      resolveVocabulary(values, "WEB_FRONTEND", "nginx", "nginx", "haproxy", "haproxy-nginx"),
+		mtddNativeWeb:    kind == "mtdd" && (values["MTDD_OWN_TLS"] == "true" || values["MTDD_WEB_DIRECT"] == "true"),
+		runtimeSettings:  uncertifiableRuntimeSettings(values),
 	}
 }
 
 // intendedSettings is the effective transport configuration the submitted
 // settings text asks MTProxyL to run.
 type intendedSettings struct {
-	mode           string
-	webEnabled     bool
-	layout         string
-	proxyPort      int
-	webPublicPort  int
-	webListenPort  int
-	webMtproxyPort int
-	engineKind     string
-	engineBackend  string
-	engineProcess  string
-	managerMode    string
-	webFrontend    string
-	mtddNativeWeb  bool
+	mode             string
+	webEnabled       bool
+	layout           string
+	proxyPort        int
+	webPublicPort    int
+	webListenPort    int
+	webMtproxyPort   int
+	proxyBindIP      string
+	proxyBindProblem string
+	webListenAddr    string
+	engineKind       string
+	engineBackend    string
+	engineProcess    string
+	managerMode      string
+	webFrontend      string
+	mtddNativeWeb    bool
+	runtimeSettings  []string
+}
+
+// uncertifiableRuntimeSettings lists the runtime settings the saved text sets,
+// which the socket table cannot certify.
+func (s intendedSettings) uncertifiableRuntimeSettings() []string {
+	return s.runtimeSettings
+}
+
+// uncertifiableRuntimeSettings returns the runtime keys the saved settings set
+// to a non-empty value in the order of runtimeSettingsKeys.
+func uncertifiableRuntimeSettings(values map[string]string) []string {
+	var present []string
+	for _, key := range runtimeSettingsKeys {
+		if strings.TrimSpace(values[key]) != "" {
+			present = append(present, key)
+		}
+	}
+	return present
+}
+
+// resolveProxyBindIP normalises PROXY_BIND_IP the way load_settings validates
+// it: empty means no explicit bind (all addresses); a non-empty valid local
+// IPv4 literal is the exact bind. Upstream fails to load settings for an
+// invalid value, so the verification reports that shape as unsupported.
+func resolveProxyBindIP(values map[string]string) (string, string) {
+	raw, ok := values["PROXY_BIND_IP"]
+	if !ok || raw == "" {
+		return "", ""
+	}
+	if strings.Contains(raw, ":") || raw == "0.0.0.0" {
+		return "", "the saved PROXY_BIND_IP is not a valid local IPv4 bind address"
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil || ip.To4() == nil {
+		return "", "the saved PROXY_BIND_IP is not a valid local IPv4 bind address"
+	}
+	return ip.To4().String(), ""
+}
+
+// resolveWebListenAddress normalises WEB_LISTEN_ADDR with the loader's
+// fallback: only a valid IPv4 literal is kept, anything else becomes 127.0.0.1.
+func resolveWebListenAddress(values map[string]string) string {
+	raw := values["WEB_LISTEN_ADDR"]
+	if raw == "" || strings.Contains(raw, ":") {
+		return "127.0.0.1"
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil || ip.To4() == nil {
+		return "127.0.0.1"
+	}
+	return ip.To4().String()
 }
 
 // effectiveWebPublicPort is the public WEB port the model assigns for the
@@ -176,6 +284,8 @@ func (s intendedSettings) listenerSupportProblem() string {
 		return "verification cannot derive the managed listeners while MTPROXYL_MODE is reanimator"
 	case s.engineBackend != "binary":
 		return "the host socket view cannot identify the engine process behind a Docker-published port"
+	case s.proxyBindProblem != "":
+		return s.proxyBindProblem
 	case s.webEnabled && s.webFrontend != "nginx":
 		return "verification does not cover the " + s.webFrontend + " WEB frontend"
 	case s.webEnabled && s.mtddNativeWeb:
@@ -186,26 +296,41 @@ func (s intendedSettings) listenerSupportProblem() string {
 
 func (s intendedSettings) mtprotoListenerExpectations() []listenerExpectation {
 	return []listenerExpectation{
-		{label: "MTProto listener", port: s.proxyPort, process: s.engineProcess, requiresProcess: true},
+		{label: "MTProto listener", address: s.proxyBindIP, port: s.proxyPort, process: s.engineProcess},
+	}
+}
+
+func (s intendedSettings) publicListenerExpectation(port int) listenerExpectation {
+	return listenerExpectation{
+		label:   "WEB public listener",
+		address: s.proxyBindIP,
+		port:    port,
+		process: publicWebProcess,
 	}
 }
 
 func (s intendedSettings) webListenerExpectations() []listenerExpectation {
 	return []listenerExpectation{
-		{label: "WEB public listener", port: s.webPublicPort},
-		{label: "WEB engine listener", port: s.webListenPort, process: s.engineProcess, requiresProcess: true},
+		s.publicListenerExpectation(s.webPublicPort),
+		{label: "WEB engine listener", address: s.webListenAddr, port: s.webListenPort, process: s.engineProcess},
 	}
 }
 
 func (s intendedSettings) combinedListenerExpectations() []listenerExpectation {
 	mtprotoPort := s.proxyPort
+	mtprotoAddress := s.proxyBindIP
 	if s.layout == "shared" {
 		mtprotoPort = s.webMtproxyPort
+		mtprotoAddress = s.webListenAddr
+	} else if mtprotoAddress == "" {
+		// Split keeps the MTProto engine listener public; upstream renders the
+		// default wildcard literally instead of the legacy dual-stack fields.
+		mtprotoAddress = "0.0.0.0"
 	}
 	return []listenerExpectation{
-		{label: "MTProto listener", port: mtprotoPort, process: s.engineProcess, requiresProcess: true},
-		{label: "WEB public listener", port: s.effectiveWebPublicPort()},
-		{label: "WEB engine listener", port: s.webListenPort, process: s.engineProcess, requiresProcess: true},
+		{label: "MTProto listener", address: mtprotoAddress, port: mtprotoPort, process: s.engineProcess},
+		s.publicListenerExpectation(s.effectiveWebPublicPort()),
+		{label: "WEB engine listener", address: s.webListenAddr, port: s.webListenPort, process: s.engineProcess},
 	}
 }
 
@@ -487,8 +612,9 @@ type webView struct {
 }
 
 // verifyListeners reads the host's listening TCP sockets and requires every
-// expected listener. A definite failure observed here outranks an ambiguous
-// one: if any expectation is contradicted, the outcome is NotApplied.
+// expected listener at its intended local endpoint with the intended owner. A
+// definite failure observed here outranks an ambiguous one: if any expectation
+// is contradicted, the outcome is NotApplied.
 func verifyListeners(ctx context.Context, client ssh.SSHClient, expectations []listenerExpectation) AppliedState {
 	output, _, code, err := client.RunSudoCommand(ctx, "ss -ltnp")
 	if err != nil || code != 0 {
@@ -521,30 +647,85 @@ func verifyListeners(ctx context.Context, client ssh.SSHClient, expectations []l
 }
 
 // evaluateListener returns either a definite failure, an ambiguity, or neither
-// when the expected listener is present.
+// when the expected listener is present at its intended address and port with
+// the intended owning process.
 func evaluateListener(expectation listenerExpectation, listeners []socketListener) (definite, unknown string) {
 	onPort := listenersOnPort(listeners, expectation.port)
 	if len(onPort) == 0 {
-		return fmt.Sprintf("no listener on intended %s port %d", expectation.label, expectation.port), ""
+		return fmt.Sprintf("no listener on intended %s %s", expectation.label, expectation.endpoint()), ""
 	}
-	if !expectation.requiresProcess {
+	onEndpoint := listenersOnEndpoint(onPort, expectation.address)
+	if len(onEndpoint) == 0 {
+		return fmt.Sprintf("intended %s %s is bound at %s instead, not the intended local address", expectation.label, expectation.endpoint(), observedEndpoints(onPort)), ""
+	}
+	if listenerHasProcess(onEndpoint, expectation.process) {
 		return "", ""
 	}
-	if listenerHasProcess(onPort, expectation.process) {
-		return "", ""
+	if listenerProcessUnknown(onEndpoint) {
+		return "", fmt.Sprintf("listener on intended %s %s does not expose its process, so process %q cannot be confirmed", expectation.label, expectation.endpoint(), expectation.process)
 	}
-	if listenerProcessUnknown(onPort) {
-		return "", fmt.Sprintf("listener on intended %s port %d does not expose its process, so process %q cannot be confirmed", expectation.label, expectation.port, expectation.process)
-	}
-	return fmt.Sprintf("intended %s port %d is held by %s, not the intended process %q", expectation.label, expectation.port, strings.Join(observedProcessNames(onPort), ", "), expectation.process), ""
+	return fmt.Sprintf("intended %s %s is held by %s, not the intended process %q", expectation.label, expectation.endpoint(), strings.Join(observedProcessNames(onEndpoint), ", "), expectation.process), ""
 }
 
 // describe renders one satisfied expectation for the applied reason.
 func (e listenerExpectation) describe() string {
-	if e.requiresProcess {
-		return fmt.Sprintf("%s on port %d with process %s", e.label, e.port, e.process)
+	return fmt.Sprintf("%s on %s with process %s", e.label, e.endpoint(), e.process)
+}
+
+// endpoint renders the intended local endpoint: any-address wildcard as "*",
+// family wildcards literally, and IPv6 addresses bracketed.
+func (e listenerExpectation) endpoint() string {
+	return formatEndpoint(e.address, e.port)
+}
+
+func formatEndpoint(address string, port int) string {
+	switch {
+	case address == "" || address == "*":
+		return fmt.Sprintf("*:%d", port)
+	case strings.Contains(address, ":"):
+		return fmt.Sprintf("[%s]:%d", address, port)
+	default:
+		return fmt.Sprintf("%s:%d", address, port)
 	}
-	return fmt.Sprintf("%s on port %d", e.label, e.port)
+}
+
+// listenersOnEndpoint keeps the listeners whose observed local address matches
+// the intended bind, preserving family and wildcard semantics: an empty
+// intended bind accepts any wildcard address, a family wildcard only its own
+// family, and a specific address only that exact address.
+func listenersOnEndpoint(listeners []socketListener, intended string) []socketListener {
+	var matches []socketListener
+	for _, listener := range listeners {
+		if addressMatches(intended, listener.address) {
+			matches = append(matches, listener)
+		}
+	}
+	return matches
+}
+
+func addressMatches(intended, observed string) bool {
+	if intended == "" {
+		return observed == "*" || observed == "0.0.0.0" || observed == "::"
+	}
+	return observed == intended
+}
+
+func observedEndpoints(listeners []socketListener) string {
+	seen := make(map[string]struct{})
+	var endpoints []string
+	for _, listener := range listeners {
+		endpoint := formatEndpoint(listener.address, listener.port)
+		if processes := observedProcessNames([]socketListener{listener}); len(processes) > 0 {
+			endpoint += " (" + strings.Join(processes, ", ") + ")"
+		}
+		if _, ok := seen[endpoint]; ok {
+			continue
+		}
+		seen[endpoint] = struct{}{}
+		endpoints = append(endpoints, endpoint)
+	}
+	sort.Strings(endpoints)
+	return strings.Join(endpoints, ", ")
 }
 
 func listenersOnPort(listeners []socketListener, port int) []socketListener {
@@ -637,13 +818,9 @@ func parseSocketListenerLine(line string) (socketListener, error) {
 	if len(fields) < 4 {
 		return socketListener{}, errors.New("a socket line did not carry a local address")
 	}
-	colon := strings.LastIndexByte(fields[3], ':')
-	if colon < 0 || colon == len(fields[3])-1 {
-		return socketListener{}, errors.New("a socket line did not carry a local port")
-	}
-	port, err := strconv.Atoi(fields[3][colon+1:])
-	if err != nil || port < 1 {
-		return socketListener{}, errors.New("a socket line carried a non-numeric local port")
+	address, port, err := parseLocalEndpoint(fields[3])
+	if err != nil {
+		return socketListener{}, err
 	}
 	var processes []string
 	if processAt >= 0 {
@@ -651,7 +828,49 @@ func parseSocketListenerLine(line string) (socketListener, error) {
 			processes = append(processes, match[1])
 		}
 	}
-	return socketListener{port: port, processes: processes}, nil
+	return socketListener{address: address, port: port, processes: processes}, nil
+}
+
+// parseLocalEndpoint reads the local address:port column of an ss row.
+func parseLocalEndpoint(local string) (string, int, error) {
+	colon := strings.LastIndexByte(local, ':')
+	if colon < 0 || colon == len(local)-1 {
+		return "", 0, errors.New("a socket line did not carry a local port")
+	}
+	port, err := strconv.Atoi(local[colon+1:])
+	if err != nil || port < 1 {
+		return "", 0, errors.New("a socket line carried a non-numeric local port")
+	}
+	address, err := normalizeSocketAddress(local[:colon])
+	if err != nil {
+		return "", 0, err
+	}
+	return address, port, nil
+}
+
+// normalizeSocketAddress canonicalises the local address of an ss row so the
+// comparison preserves IP family and wildcard semantics.
+func normalizeSocketAddress(raw string) (string, error) {
+	host := strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")
+	if zoneAt := strings.IndexByte(host, '%'); zoneAt >= 0 {
+		host = host[:zoneAt]
+	}
+	switch host {
+	case "", "*":
+		return "*", nil
+	case "0.0.0.0":
+		return "0.0.0.0", nil
+	case "::":
+		return "::", nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", errors.New("a socket line carried an unrecognized local address")
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String(), nil
+	}
+	return ip.To16().String(), nil
 }
 
 // commandReadFailure classifies a verification read that did not produce a
