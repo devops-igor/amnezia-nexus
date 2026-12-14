@@ -393,7 +393,7 @@ func TestRawConfigSaveObservedAnswersStayFailures(t *testing.T) {
 func TestRawConfigSaveSuccessIsUnchanged(t *testing.T) {
 	_, server, host, router := newUnreadOutcomeHandlers(t)
 	capture := captureRemoteAudit(t)
-	config := "unread-outcome-success\n"
+	config := rawSaveFixture
 
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, rawSaveRequest(t, server.ID, config))
@@ -414,11 +414,18 @@ func TestRawConfigSaveSuccessIsUnchanged(t *testing.T) {
 	assertAuditWithoutOutcome(t, capture, "server.config_save")
 }
 
+// rawSaveFixture is a telemt settings document the service's own loader applies
+// as written: recognized keys, recognized values, no inline comments, no
+// duplicates, and a terminating newline. The raw save path stores it verbatim,
+// so the outcome cases stay about the transport answer rather than about text
+// the save path might refuse before reaching it.
+const rawSaveFixture = "PROXY_MODE='mtproto'\nPROXY_PORT='443'\n"
+
 // rawSaveRequest posts a telemt settings document to the raw save path, which is
 // the site that uploads the file without parsing it.
 func rawSaveRequest(t *testing.T, serverID int64, config ...string) *http.Request {
 	t.Helper()
-	document := "unread-outcome-document\n"
+	document := rawSaveFixture
 	if len(config) > 0 {
 		document = config[0]
 	}
