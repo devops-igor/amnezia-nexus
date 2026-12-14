@@ -28,13 +28,16 @@ const telemtSettingsPath = "/opt/mtproxyl/settings.conf"
 // syntax.
 var telemtStoredSettings = []byte("stand-in settings document\nanother line\n")
 
-// storedSettingsShapes are the documents the read must return unchanged, and the
-// save of an unchanged read must leave as they are. Three of them end in
-// whitespace the trimmed plain reply loses; `no trailing newline` has none, so it
-// is a control that must pass on both revisions. The CR-bearing shapes belong
-// here because the two losses are separate: a read may be byte-exact and the save
-// still rewrite the file if the editor normalises what it hands back, which the
+// storedSettingsShapes are the documents the read must return unchanged. The
+// CR-bearing shapes belong here because a read may be byte-exact while the save
+// still rewrites the file if the editor normalises what it hands back, which the
 // shipped-control test in the web package covers.
+//
+// Only the shapes whose text the settings loader would apply are in
+// savableSettingsShapes below: a document whose lines end with a carriage return,
+// or whose last line assigns a setting with no terminating newline, is now refused
+// by the save path, so its stored bytes are proven untouched by
+// TestTelemtSaveRefusalsLeaveHostFileUntouched instead.
 var storedSettingsShapes = []struct {
 	name   string
 	stored []byte
@@ -45,9 +48,22 @@ var storedSettingsShapes = []struct {
 	{"mixed line endings", []byte("stand-in one\r\nstand-in two\nstand-in three\rstand-in four\r\n")},
 }
 
+// savableSettingsShapes are the stored documents a save can still accept, in the
+// shapes whose trailing bytes the trimmed read path lost: a trailing blank line
+// and a final comment with no newline. The save's byte fidelity is the property,
+// so the trailing whitespace stays part of the fixture.
+var savableSettingsShapes = []struct {
+	name   string
+	stored []byte
+}{
+	{"newline terminated last line", []byte("PROXY_MODE='mtproto'\nPROXY_PORT='443'\n")},
+	{"trailing blank line", []byte("PROXY_MODE='mtproto'\nPROXY_PORT='443'\n\n")},
+	{"unterminated final comment", []byte("PROXY_MODE='mtproto'\n# comment with no newline")},
+}
+
 // telemtReadFixture seeds a host that holds one telemt settings document and
 // returns the router serving the config editor.
-func telemtReadFixture(t *testing.T, stored []byte, protocols map[string]any) (*testMockSSHClient, http.Handler, int64) {
+func telemtReadFixture(t *testing.T, stored []byte, protocols map[string]any) (*testMockSSHClient, *testMockSSHPool, http.Handler, int64) {
 	t.Helper()
 	hostFiles := map[string][]byte{}
 	if stored != nil {
@@ -55,6 +71,10 @@ func telemtReadFixture(t *testing.T, stored []byte, protocols map[string]any) (*
 	}
 	mockSSH := &testMockSSHClient{uploadedFiles: hostFiles}
 	h, db, _ := setupTestHandlersWithMockSSH(t, mockSSH)
+	pool, ok := h.sshPool.(*testMockSSHPool)
+	if !ok {
+		t.Fatalf("fixture ssh pool has type %T, want *testMockSSHPool", h.sshPool)
+	}
 
 	server := &models.Server{
 		Name:      "Telemt-read",
@@ -66,7 +86,7 @@ func telemtReadFixture(t *testing.T, stored []byte, protocols map[string]any) (*
 	if err != nil {
 		t.Fatalf("create server: %v", err)
 	}
-	return mockSSH, setupFullServerRouter(h), serverID
+	return mockSSH, pool, setupFullServerRouter(h), serverID
 }
 
 // serviceConfigRead serves one server_config read. The admin session is attached
@@ -107,7 +127,7 @@ func readConfigField(t *testing.T, rec *httptest.ResponseRecorder) (string, bool
 func TestTelemtConfigReadReturnsStoredBytes(t *testing.T) {
 	for _, shape := range storedSettingsShapes {
 		t.Run(shape.name, func(t *testing.T) {
-			_, r, serverID := telemtReadFixture(t, shape.stored, map[string]any{"telemt": map[string]any{"installed": true}})
+			_, _, r, serverID := telemtReadFixture(t, shape.stored, map[string]any{"telemt": map[string]any{"installed": true}})
 
 			rec := serviceConfigRead(t, r, serverID, "telemt")
 			if rec.Code != http.StatusOK {
@@ -128,11 +148,13 @@ func TestTelemtConfigReadReturnsStoredBytes(t *testing.T) {
 // built from a read of an unchanged file leaves the host's bytes untouched. It is
 // asserted on the stored bytes rather than on the read's value, so it fails on
 // the trimmed read path even though that path's read assertion is a separate
-// claim.
+// claim. Only documents the settings loader applies reach the save now, so the
+// shapes here are the savable ones; the reader-facing shapes stay in the read
+// test above.
 func TestTelemtUnchangedSaveKeepsStoredBytes(t *testing.T) {
-	for _, shape := range storedSettingsShapes {
+	for _, shape := range savableSettingsShapes {
 		t.Run(shape.name, func(t *testing.T) {
-			mockSSH, r, serverID := telemtReadFixture(t, shape.stored, map[string]any{"telemt": map[string]any{"installed": true}})
+			mockSSH, _, r, serverID := telemtReadFixture(t, shape.stored, map[string]any{"telemt": map[string]any{"installed": true}})
 
 			rec := serviceConfigRead(t, r, serverID, "telemt")
 			readBack, present := readConfigField(t, rec)
@@ -159,7 +181,7 @@ func TestTelemtUnchangedSaveKeepsStoredBytes(t *testing.T) {
 // file produces an error and no text, so nothing from it can be saved back over
 // settings the operator never saw.
 func TestTelemtConfigReadRefusalIsNotSavableText(t *testing.T) {
-	_, r, serverID := telemtReadFixture(t, nil, map[string]any{"telemt": map[string]any{"installed": true}})
+	_, _, r, serverID := telemtReadFixture(t, nil, map[string]any{"telemt": map[string]any{"installed": true}})
 
 	rec := serviceConfigRead(t, r, serverID, "telemt")
 	if rec.Code != http.StatusInternalServerError {
@@ -179,7 +201,7 @@ func TestTelemtConfigReadRefusalIsNotSavableText(t *testing.T) {
 // alter the document.
 func TestTelemtConfigReadRefusesContentItCannotCarry(t *testing.T) {
 	// 0xff is never valid UTF-8, so no JSON string can reproduce it.
-	_, r, serverID := telemtReadFixture(t, []byte{0xff, 0xfe, '\n'}, map[string]any{"telemt": map[string]any{"installed": true}})
+	_, _, r, serverID := telemtReadFixture(t, []byte{0xff, 0xfe, '\n'}, map[string]any{"telemt": map[string]any{"installed": true}})
 
 	rec := serviceConfigRead(t, r, serverID, "telemt")
 	if rec.Code != http.StatusInternalServerError {

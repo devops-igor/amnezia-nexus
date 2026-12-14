@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
@@ -149,6 +150,19 @@ func (h *Handlers) SaveServerConfigHandler(w http.ResponseWriter, r *http.Reques
 	if err := req.Validate(); err != nil {
 		h.JSONError(w, http.StatusBadRequest, "validation_failed", err.Error())
 		return
+	}
+
+	// A telemt save stores the operator's text as MTProxyL's settings file, and
+	// MTProxyL applies only what its own loader recognizes. Text that loader
+	// would ignore, drop or silently replace is refused here, before the server
+	// is contacted, so no file on the host can be rewritten with settings the
+	// service will not use.
+	if req.Protocol == "telemt" {
+		if refusal := mtproxyl.ValidateSettingsText(req.Config); refusal != nil {
+			slog.Warn("telemt settings save refused", "server_id", serverID, "error", refusal)
+			h.JSONError(w, http.StatusBadRequest, "settings_not_appliable", refusal.Error())
+			return
+		}
 	}
 
 	if req.Protocol == models.ProtocolVLESS || req.Protocol == models.ProtocolNaive {

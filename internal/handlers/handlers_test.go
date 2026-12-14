@@ -477,15 +477,23 @@ func (m *testMockSSHClient) InUse() bool {
 type testMockSSHPool struct {
 	client     *testMockSSHClient
 	err        error
+	checkouts  atomic.Int64
 	removedMu  sync.Mutex
 	removedIDs []int64
 }
 
 func (p *testMockSSHPool) Get(ctx context.Context, server *models.Server) (ssh.SSHClient, error) {
+	p.checkouts.Add(1)
 	if p.err != nil {
 		return nil, p.err
 	}
 	return p.client, nil
+}
+
+// Checkouts reports how many times Get was called, so a test can assert that a
+// refused request never checked out a transport.
+func (p *testMockSSHPool) Checkouts() int64 {
+	return p.checkouts.Load()
 }
 
 func (p *testMockSSHPool) Remove(serverID int64) {

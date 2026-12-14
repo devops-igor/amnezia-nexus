@@ -15,14 +15,18 @@ import (
 )
 
 // saveTestConfig returns a config body the save handler accepts for protocol p:
-// AWG saves are parsed and reconciled, so they need a real [Interface] key.
+// AWG saves are parsed and reconciled, so they need a real [Interface] key, and a
+// telemt save must be a document MTProxyL's own settings loader applies.
 func saveTestConfig(t *testing.T, p string) string {
 	t.Helper()
-	if p != "awg" {
-		return "dummy-config"
+	switch p {
+	case "awg":
+		key, _ := deriveTestKey(t, 121)
+		return "[Interface]\nPrivateKey = " + key + "\nListenPort = 51820\n"
+	case "telemt":
+		return mtprotoOnlySettings
 	}
-	key, _ := deriveTestKey(t, 121)
-	return "[Interface]\nPrivateKey = " + key + "\nListenPort = 51820\n"
+	return "dummy-config"
 }
 
 func TestAWGConfigAdapterUsesContainerAndRestoresFailedSave(t *testing.T) {
