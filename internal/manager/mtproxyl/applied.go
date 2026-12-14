@@ -16,10 +16,15 @@ import (
 
 // The three outcomes a save publishes after it observes the serving process.
 // Applied means the host's listening sockets show every transport the saved
-// settings intend, on the intended ports, with the intended engine process.
-// NotApplied is a definite contradiction (a missing or wrong listener, a
-// stopped service, or a service view that disagrees with the saved settings).
-// Unknown means the check could not establish either.
+// settings intend, on the intended endpoints, with every owner positively
+// attributed (the intended engine process for transport listeners, the managed
+// frontend unit for the public WEB listener), AND the saved document asserts
+// no value this evidence cannot certify. NotApplied is a definite contradiction
+// (a missing or wrong listener, a stopped service, a different-name owner on
+// the intended endpoint, or a service view that disagrees with the saved
+// settings). Unknown is the default: the check could not establish applied or
+// not applied, the evidence is partial, a setting's effective value is
+// unmeasured, or the topology cannot be attributed.
 const (
 	OutcomeApplied    = "applied"
 	OutcomeNotApplied = "not_applied"
@@ -39,57 +44,67 @@ type AppliedState struct {
 // upstream default when no explicit bind is configured), "0.0.0.0" and "::"
 // are the family-specific wildcards, and any other value is the exact IP.
 // process is the owner the socket must show: the managed engine for transport
-// listeners and the managed nginx frontend for the public WEB listener.
+// listeners and the managed frontend for the public WEB listener. unit is the
+// systemd unit that positively attributes a public WEB listener; empty means
+// the process name alone is the attribution (engine listeners).
 type listenerExpectation struct {
 	label   string
 	address string
 	port    int
 	process string
+	unit    string
+}
+
+// socketProcess is one owning process parsed from an ss row: the kernel comm
+// name and the pid, which the public WEB listener needs for unit attribution.
+type socketProcess struct {
+	name string
+	pid  int
 }
 
 // socketListener is one TCP listener parsed from `ss -ltnp`.
 type socketListener struct {
 	address   string
 	port      int
-	processes []string
+	processes []socketProcess
 }
 
 var (
 	settingsServiceNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{2,31}$`)
 	settingsNamePattern        = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
-	ssProcessPattern           = regexp.MustCompile(`\("([^"]+)",pid=[0-9]+`)
+	ssProcessPattern           = regexp.MustCompile(`\("([^"]+)",pid=([0-9]+)`)
 )
 
-// runtimeSettingsKeys are the saved settings that change the engine's runtime
-// input without moving a listener. The raw save writes settings.conf only and
-// does not regenerate the engine file or restart the service, so a matching
-// socket table cannot certify these values. A save that sets any of them is
-// reported unknown rather than certified applied from unchanged listeners.
-var runtimeSettingsKeys = []string{
-	"PROXY_DOMAIN",
-	"MASKING_ENABLED",
-	"MASKING_HOST",
-	"MASKING_PORT",
-	"MASKING_RELAY_MAX_BYTES",
-	"UNKNOWN_SNI_ACTION",
-	"FAKE_CERT_LEN",
-	"PROXY_PROTOCOL",
-	"PROXY_PROTOCOL_TRUSTED_CIDRS",
-	"PROXY_CONCURRENCY",
-	"PROXY_LOG_LEVEL",
-	"AD_TAG",
-	"PROXY_SECRET_URL",
-	"PROXY_CONFIG_V4_URL",
-	"PROXY_CONFIG_V6_URL",
-	"MTPROXYL_CLIENT_HANDSHAKE",
-	"MTPROXYL_CLIENT_KEEPALIVE",
-	"MTPROXYL_TG_CONNECT",
+// certifiedListenerSettings are the saved settings whose values the verifier
+// positively establishes from the transport view, the attributed listening
+// sockets and the manager's own support checks: the values it derives the
+// intended listener placement and owner identity from. Every other key written
+// in the saved document is an unverified runtime value, because the raw save
+// writes settings.conf only and never renders or reloads the engine or
+// frontend configuration. The policy is default-deny: a setting this build
+// does not positively certify, including one added upstream later, makes the
+// outcome unknown instead of leaking an optimistic "applied".
+var certifiedListenerSettings = map[string]struct{}{
+	"PROXY_MODE":            {},
+	"WEB_ENABLED":           {},
+	"WEB_LAYOUT":            {},
+	"PROXY_PORT":            {},
+	"WEB_PUBLIC_PORT":       {},
+	"WEB_LISTEN_PORT":       {},
+	"WEB_MTPROXY_PORT":      {},
+	"PROXY_BIND_IP":         {},
+	"WEB_LISTEN_ADDR":       {},
+	"WEB_FRONTEND":          {},
+	"FRONT_SERVER":          {},
+	"MTPROXYL_MODE":         {},
+	"ENGINE_BACKEND":        {},
+	"ENGINE_KIND":           {},
+	"ENGINE_SERVICE_NAMING": {},
+	"ENGINE_SERVICE_NAME":   {},
+	"MTDD_SERVICE_NAME":     {},
+	"MTDD_OWN_TLS":          {},
+	"MTDD_WEB_DIRECT":       {},
 }
-
-// publicWebProcess is the managed frontend that owns the public WEB listener
-// in every supported layout (WEB-only, combined shared and combined split);
-// haproxy frontends are refused as unsupported before expectations are built.
-const publicWebProcess = "nginx"
 
 // requiredWebViewFields are the fields of `mtproxyl web json` this check
 // reads; a missing one means the service view is not readable, not a mismatch.
@@ -110,11 +125,7 @@ func VerifyApplied(ctx context.Context, client ssh.SSHClient, settingsText strin
 	}
 
 	intended := parseIntendedSettings(settingsText)
-	status, state, decided := readMTProxyLStatus(ctx, client)
-	if decided {
-		return state
-	}
-	if state, failed := checkServiceStatus(status, intended); failed {
+	if state, decided := verifyServiceViews(ctx, client, intended); decided {
 		return state
 	}
 
@@ -123,28 +134,53 @@ func VerifyApplied(ctx context.Context, client ssh.SSHClient, settingsText strin
 		return AppliedState{Outcome: OutcomeUnknown, Reason: unsupported}
 	}
 
-	web, state, decided := readMTProxyLWebView(ctx, client)
-	if decided {
-		return state
-	}
-	if state, failed := checkServiceWebView(web, intended); failed {
-		return state
-	}
-
-	state = verifyListeners(ctx, client, expectations)
+	state := verifyListeners(ctx, client, expectations)
 	if state.Outcome != OutcomeApplied {
 		return state
 	}
-	// The socket table proves listener placement only. A save that also sets
-	// engine runtime options (SNI, masking, limits) cannot be certified from
-	// unchanged listeners, so it is reported unknown instead of applied.
-	if keys := intended.uncertifiableRuntimeSettings(); len(keys) > 0 {
-		return AppliedState{
-			Outcome: OutcomeUnknown,
-			Reason:  state.Reason + ", but the saved settings also set " + strings.Join(keys, ", ") + ", which the listening sockets cannot certify",
-		}
+	return certifySettings(state, intended)
+}
+
+// verifyServiceViews runs the service-view reads and support checks in order.
+// A contradiction the view proves is definite (not_applied); an unsupported
+// frontend is unknown, but only after the view has had its chance to
+// contradict the intent.
+func verifyServiceViews(ctx context.Context, client ssh.SSHClient, intended intendedSettings) (AppliedState, bool) {
+	status, state, decided := readMTProxyLStatus(ctx, client)
+	if decided {
+		return state, true
 	}
-	return state
+	if state, failed := checkServiceStatus(status, intended); failed {
+		return state, true
+	}
+	if problem := intended.earlySupportProblem(); problem != "" {
+		return AppliedState{Outcome: OutcomeUnknown, Reason: problem}, true
+	}
+	web, state, decided := readMTProxyLWebView(ctx, client)
+	if decided {
+		return state, true
+	}
+	if state, failed := checkServiceWebView(web, intended); failed {
+		return state, true
+	}
+	if problem := intended.webFrontSupportProblem(); problem != "" {
+		return AppliedState{Outcome: OutcomeUnknown, Reason: problem}, true
+	}
+	return AppliedState{}, false
+}
+
+// certifySettings enforces the default-deny value policy: the sockets and the
+// attributed owners prove listener placement only, so a saved document that
+// also asserts any value this evidence cannot certify is reported unknown with
+// the verified listener detail and the unverified keys, never applied.
+func certifySettings(state AppliedState, intended intendedSettings) AppliedState {
+	if len(intended.unverified) == 0 {
+		return state
+	}
+	return AppliedState{
+		Outcome: OutcomeUnknown,
+		Reason:  state.Reason + ", but the saved settings also set " + strings.Join(intended.unverified, ", ") + ", which the listening sockets cannot certify",
+	}
 }
 
 // parseIntendedSettings reproduces the parts of MTProxyL's load_settings that
@@ -173,8 +209,9 @@ func parseIntendedSettings(settingsText string) intendedSettings {
 		engineProcess:    resolveEngineProcess(values, kind),
 		managerMode:      resolveVocabulary(values, "MTPROXYL_MODE", "manager", "manager", "reanimator"),
 		webFrontend:      resolveVocabulary(values, "WEB_FRONTEND", "nginx", "nginx", "haproxy", "haproxy-nginx"),
+		webFront:         resolveVocabulary(values, "FRONT_SERVER", "nginx", "nginx", "caddy", "haproxy"),
 		mtddNativeWeb:    kind == "mtdd" && (values["MTDD_OWN_TLS"] == "true" || values["MTDD_WEB_DIRECT"] == "true"),
-		runtimeSettings:  uncertifiableRuntimeSettings(values),
+		unverified:       uncertifiedSettings(values),
 	}
 }
 
@@ -196,26 +233,23 @@ type intendedSettings struct {
 	engineProcess    string
 	managerMode      string
 	webFrontend      string
+	webFront         string
 	mtddNativeWeb    bool
-	runtimeSettings  []string
+	unverified       []string
 }
 
-// uncertifiableRuntimeSettings lists the runtime settings the saved text sets,
-// which the socket table cannot certify.
-func (s intendedSettings) uncertifiableRuntimeSettings() []string {
-	return s.runtimeSettings
-}
-
-// uncertifiableRuntimeSettings returns the runtime keys the saved settings set
-// to a non-empty value in the order of runtimeSettingsKeys.
-func uncertifiableRuntimeSettings(values map[string]string) []string {
-	var present []string
-	for _, key := range runtimeSettingsKeys {
-		if strings.TrimSpace(values[key]) != "" {
-			present = append(present, key)
+// uncertifiedSettings returns every key the saved document writes that the
+// verifier does not positively certify, sorted for a stable operator reason.
+// Default-deny: a new upstream setting lands here without a code change.
+func uncertifiedSettings(values map[string]string) []string {
+	var keys []string
+	for key := range values {
+		if _, ok := certifiedListenerSettings[key]; !ok {
+			keys = append(keys, key)
 		}
 	}
-	return present
+	sort.Strings(keys)
+	return keys
 }
 
 // resolveProxyBindIP normalises PROXY_BIND_IP the way load_settings validates
@@ -251,16 +285,6 @@ func resolveWebListenAddress(values map[string]string) string {
 	return ip.To4().String()
 }
 
-// effectiveWebPublicPort is the public WEB port the model assigns for the
-// managed layout: WEB-only and split listen on WEB_PUBLIC_PORT, while combined
-// shared puts WEB and FakeTLS behind PROXY_PORT with SNI split.
-func (s intendedSettings) effectiveWebPublicPort() int {
-	if s.mode != "web" && s.layout == "shared" {
-		return s.proxyPort
-	}
-	return s.webPublicPort
-}
-
 // listenerExpectations derives what the model says each enabled transport must
 // be listening on. Settings shapes whose listener placement this check cannot
 // derive return an unknown reason instead of a guess.
@@ -279,6 +303,16 @@ func (s intendedSettings) listenerExpectations() ([]listenerExpectation, string)
 }
 
 func (s intendedSettings) listenerSupportProblem() string {
+	if problem := s.earlySupportProblem(); problem != "" {
+		return problem
+	}
+	return s.webFrontSupportProblem()
+}
+
+// earlySupportProblem covers settings shapes whose listener placement cannot
+// be derived at all; those are unknown before any service-view contradiction
+// can be checked.
+func (s intendedSettings) earlySupportProblem() string {
 	switch {
 	case s.managerMode != "manager":
 		return "verification cannot derive the managed listeners while MTPROXYL_MODE is reanimator"
@@ -286,10 +320,25 @@ func (s intendedSettings) listenerSupportProblem() string {
 		return "the host socket view cannot identify the engine process behind a Docker-published port"
 	case s.proxyBindProblem != "":
 		return s.proxyBindProblem
-	case s.webEnabled && s.webFrontend != "nginx":
-		return "verification does not cover the " + s.webFrontend + " WEB frontend"
 	case s.webEnabled && s.mtddNativeWeb:
 		return "verification does not cover mtdd native TLS WEB listeners"
+	}
+	return ""
+}
+
+// webFrontSupportProblem covers a WEB transport whose configured frontend this
+// verifier cannot attribute. FRONT_SERVER is upstream's actual front selection
+// (nginx, caddy or haproxy); WEB_FRONTEND is the engine-facing selector. A
+// valid non-nginx selection is unsupported, never a definite failure.
+func (s intendedSettings) webFrontSupportProblem() string {
+	if !s.webEnabled {
+		return ""
+	}
+	if s.webFront != "nginx" {
+		return "verification does not cover the " + s.webFront + " WEB frontend"
+	}
+	if s.webFrontend != "nginx" {
+		return "verification does not cover the " + s.webFrontend + " WEB frontend"
 	}
 	return ""
 }
@@ -297,40 +346,6 @@ func (s intendedSettings) listenerSupportProblem() string {
 func (s intendedSettings) mtprotoListenerExpectations() []listenerExpectation {
 	return []listenerExpectation{
 		{label: "MTProto listener", address: s.proxyBindIP, port: s.proxyPort, process: s.engineProcess},
-	}
-}
-
-func (s intendedSettings) publicListenerExpectation(port int) listenerExpectation {
-	return listenerExpectation{
-		label:   "WEB public listener",
-		address: s.proxyBindIP,
-		port:    port,
-		process: publicWebProcess,
-	}
-}
-
-func (s intendedSettings) webListenerExpectations() []listenerExpectation {
-	return []listenerExpectation{
-		s.publicListenerExpectation(s.webPublicPort),
-		{label: "WEB engine listener", address: s.webListenAddr, port: s.webListenPort, process: s.engineProcess},
-	}
-}
-
-func (s intendedSettings) combinedListenerExpectations() []listenerExpectation {
-	mtprotoPort := s.proxyPort
-	mtprotoAddress := s.proxyBindIP
-	if s.layout == "shared" {
-		mtprotoPort = s.webMtproxyPort
-		mtprotoAddress = s.webListenAddr
-	} else if mtprotoAddress == "" {
-		// Split keeps the MTProto engine listener public; upstream renders the
-		// default wildcard literally instead of the legacy dual-stack fields.
-		mtprotoAddress = "0.0.0.0"
-	}
-	return []listenerExpectation{
-		{label: "MTProto listener", address: mtprotoAddress, port: mtprotoPort, process: s.engineProcess},
-		s.publicListenerExpectation(s.effectiveWebPublicPort()),
-		{label: "WEB engine listener", address: s.webListenAddr, port: s.webListenPort, process: s.engineProcess},
 	}
 }
 
@@ -580,6 +595,9 @@ func checkServiceWebPorts(view webView, intended intendedSettings) (AppliedState
 	if view.Frontend != intended.webFrontend {
 		return AppliedState{Outcome: OutcomeNotApplied, Reason: fmt.Sprintf("MTProxyL reports frontend %q, the saved settings intend %q", view.Frontend, intended.webFrontend)}, true
 	}
+	if view.Front != "" && view.Front != intended.webFront {
+		return AppliedState{Outcome: OutcomeNotApplied, Reason: fmt.Sprintf("MTProxyL reports front %q, the saved settings intend %q", view.Front, intended.webFront)}, true
+	}
 	if view.PublicPort != intended.effectiveWebPublicPort() {
 		return AppliedState{Outcome: OutcomeNotApplied, Reason: fmt.Sprintf("MTProxyL reports public_port %d, the saved settings intend %d", view.PublicPort, intended.effectiveWebPublicPort())}, true
 	}
@@ -604,6 +622,7 @@ type webView struct {
 	ProxyMode      string `json:"proxy_mode"`
 	MtprotoEnabled bool   `json:"mtproto_enabled"`
 	Frontend       string `json:"frontend"`
+	Front          string `json:"front"`
 	Layout         string `json:"layout"`
 	PublicPort     int    `json:"public_port"`
 	ProxyPort      int    `json:"proxy_port"`
@@ -612,9 +631,12 @@ type webView struct {
 }
 
 // verifyListeners reads the host's listening TCP sockets and requires every
-// expected listener at its intended local endpoint with the intended owner. A
-// definite failure observed here outranks an ambiguous one: if any expectation
-// is contradicted, the outcome is NotApplied.
+// expected listener at its intended local endpoint with its owner positively
+// attributed. A definite failure observed here outranks an ambiguous one. For a
+// public WEB listener the owner's identity is the managed frontend unit, read
+// from the socket process's cgroup; a matching process name alone is not
+// identity. When some expectations are confirmed and another is not, the reason
+// names the confirmed part and says the rest is unknown.
 func verifyListeners(ctx context.Context, client ssh.SSHClient, expectations []listenerExpectation) AppliedState {
 	output, _, code, err := client.RunSudoCommand(ctx, "ss -ltnp")
 	if err != nil || code != 0 {
@@ -625,10 +647,20 @@ func verifyListeners(ctx context.Context, client ssh.SSHClient, expectations []l
 		return AppliedState{Outcome: OutcomeUnknown, Reason: "could not read the host's listening sockets: " + err.Error()}
 	}
 
+	attribute := func(pid int) (bool, string) {
+		return attributePIDToUnit(ctx, client, pid, publicWebUnit)
+	}
+	return evaluateListeners(expectations, listeners, attribute)
+}
+
+// evaluateListeners applies every expectation and assembles the outcome. A
+// definite failure returns immediately; when some listeners are confirmed and
+// another is ambiguous, the reason names both parts.
+func evaluateListeners(expectations []listenerExpectation, listeners []socketListener, attribute func(int) (bool, string)) AppliedState {
 	appliedParts := make([]string, 0, len(expectations))
 	ambiguous := ""
 	for _, expectation := range expectations {
-		definite, unknown := evaluateListener(expectation, listeners)
+		definite, unknown := evaluateListener(expectation, listeners, attribute)
 		if definite != "" {
 			return AppliedState{Outcome: OutcomeNotApplied, Reason: definite}
 		}
@@ -640,16 +672,26 @@ func verifyListeners(ctx context.Context, client ssh.SSHClient, expectations []l
 		}
 		appliedParts = append(appliedParts, expectation.describe())
 	}
-	if ambiguous != "" {
-		return AppliedState{Outcome: OutcomeUnknown, Reason: ambiguous}
+	if ambiguous == "" {
+		return AppliedState{Outcome: OutcomeApplied, Reason: "confirmed " + strings.Join(appliedParts, "; ")}
 	}
-	return AppliedState{Outcome: OutcomeApplied, Reason: "confirmed " + strings.Join(appliedParts, "; ")}
+	return partialUnknownState(appliedParts, ambiguous)
+}
+
+func partialUnknownState(appliedParts []string, reason string) AppliedState {
+	if len(appliedParts) == 0 {
+		return AppliedState{Outcome: OutcomeUnknown, Reason: reason}
+	}
+	return AppliedState{
+		Outcome: OutcomeUnknown,
+		Reason:  "confirmed " + strings.Join(appliedParts, "; ") + ", but the rest is unknown: " + reason,
+	}
 }
 
 // evaluateListener returns either a definite failure, an ambiguity, or neither
 // when the expected listener is present at its intended address and port with
-// the intended owning process.
-func evaluateListener(expectation listenerExpectation, listeners []socketListener) (definite, unknown string) {
+// its owner positively attributed.
+func evaluateListener(expectation listenerExpectation, listeners []socketListener, attribute func(int) (bool, string)) (definite, unknown string) {
 	onPort := listenersOnPort(listeners, expectation.port)
 	if len(onPort) == 0 {
 		return fmt.Sprintf("no listener on intended %s %s", expectation.label, expectation.endpoint()), ""
@@ -657,6 +699,9 @@ func evaluateListener(expectation listenerExpectation, listeners []socketListene
 	onEndpoint := listenersOnEndpoint(onPort, expectation.address)
 	if len(onEndpoint) == 0 {
 		return fmt.Sprintf("intended %s %s is bound at %s instead, not the intended local address", expectation.label, expectation.endpoint(), observedEndpoints(onPort)), ""
+	}
+	if expectation.unit != "" {
+		return evaluateAttributedListener(expectation, onEndpoint, attribute)
 	}
 	if listenerHasProcess(onEndpoint, expectation.process) {
 		return "", ""
@@ -669,7 +714,11 @@ func evaluateListener(expectation listenerExpectation, listeners []socketListene
 
 // describe renders one satisfied expectation for the applied reason.
 func (e listenerExpectation) describe() string {
-	return fmt.Sprintf("%s on %s with process %s", e.label, e.endpoint(), e.process)
+	base := fmt.Sprintf("%s on %s with process %s", e.label, e.endpoint(), e.process)
+	if e.unit != "" {
+		base += " in unit " + e.unit
+	}
+	return base
 }
 
 // endpoint renders the intended local endpoint: any-address wildcard as "*",
@@ -740,8 +789,8 @@ func listenersOnPort(listeners []socketListener, port int) []socketListener {
 
 func listenerHasProcess(listeners []socketListener, process string) bool {
 	for _, listener := range listeners {
-		for _, name := range listener.processes {
-			if name == process {
+		for _, owner := range listener.processes {
+			if owner.name == process {
 				return true
 			}
 		}
@@ -762,12 +811,12 @@ func observedProcessNames(listeners []socketListener) []string {
 	seen := make(map[string]struct{})
 	var names []string
 	for _, listener := range listeners {
-		for _, name := range listener.processes {
-			if _, ok := seen[name]; ok {
+		for _, owner := range listener.processes {
+			if _, ok := seen[owner.name]; ok {
 				continue
 			}
-			seen[name] = struct{}{}
-			names = append(names, name)
+			seen[owner.name] = struct{}{}
+			names = append(names, owner.name)
 		}
 	}
 	sort.Strings(names)
@@ -822,10 +871,14 @@ func parseSocketListenerLine(line string) (socketListener, error) {
 	if err != nil {
 		return socketListener{}, err
 	}
-	var processes []string
+	var processes []socketProcess
 	if processAt >= 0 {
 		for _, match := range ssProcessPattern.FindAllStringSubmatch(line[processAt:], -1) {
-			processes = append(processes, match[1])
+			pid, err := strconv.Atoi(match[2])
+			if err != nil {
+				return socketListener{}, errors.New("a socket line carried a non-numeric process id")
+			}
+			processes = append(processes, socketProcess{name: match[1], pid: pid})
 		}
 	}
 	return socketListener{address: address, port: port, processes: processes}, nil
@@ -876,14 +929,18 @@ func normalizeSocketAddress(raw string) (string, error) {
 // commandReadFailure classifies a verification read that did not produce a
 // usable reply as an unknown outcome, without echoing remote error text.
 func commandReadFailure(step string, code int, err error) AppliedState {
+	return AppliedState{Outcome: OutcomeUnknown, Reason: commandReadReason(step, code, err)}
+}
+
+func commandReadReason(step string, code int, err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ssh.ErrCommandTimeout):
-		return AppliedState{Outcome: OutcomeUnknown, Reason: "verification timed out while reading " + step}
+		return "verification timed out while reading " + step
 	case errors.Is(err, context.Canceled):
-		return AppliedState{Outcome: OutcomeUnknown, Reason: "verification was interrupted while reading " + step}
+		return "verification was interrupted while reading " + step
 	case err != nil:
-		return AppliedState{Outcome: OutcomeUnknown, Reason: "could not read " + step}
+		return "could not read " + step
 	default:
-		return AppliedState{Outcome: OutcomeUnknown, Reason: fmt.Sprintf("%s failed with exit code %d", step, code)}
+		return fmt.Sprintf("%s failed with exit code %d", step, code)
 	}
 }

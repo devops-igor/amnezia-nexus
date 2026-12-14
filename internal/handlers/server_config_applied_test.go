@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -24,6 +25,7 @@ type telemtVerifyResponses struct {
 	ss         string
 	ssCode     int
 	ssErr      error
+	cgroups    map[int]string
 }
 
 func telemtVerifyMock(responses telemtVerifyResponses) *testMockSSHClient {
@@ -36,12 +38,25 @@ func telemtVerifyMock(responses telemtVerifyResponses) *testMockSSHClient {
 				return responses.web, "", responses.webCode, responses.webErr
 			case strings.Contains(cmd, "ss -ltnp"):
 				return responses.ss, "", responses.ssCode, responses.ssErr
+			case strings.HasPrefix(cmd, "cat /proc/") && strings.HasSuffix(cmd, "/cgroup"):
+				var pid int
+				if _, err := fmt.Sscanf(cmd, "cat /proc/%d/cgroup", &pid); err == nil {
+					if output, ok := responses.cgroups[pid]; ok {
+						return output, "", 0, nil
+					}
+				}
+				return "", "", 1, nil
 			default:
 				return "", "", 0, nil
 			}
 		},
 	}
 }
+
+const (
+	managedNginxCgroup = "0::/system.slice/mtproxyl-pq-nginx.service\n"
+	distroNginxCgroup  = "0::/system.slice/nginx.service\n"
+)
 
 const telemtSSHeader = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
 
@@ -145,6 +160,7 @@ func TestTelemtSaveReportsAppliedForWebTransport(t *testing.T) {
 		ss: telemtSSHeader +
 			`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
 			`LISTEN 0 4096 127.0.0.1:15081 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n",
+		cgroups: map[int]string{9: managedNginxCgroup},
 	})
 	router, db, serverID := setupTelemtAppliedHandlerTest(t, client)
 
@@ -154,7 +170,14 @@ func TestTelemtSaveReportsAppliedForWebTransport(t *testing.T) {
 	if !strings.Contains(answer.Reason, "WEB engine listener on 127.0.0.1:15081 with process mtproxyl-telemt") {
 		t.Fatalf("applied reason omits the WEB engine listener: %s", answer.Reason)
 	}
+	if !strings.Contains(answer.Reason, "in unit "+managedFrontendUnitForTests) {
+		t.Fatalf("applied reason omits the managed frontend attribution: %s", answer.Reason)
+	}
 }
+
+// managedFrontendUnitForTests mirrors the verifier's unit identity so the
+// handler oracle asserts the attribution bound into the operator reason.
+const managedFrontendUnitForTests = "mtproxyl-pq-nginx.service"
 
 func TestTelemtSaveStaleListenerIsNotApplied(t *testing.T) {
 	config := "PROXY_PORT='8443'\n"
@@ -334,6 +357,93 @@ func TestTelemtSaveUnrelatedWebOwnerIsNotApplied(t *testing.T) {
 	answer, _ := performTelemtSave(t, router, serverID, config)
 	saved := persistedTelemtSave(t, db, serverID)
 	assertTelemtSavedOutcome(t, answer, saved, "not_applied", `intended WEB public listener *:8443 is held by caddy, not the intended process "nginx"`)
+}
+
+func TestTelemtSaveWebPathChangeOnUnchangedSocketsIsUnknown(t *testing.T) {
+	// Editing a valid WEB_BASE_PATH moves no socket, so the raw save must not
+	// answer applied while the engine may still serve the old vhost. The
+	// transport-only control is applied; adding the unverified WEB value turns
+	// the outcome unknown and names the verified listeners.
+	webView := `{"enabled":true,"proxy_mode":"web","mtproto_enabled":false,"frontend":"nginx","layout":"web","public_port":8443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443,"base_path":"newpath","base_path_saved":"newpath","path_supported":true}`
+	sockets := telemtSSHeader +
+		`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
+		`LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n"
+	newClient := func() *testMockSSHClient {
+		return telemtVerifyMock(telemtVerifyResponses{
+			status:  `{"status":"running","port":443}`,
+			web:     webView,
+			ss:      sockets,
+			cgroups: map[int]string{9: managedNginxCgroup},
+		})
+	}
+
+	t.Run("transport-only settings stay applied", func(t *testing.T) {
+		router, db, serverID := setupTelemtAppliedHandlerTest(t, newClient())
+		answer, _ := performTelemtSave(t, router, serverID, "PROXY_MODE='web'\nWEB_PUBLIC_PORT='8443'\n")
+		saved := persistedTelemtSave(t, db, serverID)
+		assertTelemtSavedOutcome(t, answer, saved, "applied", "WEB public listener on *:8443 with process nginx in unit "+managedFrontendUnitForTests)
+	})
+	t.Run("changed base path with unchanged sockets is unknown", func(t *testing.T) {
+		config := "PROXY_MODE='web'\nWEB_PUBLIC_PORT='8443'\nWEB_BASE_PATH='newpath'\n"
+		client := newClient()
+		router, db, serverID := setupTelemtAppliedHandlerTest(t, client)
+		answer, _ := performTelemtSave(t, router, serverID, config)
+		saved := persistedTelemtSave(t, db, serverID)
+		assertTelemtSavedOutcome(t, answer, saved, "unknown", "WEB_BASE_PATH")
+		if !strings.Contains(answer.Reason, "confirmed WEB public listener") {
+			t.Fatalf("unknown reason does not state the verified listener part: %s", answer.Reason)
+		}
+		if !strings.Contains(answer.Reason, "which the listening sockets cannot certify") {
+			t.Fatalf("unknown reason does not say what remains unverified: %s", answer.Reason)
+		}
+		if got := string(client.uploadedFiles[telemtSettingsPath]); got != config {
+			t.Fatalf("stored bytes = %q, want the submitted settings %q", got, config)
+		}
+	})
+}
+
+func TestTelemtSaveUnrelatedSameNameNginxIsUnknown(t *testing.T) {
+	// An unrelated distro nginx holds the proposed port while the managed
+	// unit's nginx is still on its old port. The process name matches, so
+	// attribution must fail closed to unknown.
+	config := "PROXY_MODE='web'\nWEB_PUBLIC_PORT='8443'\n"
+	client := telemtVerifyMock(telemtVerifyResponses{
+		status: `{"status":"running","port":443}`,
+		web:    `{"enabled":true,"proxy_mode":"web","mtproto_enabled":false,"frontend":"nginx","layout":"web","public_port":8443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`,
+		ss: telemtSSHeader +
+			`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=23,fd=8))` + "\n" +
+			`LISTEN 0 4096 0.0.0.0:9443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
+			`LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n",
+		cgroups: map[int]string{23: distroNginxCgroup, 9: managedNginxCgroup},
+	})
+	router, db, serverID := setupTelemtAppliedHandlerTest(t, client)
+
+	answer, _ := performTelemtSave(t, router, serverID, config)
+	saved := persistedTelemtSave(t, db, serverID)
+	assertTelemtSavedOutcome(t, answer, saved, "unknown", "could not be attributed to the managed frontend unit "+managedFrontendUnitForTests)
+	if !strings.Contains(answer.Reason, "pid 23") {
+		t.Fatalf("unknown reason does not name the unattributed process: %s", answer.Reason)
+	}
+}
+
+func TestTelemtSaveConfiguredCaddyFrontendIsUnknown(t *testing.T) {
+	// A valid Caddy selection is a topology this verifier does not cover, so
+	// it is unknown rather than a definite not_applied.
+	config := "PROXY_MODE='web'\nWEB_PUBLIC_PORT='8443'\nFRONT_SERVER='caddy'\n"
+	client := telemtVerifyMock(telemtVerifyResponses{
+		status: `{"status":"running","port":443}`,
+		web:    `{"enabled":true,"proxy_mode":"web","mtproto_enabled":false,"frontend":"nginx","front":"caddy","layout":"web","public_port":8443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`,
+		ss: telemtSSHeader +
+			`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("caddy",pid=24,fd=9))` + "\n",
+	})
+	router, db, serverID := setupTelemtAppliedHandlerTest(t, client)
+
+	answer, _ := performTelemtSave(t, router, serverID, config)
+	saved := persistedTelemtSave(t, db, serverID)
+	assertTelemtSavedOutcome(t, answer, saved, "unknown", "does not cover the caddy WEB frontend")
+	if answer.Outcome == "not_applied" {
+		t.Fatalf("configured caddy was reported not_applied: %s", answer.Reason)
+	}
 }
 
 func TestTelemtSaveOutcomePersistenceFailureIsVisible(t *testing.T) {

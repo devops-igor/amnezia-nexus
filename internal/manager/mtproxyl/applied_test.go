@@ -3,13 +3,15 @@ package mtproxyl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 )
 
-// appliedSSHFixture answers the three reads VerifyApplied performs and records
-// the commands in order, so a test can assert the check does not retry.
+// appliedSSHFixture answers the verification reads and records the commands in
+// order, so a test can assert the check does not retry. cgroups maps a socket
+// pid to the cgroup lines a managed host would expose for it.
 type appliedSSHFixture struct {
 	mockMTProxyLSSHClient
 	statusOut  string
@@ -21,6 +23,7 @@ type appliedSSHFixture struct {
 	ssOut      string
 	ssCode     int
 	ssErr      error
+	cgroups    map[int]string
 	commands   []string
 }
 
@@ -41,8 +44,22 @@ func (f *appliedSSHFixture) RunSudoCommand(ctx context.Context, cmd string) (str
 	if strings.Contains(cmd, "ss -ltnp") {
 		return f.ssOut, "", f.ssCode, f.ssErr
 	}
+	if strings.HasPrefix(cmd, "cat /proc/") && strings.HasSuffix(cmd, "/cgroup") {
+		var pid int
+		if _, err := fmt.Sscanf(cmd, "cat /proc/%d/cgroup", &pid); err == nil {
+			if output, ok := f.cgroups[pid]; ok {
+				return output, "", 0, nil
+			}
+		}
+		return "", "", 1, nil
+	}
 	return f.RunCommand(ctx, cmd)
 }
+
+const (
+	managedNginxCgroup = "0::/system.slice/mtproxyl-pq-nginx.service\n"
+	distroNginxCgroup  = "0::/system.slice/nginx.service\n"
+)
 
 const (
 	appliedStatusHeader  = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
@@ -190,9 +207,10 @@ func TestVerifyAppliedWebModeRequiresPublicAndEngineListeners(t *testing.T) {
 			ssOut: appliedStatusHeader +
 				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
 				`LISTEN 0 4096 127.0.0.1:15081 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n",
+			cgroups: map[int]string{9: managedNginxCgroup},
 		}
 		state := VerifyApplied(context.Background(), fixture, settings)
-		requireOutcome(t, state, OutcomeApplied, "WEB public listener on *:8443 with process nginx")
+		requireOutcome(t, state, OutcomeApplied, "WEB public listener on *:8443 with process nginx in unit "+publicWebUnit)
 		if !strings.Contains(state.Reason, "WEB engine listener on 127.0.0.1:15081 with process mtproxyl-telemt") {
 			t.Fatalf("applied reason omits the engine listener: %s", state.Reason)
 		}
@@ -230,6 +248,7 @@ func TestVerifyAppliedCombinedModesRequireBothTransports(t *testing.T) {
 				`LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
 				`LISTEN 0 4096 127.0.0.1:15443 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=5))` + "\n" +
 				`LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=6))` + "\n",
+			cgroups: map[int]string{9: managedNginxCgroup},
 		}
 		state := VerifyApplied(context.Background(), fixture, "PROXY_MODE='combined'\n")
 		requireOutcome(t, state, OutcomeApplied, "MTProto listener on 127.0.0.1:15443 with process mtproxyl-telemt")
@@ -246,6 +265,7 @@ func TestVerifyAppliedCombinedModesRequireBothTransports(t *testing.T) {
 				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=5))` + "\n" +
 				`LISTEN 0 4096 0.0.0.0:9443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
 				`LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=6))` + "\n",
+			cgroups: map[int]string{9: managedNginxCgroup},
 		}
 		state := VerifyApplied(context.Background(), fixture, "PROXY_MODE='combined'\nWEB_LAYOUT='split'\nPROXY_PORT='8443'\nWEB_PUBLIC_PORT='9443'\n")
 		requireOutcome(t, state, OutcomeApplied, "MTProto listener on 0.0.0.0:8443 with process mtproxyl-telemt")
@@ -362,39 +382,110 @@ func TestVerifyAppliedUnsupportedSettingsShapesAreUnknown(t *testing.T) {
 	cases := []struct {
 		name       string
 		settings   string
+		webOut     string
 		reasonPart string
+		reads      int
 	}{
 		{
 			name:       "reanimator mode",
 			settings:   "MTPROXYL_MODE='reanimator'\n",
 			reasonPart: "MTPROXYL_MODE is reanimator",
+			reads:      1,
 		},
 		{
 			name:       "docker engine backend",
 			settings:   "ENGINE_BACKEND='docker'\n",
 			reasonPart: "Docker-published port",
+			reads:      1,
 		},
 		{
 			name:       "haproxy frontend",
 			settings:   "PROXY_MODE='web'\nWEB_FRONTEND='haproxy'\n",
+			webOut:     `{"enabled":true,"proxy_mode":"web","mtproto_enabled":false,"frontend":"haproxy","layout":"web","public_port":443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`,
 			reasonPart: "haproxy WEB frontend",
+			reads:      2,
 		},
 		{
 			name:       "mtdd native tls",
 			settings:   "PROXY_MODE='web'\nENGINE_KIND='mtdd'\nMTDD_OWN_TLS='true'\n",
 			reasonPart: "mtdd native TLS",
+			reads:      1,
 		},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			fixture := &appliedSSHFixture{statusOut: appliedStatusRunning}
+			fixture := &appliedSSHFixture{statusOut: appliedStatusRunning, webOut: tt.webOut}
 			state := VerifyApplied(context.Background(), fixture, tt.settings)
 			requireOutcome(t, state, OutcomeUnknown, tt.reasonPart)
-			if len(fixture.commands) != 1 {
-				t.Fatalf("unsupported shape read more than status: %v", fixture.commands)
+			if len(fixture.commands) != tt.reads {
+				t.Fatalf("unsupported shape read %v, want %d", fixture.commands, tt.reads)
 			}
 		})
 	}
+}
+
+// TestVerifyAppliedDefaultsToUnknownForUncertifiedSettings proves the inverted
+// policy: the socket evidence certifies listener placement only, so any saved
+// value outside the certified listener/topology set forces unknown rather than
+// letting a matching socket stand for a matching configuration.
+func TestVerifyAppliedDefaultsToUnknownForUncertifiedSettings(t *testing.T) {
+	webOut := `{"enabled":true,"proxy_mode":"web","mtproto_enabled":false,"frontend":"nginx","layout":"web","public_port":8443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443,"base_path":"newpath","base_path_saved":"newpath","path_supported":true}`
+	settings := "PROXY_MODE='web'\nWEB_PUBLIC_PORT='8443'\n"
+	ss := appliedStatusHeader +
+		`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
+		`LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n"
+	fixtureFor := func() *appliedSSHFixture {
+		return &appliedSSHFixture{
+			statusOut: `{"status":"running","port":443}`,
+			webOut:    webOut,
+			ssOut:     ss,
+			cgroups:   map[int]string{9: managedNginxCgroup},
+		}
+	}
+
+	t.Run("transport-only document is applied", func(t *testing.T) {
+		state := VerifyApplied(context.Background(), fixtureFor(), settings)
+		requireOutcome(t, state, OutcomeApplied, "WEB public listener on *:8443 with process nginx in unit "+publicWebUnit)
+	})
+	t.Run("unchanged sockets with a changed base path is unknown", func(t *testing.T) {
+		fixture := fixtureFor()
+		state := VerifyApplied(context.Background(), fixture, settings+"WEB_BASE_PATH='newpath'\n")
+		requireOutcome(t, state, OutcomeUnknown, "WEB_BASE_PATH")
+		if !strings.Contains(state.Reason, "which the listening sockets cannot certify") {
+			t.Fatalf("unknown reason does not say what the sockets cannot certify: %s", state.Reason)
+		}
+		if !strings.Contains(state.Reason, "confirmed WEB public listener") {
+			t.Fatalf("unknown reason does not state the part that was verified: %s", state.Reason)
+		}
+	})
+	t.Run("clearing a base path is an asserted value and stays unknown", func(t *testing.T) {
+		state := VerifyApplied(context.Background(), fixtureFor(), settings+"WEB_BASE_PATH=''\n")
+		requireOutcome(t, state, OutcomeUnknown, "WEB_BASE_PATH")
+	})
+	t.Run("WEB_DOMAIN is an uncertified WEB value too", func(t *testing.T) {
+		state := VerifyApplied(context.Background(), fixtureFor(), "PROXY_MODE='web'\nWEB_DOMAIN='web.example.test'\nWEB_PUBLIC_PORT='8443'\n")
+		requireOutcome(t, state, OutcomeUnknown, "WEB_DOMAIN")
+	})
+	t.Run("any other written setting defaults to unknown", func(t *testing.T) {
+		state := VerifyApplied(context.Background(), fixtureFor(), settings+"WEB_CARRIER='https'\n")
+		requireOutcome(t, state, OutcomeUnknown, "WEB_CARRIER")
+	})
+	t.Run("an unmeasured future key stays unknown without a whitelist change", func(t *testing.T) {
+		state := VerifyApplied(context.Background(), fixtureFor(), settings+"FUTURE_TRANSPORT_FLAG='on'\n")
+		requireOutcome(t, state, OutcomeUnknown, "FUTURE_TRANSPORT_FLAG")
+	})
+	t.Run("attribution read failure keeps a transport-only save unknown", func(t *testing.T) {
+		fixture := fixtureFor()
+		fixture.cgroups = nil
+		state := VerifyApplied(context.Background(), fixture, settings)
+		requireOutcome(t, state, OutcomeUnknown, "could not be attributed to the managed frontend unit "+publicWebUnit)
+	})
+	t.Run("malformed cgroup output keeps attribution unknown", func(t *testing.T) {
+		fixture := fixtureFor()
+		fixture.cgroups = map[int]string{9: "not a cgroup line\n"}
+		state := VerifyApplied(context.Background(), fixture, settings)
+		requireOutcome(t, state, OutcomeUnknown, "returned no controller path")
+	})
 }
 
 // blockingStatusClient blocks the status read until its context is done, which
@@ -576,13 +667,13 @@ func TestParseSocketListenersReadsLocalPortAndProcesses(t *testing.T) {
 	if len(listeners) != 4 {
 		t.Fatalf("listeners = %d, want 4: %+v", len(listeners), listeners)
 	}
-	if listeners[0].port != 443 || listeners[0].address != "0.0.0.0" || len(listeners[0].processes) != 2 || listeners[0].processes[0] != "nginx" {
+	if listeners[0].port != 443 || listeners[0].address != "0.0.0.0" || len(listeners[0].processes) != 2 || listeners[0].processes[0].name != "nginx" || listeners[0].processes[0].pid != 9 || listeners[0].processes[1].pid != 10 {
 		t.Fatalf("first listener = %+v", listeners[0])
 	}
-	if listeners[1].port != 443 || listeners[1].address != "::" || listeners[1].processes[0] != "nginx" {
+	if listeners[1].port != 443 || listeners[1].address != "::" || listeners[1].processes[0].name != "nginx" || listeners[1].processes[0].pid != 9 {
 		t.Fatalf("ipv6 listener = %+v", listeners[1])
 	}
-	if listeners[2].port != 15443 || listeners[2].address != "127.0.0.1" || listeners[2].processes[0] != "mtproxyl-telemt" {
+	if listeners[2].port != 15443 || listeners[2].address != "127.0.0.1" || listeners[2].processes[0].name != "mtproxyl-telemt" || listeners[2].processes[0].pid != 41 {
 		t.Fatalf("engine listener = %+v", listeners[2])
 	}
 	if listeners[3].port != 15080 || listeners[3].address != "127.0.0.1" || len(listeners[3].processes) != 0 {
@@ -668,6 +759,7 @@ func TestVerifyAppliedMatchesObservedLocalAddressAndBind(t *testing.T) {
 			ssOut: appliedStatusHeader +
 				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
 				`LISTEN 0 4096 192.0.2.20:15081 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n",
+			cgroups: map[int]string{9: managedNginxCgroup},
 		}
 		state := VerifyApplied(context.Background(), fixture, settings)
 		requireOutcome(t, state, OutcomeApplied, "WEB engine listener on 192.0.2.20:15081 with process mtproxyl-telemt")
@@ -677,17 +769,60 @@ func TestVerifyAppliedMatchesObservedLocalAddressAndBind(t *testing.T) {
 func TestVerifyAppliedWebPublicListenerMustBelongToManagedFrontend(t *testing.T) {
 	webOut := `{"enabled":true,"proxy_mode":"web","mtproto_enabled":false,"frontend":"nginx","layout":"web","public_port":8443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`
 	settings := "PROXY_MODE='web'\nWEB_PUBLIC_PORT='8443'\n"
+	managedSocket := `LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=9,fd=4))`
+	oldManagedSocket := `LISTEN 0 4096 0.0.0.0:9443 0.0.0.0:* users:(("nginx",pid=9,fd=4))`
+	engineSocket := `LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))`
 
-	t.Run("managed nginx positive", func(t *testing.T) {
+	t.Run("managed nginx attributed to its unit is applied", func(t *testing.T) {
+		fixture := &appliedSSHFixture{
+			statusOut: `{"status":"running","port":443}`,
+			webOut:    webOut,
+			ssOut:     appliedStatusHeader + managedSocket + "\n" + engineSocket + "\n",
+			cgroups:   map[int]string{9: managedNginxCgroup},
+		}
+		state := VerifyApplied(context.Background(), fixture, settings)
+		requireOutcome(t, state, OutcomeApplied, "WEB public listener on *:8443 with process nginx in unit "+publicWebUnit)
+	})
+	t.Run("unrelated distro nginx on the public port is unknown", func(t *testing.T) {
+		// Same process name as the managed frontend, different unit: the
+		// socket table alone cannot tell the two apart, so attribution fails
+		// closed instead of certifying a matching name.
 		fixture := &appliedSSHFixture{
 			statusOut: `{"status":"running","port":443}`,
 			webOut:    webOut,
 			ssOut: appliedStatusHeader +
-				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
-				`LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n",
+				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=23,fd=8))` + "\n" +
+				oldManagedSocket + "\n" + engineSocket + "\n",
+			cgroups: map[int]string{23: distroNginxCgroup, 9: managedNginxCgroup},
 		}
 		state := VerifyApplied(context.Background(), fixture, settings)
-		requireOutcome(t, state, OutcomeApplied, "WEB public listener on *:8443 with process nginx")
+		requireOutcome(t, state, OutcomeUnknown, "could not be attributed to the managed frontend unit "+publicWebUnit)
+		if !strings.Contains(state.Reason, "pid 23") {
+			t.Fatalf("unknown reason does not name the unattributed process: %s", state.Reason)
+		}
+	})
+	t.Run("two nginx instances with attribution unreadable stays unknown", func(t *testing.T) {
+		fixture := &appliedSSHFixture{
+			statusOut: `{"status":"running","port":443}`,
+			webOut:    webOut,
+			ssOut: appliedStatusHeader +
+				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=23,fd=8))` + "\n" +
+				oldManagedSocket + "\n" + engineSocket + "\n",
+		}
+		state := VerifyApplied(context.Background(), fixture, settings)
+		requireOutcome(t, state, OutcomeUnknown, "could not be attributed to the managed frontend unit "+publicWebUnit)
+	})
+	t.Run("worker pid exposed in the row is attributed through its unit cgroup", func(t *testing.T) {
+		fixture := &appliedSSHFixture{
+			statusOut: `{"status":"running","port":443}`,
+			webOut:    webOut,
+			ssOut: appliedStatusHeader +
+				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("nginx",pid=10,fd=4))` + "\n" +
+				engineSocket + "\n",
+			cgroups: map[int]string{10: managedNginxCgroup},
+		}
+		state := VerifyApplied(context.Background(), fixture, settings)
+		requireOutcome(t, state, OutcomeApplied, "in unit "+publicWebUnit)
 	})
 	t.Run("unrelated caddy on public port is not applied", func(t *testing.T) {
 		fixture := &appliedSSHFixture{
@@ -695,8 +830,7 @@ func TestVerifyAppliedWebPublicListenerMustBelongToManagedFrontend(t *testing.T)
 			webOut:    webOut,
 			ssOut: appliedStatusHeader +
 				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("caddy",pid=23,fd=8))` + "\n" +
-				`LISTEN 0 4096 0.0.0.0:9443 0.0.0.0:* users:(("nginx",pid=9,fd=4))` + "\n" +
-				`LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n",
+				oldManagedSocket + "\n" + engineSocket + "\n",
 		}
 		state := VerifyApplied(context.Background(), fixture, settings)
 		requireOutcome(t, state, OutcomeNotApplied, `intended WEB public listener *:8443 is held by caddy, not the intended process "nginx"`)
@@ -707,12 +841,37 @@ func TestVerifyAppliedWebPublicListenerMustBelongToManagedFrontend(t *testing.T)
 			webOut:    webOut,
 			ssOut: appliedStatusHeader +
 				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:*` + "\n" +
-				`LISTEN 0 4096 127.0.0.1:15080 0.0.0.0:* users:(("mtproxyl-telemt",pid=41,fd=7))` + "\n",
+				engineSocket + "\n",
 		}
 		state := VerifyApplied(context.Background(), fixture, settings)
 		requireOutcome(t, state, OutcomeUnknown, "does not expose its process")
 	})
-	t.Run("combined shared public port requires nginx", func(t *testing.T) {
+	t.Run("configured caddy front is unknown, not not_applied", func(t *testing.T) {
+		caddySettings := settings + "FRONT_SERVER='caddy'\n"
+		caddyView := `{"enabled":true,"proxy_mode":"web","mtproto_enabled":false,"frontend":"nginx","front":"caddy","layout":"web","public_port":8443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`
+		fixture := &appliedSSHFixture{
+			statusOut: `{"status":"running","port":443}`,
+			webOut:    caddyView,
+			ssOut: appliedStatusHeader +
+				`LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:(("caddy",pid=24,fd=9))` + "\n",
+		}
+		state := VerifyApplied(context.Background(), fixture, caddySettings)
+		requireOutcome(t, state, OutcomeUnknown, "does not cover the caddy WEB frontend")
+		if len(fixture.commands) != 2 {
+			t.Fatalf("configured caddy read %v, want status and web json only", fixture.commands)
+		}
+	})
+	t.Run("configured caddy front contradicted by the service view is not_applied", func(t *testing.T) {
+		caddySettings := settings + "FRONT_SERVER='caddy'\n"
+		contradictingView := `{"enabled":true,"proxy_mode":"mtproto","mtproto_enabled":true,"frontend":"nginx","front":"caddy","layout":"web","public_port":8443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`
+		fixture := &appliedSSHFixture{
+			statusOut: `{"status":"running","port":443}`,
+			webOut:    contradictingView,
+		}
+		state := VerifyApplied(context.Background(), fixture, caddySettings)
+		requireOutcome(t, state, OutcomeNotApplied, `reports proxy_mode "mtproto", the saved settings intend "web"`)
+	})
+	t.Run("combined shared public port requires attributed nginx", func(t *testing.T) {
 		fixture := &appliedSSHFixture{
 			statusOut: `{"status":"running","port":443}`,
 			webOut:    `{"enabled":true,"proxy_mode":"combined","mtproto_enabled":true,"frontend":"nginx","layout":"shared","public_port":443,"proxy_port":443,"listen_port":15080,"mtproxy_port":15443}`,
@@ -724,7 +883,7 @@ func TestVerifyAppliedWebPublicListenerMustBelongToManagedFrontend(t *testing.T)
 		state := VerifyApplied(context.Background(), fixture, "PROXY_MODE='combined'\n")
 		requireOutcome(t, state, OutcomeNotApplied, `intended WEB public listener *:443 is held by caddy, not the intended process "nginx"`)
 	})
-	t.Run("combined split public port requires nginx", func(t *testing.T) {
+	t.Run("combined split public port requires attributed nginx", func(t *testing.T) {
 		fixture := &appliedSSHFixture{
 			statusOut: `{"status":"running","port":8443}`,
 			webOut:    `{"enabled":true,"proxy_mode":"combined","mtproto_enabled":true,"frontend":"nginx","layout":"split","public_port":9443,"proxy_port":8443,"listen_port":15080,"mtproxy_port":15443}`,
