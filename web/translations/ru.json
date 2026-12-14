@@ -1181,7 +1181,5 @@
   "gigahost_association_stated_retired": "Уже записано как удалённое. Отзыв указания не вернёт его.",
   "gigahost_association_stated_live": "Ещё активно. Отзыв указания остановит учёт будущих пропусков.",
   "gigahost_association_withdraw": "Отозвать указание",
-  "gigahost_association_withdrawn": "%s: указание отозвано. %s",
-  "server_config_save_outcome_unknown": "Сервер не подтвердил сохранение, поэтому конфигурация могла записаться, а могла и нет. Прочитайте конфигурацию заново, прежде чем сохранять её снова.",
-  "server_reboot_outcome_unknown": "Сервер не подтвердил перезагрузку. Проверьте, что сервер доступен, прежде чем пробовать снова."
+  "gigahost_association_withdrawn": "%s: указание отозвано. %s"
 }

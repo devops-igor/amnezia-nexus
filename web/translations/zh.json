@@ -1181,7 +1181,5 @@
   "gigahost_association_stated_retired": "已记录为删除。撤销声明不会将其恢复。",
   "gigahost_association_stated_live": "仍然在线。撤销声明会停止统计未来的缺失。",
   "gigahost_association_withdraw": "撤销声明",
-  "gigahost_association_withdrawn": "%s：声明已撤销。%s",
-  "server_config_save_outcome_unknown": "服务器未确认保存，配置可能已写入，也可能没有。请重新读取配置后再保存。",
-  "server_reboot_outcome_unknown": "服务器未确认重启。请先确认服务器可以连接，再重试。"
+  "gigahost_association_withdrawn": "%s：声明已撤销。%s"
 }

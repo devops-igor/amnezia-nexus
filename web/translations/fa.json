@@ -1181,7 +1181,5 @@
   "gigahost_association_stated_retired": "قبلاً حذف‌شده ثبت شده است. پس گرفتن اظهارنامه آن را بازنمی‌گرداند.",
   "gigahost_association_stated_live": "هنوز فعال است. پس گرفتن اظهارنامه شمارش غیبت‌های بعدی را متوقف می‌کند.",
   "gigahost_association_withdraw": "پس گرفتن اظهارنامه",
-  "gigahost_association_withdrawn": "%s: اظهارنامه پس گرفته شد. %s",
-  "server_config_save_outcome_unknown": "سرور ذخیره را تأیید نکرد؛ ممکن است تنظیمات نوشته شده باشد یا نه. پیش از ذخیره دوباره، تنظیمات را دوباره بخوانید.",
-  "server_reboot_outcome_unknown": "سرور راه‌اندازی مجدد را تأیید نکرد. پیش از تلاش دوباره بررسی کنید که سرور در دسترس است."
+  "gigahost_association_withdrawn": "%s: اظهارنامه پس گرفته شد. %s"
 }

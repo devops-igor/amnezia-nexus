@@ -1181,7 +1181,5 @@
   "gigahost_association_stated_retired": "Déjà enregistrée comme supprimée. Le retrait de la déclaration ne la rétablit pas.",
   "gigahost_association_stated_live": "Toujours active. Le retrait de la déclaration empêche une future omission d'être comptée.",
   "gigahost_association_withdraw": "Retirer la déclaration",
-  "gigahost_association_withdrawn": "%s : la déclaration a été retirée. %s",
-  "server_config_save_outcome_unknown": "Le serveur n'a pas confirmé l'enregistrement : la configuration a peut-être été écrite, ou non. Relisez la configuration avant d'enregistrer à nouveau.",
-  "server_reboot_outcome_unknown": "Le serveur n'a pas confirmé le redémarrage. Vérifiez que le serveur est joignable avant de réessayer."
+  "gigahost_association_withdrawn": "%s : la déclaration a été retirée. %s"
 }

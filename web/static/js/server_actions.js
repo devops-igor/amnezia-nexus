@@ -129,9 +129,12 @@ async function saveServerConfig() {
         });
         // 202 with an unknown status means the request was accepted but the
         // panel could not read whether the file was replaced. Keep the editor
-        // open with the administrator's text so the edit is not discarded.
+        // open with the administrator's text so the edit is not discarded, and
+        // carry the server's read-back instruction in the detail text so no
+        // save-specific locale key is needed.
         if (res && res.status === 'unknown') {
-            UI.toast(_('server_config_save_outcome_unknown'), 'warning');
+            const detail = res.message || res.reason;
+            UI.toast(_('vpn_fwd_warning') + (detail ? ': ' + detail : ''), 'warning');
         } else {
             UI.toast(_('success'), 'success');
             closeModal('serverConfigModal');
@@ -712,9 +715,12 @@ async function rebootServer() {
         UI.toast('Rebooting server...', 'info');
         const res = await API.post(`/api/servers/${SERVER_ID}/reboot`);
         // 202 with an unknown status means the command was sent but no answer
-        // was read; the server may or may not be rebooting.
+        // was read; the server may or may not be rebooting. Reuse the existing
+        // warning label and carry the server's reachability instruction in the
+        // detail text so no reboot-specific locale key is needed.
         if (res && res.status === 'unknown') {
-            UI.toast(_('server_reboot_outcome_unknown'), 'warning');
+            const detail = res.message || res.reason;
+            UI.toast(_('vpn_fwd_warning') + (detail ? ': ' + detail : ''), 'warning');
         } else {
             UI.toast('Server is rebooting', 'success');
         }

@@ -160,17 +160,19 @@ func TestSaveServerConfigUnknownOutcomeWarnsAndKeepsEditor(t *testing.T) {
     // shipped API client resolves it. The action must warn, keep the editor
     // open and preserve what the administrator typed.
     openEditor();
+    const saveUnknownDetail = 'The panel sent the configuration but read no answer from the server, so the file may or may not have been written. Read the configuration back before saving again.';
     pending = function() {
         return outcomeResponse(202, {
             status: 'unknown',
             code: 'config_save_outcome_unknown',
-            message: 'The panel sent the configuration but read no answer from the server.',
+            message: saveUnknownDetail,
         });
     };
     await w.saveServerConfig();
     assert.strictEqual(closed.length, 0, 'unknown outcome must keep the configuration editor open');
     assert.strictEqual(textarea.value, typed, 'unknown outcome must preserve what the administrator typed');
-    assert(hasToast('warning', 'T:server_config_save_outcome_unknown'), 'unknown outcome must show the localized warning toast');
+    assert(hasToast('warning', 'T:vpn_fwd_warning: ' + saveUnknownDetail), 'unknown outcome must show the existing warning label with the read-back detail');
+    assert(toasts.some(function(t) { return t.type === 'warning' && t.message.indexOf('Read the configuration back before saving again.') !== -1; }), 'the operator must be told to read the configuration back before retrying');
     assert.strictEqual(toasts.filter(function(t) { return t.type === 'success'; }).length, 0, 'unknown outcome must not show a success toast');
     assert.strictEqual(saveBtn.disabled, false, 'the save button must be usable again');
 
@@ -208,16 +210,19 @@ func TestRebootServerUnknownOutcomeWarnsInsteadOfSuccess(t *testing.T) {
 	runServerOutcomeScript(t, modalJSON, apiJSON, actionsJSON, `
 (async () => {
     // Unknown outcome: 202 with status "unknown" resolves through the shipped
-    // API client and must warn instead of claiming the server is rebooting.
+    // API client and must warn with the existing label and the reachability
+    // detail instead of claiming the server is rebooting.
+    const rebootUnknownDetail = 'The panel sent the reboot command but read no answer from the server, so the server may be rebooting now. Check whether the server comes back before sending another reboot.';
     pending = function() {
         return outcomeResponse(202, {
             status: 'unknown',
             code: 'reboot_outcome_unknown',
-            message: 'The panel sent the reboot command but read no answer from the server.',
+            message: rebootUnknownDetail,
         });
     };
     await w.rebootServer();
-    assert(hasToast('warning', 'T:server_reboot_outcome_unknown'), 'unknown outcome must show the localized warning toast');
+    assert(hasToast('warning', 'T:vpn_fwd_warning: ' + rebootUnknownDetail), 'unknown outcome must show the existing warning label with the reachability detail');
+    assert(toasts.some(function(t) { return t.type === 'warning' && t.message.indexOf('Check whether the server comes back before sending another reboot.') !== -1; }), 'the operator must be told to check reachability before retrying');
     assert.strictEqual(toasts.filter(function(t) { return t.type === 'success'; }).length, 0, 'unknown outcome must not show a success toast');
 
     // Success is unchanged.
@@ -245,15 +250,13 @@ func TestRebootServerUnknownOutcomeWarnsInsteadOfSuccess(t *testing.T) {
 `, "UNREAD_REBOOT_PASS")
 }
 
-// TestServerUnreadOutcomeStringsExistInEveryLocale pins the two new warning
-// strings in all five bundles. The repository's parity test compares locales to
-// each other, so a key copied everywhere with an empty or success word passes it.
-func TestServerUnreadOutcomeStringsExistInEveryLocale(t *testing.T) {
+// TestServerUnreadOutcomeLabelsExistInEveryLocale pins the existing warning
+// label both unknown outcomes reuse in all five bundles. The repository's
+// parity test compares locales to each other, so a copied label with an empty
+// or success word passes it.
+func TestServerUnreadOutcomeLabelsExistInEveryLocale(t *testing.T) {
 	dictionaries := hostingLocaleDictionaries(t)
-	keys := []string{
-		"server_config_save_outcome_unknown",
-		"server_reboot_outcome_unknown",
-	}
+	keys := []string{"vpn_fwd_warning"}
 	adjacent := []string{"success", "error", "saving"}
 
 	for _, key := range keys {
