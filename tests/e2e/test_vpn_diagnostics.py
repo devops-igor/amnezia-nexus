@@ -7,6 +7,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests.e2e.conftest import api_get, assert_response_shape
+from tests.e2e.diagnostics_reasons import published_loss_reasons
 
 
 def _wait_for_advanced_modules(page: Page) -> None:
@@ -471,16 +472,11 @@ def test_vpn_routes_table_mobile_containment_and_scrolling(
     assert result["body_scroll_width_rtl"] <= 375
 
 
-_LOSS_REASONS = set(
-    "client_malformed client_unmapped_source client_mismatch client_rejected "
-    "client_backend_queue_full client_rate_limited client_no_healthy_backend "
-    "client_virtualtun_drops client_backend_device_queue_full "
-    "client_backend_device_oversized client_backend_device_shutdown "
-    "client_backend_device_external backend_device_unattributed return_malformed "
-    "return_unmapped return_mismatch return_injection_errors return_virtualtun_drops "
-    "return_queue_full return_packet_too_large return_backend_device_queue_full "
-    "return_backend_device_shutdown".split()
-)
+# The published reason keys are read from the panel source that emits them
+# (internal/vpn/diagnostics_history.go via tests/e2e/diagnostics_reasons.py)
+# rather than restated here, so a reason added to the API cannot leave this
+# expectation stale.
+_LOSS_REASONS = published_loss_reasons()
 
 
 def _assert_nonnegative_rates(values: dict) -> None:
