@@ -163,6 +163,7 @@ var settingsValueRules = map[string]settingsValueRule{
 	"WEB_MTPROXY_PORT":   portRule("15443"),
 
 	"MTPROXYL_MODE":      vocabularyRule("manager", "manager", "reanimator"),
+	"GEOBLOCK_MODE":      vocabularyRule("blacklist", "blacklist", "whitelist"),
 	"ENGINE_BACKEND":     vocabularyRule("binary", "docker", "binary"),
 	"ENGINE_KIND":        vocabularyRule("telemt", "telemt", "mtdd"),
 	"WEB_LAYOUT":         vocabularyRule("shared", "shared", "split"),

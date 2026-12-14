@@ -96,6 +96,16 @@ func TestTelemtSaveRefusalsLeaveHostFileUntouched(t *testing.T) {
 			says:   []string{"line 2", "WEB_DECOY_MODE", `uses "empty"`},
 		},
 		{
+			name:   "geoblock mode the service does not support",
+			config: "PROXY_MODE='mtproto'\nGEOBLOCK_MODE='allow'\n",
+			says:   []string{"line 2", "GEOBLOCK_MODE", `uses "blacklist"`},
+		},
+		{
+			name:   "blank geoblock mode the service rewrites",
+			config: "PROXY_MODE='mtproto'\nGEOBLOCK_MODE=''\n",
+			says:   []string{"line 2", "GEOBLOCK_MODE", `uses "blacklist"`},
+		},
+		{
 			name:    "mode wins over a non canonical web flag",
 			config:  "PROXY_MODE='combined'\nWEB_ENABLED='yes'\n",
 			says:    []string{"line 2", "WEB_ENABLED", `sets WEB_ENABLED to "true"`},
@@ -248,6 +258,8 @@ func TestTelemtCanonicalValuesAndEngineBranchSave(t *testing.T) {
 		config string
 	}{
 		{"canonical proxy protocol true", "PROXY_MODE='mtproto'\nPROXY_PROTOCOL='true'\n"},
+		{"explicit default geoblock mode", "PROXY_MODE='mtproto'\nGEOBLOCK_MODE='blacklist'\n"},
+		{"whitelist geoblock mode", "PROXY_MODE='mtproto'\nGEOBLOCK_MODE='whitelist'\n"},
 		{"canonical decoy mode empty", "PROXY_MODE='combined'\nWEB_ENABLED='true'\nWEB_DECOY_MODE='empty'\n"},
 		{"engine carrier list on mtdd", "ENGINE_KIND='mtdd'\nPROXY_MODE='combined'\nWEB_CARRIERS='websocket,https,webrtc'\n"},
 		{"engine carrier list in reanimator mode", "MTPROXYL_MODE='reanimator'\nPROXY_MODE='combined'\nWEB_CARRIERS='websocket,https,webrtc'\n"},

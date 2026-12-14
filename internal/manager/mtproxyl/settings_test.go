@@ -48,7 +48,7 @@ PROXY_PROTOCOL_TRUSTED_CIDRS=''
 AD_TAG=''
 
 # Гео-блокировка
-GEOBLOCK_MODE=''
+GEOBLOCK_MODE='blacklist'
 BLOCKLIST_COUNTRIES=''
 
 # Маскировка трафика
@@ -233,6 +233,8 @@ func TestSettingsAcceptsDocumentsTheLoaderApplies(t *testing.T) {
 		"empty carrier list":                    "WEB_CARRIERS=''\n",
 		"canonical proxy protocol true":         "PROXY_MODE='mtproto'\nPROXY_PROTOCOL='true'\n",
 		"canonical proxy protocol false":        "PROXY_MODE='mtproto'\nPROXY_PROTOCOL='false'\n",
+		"explicit default geoblock mode":        "GEOBLOCK_MODE='blacklist'\n",
+		"whitelist geoblock mode":               "GEOBLOCK_MODE='whitelist'\n",
 		"canonical decoy mode empty":            "PROXY_MODE='combined'\nWEB_DECOY_MODE='empty'\n",
 		"plain secret mode":                     "WEB_SECRET_MODE='plain'\n",
 		"bound address":                         "PROXY_BIND_IP='10.0.0.5'\n",
@@ -419,6 +421,8 @@ func TestSettingsRefusesValuesTheLoaderReplaces(t *testing.T) {
 		{"blank decoy mode", "PROXY_MODE='combined'\nWEB_DECOY_MODE=''\n", "WEB_DECOY_MODE", `uses "empty"`},
 		{"proxy protocol upper case", "PROXY_MODE='mtproto'\nPROXY_PROTOCOL=TRUE\n", "PROXY_PROTOCOL", `uses "false"`},
 		{"proxy protocol blank", "PROXY_MODE='mtproto'\nPROXY_PROTOCOL=''\n", "PROXY_PROTOCOL", `uses "false"`},
+		{"unknown geoblock mode", "GEOBLOCK_MODE='allow'\n", "GEOBLOCK_MODE", `uses "blacklist"`},
+		{"blank geoblock mode", "GEOBLOCK_MODE=''\n", "GEOBLOCK_MODE", `uses "blacklist"`},
 		{"cert length below minimum", "FAKE_CERT_LEN='64'\n", "FAKE_CERT_LEN", "uses 2048"},
 		{"cert length not a number", "FAKE_CERT_LEN='big'\n", "FAKE_CERT_LEN", "uses 2048"},
 		{"concurrency not a number", "PROXY_CONCURRENCY='lots'\n", "PROXY_CONCURRENCY", "uses 8192"},
