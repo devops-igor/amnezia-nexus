@@ -127,41 +127,18 @@ async function saveServerConfig() {
             protocol: proto,
             config: config
         });
-        // A resolved request only proves the panel accepted the write. The save
-        // answer carries either whether the serving process matched the saved
-        // settings (Telemt) or, for a raw save whose acknowledgement was never
-        // read, an unknown status. Only an explicit "applied" outcome may be
-        // presented as a successful save; unknown and not_applied keep the
-        // editor open with the draft and carry the server detail, which states
-        // what was verified and what to do next. The editor reuses existing
-        // severity labels instead of save-specific locale keys.
-        const outcome = res && res.outcome;
-        const serverStatus = res && res.status;
-        const detailValue = res && (res.reason || res.message || res.error);
-        const detailText = detailValue ? ': ' + detailValue : '';
-        if (outcome === 'not_applied') {
-            UI.toast(_('error') + detailText, 'error');
-            return;
-        }
-        if (serverStatus === 'unknown' || outcome === 'unknown') {
-            const unknownDetail = detailText || (outcome === 'unknown' ? ': the serving state could not be verified; check the MTProxyL service on the server, then save again to confirm' : '');
-            UI.toast(_('vpn_fwd_warning') + unknownDetail, 'warning');
-            return;
-        }
-        if (outcome === 'applied') {
-            UI.toast(_('success') + detailText, 'success');
+        // 202 with an unknown status means the request was accepted but the
+        // panel could not read whether the file was replaced. Keep the editor
+        // open with the administrator's text so the edit is not discarded, and
+        // carry the server's read-back instruction in the detail text so no
+        // save-specific locale key is needed.
+        if (res && res.status === 'unknown') {
+            const detail = res.message || res.reason;
+            UI.toast(_('vpn_fwd_warning') + (detail ? ': ' + detail : ''), 'warning');
+        } else {
+            UI.toast(_('success'), 'success');
             closeModal('serverConfigModal');
-            return;
         }
-        if (proto === 'telemt') {
-            // An unread 2xx reply leaves the outcome unverified: never present
-            // it as a confirmed save or close the editor.
-            const unread = detailValue || 'the save reply could not be read';
-            UI.toast(_('vpn_fwd_warning') + ': ' + unread + '; the serving state is unverified, so read the configuration back and check the MTProxyL service before saving again', 'warning');
-            return;
-        }
-        UI.toast(_('success'), 'success');
-        closeModal('serverConfigModal');
     } catch (err) {
         UI.toast(_('error') + ': ' + err.message, 'error');
     } finally {

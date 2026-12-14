@@ -389,32 +389,24 @@ func TestRawConfigSaveObservedAnswersStayFailures(t *testing.T) {
 
 // TestRawConfigSaveSuccessIsUnchanged is the positive control for the save site:
 // an acknowledged write is still 200 {"status":"ok"} and the stored bytes are the
-// submitted ones. A telemt save now carries the post-save verification outcome,
-// so the unchanged raw-save answer is exercised with a protocol whose raw save
-// has no applied-state verification.
+// submitted ones.
 func TestRawConfigSaveSuccessIsUnchanged(t *testing.T) {
-	h, server, host, router := newUnreadOutcomeHandlers(t)
-	// An unavailable xray manager routes the vless save through the raw-save
-	// path, whose answer is the one this control pins.
-	h.xrayMgr = nil
+	_, server, host, router := newUnreadOutcomeHandlers(t)
 	capture := captureRemoteAudit(t)
-	config := testXrayConfig
+	config := rawSaveFixture
 
-	rec := performServerConfigSave(t, router, server.ID, models.ProtocolVLESS, config)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, rawSaveRequest(t, server.ID, config))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("acknowledged save = %d %s, want 200", rec.Code, rec.Body.String())
 	}
-	body := decodeBody(t, rec)
-	if body["status"] != "ok" {
+	if body := decodeBody(t, rec); body["status"] != "ok" {
 		t.Fatalf("acknowledged save status = %v, want ok", body["status"])
 	}
-	if _, present := body["outcome"]; present {
-		t.Fatalf("non-telemt raw save gained an applied-state outcome: %s", rec.Body.String())
-	}
-	path, ok := models.ConfigPathForProtocol(models.ProtocolVLESS)
+	path, ok := models.ConfigPathForProtocol("telemt")
 	if !ok {
-		t.Fatal("vless has no configuration path")
+		t.Fatal("telemt has no configuration path")
 	}
 	if written := host.uploadedFiles[path]; !bytes.Equal(written, []byte(config)) {
 		t.Fatalf("acknowledged save stored %q, want the submitted bytes", written)

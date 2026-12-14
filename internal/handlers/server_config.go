@@ -445,12 +445,6 @@ func (h *Handlers) saveRawServerConfig(
 		return
 	}
 
-	// A telemt save publishes an explicit applied-state outcome from the
-	// serving process; the bytes are already written and this step only reads.
-	if models.NormalizeProtocol(req.Protocol) == "telemt" {
-		h.writeTelemtConfigSaveOutcome(w, r, client, serverID, req.Config)
-		return
-	}
 	h.audit(r, "server.config_save", map[string]any{"server_id": serverID, "protocol": req.Protocol})
 	h.JSONOK(w)
 }

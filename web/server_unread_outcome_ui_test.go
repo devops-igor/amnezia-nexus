@@ -176,11 +176,8 @@ func TestSaveServerConfigUnknownOutcomeWarnsAndKeepsEditor(t *testing.T) {
     assert.strictEqual(toasts.filter(function(t) { return t.type === 'success'; }).length, 0, 'unknown outcome must not show a success toast');
     assert.strictEqual(saveBtn.disabled, false, 'the save button must be usable again');
 
-    // Success is unchanged for a raw save without applied-state verification:
-    // Telemt success requires an explicit applied outcome (covered by the
-    // save-outcome tests), so the legacy answer is exercised with vless.
+    // Success is unchanged.
     openEditor();
-    protoField.value = 'vless';
     pending = function() { return outcomeResponse(200, { status: 'ok' }); };
     await w.saveServerConfig();
     assert(hasToast('success', 'T:success'), 'success must still show the success toast');
