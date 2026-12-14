@@ -1181,5 +1181,7 @@
   "gigahost_association_stated_retired": "Already recorded as deleted. Withdrawing the statement does not bring it back.",
   "gigahost_association_stated_live": "Still live. Withdrawing the statement stops a future omission counting.",
   "gigahost_association_withdraw": "Withdraw statement",
-  "gigahost_association_withdrawn": "%s: the statement was withdrawn. %s"
+  "gigahost_association_withdrawn": "%s: the statement was withdrawn. %s",
+  "server_config_save_outcome_unknown": "The server did not confirm the save, so the configuration may or may not have been written. Read the configuration back before saving again.",
+  "server_reboot_outcome_unknown": "The server did not confirm the reboot. Check that the server is reachable before trying again."
 }

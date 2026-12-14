@@ -123,12 +123,19 @@ async function saveServerConfig() {
     btn.textContent = _('saving');
 
     try {
-        await API.post(`/api/servers/${SERVER_ID}/server_config/save`, {
+        const res = await API.post(`/api/servers/${SERVER_ID}/server_config/save`, {
             protocol: proto,
             config: config
         });
-        UI.toast(_('success'), 'success');
-        closeModal('serverConfigModal');
+        // 202 with an unknown status means the request was accepted but the
+        // panel could not read whether the file was replaced. Keep the editor
+        // open with the administrator's text so the edit is not discarded.
+        if (res && res.status === 'unknown') {
+            UI.toast(_('server_config_save_outcome_unknown'), 'warning');
+        } else {
+            UI.toast(_('success'), 'success');
+            closeModal('serverConfigModal');
+        }
     } catch (err) {
         UI.toast(_('error') + ': ' + err.message, 'error');
     } finally {
@@ -703,8 +710,14 @@ async function rebootServer() {
 
     try {
         UI.toast('Rebooting server...', 'info');
-        await API.post(`/api/servers/${SERVER_ID}/reboot`);
-        UI.toast('Server is rebooting', 'success');
+        const res = await API.post(`/api/servers/${SERVER_ID}/reboot`);
+        // 202 with an unknown status means the command was sent but no answer
+        // was read; the server may or may not be rebooting.
+        if (res && res.status === 'unknown') {
+            UI.toast(_('server_reboot_outcome_unknown'), 'warning');
+        } else {
+            UI.toast('Server is rebooting', 'success');
+        }
     } catch (err) {
         UI.toast('Error: ' + err.message, 'error');
     }
