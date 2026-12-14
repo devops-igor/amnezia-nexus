@@ -128,9 +128,10 @@ async function saveServerConfig() {
             config: config
         });
         // A resolved request only proves the panel accepted the write. The save
-        // answer carries whether the serving process matched the saved
-        // settings; for Telemt only an explicit "applied" outcome may be
-        // presented as a successful save. unknown and not_applied keep the
+        // answer carries either whether the serving process matched the saved
+        // settings (Telemt) or, for a raw save whose acknowledgement was never
+        // read, an unknown status. Only an explicit "applied" outcome may be
+        // presented as a successful save; unknown and not_applied keep the
         // editor open with the draft and carry the server detail, which states
         // what was verified and what to do next. The editor reuses existing
         // severity labels instead of save-specific locale keys.
@@ -142,8 +143,9 @@ async function saveServerConfig() {
             UI.toast(_('error') + detailText, 'error');
             return;
         }
-        if (outcome === 'unknown' || serverStatus === 'unknown') {
-            UI.toast(_('vpn_fwd_warning') + (detailText || ': the serving state could not be verified; check the MTProxyL service on the server, then save again to confirm'), 'warning');
+        if (serverStatus === 'unknown' || outcome === 'unknown') {
+            const unknownDetail = detailText || (outcome === 'unknown' ? ': the serving state could not be verified; check the MTProxyL service on the server, then save again to confirm' : '');
+            UI.toast(_('vpn_fwd_warning') + unknownDetail, 'warning');
             return;
         }
         if (outcome === 'applied') {
@@ -734,8 +736,17 @@ async function rebootServer() {
 
     try {
         UI.toast('Rebooting server...', 'info');
-        await API.post(`/api/servers/${SERVER_ID}/reboot`);
-        UI.toast('Server is rebooting', 'success');
+        const res = await API.post(`/api/servers/${SERVER_ID}/reboot`);
+        // 202 with an unknown status means the command was sent but no answer
+        // was read; the server may or may not be rebooting. Reuse the existing
+        // warning label and carry the server's reachability instruction in the
+        // detail text so no reboot-specific locale key is needed.
+        if (res && res.status === 'unknown') {
+            const detail = res.message || res.reason;
+            UI.toast(_('vpn_fwd_warning') + (detail ? ': ' + detail : ''), 'warning');
+        } else {
+            UI.toast('Server is rebooting', 'success');
+        }
     } catch (err) {
         UI.toast('Error: ' + err.message, 'error');
     }
