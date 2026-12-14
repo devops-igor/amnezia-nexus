@@ -23,7 +23,7 @@ import (
 )
 
 func TestServerHandlers(t *testing.T) {
-	mockSSH := &testMockSSHClient{}
+	mockSSH := &testMockSSHClient{uploadedFiles: map[string][]byte{telemtSettingsPath: telemtStoredSettings}}
 	h, db, _ := setupTestHandlersWithMockSSH(t, mockSSH)
 	ctx := context.Background()
 

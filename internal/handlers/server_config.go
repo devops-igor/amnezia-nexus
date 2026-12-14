@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
@@ -74,6 +75,17 @@ func (h *Handlers) GetServerConfigHandler(w http.ResponseWriter, r *http.Request
 		h.JSON(w, http.StatusOK, map[string]any{"status": "ok", "config": out})
 		return
 	}
+	// A telemt read must return the stored document or an error. The generic read
+	// below goes through the shared command runner, which trims every reply, so it
+	// would hand the editor a document that differs from the file on the host and a
+	// save from that view would rewrite the file with the trailing bytes removed.
+	// An unreadable file is an error rather than placeholder text: placeholder text
+	// is savable, so it would overwrite settings the operator never saw.
+	if req.Protocol == "telemt" {
+		h.writeTelemtServerConfig(w, ctx, client, serverID, configPath)
+		return
+	}
+
 	out, _, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("cat %s 2>/dev/null", ssh.EscapeShellArg(configPath)))
 	if err != nil || code != 0 {
 		out = "# Configuration not found or empty"
@@ -83,6 +95,41 @@ func (h *Handlers) GetServerConfigHandler(w http.ResponseWriter, r *http.Request
 		"status": "ok",
 		"config": out,
 	})
+}
+
+// errTelemtSettingsNotCarriable reports a stored settings file that cannot be
+// carried as a JSON string. A JSON string is UTF-8, so returning other bytes
+// would replace them: the read refuses rather than handing the editor a document
+// that differs from the file.
+var errTelemtSettingsNotCarriable = errors.New("telemt settings cannot be carried as text")
+
+// writeTelemtServerConfig answers the editor read for telemt: the stored document
+// or an error, and never text that stands in for a file the panel could not read.
+func (h *Handlers) writeTelemtServerConfig(w http.ResponseWriter, ctx context.Context, client ssh.SSHClient, serverID int64, configPath string) {
+	config, err := readTelemtConfig(ctx, client, configPath)
+	if err != nil {
+		slog.Warn("telemt configuration read failed", "server_id", serverID, "error", err)
+		h.JSONError(w, http.StatusInternalServerError, "read_failed", "Failed to read telemt configuration")
+		return
+	}
+	h.JSON(w, http.StatusOK, map[string]any{"status": "ok", "config": config})
+}
+
+// readTelemtConfig returns the stored telemt settings document exactly as the
+// host holds it, so an unchanged editor session saves the same bytes back.
+//
+// The document is returned as bytes rather than parsed: this read has no
+// knowledge of the settings grammar, which is what makes it faithful for any
+// content the daemon's own file may hold.
+func readTelemtConfig(ctx context.Context, client ssh.SSHClient, configPath string) (string, error) {
+	stored, err := ssh.ReadFileExact(ctx, client, configPath)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.Valid(stored) {
+		return "", errTelemtSettingsNotCarriable
+	}
+	return string(stored), nil
 }
 
 // SaveServerConfigHandler overwrites configuration text for a server protocol.
