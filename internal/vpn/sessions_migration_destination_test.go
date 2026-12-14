@@ -2,6 +2,7 @@ package vpn
 
 import (
 	"bytes"
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -121,23 +122,42 @@ func TestHealthFailoverLateMarkAtTopologyWait(t *testing.T) {
 	assertMigrationPlacement(t, f, f.second)
 }
 
+// migrationFrameBudget bounds the poll for the migration frame. It is the
+// original three-second budget, unchanged; the fix is the observation, not the
+// wait.
+const migrationFrameBudget = 3 * time.Second
+
 func waitMigrationFrame(t *testing.T, frame string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	buf := make([]byte, 1<<20)
-	for time.Now().Before(deadline) {
-		n := runtime.Stack(buf, true)
-		if n == len(buf) {
-			t.Fatal("truncated migration stack")
+	if err := awaitMigrationFrame(frame, stackDumpInitial, stackDumpMax, migrationFrameBudget); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// awaitMigrationFrame polls until one goroutine's stack holds frame and is
+// blocked acquiring a mutex. runtime.Stack truncates silently at the buffer
+// length, and a finished package run parks enough goroutines that a fixed
+// buffer fills before the frame under observation, so truncation is returned as
+// its own failure: a cut dump leaves the frame unproven, and must never be read
+// as the assertion failing, or as a pass.
+func awaitMigrationFrame(frame string, initial, max int, budget time.Duration) error {
+	deadline := time.Now().Add(budget)
+	for {
+		dump, complete := goroutineDump(initial, max)
+		if !complete {
+			return fmt.Errorf("truncated migration stack: dump did not fit %d bytes (observation started at %d), so the %s frame is unproven, not absent",
+				max, initial, frame)
 		}
-		for _, trace := range bytes.Split(buf[:n], []byte("\n\n")) {
+		for _, trace := range bytes.Split(dump, []byte("\n\n")) {
 			if bytes.Contains(trace, []byte(frame)) && bytes.Contains(trace, []byte("sync.(*Mutex).Lock(")) {
-				return
+				return nil
 			}
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("migration never reached %s", frame)
 		}
 		runtime.Gosched()
 	}
-	t.Fatalf("migration never reached %s", frame)
 }
 
 func TestForwardMigrationPublishesBeforeCompetingMark(t *testing.T) {
