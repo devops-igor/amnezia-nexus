@@ -310,6 +310,57 @@ func (h *Handlers) writeAWGSaveError(w http.ResponseWriter, ctx context.Context,
 	h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to apply AWG configuration")
 }
 
+// A mutating remote command whose terminal result was never read has not failed.
+// The SSH layer reports exactly that shape as ssh.ErrCommandOutcomeUnknown: the
+// request may have been dispatched and the effect may have landed, so the answer
+// says the outcome is unknown instead of inviting a retry of a change that
+// already applied. A definite refusal and an observed nonzero exit stay
+// failures, because those were read and they settle the question.
+const (
+	// rebootOutcomeUnknownCode is the response code for a reboot command whose
+	// acknowledgement was never read.
+	rebootOutcomeUnknownCode = "reboot_outcome_unknown"
+	// rebootOutcomeUnknownDetail is a constant, so it cannot carry remote
+	// command output to an operator.
+	rebootOutcomeUnknownDetail = "The panel sent the reboot command but read no answer from the server, so the server may be rebooting now. Check whether the server comes back before sending another reboot."
+	// configSaveOutcomeUnknownCode is the response code for a raw configuration
+	// write whose acknowledgement was never read.
+	configSaveOutcomeUnknownCode = "config_save_outcome_unknown"
+	// configSaveOutcomeUnknownDetail is a constant for the same reason: the write
+	// may or may not have landed, and no observed text is reported with it.
+	configSaveOutcomeUnknownDetail = "The panel sent the configuration but read no answer from the server, so the file may or may not have been written. Read the configuration back before saving again."
+	// remoteOutcomeUnknownAuditKey is the field the recorded audit event uses to
+	// say which of the two outcomes a mutating operation reached.
+	remoteOutcomeUnknownAuditKey = "outcome"
+	// remoteOutcomeUnknownAuditValue is the recorded value: the operation was
+	// dispatched without a terminal result, so it is neither applied nor failed.
+	remoteOutcomeUnknownAuditValue = "unknown"
+)
+
+// remoteOutcomeUnread reports whether a mutating remote command's failure left its
+// terminal result unread.
+//
+// It matches this package's unknown marker exactly rather than the conservative
+// classifier: ssh.CommandOutcomeUnknown also answers true for a bare
+// context.Canceled/DeadlineExceeded, which RunSession returns when the session
+// never opened, and reporting a command that was never sent as possibly applied
+// would be a false unknown that hides a definite non-dispatch.
+func remoteOutcomeUnread(err error) bool {
+	return errors.Is(err, ssh.ErrCommandOutcomeUnknown)
+}
+
+// writeRemoteOutcomeUnread answers a mutating remote operation whose terminal
+// result was never read. 202 says the request was accepted and the panel cannot
+// say what became of it; the body says the same thing in the record the operator
+// reads, and it never reuses the failure code of an observed refusal.
+func (h *Handlers) writeRemoteOutcomeUnread(w http.ResponseWriter, code, detail string) {
+	h.JSON(w, http.StatusAccepted, map[string]any{
+		"status":  "unknown",
+		"code":    code,
+		"message": detail,
+	})
+}
+
 // remoteLockQuiesceDetail is the fixed, safe instruction returned when a remote lock
 // acquisition is refused because the target host still has an unfinished operation from an
 // older panel version. It names the required action, and being a constant it cannot carry
@@ -347,12 +398,20 @@ func (h *Handlers) saveRawServerConfig(
 	req models.ServerConfigSaveRequest,
 ) {
 	configPath, _ := models.ConfigPathForProtocol(req.Protocol)
+	serverID, _ := parseServerID(r)
 	if err := client.UploadSudoFile(r.Context(), configPath, []byte(req.Config), rawConfigMode(req.Protocol)); err != nil {
+		// A lost acknowledgement may mean the file was already replaced, so the
+		// answer says unknown and records the attempt as unknown rather than
+		// reporting a failure the panel did not observe.
+		if remoteOutcomeUnread(err) {
+			h.audit(r, "server.config_save", map[string]any{"server_id": serverID, "protocol": req.Protocol, "error": err, remoteOutcomeUnknownAuditKey: remoteOutcomeUnknownAuditValue})
+			h.writeRemoteOutcomeUnread(w, configSaveOutcomeUnknownCode, configSaveOutcomeUnknownDetail)
+			return
+		}
 		h.JSONError(w, http.StatusInternalServerError, "save_failed", "Failed to save config")
 		return
 	}
 
-	serverID, _ := parseServerID(r)
 	h.audit(r, "server.config_save", map[string]any{"server_id": serverID, "protocol": req.Protocol})
 	h.JSONOK(w)
 }
