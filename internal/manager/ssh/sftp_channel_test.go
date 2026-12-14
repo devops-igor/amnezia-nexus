@@ -163,28 +163,46 @@ func (l fixtureFileList) RealPath(requested string) (string, error) {
 	return requested, nil
 }
 
+// fixtureWire is the transport connection the client writes through. Its write
+// gate is how a case backpressures the next outgoing packet, which is what a
+// peer that stops reading looks like from the client: the session close send
+// waits for the transport write lock behind the stalled write. Unarmed, it is
+// the plain connection.
+type fixtureWire struct {
+	net.Conn
+	gate *sftpGate
+}
+
+func (w *fixtureWire) Write(b []byte) (int, error) {
+	w.gate.hold()
+	return w.Conn.Write(b)
+}
+
 // sftpFixturePeer is an in-process SSH peer that serves one SFTP subsystem per
 // channel plus an exec channel. The handlers are shared between channels the way
 // one remote filesystem is: a path written by one operation is still there when
 // the next operation opens its own channel. It counts the subsystems it
-// accepted, so a test can tell an operation's own channel from a shared one,
-// counts the payload bytes it accepted and the handles it released, and can
-// withhold a chosen exchange without touching the connection.
+// accepted, the channels it is currently serving - so a case can prove that a
+// session nobody adopted was released instead of stranded - the payload bytes it
+// accepted and the handles it released, and can withhold a chosen exchange
+// without touching the connection.
 type sftpFixturePeer struct {
-	content      []byte
-	handlers     sftp.Handlers
-	subsystems   atomic.Int64
-	putBytes     atomic.Int64
-	handleShut   atomic.Bool
-	failWrites   atomic.Int32
-	withholdOpen atomic.Bool
-	openReleased atomic.Bool
-	readGate     *sftpGate
-	writeGate    *sftpGate
-	closeGate    *sftpGate
-	statGate     *sftpGate
-	execGate     *sftpGate
-	stop         chan struct{}
+	content        []byte
+	handlers       sftp.Handlers
+	subsystems     atomic.Int64
+	activeSessions atomic.Int64
+	putBytes       atomic.Int64
+	handleShut     atomic.Bool
+	failWrites     atomic.Int32
+	withholdOpen   atomic.Bool
+	openReleased   atomic.Bool
+	readGate       *sftpGate
+	writeGate      *sftpGate
+	closeGate      *sftpGate
+	statGate       *sftpGate
+	execGate       *sftpGate
+	wireGate       *sftpGate
+	stop           chan struct{}
 }
 
 func (p *sftpFixturePeer) serve(channel gossh.Channel, requests <-chan *gossh.Request) {
@@ -240,6 +258,7 @@ func startSFTPFixturePeer(t *testing.T, content []byte) (*sftpFixturePeer, *Clie
 		closeGate: newSFTPGate(),
 		statGate:  newSFTPGate(),
 		execGate:  newSFTPGate(),
+		wireGate:  newSFTPGate(),
 		stop:      make(chan struct{}),
 	}
 	handlers := sftp.InMemHandler()
@@ -267,19 +286,39 @@ func startSFTPFixturePeer(t *testing.T, content []byte) (*sftpFixturePeer, *Clie
 			if err != nil {
 				continue
 			}
-			go peer.serve(channel, reqs)
+			peer.activeSessions.Add(1)
+			go func() {
+				defer peer.activeSessions.Add(-1)
+				peer.serve(channel, reqs)
+			}()
 		}
 	}()
 
-	wire, err := gossh.Dial("tcp4", listener.Addr().String(), &gossh.ClientConfig{
-		User:            "fixture",
-		HostKeyCallback: gossh.FixedHostKey(signer.PublicKey()),
-		Timeout:         2 * time.Second,
-	})
+	// The client side is dialled here rather than through the helper dial so
+	// the connection carries the write gate; everything else matches what that
+	// helper does.
+	rawConn, err := net.DialTimeout("tcp4", listener.Addr().String(), 2*time.Second)
 	if err != nil {
 		_ = listener.Close()
 		t.Fatalf("dial sftp fixture: %v", err)
 	}
+	if err := rawConn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		_ = rawConn.Close()
+		_ = listener.Close()
+		t.Fatalf("bound the fixture handshake: %v", err)
+	}
+	clientConn := &fixtureWire{Conn: rawConn, gate: peer.wireGate}
+	connection, channels, requests, err := gossh.NewClientConn(clientConn, listener.Addr().String(), &gossh.ClientConfig{
+		User:            "fixture",
+		HostKeyCallback: gossh.FixedHostKey(signer.PublicKey()),
+	})
+	if err != nil {
+		_ = rawConn.Close()
+		_ = listener.Close()
+		t.Fatalf("dial sftp fixture: %v", err)
+	}
+	_ = rawConn.SetDeadline(time.Time{})
+	wire := gossh.NewClient(connection, channels, requests)
 	client := &Client{sshClient: wire}
 
 	t.Cleanup(func() {
@@ -288,6 +327,7 @@ func startSFTPFixturePeer(t *testing.T, content []byte) (*sftpFixturePeer, *Clie
 		peer.closeGate.releaseNow()
 		peer.statGate.releaseNow()
 		peer.execGate.releaseNow()
+		peer.wireGate.releaseNow()
 		close(peer.stop)
 		_ = client.Close()
 		_ = listener.Close()
@@ -673,5 +713,123 @@ func TestSFTPChannelWithheldOpenReleasesCaller(t *testing.T) {
 	}
 	if n := peer.subsystems.Load(); n != 2 {
 		t.Fatalf("subsystem requests = %d, want 2: the withheld channel was not replaced", n)
+	}
+}
+
+// TestSFTPChannelCloseWriteBoundedByCaller proves the release of an operation's
+// channel is inside the caller's bound, including the step that writes on the
+// shared transport. The peer stops reading the client's socket, so the session
+// close send waits behind that write; the caller must still return at its own
+// cancellation instead of waiting for the socket, and the transport must keep
+// serving afterwards.
+func TestSFTPChannelCloseWriteBoundedByCaller(t *testing.T) {
+	content := []byte("bounded close content\n")
+	peer, client := startSFTPFixturePeer(t, content)
+	peer.readGate.armed.Store(1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := client.DownloadFile(ctx, "/stalled.conf")
+		result <- err
+	}()
+	peer.readGate.awaiting(t, 1, "the stalled read")
+
+	// From here every byte the client sends waits in the socket, which is what a
+	// peer that stopped reading causes. The next one is this operation's close.
+	peer.wireGate.armed.Store(1)
+	cancel()
+	peer.wireGate.awaiting(t, 1, "the stalled session-close write")
+
+	if err := awaitResultWithin(t, 2*time.Second, "the cancelled download whose close write is stalled", result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the cancelled download returned %v, want context.Canceled", err)
+	}
+	if transportClosed(client) {
+		t.Fatal("bounded the caller by retiring the shared transport")
+	}
+
+	peer.wireGate.releaseNow()
+	peer.readGate.releaseNow()
+	liveCtx, liveCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer liveCancel()
+	got, err := client.DownloadFile(liveCtx, "/healthy.conf")
+	if err != nil {
+		t.Fatalf("the transport stopped serving after a stalled close write: %v", err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("fresh transfer returned %q, want %q", got, content)
+	}
+}
+
+// openHandoffBarrier is a caller context that samples itself once, after the
+// subsystem open completed, and holds there. That is the window this case needs:
+// the open has succeeded, and the caller has not yet returned.
+type openHandoffBarrier struct {
+	context.Context
+	sampled atomic.Bool
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (b *openHandoffBarrier) Err() error {
+	value := b.Context.Err()
+	if value == nil && b.sampled.CompareAndSwap(false, true) {
+		close(b.entered)
+		<-b.resume
+	}
+	return value
+}
+
+// TestSFTPChannelCompletedOpenHandsOffOrReleases proves a session is never
+// published after its only consumer left: a completed open is delivered only to
+// a caller that is still waiting for it, and otherwise the opener releases the
+// session it opened, so a cancelled operation cannot leave a live session nobody
+// owns and cannot deny a later unrelated command.
+func TestSFTPChannelCompletedOpenHandsOffOrReleases(t *testing.T) {
+	content := []byte("independent content\n")
+	peer, client := startSFTPFixturePeer(t, content)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	barrier := &openHandoffBarrier{Context: ctx, entered: make(chan struct{}), resume: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() {
+		channel, err := client.getSFTP(barrier)
+		if channel != nil {
+			channel.close(barrier)
+		}
+		result <- err
+	}()
+
+	select {
+	case <-barrier.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the subsystem open never completed")
+	}
+	if n := peer.subsystems.Load(); n != 1 {
+		t.Fatalf("subsystem requests = %d, want 1: the case needs a completed open", n)
+	}
+	cancel()
+	if err := awaitResultWithin(t, 5*time.Second, "the cancelled open", result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the cancelled open returned %v, want context.Canceled", err)
+	}
+	close(barrier.resume)
+
+	awaitWithin(t, 5*time.Second, "the session nobody adopted to be released", func() bool {
+		return peer.activeSessions.Load() == 0
+	})
+	if transportClosed(client) {
+		t.Fatal("released the abandoned session by retiring the shared transport")
+	}
+
+	liveCtx, liveCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer liveCancel()
+	got, err := client.DownloadFile(liveCtx, "/healthy.conf")
+	if err != nil {
+		t.Fatalf("an unrelated transfer on the same transport failed: %v", err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("unrelated transfer returned %q, want %q", got, content)
 	}
 }

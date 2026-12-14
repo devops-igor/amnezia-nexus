@@ -497,13 +497,20 @@ func identifiersInFile(t *testing.T, root, rel string) map[string]bool {
 // functionBody returns the body of one method.
 func functionBody(t *testing.T, root, rel, receiver, name string) *ast.BlockStmt {
 	t.Helper()
+	return functionDecl(t, root, rel, receiver, name).Body
+}
+
+// functionDecl returns one method's declaration, which is what a check needs
+// when it must judge a binding against the function's own signature.
+func functionDecl(t *testing.T, root, rel, receiver, name string) *ast.FuncDecl {
+	t.Helper()
 	file := parseFile(t, root, rel)
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Name.Name != name || fn.Body == nil || receiverName(fn) != receiver {
 			continue
 		}
-		return fn.Body
+		return fn
 	}
 	t.Fatalf("%s: %s.%s not found; the inventory points at a function that moved", rel, receiver, name)
 	return nil

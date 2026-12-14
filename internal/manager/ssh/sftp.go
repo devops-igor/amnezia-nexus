@@ -94,29 +94,35 @@ func startSFTP(session *gossh.Session) (*sftp.Client, error) {
 // file handle the operation left on it and reaches nothing that another
 // operation owns.
 //
-// An operation that has already returned does not wait: it closes the channel
-// and releases the library client beside it, so a peer that withholds the answer
-// cannot hold a caller. What such a peer still holds is unknown, and this
+// The release is bounded from BEFORE the first step, because the first step is
+// a write on the shared transport: the session close send holds the channel's
+// write mutex and flushes to the socket, so a stalled or backpressured peer
+// stalls it exactly like a data write. Both steps therefore run in one cleanup
+// goroutine that this function does not join, and the caller waits for it under
+// sftpTeardownBudget and under its own cancellation. The ordering cannot
+// deadlock: the caller waits holding no lock, and the cleanup goroutine takes
+// only the transport's and the library's own locks and never waits for the
+// caller, so no cycle can form; it stays the owner of the channel until it
+// finishes, which is why a caller that returns still releases what it opened.
+//
+// What a peer that withholds the answer still holds is unknown, and this
 // package never reports a release it did not observe.
 func (ch *sftpChannel) close(ctx context.Context) {
 	if ch == nil {
 		return
 	}
-	_ = ch.session.Close()
-	if ctx.Err() != nil {
-		go func() { _ = ch.client.Close() }()
-		return
-	}
 	released := make(chan struct{})
 	go func() {
+		defer close(released)
+		_ = ch.session.Close()
 		_ = ch.client.Close()
-		close(released)
 	}()
 	timer := time.NewTimer(sftpTeardownBudget)
 	defer timer.Stop()
 	select {
 	case <-released:
 	case <-timer.C:
+	case <-ctx.Done():
 	}
 }
 

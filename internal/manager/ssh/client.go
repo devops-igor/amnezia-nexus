@@ -248,17 +248,32 @@ func (c *Client) getSFTP(ctx context.Context) (*sftpChannel, error) {
 	}
 
 	// The channel is built off the caller's goroutine so a peer that withholds
-	// its subsystem answer cannot hold the caller past its own context. A
-	// channel that arrives after the caller left is released here, by the
-	// goroutine that created it, rather than left for nobody.
-	opened := make(chan sftpCallResult[*sftpChannel], 1)
+	// its subsystem answer cannot hold the caller past its own context.
+	//
+	// A completed open then needs an ownership handoff, not a snapshot: a
+	// context read is stale the moment it returns, so it can never decide who
+	// owns the channel. The handoff is the send. opened is unbuffered, so a
+	// send completes only while the caller is still waiting to receive, which
+	// makes "the caller accepted it" and "the caller is gone" mutually
+	// exclusive outcomes: an accepted channel is closed by the operation that
+	// accepted it, and a send nobody takes leaves this goroutine the owner, so
+	// it releases the channel it opened instead of leaving a live session
+	// behind. The context is still sampled once, after the open, so a caller
+	// that had already left is refused without being offered the channel; that
+	// sample can only refuse an open, never publish one.
+	opened := make(chan sftpCallResult[*sftpChannel])
 	go func() {
 		channel, err := openSFTPChannel(ctx, transport)
 		if err == nil && ctx.Err() != nil {
 			channel.close(ctx)
-			err = ctx.Err()
+			channel, err = nil, ctx.Err()
 		}
-		opened <- sftpCallResult[*sftpChannel]{value: channel, err: err}
+		result := sftpCallResult[*sftpChannel]{value: channel, err: err}
+		select {
+		case opened <- result:
+		case <-ctx.Done():
+			channel.close(ctx)
+		}
 	}()
 
 	select {
