@@ -302,6 +302,8 @@
   "server_check": "检查状态",
   "server_checking": "正在检查...",
   "server_config": "服务端配置",
+  "server_config_save_not_applied": "已保存，但 MTProxyL 未按预期设置提供服务",
+  "server_config_save_unknown": "已保存，但面板无法验证 MTProxyL 是否按预期设置提供服务",
   "server_degraded_desc": "部分连接协议可能存在异常",
   "server_deleted": "服务器已删除",
   "server_unreachable": "服务器无法连接",

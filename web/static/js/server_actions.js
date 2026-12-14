@@ -123,10 +123,23 @@ async function saveServerConfig() {
     btn.textContent = _('saving');
 
     try {
-        await API.post(`/api/servers/${SERVER_ID}/server_config/save`, {
+        const res = await API.post(`/api/servers/${SERVER_ID}/server_config/save`, {
             protocol: proto,
             config: config
         });
+        // A resolved request only proves the panel accepted the write. The save
+        // answer carries whether the serving process matched the saved
+        // settings; only "applied" may be presented as a successful save.
+        const outcome = res && res.outcome;
+        const detailText = res && (res.reason || res.message) ? ': ' + (res.reason || res.message) : '';
+        if (outcome === 'not_applied') {
+            UI.toast(_('server_config_save_not_applied') + detailText, 'error');
+            return;
+        }
+        if (outcome === 'unknown' || (res && res.status === 'unknown')) {
+            UI.toast(_('server_config_save_unknown') + detailText, 'warning');
+            return;
+        }
         UI.toast(_('success'), 'success');
         closeModal('serverConfigModal');
     } catch (err) {

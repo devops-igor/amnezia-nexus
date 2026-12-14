@@ -302,6 +302,8 @@
   "server_check": "Check",
   "server_checking": "Checking...",
   "server_config": "Server configuration",
+  "server_config_save_not_applied": "Saved, but MTProxyL is not serving the intended settings",
+  "server_config_save_unknown": "Saved, but the panel could not verify that MTProxyL is serving the intended settings",
   "server_degraded_desc": "Some connection protocols may experience issues",
   "server_deleted": "Server deleted",
   "server_unreachable": "Server Unreachable",
