@@ -88,7 +88,6 @@ type Client struct {
 	// presence is the same wrapper the gossh client uses, kept so validation can
 	// observe which phase of an exchange its budget covered.
 	presence            *presenceConn
-	sftpClient          *sftpSubsystem
 	isRoot              bool
 	capturedFingerprint string
 	lastActive          atomic.Int64
@@ -197,11 +196,6 @@ func (c *Client) connect(ctx context.Context) error {
 		return err
 	}
 
-	if c.sftpClient != nil {
-		c.sftpClient.close()
-		c.sftpClient = nil
-	}
-
 	presence := &presenceConn{Conn: sshConn, cfg: c.cfg}
 	c.presence = presence
 	c.sshClient = gossh.NewClient(presence, chans, reqs)
@@ -238,98 +232,44 @@ func (c *Client) buildClientConfig(ctx context.Context) (*gossh.ClientConfig, er
 	}, nil
 }
 
-// retireSFTPSubsystem clears one cached subsystem and retires it, so the next
-// operation opens a fresh channel instead of queueing behind a request the peer
-// stopped answering.
+// getSFTP opens the SFTP subsystem this operation will use, and for no other.
 //
-// Retirement stays inside the channel the subsystem owns: closing that channel
-// releases the requests and file handles still carried by it, and no other
-// operation on the pooled transport can lose a result to it. The transport is
-// shared with unrelated commands and is replaced only by its own liveness policy.
-func (c *Client) retireSFTPSubsystem(subsystem *sftpSubsystem) {
-	if subsystem == nil {
-		return
-	}
+// It is never cached: two operations on the same host, even at the same time,
+// get two channels, so neither can retire, stall, cancel or fail the other's
+// requests. A transfer that ends without an answer leaves nothing behind that a
+// later operation has to reclaim — the operation's own channel is closed with it,
+// and what the peer still holds of that channel is unknown to this package.
+func (c *Client) getSFTP(ctx context.Context) (*sftpChannel, error) {
 	c.mu.Lock()
-	if c.sftpClient == subsystem {
-		c.sftpClient = nil
-	}
-	c.mu.Unlock()
-
-	subsystem.close()
-}
-
-// usableSFTPSubsystem reports whether the cached subsystem still answers its
-// probe. A caller that has gone is reported separately: it proves nothing about
-// the subsystem, so nothing is retired on its behalf until the peer stays silent
-// past the retirement budget.
-func (c *Client) usableSFTPSubsystem(ctx context.Context, cached *sftpSubsystem) (bool, error) {
-	if _, err := awaitSFTPCall(ctx, cached.client.Getwd, nil, func() { c.retireSFTPSubsystem(cached) }); err == nil {
-		return true, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	go c.retireSFTPSubsystem(cached)
-	return false, nil
-}
-
-// adoptSFTPSubsystem installs a freshly opened subsystem, or hands back the one
-// another operation installed first. A candidate nobody adopts is released
-// without holding this caller.
-func (c *Client) adoptSFTPSubsystem(candidate, cached *sftpSubsystem, transport *gossh.Client) (*sftpSubsystem, error) {
-	c.mu.Lock()
-	if c.closed || c.sshClient != transport {
-		c.mu.Unlock()
-		candidate.close()
-		return nil, ErrNotConnected
-	}
-	if current := c.sftpClient; current != nil && current != cached {
-		c.mu.Unlock()
-		candidate.close()
-		return current, nil
-	}
-	c.sftpClient = candidate
-	c.mu.Unlock()
-	return candidate, nil
-}
-
-// getSFTP returns an initialized SFTP client instance, creating one if not present or refreshing if stale.
-//
-// Both round trips it can make — probing the cached subsystem and opening a new
-// one — are bounded by the caller's context. A peer that stops answering either
-// of them costs only the channel they were carried on: the subsystem owns that
-// channel, so an abandoned round trip retires it and leaves the pooled transport
-// for the operations that are still using it.
-func (c *Client) getSFTP(ctx context.Context) (*sftpSubsystem, error) {
-	c.mu.Lock()
-	cached, transport, closed := c.sftpClient, c.sshClient, c.closed
+	transport, closed := c.sshClient, c.closed
 	c.mu.Unlock()
 	if closed || transport == nil {
 		return nil, ErrNotConnected
 	}
-	if cached != nil {
-		usable, err := c.usableSFTPSubsystem(ctx, cached)
-		if err != nil {
-			return nil, err
+
+	// The channel is built off the caller's goroutine so a peer that withholds
+	// its subsystem answer cannot hold the caller past its own context. A
+	// channel that arrives after the caller left is released here, by the
+	// goroutine that created it, rather than left for nobody.
+	opened := make(chan sftpCallResult[*sftpChannel], 1)
+	go func() {
+		channel, err := openSFTPChannel(ctx, transport)
+		if err == nil && ctx.Err() != nil {
+			channel.close(ctx)
+			err = ctx.Err()
 		}
-		if usable {
-			return cached, nil
+		opened <- sftpCallResult[*sftpChannel]{value: channel, err: err}
+	}()
+
+	select {
+	case result := <-opened:
+		if result.err != nil {
+			return nil, fmt.Errorf("failed to initialize sftp client: %w", result.err)
 		}
+		return result.value, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("failed to initialize sftp client: %w", ctx.Err())
 	}
-	// The candidate is the subsystem the open is building. Publishing it as the
-	// interrupt target is what lets an abandoned open close the channel it has
-	// already created, and it is its own retirement target when the open finishes
-	// after the caller left.
-	candidate := &sftpSubsystem{}
-	opened, err := awaitSFTPCall(ctx,
-		func() (*sftpSubsystem, error) { return candidate.open(transport) },
-		(*sftpSubsystem).close,
-		candidate.close)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize sftp client: %w", err)
-	}
-	return c.adoptSFTPSubsystem(opened, cached, transport)
 }
 
 // RunCommand executes a command remotely and returns stdout, stderr, and exit code.
@@ -437,7 +377,8 @@ func (c *Client) UploadFile(ctx context.Context, remotePath string, content []by
 	if err != nil {
 		return err
 	}
-	return uploadOverSFTP(ctx, subsystem.client, func() { c.retireSFTPSubsystem(subsystem) }, remotePath, content, mode)
+	defer subsystem.close(ctx)
+	return SFTPUpload(ctx, subsystem.client, remotePath, content, mode)
 }
 
 // UploadSudoFile uploads content to a root-owned remote path via atomic temp write and sudo move.
@@ -508,7 +449,8 @@ func (c *Client) DownloadFile(ctx context.Context, remotePath string) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	return downloadOverSFTP(ctx, subsystem.client, func() { c.retireSFTPSubsystem(subsystem) }, remotePath)
+	defer subsystem.close(ctx)
+	return SFTPDownload(ctx, subsystem.client, remotePath)
 }
 
 // DownloadSudoFile downloads a root-owned remote file, elevating reads for non-root SSH users.
@@ -542,7 +484,8 @@ func (c *Client) FileExists(ctx context.Context, remotePath string) (bool, error
 	if err != nil {
 		return false, err
 	}
-	return pathExistsOverSFTP(ctx, subsystem.client, func() { c.retireSFTPSubsystem(subsystem) }, remotePath)
+	defer subsystem.close(ctx)
+	return SFTPFileExists(ctx, subsystem.client, remotePath)
 }
 
 // TestConnection verifies connectivity and returns OS and kernel details.
@@ -629,29 +572,18 @@ func (c *Client) alive(ctx context.Context) (bool, error) {
 	}
 }
 
-// Close terminates the SFTP and SSH connections.
+// Close terminates the SSH connection. Every SFTP channel an operation opened
+// lives on it, so closing the transport ends them with it.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	c.closed = true
-	subsystem := c.sftpClient
 	ssh := c.sshClient
-	c.sftpClient = nil
 	c.sshClient = nil
 	c.presence = nil
 	c.mu.Unlock()
 
-	var errs []error
 	if ssh != nil {
-		if err := ssh.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if subsystem != nil {
-		subsystem.close()
-	}
-
-	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return ssh.Close()
 	}
 	return nil
 }
