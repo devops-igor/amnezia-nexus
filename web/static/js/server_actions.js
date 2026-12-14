@@ -129,15 +129,17 @@ async function saveServerConfig() {
         });
         // A resolved request only proves the panel accepted the write. The save
         // answer carries whether the serving process matched the saved
-        // settings; only "applied" may be presented as a successful save.
+        // settings; only "applied" may be presented as a successful save. The
+        // specific outcome and reason travel in the detail text, so the editor
+        // reuses existing severity labels instead of save-specific locale keys.
         const outcome = res && res.outcome;
         const detailText = res && (res.reason || res.message) ? ': ' + (res.reason || res.message) : '';
         if (outcome === 'not_applied') {
-            UI.toast(_('server_config_save_not_applied') + detailText, 'error');
+            UI.toast(_('error') + detailText, 'error');
             return;
         }
         if (outcome === 'unknown' || (res && res.status === 'unknown')) {
-            UI.toast(_('server_config_save_unknown') + detailText, 'warning');
+            UI.toast(_('vpn_fwd_warning') + detailText, 'warning');
             return;
         }
         UI.toast(_('success'), 'success');

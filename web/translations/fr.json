@@ -302,8 +302,6 @@
   "server_check": "Vérifier",
   "server_checking": "Vérification...",
   "server_config": "Configuration du serveur",
-  "server_config_save_not_applied": "Enregistré, mais MTProxyL n'utilise pas les paramètres demandés",
-  "server_config_save_unknown": "Enregistré, mais le panneau n'a pas pu vérifier que MTProxyL utilise les paramètres demandés",
   "server_degraded_desc": "Certains protocoles de connexion peuvent rencontrer des problèmes",
   "server_deleted": "Serveur supprimé",
   "server_unreachable": "Serveur inaccessible",

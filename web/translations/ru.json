@@ -302,8 +302,6 @@
   "server_check": "Проверить",
   "server_checking": "Проверка...",
   "server_config": "Конфигурация сервера",
-  "server_config_save_not_applied": "Сохранено, но MTProxyL не обслуживает заданные настройки",
-  "server_config_save_unknown": "Сохранено, но панель не смогла проверить, что MTProxyL обслуживает заданные настройки",
   "server_degraded_desc": "Некоторые протоколы подключения могут работать нестабильно",
   "server_deleted": "Сервер удалён",
   "server_unreachable": "Сервер недоступен",

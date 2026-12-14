@@ -7,13 +7,15 @@ import (
 	"testing"
 )
 
-// saveOutcomeLocaleKeys are the two new operator messages the config editor
-// shows when a resolved save is not shown to be applied. The parity test
-// compares the locales to each other, so this list is checked directly: each
-// key must exist, carry text, and not repeat the ordinary success label.
+// saveOutcomeLocaleKeys are the existing labels the config editor reuses when
+// a resolved save is not shown to be applied: a definite non-applied result
+// uses the error label and an unverified result uses the warning label, with
+// the specific outcome and reason carried by the server detail text. The
+// bundles add no save-outcome keys, so each reused key is pinned directly:
+// it must exist, carry text, and not repeat the ordinary success label.
 var saveOutcomeLocaleKeys = []string{
-	"server_config_save_not_applied",
-	"server_config_save_unknown",
+	"error",
+	"vpn_fwd_warning",
 }
 
 func TestConfigSaveOutcomeMessagesExistInEveryLocale(t *testing.T) {
@@ -44,7 +46,7 @@ func TestConfigSaveOutcomeMessagesExistInEveryLocale(t *testing.T) {
 			}
 		}
 		if seen["en"][saveOutcomeLocaleKeys[0]] == seen["en"][saveOutcomeLocaleKeys[1]] {
-			t.Fatalf("the not-applied and unknown messages are identical in en.json")
+			t.Fatalf("the error and warning labels are identical in en.json")
 		}
 	}
 }
@@ -150,7 +152,7 @@ const scenarios = [
         name: 'not_applied',
         response: { status: 'ok', outcome: 'not_applied', reason: 'no listener on intended MTProto listener port 8443' },
         wantType: 'error',
-        wantText: 'T:server_config_save_not_applied',
+        wantText: 'T:error',
         wantDetail: 'no listener on intended MTProto listener port 8443',
         wantClosed: false,
     },
@@ -158,7 +160,7 @@ const scenarios = [
         name: 'unknown_outcome',
         response: { status: 'ok', outcome: 'unknown', reason: 'verification timed out while reading mtproxyl status --json' },
         wantType: 'warning',
-        wantText: 'T:server_config_save_unknown',
+        wantText: 'T:vpn_fwd_warning',
         wantDetail: 'verification timed out',
         wantClosed: false,
     },
@@ -166,7 +168,7 @@ const scenarios = [
         name: 'unread_acknowledgement_status',
         response: { status: 'unknown', code: 'config_save_outcome_unknown', message: 'the save may have been written' },
         wantType: 'warning',
-        wantText: 'T:server_config_save_unknown',
+        wantText: 'T:vpn_fwd_warning',
         wantDetail: 'the save may have been written',
         wantClosed: false,
     },

@@ -302,8 +302,6 @@
   "server_check": "بررسی",
   "server_checking": "در حال بررسی...",
   "server_config": "پیکربندی سرور",
-  "server_config_save_not_applied": "ذخیره شد، اما MTProxyL تنظیمات موردنظر را ارائه نمی‌دهد",
-  "server_config_save_unknown": "ذخیره شد، اما پنل نتوانست بررسی کند که MTProxyL تنظیمات موردنظر را ارائه می‌دهد",
   "server_degraded_desc": "برخی از پروتکل‌های اتصال ممکن است با اختلال مواجه شوند",
   "server_deleted": "سرور حذف شد",
   "server_unreachable": "سرور در دسترس نیست",
