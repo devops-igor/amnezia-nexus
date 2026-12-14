@@ -38,6 +38,9 @@ func testRawConfigForProtocol(protocol string) string {
 		return testXrayConfig
 	case models.ProtocolNaive:
 		return testNaiveConfig
+	case "telemt":
+		// A telemt save must be a document MTProxyL's settings loader applies.
+		return mtprotoOnlySettings
 	default:
 		return "raw config"
 	}

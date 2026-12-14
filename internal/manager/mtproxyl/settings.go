@@ -27,7 +27,8 @@ import (
 // any error. settingsValueRules holds the ones whose fallback differs from the
 // value an operator could plausibly have meant to write; the plain boolean
 // settings are not listed because their fallback is the same normal form of the
-// value they already carry.
+// value they already carry, except PROXY_PROTOCOL whose only kept spellings are
+// true and false and whose other spellings, an empty one included, become false.
 
 // ErrSettingsNotAppliable identifies a settings document MTProxyL would not apply
 // as written. A caller reports the refusal; it never retries it, because no
@@ -168,7 +169,8 @@ var settingsValueRules = map[string]settingsValueRule{
 	"WEB_FRONTEND":       vocabularyRule("nginx", "nginx", "haproxy", "haproxy-nginx"),
 	"WEB_CARRIER":        vocabularyRule("websocket", "https", "https-lanes", "websocket", "websocket-lanes"),
 	"WEB_SECRET_MODE":    vocabularyRule("dd", "plain", "dd"),
-	"WEB_DECOY_MODE":     vocabularyRule("empty", "", "empty", "static_directory", "http_upstream"),
+	"WEB_DECOY_MODE":     vocabularyRule("empty", "empty", "static_directory", "http_upstream"),
+	"PROXY_PROTOCOL":     vocabularyRule("false", "true", "false"),
 	"UNKNOWN_SNI_ACTION": vocabularyRule("reject_handshake", "mask", "drop", "accept", "reject_handshake"),
 
 	"WEB_BASE_PATH":     {substitute: "an empty base path", accepts: webBasePathAccepted},
@@ -300,7 +302,7 @@ func (d *settingsDocument) read(line string, number int, unread bool) {
 	}
 	key, value, assignment := parseSettingsAssignment(line)
 	if unread {
-		d.refuseUnreadLastLine(number, key, assignment)
+		d.refuseUnreadLastLine(line, number, key, assignment)
 		return
 	}
 	if !assignment {
@@ -310,11 +312,14 @@ func (d *settingsDocument) read(line string, number int, unread bool) {
 	d.record(number, key, value)
 }
 
-// refuseUnreadLastLine reports a final line with no terminating newline. Only a
-// line the loader would otherwise have applied carries intent; text it would
-// discard anyway loses nothing by being unread.
-func (d *settingsDocument) refuseUnreadLastLine(number int, key string, assignment bool) {
+// refuseUnreadLastLine reports a final line with no terminating newline: an
+// assignment there is never applied, and a line the loader could not read is
+// reported with the same diagnosis it gets when it is newline-terminated. A
+// skipped line (blank or a full-line comment) carries no setting and was already
+// accepted before this check.
+func (d *settingsDocument) refuseUnreadLastLine(line string, number int, key string, assignment bool) {
 	if !assignment {
+		d.refuse(number, settingsKeyHint(line), unreadableLineReason(line))
 		return
 	}
 	d.refuse(number, key, "the file does not end with a newline, and MTProxyL never reads a last line without one, so this setting keeps its default")
@@ -367,29 +372,26 @@ func (d *settingsDocument) checkTransport() {
 	}
 }
 
-// checkWebEnabled reports a WEB_ENABLED the loader does not keep, then the
-// disagreement it would settle in PROXY_MODE's favor.
+// checkWebEnabled reports a WEB_ENABLED the loader does not keep. A mode the
+// loader knows is applied after this value and overwrites it, so the refusal
+// names the value that mode leaves the service running with; without such a
+// mode any spelling other than true or false becomes false.
 func (d *settingsDocument) checkWebEnabled(enabled settingsAssignment) {
-	if enabled.value != "true" && enabled.value != "false" {
-		d.refuse(enabled.line, "WEB_ENABLED", `MTProxyL compares this value with true and false exactly and runs with "false" for anything else, without reporting an error`)
+	mode, modeWritten := d.byKey["PROXY_MODE"]
+	derived, modeKnown := "", false
+	if modeWritten {
+		derived, modeKnown = webEnabledFor(mode.value)
+	}
+	if modeKnown {
+		if derived != enabled.value {
+			d.refuse(enabled.line, "WEB_ENABLED", fmt.Sprintf("PROXY_MODE on line %d is %q, and MTProxyL keeps that mode and sets WEB_ENABLED to %q itself, so the value here is ignored; the transport is changed with the service's own web mode command, not by editing this file", mode.line, mode.value, derived))
+		}
 		return
 	}
-	d.checkTransportAgreement(enabled)
-}
-
-// checkTransportAgreement reports a WEB_ENABLED that contradicts a written
-// PROXY_MODE, because the loader keeps the mode and rewrites this value to match
-// it.
-func (d *settingsDocument) checkTransportAgreement(enabled settingsAssignment) {
-	mode, written := d.byKey["PROXY_MODE"]
-	if !written {
+	if enabled.value == "true" || enabled.value == "false" {
 		return
 	}
-	derived, known := webEnabledFor(mode.value)
-	if !known || derived == enabled.value {
-		return
-	}
-	d.refuse(enabled.line, "WEB_ENABLED", fmt.Sprintf("PROXY_MODE on line %d is %q, and MTProxyL keeps that mode and sets WEB_ENABLED to %q itself, so the value here is ignored; the transport is changed with the service's own web mode command, not by editing this file", mode.line, mode.value, derived))
+	d.refuse(enabled.line, "WEB_ENABLED", `MTProxyL compares this value with true and false exactly and runs with "false" for anything else, without reporting an error`)
 }
 
 // checkProxyMode reports a PROXY_MODE the loader does not know, which it replaces
@@ -430,25 +432,46 @@ var (
 )
 
 // checkCarriers reports a WEB_CARRIERS list the loader would clear. The loader
-// keeps a list that matches either carrier set, so a list matching neither is
-// replaced by an empty one.
+// reads the engine carrier vocabulary only when the effective engine is mtdd or
+// the effective MTProxyL mode is reanimator; everywhere else it accepts only the
+// telemt list and clears anything else to an empty one.
 func (d *settingsDocument) checkCarriers() {
 	list, written := d.byKey["WEB_CARRIERS"]
-	if !written || carriersAccepted(list.value) {
+	if !written || carriersAccepted(list.value, d.readsEngineCarriers()) {
 		return
 	}
 	d.refuse(list.line, "WEB_CARRIERS", "MTProxyL does not keep this carrier list: it clears it to an empty list, without reporting an error")
 }
 
+// readsEngineCarriers reports whether the loader reaches the WEB_CARRIERS branch
+// that accepts the engine carrier vocabulary. It compares the values the loader
+// has already validated: an absent or unrecognized ENGINE_KIND is telemt and an
+// absent or unrecognized MTPROXYL_MODE is manager, so a written default keeps
+// the telemt list only.
+func (d *settingsDocument) readsEngineCarriers() bool {
+	kind := "telemt"
+	if assignment, written := d.byKey["ENGINE_KIND"]; written && (assignment.value == "telemt" || assignment.value == "mtdd") {
+		kind = assignment.value
+	}
+	mode := "manager"
+	if assignment, written := d.byKey["MTPROXYL_MODE"]; written && (assignment.value == "manager" || assignment.value == "reanimator") {
+		mode = assignment.value
+	}
+	return kind == "mtdd" || mode == "reanimator"
+}
+
 // carriersAccepted reports whether the loader keeps the written carrier list. An
-// empty list is kept as an empty list, so it carries no loss.
-func carriersAccepted(value string) bool {
+// empty list is kept as an empty list, so it carries no loss. The telemt list is
+// kept in every branch; the engine list only where the loader reads it.
+func carriersAccepted(value string, engineBranch bool) bool {
 	if value == "" {
 		return true
 	}
 	carriers := strings.Split(value, ",")
-	return carrierListAccepted(carriers, 4, telemtCarriers) ||
-		carrierListAccepted(carriers, 3, engineCarriers)
+	if carrierListAccepted(carriers, 4, telemtCarriers) {
+		return true
+	}
+	return engineBranch && carrierListAccepted(carriers, 3, engineCarriers)
 }
 
 // carrierListAccepted reports a comma-separated list of at most limit carriers,
@@ -562,11 +585,16 @@ func isSettingsKey(name string) bool {
 	return name != ""
 }
 
+// settingsKeyHintPattern matches a setting name as an operator writes one,
+// including a wrongly cased one, so a refusal can name the key the line was meant
+// to assign.
+var settingsKeyHintPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // settingsKeyHint returns the setting name a line appears to assign, so a refusal
 // can point at it even when the loader reads no value from the line.
 func settingsKeyHint(line string) string {
 	name, _, _ := strings.Cut(strings.TrimLeft(line, settingsSpaceCutset), "=")
-	if isSettingsKey(name) {
+	if settingsKeyHintPattern.MatchString(name) {
 		return name
 	}
 	return ""

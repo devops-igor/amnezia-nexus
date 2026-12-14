@@ -41,7 +41,7 @@ PROXY_MEMORY=''
 CUSTOM_IP=''
 SERVER_IPS=''
 FAKE_CERT_LEN='2048'
-PROXY_PROTOCOL=''
+PROXY_PROTOCOL='false'
 PROXY_PROTOCOL_TRUSTED_CIDRS=''
 
 # Рекламная метка (от @MTProxyBot)
@@ -224,11 +224,19 @@ func TestSettingsAcceptsDocumentsTheLoaderApplies(t *testing.T) {
 		"empty unquoted value":    "PROXY_DOMAIN=\n",
 		"leading zeros in a port": "PROXY_PORT='0080'\n",
 		"valid web mode":          "PROXY_MODE='web'\nWEB_ENABLED='true'\nWEB_CARRIERS='https,websocket'\n",
-		"engine carrier set":      "WEB_CARRIERS='websocket,https,webrtc'\n",
-		"empty carrier list":      "WEB_CARRIERS=''\n",
-		"plain secret mode":       "WEB_SECRET_MODE='plain'\n",
-		"bound address":           "PROXY_BIND_IP='10.0.0.5'\n",
-		"octal bound address":     "PROXY_BIND_IP='010.0.0.1'\n",
+		// The engine carrier vocabulary is read only on mtdd or in reanimator
+		// mode; the same list is refused in the default telemt manager context
+		// (see TestSettingsRefusesCarrierListOutsideItsBranch).
+		"engine carrier set on mtdd engine":     "ENGINE_KIND='mtdd'\nWEB_CARRIERS='websocket,https,webrtc'\n",
+		"engine carrier set in reanimator mode": "MTPROXYL_MODE='reanimator'\nWEB_CARRIERS='websocket,https,webrtc'\n",
+		"telemt carrier list with lanes":        "ENGINE_KIND='telemt'\nPROXY_MODE='combined'\nWEB_CARRIERS='https-lanes,websocket'\n",
+		"empty carrier list":                    "WEB_CARRIERS=''\n",
+		"canonical proxy protocol true":         "PROXY_MODE='mtproto'\nPROXY_PROTOCOL='true'\n",
+		"canonical proxy protocol false":        "PROXY_MODE='mtproto'\nPROXY_PROTOCOL='false'\n",
+		"canonical decoy mode empty":            "PROXY_MODE='combined'\nWEB_DECOY_MODE='empty'\n",
+		"plain secret mode":                     "WEB_SECRET_MODE='plain'\n",
+		"bound address":                         "PROXY_BIND_IP='10.0.0.5'\n",
+		"octal bound address":                   "PROXY_BIND_IP='010.0.0.1'\n",
 		// The loader reads an octet with the shell's test builtin, which is
 		// decimal, so 08 is the number 8 and this address is kept.
 		"leading zero octet": "PROXY_BIND_IP='08.0.0.1'\n",
@@ -287,6 +295,24 @@ func TestSettingsRefusesLinesTheLoaderCannotRead(t *testing.T) {
 			says: "never reads a last line without one",
 		},
 		{
+			name: "inline comment on an unterminated final line",
+			text: "PROXY_PORT=8443 # change",
+			line: 1, key: "PROXY_PORT",
+			says: "whole line starting with #",
+		},
+		{
+			name: "quoted value followed by spaces on an unterminated final line",
+			text: "PROXY_MODE='web'  ",
+			line: 1, key: "PROXY_MODE",
+			says: "closing quote is the last character",
+		},
+		{
+			name: "free text on an unterminated final line",
+			text: "this is not a settings file",
+			line: 1, key: "",
+			says: `NAME='value'`,
+		},
+		{
 			name: "indented assignment",
 			text: "  PROXY_PORT=8443\n",
 			line: 1, key: "PROXY_PORT",
@@ -307,7 +333,7 @@ func TestSettingsRefusesLinesTheLoaderCannotRead(t *testing.T) {
 		{
 			name: "lower case key",
 			text: "proxy_port=443\n",
-			line: 1, key: "",
+			line: 1, key: "proxy_port",
 			says: "upper case letters",
 		},
 		{
@@ -390,6 +416,9 @@ func TestSettingsRefusesValuesTheLoaderReplaces(t *testing.T) {
 		{"unknown layout", "WEB_LAYOUT='columns'\n", "WEB_LAYOUT", `uses "shared"`},
 		{"unknown frontend", "WEB_FRONTEND='traefik'\n", "WEB_FRONTEND", `uses "nginx"`},
 		{"unknown decoy mode", "WEB_DECOY_MODE='page'\n", "WEB_DECOY_MODE", `uses "empty"`},
+		{"blank decoy mode", "PROXY_MODE='combined'\nWEB_DECOY_MODE=''\n", "WEB_DECOY_MODE", `uses "empty"`},
+		{"proxy protocol upper case", "PROXY_MODE='mtproto'\nPROXY_PROTOCOL=TRUE\n", "PROXY_PROTOCOL", `uses "false"`},
+		{"proxy protocol blank", "PROXY_MODE='mtproto'\nPROXY_PROTOCOL=''\n", "PROXY_PROTOCOL", `uses "false"`},
 		{"cert length below minimum", "FAKE_CERT_LEN='64'\n", "FAKE_CERT_LEN", "uses 2048"},
 		{"cert length not a number", "FAKE_CERT_LEN='big'\n", "FAKE_CERT_LEN", "uses 2048"},
 		{"concurrency not a number", "PROXY_CONCURRENCY='lots'\n", "PROXY_CONCURRENCY", "uses 8192"},
@@ -399,9 +428,13 @@ func TestSettingsRefusesValuesTheLoaderReplaces(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			problem, found := problemAt(refusalOf(t, tc.text), 1)
+			refusal := refusalOf(t, tc.text)
+			// Value problems are reported on the line that assigns the setting,
+			// which the last line of these cases carries.
+			line := strings.Count(tc.text, "\n")
+			problem, found := problemAt(refusal, line)
 			if !found || problem.Key != tc.key {
-				t.Fatalf("refusal does not name %s: %+v", tc.key, problem)
+				t.Fatalf("refusal does not name %s on line %d: %+v", tc.key, line, problem)
 			}
 			if !strings.Contains(problem.Reason, tc.says) {
 				t.Fatalf("reason %q does not say what the service would use (%q)", problem.Reason, tc.says)
@@ -418,6 +451,8 @@ func TestSettingsRefusesTransportContradictions(t *testing.T) {
 		text string
 		line int
 		says string
+		// notSays is a claim the refusal must not make about the resulting value.
+		notSays string
 	}{
 		{
 			name: "mtproto mode with web enabled",
@@ -442,12 +477,23 @@ func TestSettingsRefusesTransportContradictions(t *testing.T) {
 		{
 			name: "web enabled in upper case",
 			text: "PROXY_MODE='mtproto'\nWEB_ENABLED='TRUE'\n",
-			line: 2, says: `runs with "false"`,
+			line: 2, says: `sets WEB_ENABLED to "false"`,
+		},
+		{
+			name: "combined mode wins over a non canonical web flag",
+			text: "PROXY_MODE='combined'\nWEB_ENABLED='yes'\n",
+			line: 2, says: `sets WEB_ENABLED to "true"`,
+			notSays: `runs with "false"`,
 		},
 		{
 			name: "unknown mode names the derived mode",
 			text: "WEB_ENABLED='true'\nPROXY_MODE='gateway'\n",
 			line: 2, says: `uses "combined"`,
+		},
+		{
+			name: "unknown mode leaves an invalid web flag on its false fallback",
+			text: "WEB_ENABLED='yes'\nPROXY_MODE='gateway'\n",
+			line: 1, says: `runs with "false"`,
 		},
 	}
 	for _, tc := range cases {
@@ -459,7 +505,65 @@ func TestSettingsRefusesTransportContradictions(t *testing.T) {
 			if !strings.Contains(problem.Reason, tc.says) {
 				t.Fatalf("reason %q does not say %q", problem.Reason, tc.says)
 			}
+			if tc.notSays != "" && strings.Contains(problem.Reason, tc.notSays) {
+				t.Fatalf("reason %q makes the wrong claim %q", problem.Reason, tc.notSays)
+			}
 		})
+	}
+}
+
+// TestSettingsRefusesCarrierListOutsideItsBranch proves the carrier list check
+// follows the loader's ENGINE_KIND / MTPROXYL_MODE branch: the same WebRTC list
+// is cleared on telemt in manager mode, including the defaults when neither key
+// is written, and kept only on mtdd or in reanimator mode.
+func TestSettingsRefusesCarrierListOutsideItsBranch(t *testing.T) {
+	const carrierList = "WEB_CARRIERS='websocket,https,webrtc'\n"
+	cleared := []struct {
+		name string
+		text string
+		line int
+	}{
+		{
+			name: "manager telemt",
+			text: "MTPROXYL_MODE='manager'\nENGINE_KIND='telemt'\nPROXY_MODE='combined'\n" + carrierList,
+			line: 4,
+		},
+		{
+			name: "defaults without either key",
+			text: "PROXY_MODE='combined'\n" + carrierList,
+			line: 2,
+		},
+		{
+			name: "manager mode with an absent engine kind",
+			text: "MTPROXYL_MODE='manager'\n" + carrierList,
+			line: 2,
+		},
+		{
+			name: "telemt engine with an absent mode",
+			text: "ENGINE_KIND='telemt'\n" + carrierList,
+			line: 2,
+		},
+	}
+	for _, tc := range cleared {
+		t.Run(tc.name, func(t *testing.T) {
+			problem, found := problemAt(refusalOf(t, tc.text), tc.line)
+			if !found || problem.Key != "WEB_CARRIERS" {
+				t.Fatalf("refusal does not name WEB_CARRIERS on line %d: %+v", tc.line, problem)
+			}
+			if !strings.Contains(problem.Reason, "clears it to an empty list") {
+				t.Fatalf("reason %q does not say the list is cleared", problem.Reason)
+			}
+		})
+	}
+	for _, text := range []string{
+		"ENGINE_KIND='mtdd'\n" + carrierList,
+		"MTPROXYL_MODE='reanimator'\n" + carrierList,
+		"MTPROXYL_MODE='reanimator'\nENGINE_KIND='telemt'\n" + carrierList,
+		"MTPROXYL_MODE='manager'\nENGINE_KIND='mtdd'\n" + carrierList,
+	} {
+		if err := ValidateSettingsText(text); err != nil {
+			t.Fatalf("an engine branch the loader keeps was refused: %v (%q)", err, text)
+		}
 	}
 }
 

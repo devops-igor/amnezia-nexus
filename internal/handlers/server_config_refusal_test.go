@@ -46,18 +46,29 @@ func errorAnswer(t *testing.T, rec *httptest.ResponseRecorder) (code, detail str
 }
 
 // TestTelemtSaveRefusalsLeaveHostFileUntouched is the refusal proof: a document
-// the service would not apply is refused before anything is written, and the file
-// the host holds keeps its bytes.
+// the service would not apply is refused before the server is contacted, nothing
+// is written, and the file the host holds keeps its bytes.
 func TestTelemtSaveRefusalsLeaveHostFileUntouched(t *testing.T) {
 	cases := []struct {
-		name   string
-		config string
-		says   []string
+		name    string
+		config  string
+		says    []string
+		notSays []string
 	}{
 		{
 			name:   "inline comment after a value",
 			config: "PROXY_PORT=8443 # moved off 443\n",
 			says:   []string{"line 1", "PROXY_PORT", "whole line starting with #"},
+		},
+		{
+			name:   "inline comment on an unterminated final assignment",
+			config: "PROXY_PORT=8443 # change",
+			says:   []string{"line 1", "PROXY_PORT", "whole line starting with #"},
+		},
+		{
+			name:   "wrongly cased key names the submitted key",
+			config: "proxy_port=8443\n",
+			says:   []string{"line 1", "proxy_port", "upper case letters"},
 		},
 		{
 			name:   "spaces after a closing quote",
@@ -68,6 +79,27 @@ func TestTelemtSaveRefusalsLeaveHostFileUntouched(t *testing.T) {
 			name:   "unterminated last line",
 			config: "PROXY_MODE='mtproto'\nPROXY_PORT='8443'",
 			says:   []string{"line 2", "PROXY_PORT", "never reads a last line without one"},
+		},
+		{
+			name:   "carrier list cleared in manager telemt mode",
+			config: "MTPROXYL_MODE='manager'\nENGINE_KIND='telemt'\nPROXY_MODE='combined'\nWEB_CARRIERS='websocket,https,webrtc'\n",
+			says:   []string{"line 4", "WEB_CARRIERS", "clears it to an empty list"},
+		},
+		{
+			name:   "proxy protocol spelling the loader rewrites",
+			config: "PROXY_MODE='mtproto'\nPROXY_PROTOCOL=TRUE\n",
+			says:   []string{"line 2", "PROXY_PROTOCOL", `uses "false"`},
+		},
+		{
+			name:   "blank decoy mode the loader rewrites",
+			config: "PROXY_MODE='combined'\nWEB_DECOY_MODE=''\n",
+			says:   []string{"line 2", "WEB_DECOY_MODE", `uses "empty"`},
+		},
+		{
+			name:    "mode wins over a non canonical web flag",
+			config:  "PROXY_MODE='combined'\nWEB_ENABLED='yes'\n",
+			says:    []string{"line 2", "WEB_ENABLED", `sets WEB_ENABLED to "true"`},
+			notSays: []string{`runs with "false"`},
 		},
 		{
 			name:   "unknown setting",
@@ -117,7 +149,7 @@ func TestTelemtSaveRefusalsLeaveHostFileUntouched(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mockSSH, r, serverID := telemtReadFixture(t, []byte(mtprotoOnlySettings), map[string]any{"telemt": map[string]any{"installed": true}})
+			mockSSH, pool, r, serverID := telemtReadFixture(t, []byte(mtprotoOnlySettings), map[string]any{"telemt": map[string]any{"installed": true}})
 			uploads := 0
 			mockSSH.uploadFn = func(_ context.Context, _ string, _ []byte) error {
 				uploads++
@@ -128,6 +160,9 @@ func TestTelemtSaveRefusalsLeaveHostFileUntouched(t *testing.T) {
 
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("save of a document the service would not apply = %d %s, want 400", rec.Code, rec.Body.String())
+			}
+			if checkouts := pool.Checkouts(); checkouts != 0 {
+				t.Fatalf("refused save checked out an SSH client %d time(s), want 0", checkouts)
 			}
 			if uploads != 0 {
 				t.Fatalf("refused save wrote to the host %d time(s)", uploads)
@@ -145,6 +180,11 @@ func TestTelemtSaveRefusalsLeaveHostFileUntouched(t *testing.T) {
 					t.Fatalf("refusal %q does not carry %q", detail, want)
 				}
 			}
+			for _, unwanted := range tc.notSays {
+				if strings.Contains(detail, unwanted) {
+					t.Fatalf("refusal %q makes the wrong claim %q", detail, unwanted)
+				}
+			}
 			if strings.Contains(body, `"config"`) {
 				t.Fatalf("refusal returned settings text: %s", body)
 			}
@@ -153,9 +193,10 @@ func TestTelemtSaveRefusalsLeaveHostFileUntouched(t *testing.T) {
 }
 
 // TestTelemtFaithfulEditSaves is the first control: a document that matches the
-// grammar still saves, and the host receives exactly the submitted bytes.
+// grammar still saves, and the host receives exactly the submitted bytes. The
+// checkout count proves the refusal counter above observes real acquisitions.
 func TestTelemtFaithfulEditSaves(t *testing.T) {
-	mockSSH, r, serverID := telemtReadFixture(t, []byte(mtprotoOnlySettings), map[string]any{"telemt": map[string]any{"installed": true}})
+	mockSSH, pool, r, serverID := telemtReadFixture(t, []byte(mtprotoOnlySettings), map[string]any{"telemt": map[string]any{"installed": true}})
 	uploads := 0
 	mockSSH.uploadFn = func(_ context.Context, _ string, _ []byte) error {
 		uploads++
@@ -167,6 +208,9 @@ func TestTelemtFaithfulEditSaves(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("save of a faithful edit = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if checkouts := pool.Checkouts(); checkouts != 1 {
+		t.Fatalf("faithful save checked out %d SSH client(s), want 1", checkouts)
 	}
 	if uploads != 1 {
 		t.Fatalf("faithful save wrote to the host %d time(s), want 1", uploads)
@@ -180,14 +224,57 @@ func TestTelemtFaithfulEditSaves(t *testing.T) {
 // settings, saved exactly as the host holds it, is accepted and leaves the bytes
 // identical.
 func TestTelemtMTProtoOnlyFileSavesUnchanged(t *testing.T) {
-	mockSSH, r, serverID := telemtReadFixture(t, []byte(mtprotoOnlySettings), map[string]any{"telemt": map[string]any{"installed": true}})
+	mockSSH, pool, r, serverID := telemtReadFixture(t, []byte(mtprotoOnlySettings), map[string]any{"telemt": map[string]any{"installed": true}})
 
 	rec := saveTelemtConfig(t, r, serverID, mtprotoOnlySettings)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("unchanged save of an MTProto-only file = %d %s, want 200", rec.Code, rec.Body.String())
 	}
+	if checkouts := pool.Checkouts(); checkouts != 1 {
+		t.Fatalf("unchanged save checked out %d SSH client(s), want 1", checkouts)
+	}
 	if stored := mockSSH.uploadedFiles[telemtSettingsPath]; string(stored) != mtprotoOnlySettings {
 		t.Fatalf("unchanged save rewrote the file: got %q, want %q", stored, mtprotoOnlySettings)
+	}
+}
+
+// TestTelemtCanonicalValuesAndEngineBranchSave holds the accepted spellings the
+// refusal rules must keep: the canonical PROXY_PROTOCOL and WEB_DECOY_MODE words,
+// and the WebRTC carrier list in the two engine branches the loader reads it in.
+func TestTelemtCanonicalValuesAndEngineBranchSave(t *testing.T) {
+	configs := []struct {
+		name   string
+		config string
+	}{
+		{"canonical proxy protocol true", "PROXY_MODE='mtproto'\nPROXY_PROTOCOL='true'\n"},
+		{"canonical decoy mode empty", "PROXY_MODE='combined'\nWEB_ENABLED='true'\nWEB_DECOY_MODE='empty'\n"},
+		{"engine carrier list on mtdd", "ENGINE_KIND='mtdd'\nPROXY_MODE='combined'\nWEB_CARRIERS='websocket,https,webrtc'\n"},
+		{"engine carrier list in reanimator mode", "MTPROXYL_MODE='reanimator'\nPROXY_MODE='combined'\nWEB_CARRIERS='websocket,https,webrtc'\n"},
+	}
+	for _, tc := range configs {
+		t.Run(tc.name, func(t *testing.T) {
+			mockSSH, pool, r, serverID := telemtReadFixture(t, []byte(mtprotoOnlySettings), map[string]any{"telemt": map[string]any{"installed": true}})
+			uploads := 0
+			mockSSH.uploadFn = func(_ context.Context, _ string, _ []byte) error {
+				uploads++
+				return nil
+			}
+
+			rec := saveTelemtConfig(t, r, serverID, tc.config)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("save = %d %s, want 200", rec.Code, rec.Body.String())
+			}
+			if checkouts := pool.Checkouts(); checkouts != 1 {
+				t.Fatalf("save checked out %d SSH client(s), want 1", checkouts)
+			}
+			if uploads != 1 {
+				t.Fatalf("save wrote to the host %d time(s), want 1", uploads)
+			}
+			if stored := mockSSH.uploadedFiles[telemtSettingsPath]; string(stored) != tc.config {
+				t.Fatalf("saved bytes differ from the submitted document: got %q, want %q", stored, tc.config)
+			}
+		})
 	}
 }

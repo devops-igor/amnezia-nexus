@@ -63,7 +63,7 @@ var savableSettingsShapes = []struct {
 
 // telemtReadFixture seeds a host that holds one telemt settings document and
 // returns the router serving the config editor.
-func telemtReadFixture(t *testing.T, stored []byte, protocols map[string]any) (*testMockSSHClient, http.Handler, int64) {
+func telemtReadFixture(t *testing.T, stored []byte, protocols map[string]any) (*testMockSSHClient, *testMockSSHPool, http.Handler, int64) {
 	t.Helper()
 	hostFiles := map[string][]byte{}
 	if stored != nil {
@@ -71,6 +71,10 @@ func telemtReadFixture(t *testing.T, stored []byte, protocols map[string]any) (*
 	}
 	mockSSH := &testMockSSHClient{uploadedFiles: hostFiles}
 	h, db, _ := setupTestHandlersWithMockSSH(t, mockSSH)
+	pool, ok := h.sshPool.(*testMockSSHPool)
+	if !ok {
+		t.Fatalf("fixture ssh pool has type %T, want *testMockSSHPool", h.sshPool)
+	}
 
 	server := &models.Server{
 		Name:      "Telemt-read",
@@ -82,7 +86,7 @@ func telemtReadFixture(t *testing.T, stored []byte, protocols map[string]any) (*
 	if err != nil {
 		t.Fatalf("create server: %v", err)
 	}
-	return mockSSH, setupFullServerRouter(h), serverID
+	return mockSSH, pool, setupFullServerRouter(h), serverID
 }
 
 // serviceConfigRead serves one server_config read. The admin session is attached
@@ -123,7 +127,7 @@ func readConfigField(t *testing.T, rec *httptest.ResponseRecorder) (string, bool
 func TestTelemtConfigReadReturnsStoredBytes(t *testing.T) {
 	for _, shape := range storedSettingsShapes {
 		t.Run(shape.name, func(t *testing.T) {
-			_, r, serverID := telemtReadFixture(t, shape.stored, map[string]any{"telemt": map[string]any{"installed": true}})
+			_, _, r, serverID := telemtReadFixture(t, shape.stored, map[string]any{"telemt": map[string]any{"installed": true}})
 
 			rec := serviceConfigRead(t, r, serverID, "telemt")
 			if rec.Code != http.StatusOK {
@@ -150,7 +154,7 @@ func TestTelemtConfigReadReturnsStoredBytes(t *testing.T) {
 func TestTelemtUnchangedSaveKeepsStoredBytes(t *testing.T) {
 	for _, shape := range savableSettingsShapes {
 		t.Run(shape.name, func(t *testing.T) {
-			mockSSH, r, serverID := telemtReadFixture(t, shape.stored, map[string]any{"telemt": map[string]any{"installed": true}})
+			mockSSH, _, r, serverID := telemtReadFixture(t, shape.stored, map[string]any{"telemt": map[string]any{"installed": true}})
 
 			rec := serviceConfigRead(t, r, serverID, "telemt")
 			readBack, present := readConfigField(t, rec)
@@ -177,7 +181,7 @@ func TestTelemtUnchangedSaveKeepsStoredBytes(t *testing.T) {
 // file produces an error and no text, so nothing from it can be saved back over
 // settings the operator never saw.
 func TestTelemtConfigReadRefusalIsNotSavableText(t *testing.T) {
-	_, r, serverID := telemtReadFixture(t, nil, map[string]any{"telemt": map[string]any{"installed": true}})
+	_, _, r, serverID := telemtReadFixture(t, nil, map[string]any{"telemt": map[string]any{"installed": true}})
 
 	rec := serviceConfigRead(t, r, serverID, "telemt")
 	if rec.Code != http.StatusInternalServerError {
@@ -197,7 +201,7 @@ func TestTelemtConfigReadRefusalIsNotSavableText(t *testing.T) {
 // alter the document.
 func TestTelemtConfigReadRefusesContentItCannotCarry(t *testing.T) {
 	// 0xff is never valid UTF-8, so no JSON string can reproduce it.
-	_, r, serverID := telemtReadFixture(t, []byte{0xff, 0xfe, '\n'}, map[string]any{"telemt": map[string]any{"installed": true}})
+	_, _, r, serverID := telemtReadFixture(t, []byte{0xff, 0xfe, '\n'}, map[string]any{"telemt": map[string]any{"installed": true}})
 
 	rec := serviceConfigRead(t, r, serverID, "telemt")
 	if rec.Code != http.StatusInternalServerError {
