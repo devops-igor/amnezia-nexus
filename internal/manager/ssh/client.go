@@ -383,6 +383,21 @@ func (c *Client) UploadFile(ctx context.Context, remotePath string, content []by
 	return SFTPUpload(ctx, sftpClient, remotePath, content, mode)
 }
 
+// ErrReplaceOutcomeUnknown reports that an upload may have replaced its
+// destination without the terminal result of the move being read. It is attached
+// to that one step and to nothing else.
+//
+// An upload runs several privileged steps in order: a private staging directory,
+// the staging file, a byte transfer into that file, the destination directory, and
+// finally the move into place. A lost reply for any step before the move proves
+// the destination still holds what it held, because only the move puts the staged
+// bytes there and the deferred cleanup only removes staging. A caller that answers
+// "the change may have landed, read it back" must test this marker rather than
+// ErrCommandOutcomeUnknown, which every step can carry: reporting an unrun staging
+// step as a possibly-applied save tells an operator that settings which never left
+// the panel may be live.
+var ErrReplaceOutcomeUnknown = errors.New("remote file replacement outcome unknown")
+
 // UploadSudoFile uploads content to a root-owned remote path via atomic temp write and sudo move.
 func (c *Client) UploadSudoFile(ctx context.Context, remotePath string, content []byte, mode os.FileMode) error {
 	ctx, err := c.operationContext(ctx)
@@ -422,9 +437,23 @@ func (c *Client) UploadSudoFile(ctx context.Context, remotePath string, content 
 		return fmt.Errorf("failed to create target directory %s (code %d): %w", targetDir, code, err)
 	}
 
+	return c.replaceStagedFile(ctx, tmpPath, remotePath, mode)
+}
+
+// replaceStagedFile moves the staged payload onto remotePath and applies its
+// ownership. It is the boundary of an upload: this is the only code that can put
+// bytes at the destination, so only a lost reply here means the requested change
+// may have landed. That is why the move alone carries ErrReplaceOutcomeUnknown —
+// every step that runs before it fails with the destination untouched, and the
+// caller's deferred cleanup deletes the staging directory instead of promoting it.
+func (c *Client) replaceStagedFile(ctx context.Context, tmpPath, remotePath string, mode os.FileMode) error {
 	mvCmd := fmt.Sprintf("mv %s %s", EscapeShellArg(tmpPath), EscapeShellArg(remotePath))
 	if _, stderr, code, err := c.RunSudoCommand(ctx, mvCmd); err != nil || code != 0 {
-		return fmt.Errorf("failed to move file to %s (code %d, err: %s): %w", remotePath, code, stderr, err)
+		moved := fmt.Errorf("failed to move file to %s (code %d, err: %s): %w", remotePath, code, stderr, err)
+		if errors.Is(err, ErrCommandOutcomeUnknown) {
+			return fmt.Errorf("%w: %w", ErrReplaceOutcomeUnknown, moved)
+		}
+		return moved
 	}
 
 	chmodCmd := fmt.Sprintf("chmod %o %s", mode.Perm(), EscapeShellArg(remotePath))

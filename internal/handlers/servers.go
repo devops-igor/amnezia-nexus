@@ -363,6 +363,13 @@ func (h *Handlers) RebootServerHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.xrayMgr.BeginServerStatusMutation(server)()
 	if _, _, code, err := client.RunSudoCommand(ctx, "nohup reboot > /dev/null 2>&1 &"); err != nil || code != 0 {
+		// A lost acknowledgement may mean the host is already going down, so the
+		// outcome is reported as unknown instead of inviting a second reboot.
+		if remoteOutcomeUnread(err) {
+			h.audit(r, "server.reboot", map[string]any{"server_id": serverID, "name": server.Name, "error": err, remoteOutcomeUnknownAuditKey: remoteOutcomeUnknownAuditValue})
+			h.writeRemoteOutcomeUnread(w, rebootOutcomeUnknownCode, rebootOutcomeUnknownDetail)
+			return
+		}
 		h.JSONError(w, http.StatusInternalServerError, "operation_failed", fmt.Sprintf("Failed to execute reboot command (code %d): %v", code, err))
 		return
 	}

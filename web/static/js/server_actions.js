@@ -123,12 +123,22 @@ async function saveServerConfig() {
     btn.textContent = _('saving');
 
     try {
-        await API.post(`/api/servers/${SERVER_ID}/server_config/save`, {
+        const res = await API.post(`/api/servers/${SERVER_ID}/server_config/save`, {
             protocol: proto,
             config: config
         });
-        UI.toast(_('success'), 'success');
-        closeModal('serverConfigModal');
+        // 202 with an unknown status means the request was accepted but the
+        // panel could not read whether the file was replaced. Keep the editor
+        // open with the administrator's text so the edit is not discarded, and
+        // carry the server's read-back instruction in the detail text so no
+        // save-specific locale key is needed.
+        if (res && res.status === 'unknown') {
+            const detail = res.message || res.reason;
+            UI.toast(_('vpn_fwd_warning') + (detail ? ': ' + detail : ''), 'warning');
+        } else {
+            UI.toast(_('success'), 'success');
+            closeModal('serverConfigModal');
+        }
     } catch (err) {
         UI.toast(_('error') + ': ' + err.message, 'error');
     } finally {
@@ -703,8 +713,17 @@ async function rebootServer() {
 
     try {
         UI.toast('Rebooting server...', 'info');
-        await API.post(`/api/servers/${SERVER_ID}/reboot`);
-        UI.toast('Server is rebooting', 'success');
+        const res = await API.post(`/api/servers/${SERVER_ID}/reboot`);
+        // 202 with an unknown status means the command was sent but no answer
+        // was read; the server may or may not be rebooting. Reuse the existing
+        // warning label and carry the server's reachability instruction in the
+        // detail text so no reboot-specific locale key is needed.
+        if (res && res.status === 'unknown') {
+            const detail = res.message || res.reason;
+            UI.toast(_('vpn_fwd_warning') + (detail ? ': ' + detail : ''), 'warning');
+        } else {
+            UI.toast('Server is rebooting', 'success');
+        }
     } catch (err) {
         UI.toast('Error: ' + err.message, 'error');
     }

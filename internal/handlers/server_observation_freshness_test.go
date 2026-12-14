@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
@@ -248,7 +249,10 @@ func TestVLESSObservationFreshnessAfterRebootDispatch(t *testing.T) {
 		wantCode int
 	}{
 		{name: "acknowledged_dispatch", wantCode: http.StatusOK},
-		{name: "missing_reply", sshCode: -1, sshErr: errors.New("ssh: missing command exit status"), wantCode: http.StatusInternalServerError},
+		// A lost reply is no longer a definite failure: the transport reports it
+		// as an unread outcome, and this arm keeps its purpose (a dispatched
+		// reboot must not leave a retired observation usable) on that answer.
+		{name: "unread_reply", sshCode: -1, sshErr: fmt.Errorf("%w: %w", ssh.ErrCommandOutcomeUnknown, errors.New("ssh: missing command exit status")), wantCode: http.StatusAccepted},
 		{name: "nonzero_exit", sshCode: 1, wantCode: http.StatusInternalServerError},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
