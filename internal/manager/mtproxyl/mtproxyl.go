@@ -80,25 +80,20 @@ func (m *MTProxyLManager) getSSHClient(ctx context.Context, server *models.Serve
 	return m.sshPool.Get(ctx, server)
 }
 
-// installDownloadCommand returns the command that fetches the upstream install
-// script to installScriptPath. wget is preferred when present (existing hosts
-// already use it); curl is used when wget is absent.
-func installDownloadCommand(ctx context.Context, client ssh.SSHClient) (string, error) {
-	hasWget, err := ssh.CheckCommandExists(ctx, client, "wget")
-	if err != nil {
-		return "", fmt.Errorf("failed to check for wget: %w", err)
-	}
-	if hasWget {
-		return fmt.Sprintf("wget -qO %s %s", installScriptPath, installScriptURL), nil
-	}
-	hasCurl, err := ssh.CheckCommandExists(ctx, client, "curl")
-	if err != nil {
-		return "", fmt.Errorf("failed to check for curl: %w", err)
-	}
-	if hasCurl {
-		return fmt.Sprintf("curl -fsSL -o %s %s", installScriptPath, installScriptURL), nil
-	}
-	return "", errors.New("neither wget nor curl is available on the server to download the install script")
+// installFetchCommand returns the single privileged shell command that selects
+// a downloader and fetches the upstream install script to installScriptPath.
+// Selection and download run in the same shell so the tool found by the lookup
+// is the tool invoked: sudo's secure_path differs from the SSH login shell, so
+// a lookup from a separate unprivileged command can see a different PATH than
+// the fetch. wget stays preferred when present (existing hosts already use
+// it); curl is used when wget is absent; when neither is present the shell
+// writes a message naming both tools and exits non-zero without downloading.
+func installFetchCommand() string {
+	return fmt.Sprintf(
+		`if command -v wget >/dev/null 2>&1; then wget -qO %[1]s %[2]s; `+
+			`elif command -v curl >/dev/null 2>&1; then curl -fsSL -o %[1]s %[2]s; `+
+			`else echo "neither wget nor curl is available on the server to download the install script" >&2; exit 1; fi`,
+		installScriptPath, installScriptURL)
 }
 
 // ensureBinaryInstalled downloads and runs the upstream installer when the
@@ -108,11 +103,7 @@ func ensureBinaryInstalled(ctx context.Context, client ssh.SSHClient) error {
 	if !strings.Contains(out, "not_found") && strings.Contains(out, "found") {
 		return nil
 	}
-	downloadCmd, err := installDownloadCommand(ctx, client)
-	if err != nil {
-		return fmt.Errorf("failed to install MTProxyL: %w", err)
-	}
-	if _, errOut, code, err := client.RunSudoCommand(ctx, downloadCmd); err != nil || code != 0 {
+	if _, errOut, code, err := client.RunSudoCommand(ctx, installFetchCommand()); err != nil || code != 0 {
 		return fmt.Errorf("failed to download MTProxyL install script (code %d): %s, %w", code, errOut, err)
 	}
 	if _, errOut, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("bash %s", installScriptPath)); err != nil || code != 0 {
