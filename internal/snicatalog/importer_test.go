@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -104,8 +105,11 @@ func listingJSON(t *testing.T, names ...string) []byte {
 func TestImporterRefreshPreservesProvenanceAndBuckets(t *testing.T) {
 	csvContent := "origin,rank\n" +
 		"https://www.Example.COM,1000\n" +
-		"https://ameblo.jp,10000\n" +
-		"https://cdn.example.org,100000\n" +
+		"https://ameblo.jp,5000\n" +
+		"https://ten-thousand.example,10000\n" +
+		"https://cdn.example.org,50000\n" +
+		"https://fifty-thousand.example,100000\n" +
+		"https://five-hundred-thousand.example,500000\n" +
 		"https://deep.sub.example.net,1000000\n"
 	fixture := newCatalogFixture(t, map[string][]byte{
 		"/data/country/ru":               listingJSON(t, "202609.csv.gz", "202610.csv.gz", "202611.csv.gz", "README.txt"),
@@ -118,7 +122,7 @@ func TestImporterRefreshPreservesProvenanceAndBuckets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("refresh latest snapshot: %v", err)
 	}
-	if result.Snapshot.Country != "ru" || result.Snapshot.Snapshot != "202611" || result.Snapshot.EntryCount != 4 {
+	if result.Snapshot.Country != "ru" || result.Snapshot.Snapshot != "202611" || result.Snapshot.EntryCount != 7 {
 		t.Fatalf("snapshot provenance = %+v", result.Snapshot)
 	}
 	if !result.Snapshot.ImportedAt.Equal(catalogFixedNow) {
@@ -129,8 +133,8 @@ func TestImporterRefreshPreservesProvenanceAndBuckets(t *testing.T) {
 		t.Fatalf("source_url = %q, want %q", result.Snapshot.SourceURL, wantSource)
 	}
 
-	wantHosts := []string{"www.example.com", "ameblo.jp", "cdn.example.org", "deep.sub.example.net"}
-	wantBuckets := []int{1000, 10000, 100000, 1000000}
+	wantHosts := []string{"www.example.com", "ameblo.jp", "ten-thousand.example", "cdn.example.org", "fifty-thousand.example", "five-hundred-thousand.example", "deep.sub.example.net"}
+	wantBuckets := []int{1000, 5000, 10000, 50000, 100000, 500000, 1000000}
 	if len(result.Entries) != len(wantHosts) {
 		t.Fatalf("entries = %d, want %d", len(result.Entries), len(wantHosts))
 	}
@@ -221,10 +225,10 @@ func TestParseSnapshotCSVRejectsMalformedSnapshots(t *testing.T) {
 		{"too few columns", "origin,rank\nhttps://example.com\n"},
 		{"empty origin", "origin,rank\n,1000\n"},
 		{"origin without scheme", "origin,rank\nexample.com,1000\n"},
-		{"unsupported bucket", "origin,rank\nhttps://example.com,5000\n"},
+		{"unsupported bucket", "origin,rank\nhttps://example.com,12345\n"},
 		{"non-numeric bucket", "origin,rank\nhttps://example.com,top\n"},
 		{"empty bucket", "origin,rank\nhttps://example.com,\n"},
-		{"unsupported bucket on an ineligible row", "origin,rank\nhttps://example.com,1000\nhttp://other.example,5000\n"},
+		{"unsupported bucket on an ineligible row", "origin,rank\nhttps://example.com,1000\nhttp://other.example,12345\n"},
 		{"only unsupported origins", "origin,rank\nhttp://example.com,1000\nftp://example.org,10000\n"},
 		{"exact duplicate", "origin,rank\nhttps://example.com,1000\nhttps://example.com,10000\n"},
 		{"normalized duplicate", "origin,rank\nhttps://Example.COM,1000\n https://example.com ,10000\n"},
@@ -416,5 +420,34 @@ func TestSnapshotStaleBoundaries(t *testing.T) {
 				t.Fatalf("SnapshotStale(%q, %s) = %v, want %v", tc.snapshot, tc.now, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestPopularityBucketVocabularyMatchesBucketNote proves the admitted bucket
+// set is exactly the seven values published in the supported November 2026
+// CrUX country files and that BucketNote renders that same set from one
+// definition, so the documented and admitted values cannot drift apart.
+func TestPopularityBucketVocabularyMatchesBucketNote(t *testing.T) {
+	want := []int{1000, 5000, 10000, 50000, 100000, 500000, 1000000}
+	if len(popularityBuckets) != len(want) {
+		t.Fatalf("popularityBuckets = %v, want %v", popularityBuckets, want)
+	}
+	for i, bucket := range want {
+		if popularityBuckets[i] != bucket {
+			t.Fatalf("popularityBuckets[%d] = %d, want %d", i, popularityBuckets[i], bucket)
+		}
+		got, err := parsePopularityBucket(strconv.Itoa(bucket))
+		if err != nil || got != bucket {
+			t.Fatalf("parsePopularityBucket(%d) = %d, %v; want exact bucket", bucket, got, err)
+		}
+	}
+	wantNote := "popularity_bucket is a CrUX popularity bucket (1000, 5000, 10000, 50000, 100000, 500000, 1000000), not an exact rank."
+	if BucketNote != wantNote {
+		t.Fatalf("BucketNote = %q, want %q", BucketNote, wantNote)
+	}
+	for _, raw := range []string{"0", "-1000", "500", "12345", "2000000", "top", ""} {
+		if _, err := parsePopularityBucket(raw); err == nil {
+			t.Fatalf("parsePopularityBucket(%q) accepted an unpublished value", raw)
+		}
 	}
 }

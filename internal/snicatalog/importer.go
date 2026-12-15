@@ -61,13 +61,32 @@ const (
 	// DefaultMaxDirectoryBytes bounds the snapshot directory listing JSON.
 	DefaultMaxDirectoryBytes = 1 << 20
 
-	// Attribution, BucketNote and CountryNote are returned with catalog
-	// responses so an operator always sees the source and the two facts the
-	// bucket/country fields do not mean.
+	// Attribution and CountryNote are returned with catalog responses so an
+	// operator always sees the source and the fact the country field does not
+	// mean.
 	Attribution = "Source: Google Chrome UX Report (CrUX) country top lists, cached by InternetHealthReport/crux-top-lists-country. Data is fetched at runtime and is not bundled with Nexus."
-	BucketNote  = "popularity_bucket is a CrUX popularity bucket (1000, 10000, 100000, 1000000), not an exact rank."
 	CountryNote = "country is the CrUX country list an origin was imported from, not the origin's hosting location."
 )
+
+// popularityBuckets is the complete vocabulary of numeric popularity buckets
+// published in the supported CrUX country lists. The November 2026 RU, US and
+// DE files each contain exactly these seven values, matching Chrome's CrUX
+// popularity methodology. It is the single definition parsePopularityBucket
+// admits and BucketNote renders, so the documented values and the admitted
+// values cannot drift apart.
+var popularityBuckets = []int{1000, 5000, 10000, 50000, 100000, 500000, 1000000}
+
+// BucketNote is returned with catalog responses so an operator sees that the
+// numeric field is a popularity bucket, not an exact rank.
+var BucketNote = "popularity_bucket is a CrUX popularity bucket (" + popularityBucketList() + "), not an exact rank."
+
+func popularityBucketList() string {
+	values := make([]string, len(popularityBuckets))
+	for i, bucket := range popularityBuckets {
+		values[i] = strconv.Itoa(bucket)
+	}
+	return strings.Join(values, ", ")
+}
 
 // Validation and fetch failures the HTTP layer maps to specific answers.
 var (
@@ -478,7 +497,7 @@ func validSnapshotHeader(header []string) bool {
 // parseSnapshotRow validates one CSV row. A well-formed row is either eligible
 // (its origin is a bare https hostname) or ineligible (out of catalog scope,
 // skipped by the caller without storing or rewriting it). Only a structurally
-// bad row — an empty or non-URL origin, or a bucket outside the four CrUX
+// bad row — an empty or non-URL origin, or a bucket outside the published CrUX
 // values — returns an error.
 func parseSnapshotRow(record []string, line int, country, snapshot, sourceURL string, importedAt time.Time) (models.SNICatalogEntry, bool, error) {
 	hostname, eligible, err := classifyOrigin(strings.TrimSpace(record[0]))
@@ -562,10 +581,10 @@ func parsePopularityBucket(raw string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("invalid popularity bucket %q", raw)
 	}
-	switch bucket {
-	case 1000, 10000, 100000, 1000000:
-		return bucket, nil
-	default:
-		return 0, fmt.Errorf("unsupported popularity bucket %q", raw)
+	for _, published := range popularityBuckets {
+		if bucket == published {
+			return bucket, nil
+		}
 	}
+	return 0, fmt.Errorf("unsupported popularity bucket %q", raw)
 }

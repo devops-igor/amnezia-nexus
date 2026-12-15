@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -130,6 +131,104 @@ func TestSNICatalogRefreshDisabledByDefault(t *testing.T) {
 	enabledSnapshots, err := enabledDB.GetSNICatalogSnapshots(t.Context())
 	if err != nil || len(enabledSnapshots) != 1 {
 		t.Fatalf("enabled refresh snapshots = %+v, err = %v", enabledSnapshots, err)
+	}
+}
+
+// TestSNICatalogRefreshPublishedBucketsRoundTripsThroughStorage proves a
+// representative real-shape country file with the extra published popularity
+// buckets still refreshes: every bucket from the provider vocabulary is stored
+// unchanged in SQLite and returned through search, ordinary http rows are
+// skipped and never promoted, and an unpublished bucket still fails closed
+// while the last known good catalog stays searchable.
+func TestSNICatalogRefreshPublishedBucketsRoundTripsThroughStorage(t *testing.T) {
+	const path = "/data/country/ru/202611.csv.gz"
+	const csv = "origin,rank\n" +
+		"http://plain-a.example,5000\n" +
+		"https://bin-1000.example,1000\n" +
+		"http://plain-b.example,50000\n" +
+		"https://bin-5000.example,5000\n" +
+		"https://bin-10000.example,10000\n" +
+		"https://bin-50000.example,50000\n" +
+		"https://bin-100000.example,100000\n" +
+		"https://bin-500000.example,500000\n" +
+		"https://bin-1000000.example,1000000\n"
+	fixture := newSNICatalogFixtureServer(t, map[string][]byte{
+		"/data/country/ru": sniCatalogListing(t, "202611.csv.gz"),
+		path:               sniCatalogGzipCSV(t, csv),
+	})
+	h, db := setupSNICatalogHandlers(t, fixture, sniCatalogHandlerNow)
+
+	w, refresh := performSNICatalogRefresh(t, h, `{"country":"ru"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("published-bucket refresh status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if refresh.Country != "ru" || refresh.Snapshot != "202611" || refresh.Imported != 7 || refresh.Skipped != 2 {
+		t.Fatalf("published-bucket refresh response = %+v", refresh)
+	}
+	for _, value := range []string{"1000", "5000", "10000", "50000", "100000", "500000", "1000000"} {
+		if !strings.Contains(refresh.BucketNote, value) {
+			t.Fatalf("bucket_note %q does not document published bucket %s", refresh.BucketNote, value)
+		}
+	}
+	wantSource := fixture.server.URL + path
+
+	wantHosts := []string{
+		"bin-1000.example", "bin-5000.example", "bin-10000.example", "bin-50000.example",
+		"bin-100000.example", "bin-500000.example", "bin-1000000.example",
+	}
+	wantBuckets := []int{1000, 5000, 10000, 50000, 100000, 500000, 1000000}
+
+	_, search := performSNICatalogSearch(t, h, "/api/admin/sni-catalog/search?country=ru&limit=20")
+	if search.Count != 7 || search.Total != 7 || len(search.Entries) != 7 {
+		t.Fatalf("published-bucket search counts = count %d total %d entries %d", search.Count, search.Total, len(search.Entries))
+	}
+	for i, entry := range search.Entries {
+		if entry.Hostname != wantHosts[i] || entry.Origin != "https://"+wantHosts[i] {
+			t.Fatalf("search entry %d = %+v, want host %q", i, entry, wantHosts[i])
+		}
+		if entry.PopularityBucket != wantBuckets[i] {
+			t.Fatalf("search entry %d bucket = %d, want exact %d", i, entry.PopularityBucket, wantBuckets[i])
+		}
+		if entry.Country != "ru" || entry.Snapshot != "202611" || entry.SourceURL != wantSource || !entry.ImportedAt.Equal(sniCatalogHandlerNow) {
+			t.Fatalf("search entry %d provenance = %+v", i, entry)
+		}
+	}
+
+	durable, total, err := db.SearchSNICatalog(t.Context(), "", "ru", 50)
+	if err != nil {
+		t.Fatalf("durable search: %v", err)
+	}
+	if total != 7 || len(durable) != 7 {
+		t.Fatalf("durable rows after published-bucket refresh = total %d entries %d", total, len(durable))
+	}
+	for i, entry := range durable {
+		if entry.Hostname != wantHosts[i] || entry.PopularityBucket != wantBuckets[i] {
+			t.Fatalf("durable entry %d = %+v, want host %q bucket %d", i, entry, wantHosts[i], wantBuckets[i])
+		}
+	}
+
+	for _, host := range []string{"plain-a.example", "plain-b.example"} {
+		_, skippedSearch := performSNICatalogSearch(t, h, "/api/admin/sni-catalog/search?q="+host)
+		if skippedSearch.Total != 0 || len(skippedSearch.Entries) != 0 {
+			t.Fatalf("skipped http origin %q is searchable: %+v", host, skippedSearch.Entries)
+		}
+	}
+
+	// An unpublished bucket is still rejected and the previous catalog stays
+	// searchable unchanged.
+	fixture.setFile(path, sniCatalogGzipCSV(t, "origin,rank\nhttps://bad.example,12345\nhttps://good.example,1000\n"))
+	w, resp := performSNICatalogRefresh(t, h, `{"country":"ru"}`)
+	if w.Code != http.StatusBadGateway || resp.Error != "sni_catalog_refresh_failed" ||
+		!strings.Contains(resp.Detail, `unsupported popularity bucket "12345"`) {
+		t.Fatalf("unknown bucket refresh status = %d error = %q detail = %q", w.Code, resp.Error, resp.Detail)
+	}
+	_, retained := performSNICatalogSearch(t, h, "/api/admin/sni-catalog/search?country=ru&limit=20")
+	if retained.Total != 7 || len(retained.Entries) != 7 || retained.Entries[0].Hostname != wantHosts[0] ||
+		retained.Entries[0].PopularityBucket != wantBuckets[0] {
+		t.Fatalf("retained catalog after unknown bucket = total %d entries %+v", retained.Total, retained.Entries)
+	}
+	if len(retained.Catalog) != 1 || retained.Catalog[0].EntryCount != 7 {
+		t.Fatalf("retained catalog meta after unknown bucket = %+v", retained.Catalog)
 	}
 }
 

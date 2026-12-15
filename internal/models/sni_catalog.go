@@ -16,11 +16,12 @@ type SNICatalogSnapshot struct {
 
 // SNICatalogEntry is one origin imported from a CrUX country top list.
 //
-// PopularityBucket is the CrUX popularity bucket (1000, 10000, 100000 or
-// 1000000), not an exact rank. Country is the country list the origin was
-// imported from; it is not the origin's hosting location. Catalog entries are
-// searchable reference data only: they are never deployment targets, never
-// auto-approved and imply no authorization to probe the origin.
+// PopularityBucket is the CrUX popularity bucket (1000, 5000, 10000, 50000,
+// 100000, 500000 or 1000000), not an exact rank. Country is the country list
+// the origin was imported from; it is not the origin's hosting location.
+// Catalog entries are searchable reference data only: they are never
+// deployment targets, never auto-approved and imply no authorization to probe
+// the origin.
 type SNICatalogEntry struct {
 	Country          string    `json:"country"`
 	Origin           string    `json:"origin"`
