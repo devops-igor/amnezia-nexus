@@ -51,6 +51,11 @@ type Config struct {
 	VPNEnabled     bool
 	VPNListenPort  int
 	VPNSubnet      string
+	// SNICatalogRefreshEnabled turns on the manual CrUX SNI catalog refresh
+	// (SNI_CATALOG_REFRESH_ENABLED). It is off by default because the upstream
+	// cache declares no license; until the owner enables it, an admin refresh
+	// neither fetches nor stores catalog rows.
+	SNICatalogRefreshEnabled bool
 }
 
 // AppConfig is an alias for Config to match specification naming.
@@ -343,23 +348,36 @@ func LoadConfig() (*AppConfig, error) {
 	}
 
 	return &Config{
-		AppVersion:     AppVersion,
-		AppCodename:    AppCodename,
-		Paths:          paths,
-		Host:           host,
-		Port:           port,
-		DataDir:        paths.DataDir,
-		DBPath:         paths.DBPath,
-		SecretKey:      secretKey,
-		TrustedProxies: trustedProxies,
-		TrustedCIDRs:   trustedCIDRs,
-		TrustedIPs:     trustedIPs,
-		LogLevel:       logLevel,
-		CookieInsecure: cookieInsecure,
-		VPNEnabled:     vpnEnabled,
-		VPNListenPort:  vpnListenPort,
-		VPNSubnet:      vpnSubnet,
+		AppVersion:               AppVersion,
+		AppCodename:              AppCodename,
+		Paths:                    paths,
+		Host:                     host,
+		Port:                     port,
+		DataDir:                  paths.DataDir,
+		DBPath:                   paths.DBPath,
+		SecretKey:                secretKey,
+		TrustedProxies:           trustedProxies,
+		TrustedCIDRs:             trustedCIDRs,
+		TrustedIPs:               trustedIPs,
+		LogLevel:                 logLevel,
+		CookieInsecure:           cookieInsecure,
+		VPNEnabled:               vpnEnabled,
+		VPNListenPort:            vpnListenPort,
+		VPNSubnet:                vpnSubnet,
+		SNICatalogRefreshEnabled: sniCatalogRefreshEnabledFromEnv(),
 	}, nil
+}
+
+// sniCatalogRefreshEnabledFromEnv reads SNI_CATALOG_REFRESH_ENABLED. The CrUX
+// catalog refresh source is off unless the owner sets an explicit truthy value,
+// because the upstream cache declares no license.
+func sniCatalogRefreshEnabledFromEnv() bool {
+	raw := strings.TrimSpace(os.Getenv("SNI_CATALOG_REFRESH_ENABLED"))
+	if raw == "" {
+		return false
+	}
+	parsed, err := strconv.ParseBool(raw)
+	return err == nil && parsed
 }
 
 func parseTrustedProxies(rawProxies string) ([]string, []*net.IPNet, []net.IP) {

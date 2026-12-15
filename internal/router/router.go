@@ -251,6 +251,15 @@ func NewRouterWithOptions(opts Options) *chi.Mux {
 			r.Post("/save", h.SaveSettingsHandler)
 		})
 		r.Post("/api/settings/backup/restore", h.RestoreBackupHandler)
+
+		// Imported CrUX country lists: searchable reference data only. A
+		// refresh imports one country snapshot on demand; imported entries
+		// are never deployment targets and never start a probe.
+		r.Route("/api/admin/sni-catalog", func(r chi.Router) {
+			r.Get("/search", h.SNICatalogSearchHandler)
+			r.Post("/refresh", h.SNICatalogRefreshHandler)
+		})
+
 		r.Route("/api/admin/hosting/gigahost", func(r chi.Router) {
 			r.Get("/catalog", h.GigahostCatalogHandler)
 			r.Post("/order", h.GigahostOrderHandler)
