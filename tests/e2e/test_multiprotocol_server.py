@@ -39,6 +39,7 @@ def _sni_ok_result(domain: str, **overrides: Any) -> Dict[str, Any]:
     """Build one compatible scan candidate in the API's response shape."""
     result: Dict[str, Any] = {
         "domain": domain,
+        "resolved_ips": ["198.51.100.10"],
         "status": "ok",
         "rtt_ms": 14,
         "country": "US",

@@ -350,3 +350,83 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
 });
 `, zeroWire), "VLESS_SNI_ZERO_DURATION_PASS")
 }
+
+// TestVlessSniInstallPayloadCarriesSelectedScanEvidence proves the install
+// payload carries the scan evidence for the chosen candidate with the exact
+// field names the server decodes, and omits it for a manual target or when the
+// selection no longer belongs to the current report.
+func TestVlessSniInstallPayloadCarriesSelectedScanEvidence(t *testing.T) {
+	runVlessSniScript(t, `
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    const installCalls = [];
+    let scanReport = sshReport([okResult('ok-one.example.net', {
+        resolved_ips: ['198.51.100.10', '198.51.100.11'],
+    })]);
+    pendingImpl = function(url, options) {
+        if (url.indexOf('/reality/scan-sni') !== -1) {
+            return Promise.resolve(jsonResponse(200, scanReport));
+        }
+        if (url.indexOf('/install') !== -1) {
+            installCalls.push(JSON.parse(options.body));
+            return Promise.resolve(jsonResponse(200, { status: 'ok' }));
+        }
+        throw new Error('unexpected request ' + url);
+    };
+
+    await w.scanRealitySNI();
+    useButtons()[0].click();
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 1, 'the chosen candidate installs once');
+    const evidence = installCalls[0].vless_options.scan_evidence;
+    assert(evidence, 'a scan-chosen target must carry its scan evidence');
+    assert.strictEqual(evidence.domain, 'ok-one.example.net', 'the evidence names the chosen domain');
+    assert.strictEqual(JSON.stringify(evidence.resolved_ips), JSON.stringify(['198.51.100.10', '198.51.100.11']),
+        'the scanned resolved address set travels with the install');
+    assert.strictEqual(evidence.scanned_at, scanReport.scanned_at, 'the measurement timestamp travels with the install');
+    assert.strictEqual(evidence.scope, 'ssh_tunneled_proximity', 'the measurement origin travels with the install');
+    assert.strictEqual(evidence.status, 'ok', 'the compatible status travels with the install');
+    assert.strictEqual(evidence.tls13, true, 'the TLS 1.3 profile flag travels with the install');
+    assert.strictEqual(evidence.x25519, true, 'the X25519 profile flag travels with the install');
+    assert.strictEqual(evidence.alpn_h2, true, 'the ALPN h2 profile flag travels with the install');
+    assert.strictEqual(evidence.negotiation_measured, true, 'the measurement presence travels with the install');
+
+    // A manual entry carries no scan evidence: the server revalidates it freshly.
+    w.openInstallModal('vless');
+    input.value = 'manual.example.com';
+    input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 2, 'the manual entry installs once');
+    assert(!('scan_evidence' in installCalls[1].vless_options), 'a manual target must not carry scan evidence');
+
+    // Editing the chosen target away from the selected candidate drops the evidence.
+    w.openInstallModal('vless');
+    await w.scanRealitySNI();
+    useButtons()[0].click();
+    input.value = 'typed-other.example.com';
+    input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 3, 'the edited target installs once');
+    assert(!('scan_evidence' in installCalls[2].vless_options),
+        'evidence for the previous selection must not describe the edited target');
+
+    // A fresh report replaces the scan, so the earlier selection's evidence is not reused.
+    w.openInstallModal('vless');
+    await w.scanRealitySNI();
+    useButtons()[0].click();
+    scanReport = sshReport([okResult('ok-one.example.net', { resolved_ips: ['198.51.100.12'] })]);
+    await w.scanRealitySNI();
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 4, 'the target after a rescan still installs');
+    assert(!('scan_evidence' in installCalls[3].vless_options),
+        'evidence from a superseded scan must not be submitted as current evidence');
+
+    console.log('VLESS_SNI_EVIDENCE_PAYLOAD_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, "VLESS_SNI_EVIDENCE_PAYLOAD_PASS")
+}

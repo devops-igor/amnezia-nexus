@@ -79,6 +79,7 @@ func (h *Handlers) ScanRealitySNIHandler(w http.ResponseWriter, r *http.Request)
 	if err == nil && sshClient != nil {
 		if underlying := sshClient.GetUnderlyingClient(); underlying != nil {
 			opts.DialContext = underlying.DialContext
+			opts.ResolveDomain = scanner.ResolveOnHost(sshClient)
 		}
 	}
 	fellBack := opts.DialContext == nil

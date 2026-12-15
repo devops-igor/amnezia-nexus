@@ -288,7 +288,42 @@ func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err 
 		h.JSONError(w, http.StatusBadRequest, "dns_validation_failed", err.Error())
 		return
 	}
+	if h.writeXrayInstallError(w, err) {
+		return
+	}
 	h.JSONError(w, http.StatusInternalServerError, "install_failed", "Failed to install protocol")
+}
+
+// writeXrayInstallError maps an Xray install failure to its operator-visible
+// response: the target revalidation refusal detail first, then the rollback,
+// readiness and container-start outcomes. The fixed details for the launch
+// outcomes keep raw remote command output out of the API response.
+func (h *Handlers) writeXrayInstallError(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, xray.ErrTargetRevalidation) {
+		h.JSONError(w, http.StatusConflict, "target_revalidation_failed", err.Error())
+		return true
+	}
+	// A failed rollback is the more severe outcome: the previous configuration
+	// could not be restored, so the operator must check the server.
+	if errors.Is(err, xray.ErrXrayRollback) {
+		h.JSONError(w, http.StatusInternalServerError, "install_rollback_failed",
+			"The Xray change failed and the previous configuration could not be restored; check the server before retrying.")
+		return true
+	}
+	// The replacement failed after the new configuration was written and was
+	// rolled back; the fixed detail reports the stage and outcome without
+	// carrying remote command output into the response.
+	if errors.Is(err, xray.ErrXrayReadiness) {
+		h.JSONError(w, http.StatusConflict, "install_readiness_failed",
+			"The new Xray configuration failed its readiness check; the change was rolled back and the previous configuration left in place.")
+		return true
+	}
+	if errors.Is(err, xray.ErrXrayContainerStart) {
+		h.JSONError(w, http.StatusConflict, "install_apply_failed",
+			"The new Xray container failed to start; the change was rolled back and the previous configuration left in place.")
+		return true
+	}
+	return false
 }
 
 // writeUninstallError maps a protocol uninstall failure to its response: the fixed

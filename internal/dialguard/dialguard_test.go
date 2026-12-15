@@ -117,6 +117,7 @@ var dialSites = []dialSite{
 	{"internal/manager/xray/scanner/probe.go", "Dialer", viaNotAServer, "candidate scan dialer field"},
 	{"internal/manager/xray/scanner/probe.go", "DialContext", viaNotAServer, "candidate scan dial"},
 	{"internal/manager/xray/scanner/scanner.go", "DialContext", viaNotAServer, "candidate scan dial"},
+	{"internal/manager/xray/xray_target_revalidation.go", "DialContext", viaNotAServer, "revalidation probe of the chosen SNI target over the admitted SSH tunnel dialer; the target is a camouflage hostname, not a managed server"},
 	{"internal/manager/xray/xray.go", "vless.ProbeVLESSReality", viaNotAServer, "install-time protocol verification; the install itself ran over an SSH session the transport admitted"},
 	{"internal/notifications/client.go", "net.Dialer", viaNotAServer, "outbound notification delivery to a configured receiver"},
 	{"internal/notifications/client.go", "DialContext", viaNotAServer, "same delivery"},

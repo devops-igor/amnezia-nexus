@@ -613,7 +613,7 @@ func TestRuntimeVersionDetection_FailedDetectionLeavesVersionEmpty(t *testing.T)
 		}
 
 		pool := &testGenericSSHPool{client: customSSH}
-		mgr := xray.NewXrayManager(pool)
+		mgr := allowXrayTargetRevalidation(xray.NewXrayManager(pool))
 		mgr.SetVLESSProbeFunc(func(ctx context.Context, endpoint string, params models.VLESSRealityParams, timeout time.Duration) (int64, error) {
 			return 0, nil
 		})
@@ -882,7 +882,7 @@ func TestXrayManager_Reinstall_FailedDetection_InvalidatesRunningVersion(t *test
 	srv.ID = serverID
 
 	// 2. Execute XrayManager.Install() switching profile to Modern PQ, where runtime version detection fails
-	xrayMgr := xray.NewXrayManager(h.sshPool)
+	xrayMgr := allowXrayTargetRevalidation(xray.NewXrayManager(h.sshPool))
 	xrayMgr.SetVLESSProbeFunc(func(ctx context.Context, endpoint string, params models.VLESSRealityParams, timeout time.Duration) (int64, error) {
 		return 0, nil
 	})

@@ -17,6 +17,18 @@ import (
 	"github.com/google/uuid"
 )
 
+var (
+	// ErrXrayContainerStart reports that the replacement container could not be
+	// started after the new configuration was written.
+	ErrXrayContainerStart = errors.New("xray container failed to start")
+	// ErrXrayReadiness reports that the replacement container failed its
+	// post-apply readiness check.
+	ErrXrayReadiness = errors.New("xray readiness check failed")
+	// ErrXrayRollback reports that restoring the previous working configuration
+	// or container failed after a launch error.
+	ErrXrayRollback = errors.New("xray rollback failed")
+)
+
 func (m *XrayManager) resolveRealityCredentials(
 	ctx context.Context,
 	client ssh.SSHClient,
@@ -488,7 +500,7 @@ func (m *XrayManager) launchContainer(ctx context.Context, client ssh.SSHClient,
 		if hasExistingContainer {
 			if len(opts.existingCfgBytes) > 0 {
 				if rUpErr := client.UploadSudoFile(recoveryCtx, XrayConfigPath, opts.existingCfgBytes, 0600); rUpErr != nil {
-					return fmt.Errorf("%w (rollback failed to restore previous config: %v)", triggerErr, rUpErr)
+					return fmt.Errorf("%w: %w (rollback failed to restore previous config: %v)", ErrXrayRollback, triggerErr, rUpErr)
 				}
 			}
 			restoreCmd := fmt.Sprintf("docker rename %s %s",
@@ -497,14 +509,14 @@ func (m *XrayManager) launchContainer(ctx context.Context, client ssh.SSHClient,
 				restoreCmd += fmt.Sprintf(" && docker start %s", ssh.EscapeShellArg(XrayContainerName))
 			}
 			if _, rErrOut, rCode, rErr := client.RunSudoCommand(recoveryCtx, restoreCmd); rErr != nil || rCode != 0 {
-				return fmt.Errorf("%w (rollback failed to restore previous container, code %d: %s: %v)",
-					triggerErr, rCode, strings.TrimSpace(rErrOut), rErr)
+				return fmt.Errorf("%w: %w (rollback failed to restore previous container, code %d: %s: %v)",
+					ErrXrayRollback, triggerErr, rCode, strings.TrimSpace(rErrOut), rErr)
 			}
 			return fmt.Errorf("%w (rolled back to previous container)", triggerErr)
 		}
 		if len(opts.existingCfgBytes) > 0 {
 			if rUpErr := client.UploadSudoFile(recoveryCtx, XrayConfigPath, opts.existingCfgBytes, 0600); rUpErr != nil {
-				return fmt.Errorf("%w (rollback failed to restore previous config: %v)", triggerErr, rUpErr)
+				return fmt.Errorf("%w: %w (rollback failed to restore previous config: %v)", ErrXrayRollback, triggerErr, rUpErr)
 			}
 		}
 		return triggerErr
@@ -532,11 +544,11 @@ func (m *XrayManager) launchContainer(ctx context.Context, client ssh.SSHClient,
 	)
 
 	if _, errOut, code, err := client.RunSudoCommand(ctx, runCmd); err != nil || code != 0 {
-		return rollback(fmt.Errorf("failed to run xray container (code %d): %s: %w", code, strings.TrimSpace(errOut), err))
+		return rollback(fmt.Errorf("%w: failed to run xray container (code %d): %s: %w", ErrXrayContainerStart, code, strings.TrimSpace(errOut), err))
 	}
 
 	if err := m.verifyContainerReadiness(ctx, client, opts); err != nil {
-		return rollback(err)
+		return rollback(fmt.Errorf("%w: %w", ErrXrayReadiness, err))
 	}
 
 	if hasExistingContainer {
@@ -700,6 +712,43 @@ func determineRunningEngineVersion(ctx context.Context, client ssh.SSHClient) st
 	return ""
 }
 
+// ensureConfigRecoverableBeforeUpload aborts before writing XrayConfigPath when
+// an existing container is present but its original configuration could not be
+// recovered, so credentials and container state are preserved.
+func (m *XrayManager) ensureConfigRecoverableBeforeUpload(ctx context.Context, client ssh.SSHClient, existingCfgBytes []byte) error {
+	if len(existingCfgBytes) != 0 {
+		return nil
+	}
+	hasExistingContainer, _, inspectErr := m.inspectContainer(ctx, client, XrayContainerName)
+	if inspectErr != nil {
+		return fmt.Errorf("failed to check existing xray container before config upload: %w", inspectErr)
+	}
+	if hasExistingContainer {
+		return fmt.Errorf("existing xray container detected but original configuration could not be recovered; aborting to preserve container state")
+	}
+	return nil
+}
+
+// revalidateInstallTarget resolves the target this install will write (the
+// requested server_name, or the existing one when the request keeps it) and
+// revalidates it from the deployment-equivalent environment before any
+// configuration change.
+func (m *XrayManager) revalidateInstallTarget(
+	ctx context.Context,
+	client ssh.SSHClient,
+	server *models.Server,
+	params map[string]any,
+	serverName string,
+	hasServerName bool,
+	existingParsed *XrayConfig,
+) error {
+	selectedTarget := serverName
+	if !hasServerName && existingParsed != nil && len(existingParsed.Inbounds) > 0 {
+		selectedTarget = resolveExistingServerName(existingParsed.Inbounds[0].StreamSettings.RealitySettings, server, serverName)
+	}
+	return m.revalidateTarget(ctx, client, server.Host, selectedTarget, extractVLESSTargetEvidence(params["vless_options"]))
+}
+
 // Install prepares the host, renders VLESS+REALITY configuration, and launches amnezia-xray.
 func (m *XrayManager) Install(ctx context.Context, server *models.Server, params map[string]any) error {
 	client, err := m.getSSHClient(ctx, server)
@@ -736,14 +785,14 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 	// Safety check before mutating configuration on disk:
 	// If an existing container is detected but its original configuration could not be recovered,
 	// abort immediately before writing XrayConfigPath to prevent corrupting credentials.
-	if len(existingCfgBytes) == 0 {
-		hasExistingContainer, _, inspectErr := m.inspectContainer(ctx, client, XrayContainerName)
-		if inspectErr != nil {
-			return fmt.Errorf("failed to check existing xray container before config upload: %w", inspectErr)
-		}
-		if hasExistingContainer {
-			return fmt.Errorf("existing xray container detected but original configuration could not be recovered; aborting to preserve container state")
-		}
+	if err := m.ensureConfigRecoverableBeforeUpload(ctx, client, existingCfgBytes); err != nil {
+		return err
+	}
+
+	// Revalidate the selected deployment target from the deployment-equivalent
+	// environment before any configuration change is applied.
+	if err := m.revalidateInstallTarget(ctx, client, server, params, serverName, hasServerName, existingParsed); err != nil {
+		return err
 	}
 
 	// 4. Create directory structure

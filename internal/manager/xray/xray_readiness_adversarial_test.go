@@ -415,7 +415,7 @@ func setupTestServer(t *testing.T, flow string, decoyDelay time.Duration, reject
 func auditR14Launch(t *testing.T, traffic VLESSProbeFunc, handshake VLESSProbeFunc) (error, *mockXraySSHClient, *models.Server) {
 	t.Helper()
 	remote := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: remote}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: remote}, awg.NewServerLockRegistry())
 	key, _, err := GenerateRealityKeypair()
 	if err != nil {
 		t.Fatal(err)

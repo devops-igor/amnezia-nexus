@@ -74,7 +74,7 @@ func setupVLESSPipelineTestRouter(t *testing.T) (*chi.Mux, *Handlers, map[string
 		},
 	}
 
-	mgr := xray.NewXrayManagerWithServerLocks(&testMockSSHPool{client: remote}, awg.NewServerLockRegistry())
+	mgr := allowXrayTargetRevalidation(xray.NewXrayManagerWithServerLocks(&testMockSSHPool{client: remote}, awg.NewServerLockRegistry()))
 	h.registry.Register(mgr)
 
 	router := chi.NewRouter()

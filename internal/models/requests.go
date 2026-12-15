@@ -219,13 +219,31 @@ func (r *UpdateServerHostRequest) Validate() error {
 	return ValidateHost(r.Host)
 }
 
+// VLESSTargetScanEvidence is the scan evidence an SNI target was selected from.
+// It travels with the install request so the deployment can detect a material
+// change since that scan (the target's resolved address set or its compatible
+// TLS profile) before applying. A manually entered target carries none and is
+// still revalidated freshly from the deployment-equivalent environment.
+type VLESSTargetScanEvidence struct {
+	Domain              string   `json:"domain"`
+	ResolvedIPs         []string `json:"resolved_ips"`
+	ScannedAt           string   `json:"scanned_at"`
+	Scope               string   `json:"scope"`
+	Status              string   `json:"status"`
+	TLS13               bool     `json:"tls13"`
+	X25519              bool     `json:"x25519"`
+	ALPNH2              bool     `json:"alpn_h2"`
+	NegotiationMeasured bool     `json:"negotiation_measured"`
+}
+
 // VLESSInstallOptions defines installation parameters specific to VLESS+REALITY.
 type VLESSInstallOptions struct {
-	Port          string `json:"port,omitempty"`
-	ServerName    string `json:"server_name,omitempty"`
-	Flow          string `json:"flow"`
-	FlowSet       bool   `json:"-"`
-	EngineProfile string `json:"engine_profile,omitempty"`
+	Port          string                   `json:"port,omitempty"`
+	ServerName    string                   `json:"server_name,omitempty"`
+	Flow          string                   `json:"flow"`
+	FlowSet       bool                     `json:"-"`
+	EngineProfile string                   `json:"engine_profile,omitempty"`
+	ScanEvidence  *VLESSTargetScanEvidence `json:"scan_evidence,omitempty"`
 }
 
 // UnmarshalJSON preserves awareness of whether the "flow" field was explicitly present in the JSON payload.

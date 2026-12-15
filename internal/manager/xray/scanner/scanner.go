@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"errors"
@@ -39,22 +40,27 @@ var DefaultCandidateDomains = []string{
 // X25519-only retry when one happened); it is absent when the candidate was
 // never probed.
 type ScanResult struct {
-	cause               error
-	Domain              string `json:"domain"`
-	Country             string `json:"country,omitempty"`
-	ASN                 uint32 `json:"asn,omitempty"`
-	RTTMS               *int64 `json:"rtt_ms,omitempty"`
-	TLS13               bool   `json:"tls13"`
-	Curve               string `json:"curve,omitempty"`
-	X25519              bool   `json:"x25519"`
-	ALPN                string `json:"alpn,omitempty"`
-	ALPNH2              bool   `json:"alpn_h2"`
-	NegotiationMeasured bool   `json:"negotiation_measured"`
-	PassedGeoFilter     bool   `json:"passed_geo_filter"`
-	ProximityScore      int    `json:"proximity_score,omitempty"`
-	SampleCount         int    `json:"sample_count,omitempty"`
-	Status              string `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "canceled"
-	Reason              string `json:"reason,omitempty"`
+	cause  error
+	Domain string `json:"domain"`
+	// ResolvedIPs is the sorted set of IPv4 addresses the candidate resolved to
+	// in the environment that resolved it (the deployment host when the caller
+	// resolves there). It is the address set the deployed configuration depends
+	// on, and is absent when resolution failed.
+	ResolvedIPs         []string `json:"resolved_ips,omitempty"`
+	Country             string   `json:"country,omitempty"`
+	ASN                 uint32   `json:"asn,omitempty"`
+	RTTMS               *int64   `json:"rtt_ms,omitempty"`
+	TLS13               bool     `json:"tls13"`
+	Curve               string   `json:"curve,omitempty"`
+	X25519              bool     `json:"x25519"`
+	ALPN                string   `json:"alpn,omitempty"`
+	ALPNH2              bool     `json:"alpn_h2"`
+	NegotiationMeasured bool     `json:"negotiation_measured"`
+	PassedGeoFilter     bool     `json:"passed_geo_filter"`
+	ProximityScore      int      `json:"proximity_score,omitempty"`
+	SampleCount         int      `json:"sample_count,omitempty"`
+	Status              string   `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "canceled"
+	Reason              string   `json:"reason,omitempty"`
 }
 
 // ScanReport encapsulates scan results against a target server.
@@ -85,6 +91,10 @@ type ScannerOptions struct {
 	GeoDB       *geodb.GeoDB
 	RootCAs     *x509.CertPool
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// ResolveDomain resolves a candidate domain to IPv4 addresses. Nil uses the
+	// panel resolver. Callers measuring from a deployment host set this so the
+	// reported addresses are the ones that host resolves.
+	ResolveDomain func(ctx context.Context, domain string) ([]net.IP, error)
 }
 
 // calculateProximityScore ranks candidate domains by locality, treating Anycast CDNs as graceful fallback.
@@ -177,7 +187,7 @@ func ScanSNI(ctx context.Context, serverHost string, opts ScannerOptions) (*Scan
 				default:
 				}
 
-				res := scanCandidateDomain(ctx, domain, serverIP, serverCountry, serverASN, geoDB, timeout, opts.RootCAs, opts.DialContext)
+				res := scanCandidateDomain(ctx, domain, serverIP, serverCountry, serverASN, geoDB, timeout, opts.RootCAs, opts.DialContext, opts.ResolveDomain)
 				resultsChan <- res
 			}
 		}()
@@ -263,19 +273,21 @@ func scanCandidateDomain(
 	timeout time.Duration,
 	rootCAs *x509.CertPool,
 	dialContext func(ctx context.Context, network, addr string) (net.Conn, error),
+	resolveDomain func(ctx context.Context, domain string) ([]net.IP, error),
 ) ScanResult {
 	// 1. Resolve domain A record
 	resolveCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	ips, err := net.DefaultResolver.LookupIP(resolveCtx, "ip4", domain)
-	if err != nil || len(ips) == 0 {
+	ips, err := resolveCandidateIPv4(resolveCtx, domain, resolveDomain)
+	if err != nil {
 		return ScanResult{
 			Domain: domain,
 			Status: "dns_failed",
 			Reason: fmt.Sprintf("DNS resolution failed: %v", err),
 		}
 	}
+	resolvedIPs := ipv4Strings(ips)
 	candIP := ips[0]
 
 	// 2. Validate Geo / ASN proximity
@@ -283,6 +295,7 @@ func scanCandidateDomain(
 	if !passed {
 		return ScanResult{
 			Domain:          domain,
+			ResolvedIPs:     resolvedIPs,
 			Country:         candCountry,
 			ASN:             candASN,
 			PassedGeoFilter: false,
@@ -321,6 +334,7 @@ func scanCandidateDomain(
 		}
 		return ScanResult{
 			Domain:              domain,
+			ResolvedIPs:         resolvedIPs,
 			Country:             candCountry,
 			ASN:                 candASN,
 			RTTMS:               rttMS,
@@ -341,6 +355,7 @@ func scanCandidateDomain(
 
 	return ScanResult{
 		Domain:              domain,
+		ResolvedIPs:         resolvedIPs,
 		Country:             candCountry,
 		ASN:                 candASN,
 		RTTMS:               rttMS,
@@ -356,4 +371,97 @@ func scanCandidateDomain(
 		Status:              "ok",
 		Reason:              geoReason,
 	}
+}
+
+// resolveCandidateIPv4 resolves a candidate domain with the caller's resolver
+// when one is set, otherwise with the panel resolver, and returns the sorted
+// IPv4 address set.
+func resolveCandidateIPv4(ctx context.Context, domain string, resolve func(context.Context, string) ([]net.IP, error)) ([]net.IP, error) {
+	var ips []net.IP
+	var err error
+	if resolve != nil {
+		ips, err = resolve(ctx, domain)
+	} else {
+		ips, err = net.DefaultResolver.LookupIP(ctx, "ip4", domain)
+	}
+	if err != nil {
+		return nil, err
+	}
+	v4s := canonicalIPv4s(ips)
+	if len(v4s) == 0 {
+		return nil, errors.New("no IPv4 address")
+	}
+	return v4s, nil
+}
+
+func canonicalIPv4s(ips []net.IP) []net.IP {
+	seen := make(map[string]struct{}, len(ips))
+	out := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		v4 := ip.To4()
+		if v4 == nil {
+			continue
+		}
+		key := v4.String()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, v4)
+	}
+	sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i], out[j]) < 0 })
+	return out
+}
+
+func ipv4Strings(ips []net.IP) []string {
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, ip.String())
+	}
+	return out
+}
+
+// ResolveOnHost returns a candidate resolver that resolves IPv4 addresses on the
+// deployment host over SSH, so scan evidence and its revalidation describe the
+// addresses the deployment host resolves rather than the panel's view. Remote
+// command output is parsed locally and remote stderr is never carried into an
+// error.
+func ResolveOnHost(client ssh.SSHClient) func(ctx context.Context, host string) ([]net.IP, error) {
+	return func(ctx context.Context, host string) ([]net.IP, error) {
+		if client == nil {
+			return nil, errors.New("no SSH client for deployment host resolution")
+		}
+		cmd := fmt.Sprintf("getent ahostsv4 %s", ssh.EscapeShellArg(host))
+		out, _, code, err := client.RunCommand(ctx, cmd)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %s on deployment host: %w", host, err)
+		}
+		if code != 0 {
+			return nil, fmt.Errorf("resolve %s on deployment host: resolver exited %d", host, code)
+		}
+		ips := parseGetentIPv4(out)
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("resolve %s on deployment host: no IPv4 address", host)
+		}
+		return ips, nil
+	}
+}
+
+func parseGetentIPv4(out string) []net.IP {
+	var ips []net.IP
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		ip := net.ParseIP(fields[0])
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		ips = append(ips, ip)
+	}
+	return canonicalIPv4s(ips)
 }

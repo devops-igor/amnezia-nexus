@@ -116,6 +116,7 @@ type XrayManager struct {
 	serverLocks         *awg.ServerLockRegistry
 	vlessProbeFn        VLESSProbeFunc
 	vlessTrafficProbeFn VLESSProbeFunc
+	targetRevalidator   TargetRevalidatorFn
 	mu                  sync.Mutex
 }
 
@@ -158,6 +159,14 @@ func (m *XrayManager) SetVLESSTrafficProbeFunc(fn VLESSProbeFunc) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.vlessTrafficProbeFn = fn
+}
+
+// SetTargetRevalidator configures the deployment-equivalent revalidation run
+// before an Xray configuration change. Nil restores the SSH-backed default.
+func (m *XrayManager) SetTargetRevalidator(fn TargetRevalidatorFn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.targetRevalidator = fn
 }
 
 // recentClients is package-level so every manager instance (HTTP handlers, reconciler,

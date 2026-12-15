@@ -378,6 +378,34 @@ function vlessSniTargetConfirmed() {
     return value !== '' && vlessSniTargetChosen === value;
 }
 
+/**
+ * Scan evidence for the target currently chosen from a scan, or null when the
+ * target is a manual entry. The install request carries it so the server can
+ * refuse a target whose resolved address set or compatible TLS profile changed
+ * since the scan; a manual target carries none and is revalidated freshly from
+ * the deployment environment instead.
+ */
+function vlessSniSelectedEvidence() {
+    if (!vlessSniSelected || !vlessSniReport) return null;
+    const input = vlessSniEl('installVlessSni');
+    if (!input || String(input.value || '').trim() !== vlessSniSelected) return null;
+    const result = vlessSniResults(vlessSniReport).find(function(r) {
+        return r && r.domain === vlessSniSelected && r.status === 'ok';
+    });
+    if (!result) return null;
+    return {
+        domain: result.domain,
+        resolved_ips: Array.isArray(result.resolved_ips) ? result.resolved_ips.slice() : [],
+        scanned_at: vlessSniReport.scanned_at || '',
+        scope: vlessSniReport.scope || '',
+        status: result.status,
+        tls13: result.tls13 === true,
+        x25519: result.x25519 === true,
+        alpn_h2: result.alpn_h2 === true,
+        negotiation_measured: result.negotiation_measured === true,
+    };
+}
+
 // Retire any in-flight scan: advancing the sequence makes its answer inert and
 // aborting the request releases it. Shared by cancel, reset and the start of a
 // new scan.
