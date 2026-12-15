@@ -3,8 +3,8 @@
 // Presents the scan evidence inside the existing deployment dialog and lets the
 // administrator choose a candidate explicitly: a scan never writes the SNI
 // input, and only a click on an offered candidate replaces it. Evidence that is
-// stale, of unknown origin, or measured from the panel host instead of the
-// deployment environment is shown but cannot be selected.
+// stale, not measured from the deployment host, or of unknown origin is shown
+// but cannot be selected.
 
 // Evidence older than this is stale and cannot be selected. The symmetric
 // window tolerates ordinary clock skew between the panel and the browser.
@@ -14,27 +14,31 @@ const VLESS_SNI_FRESHNESS_MS = 10 * 60 * 1000;
 // rejected entry, so a status this build does not know is never offered.
 const VLESS_SNI_RESULT_STATUS = {
     ok: { labelKey: 'sni_scan_status_compatible', badge: 'badge-success' },
-    tls_failed: { labelKey: 'sni_scan_status_incompatible', badge: 'badge-danger' },
+    tls_failed: { labelKey: 'sni_scan_status_rejected', badge: 'badge-danger' },
     rejected_geo_mismatch: { labelKey: 'sni_scan_status_rejected', badge: 'badge-warn' },
     dns_failed: { labelKey: 'sni_scan_status_rejected', badge: 'badge-warn' },
-    canceled: { labelKey: 'sni_scan_status_cancelled', badge: 'badge-warn' },
+    canceled: { labelKey: 'gigahost_status_stage_cancelled', badge: 'badge-warn' },
 };
 const VLESS_SNI_UNKNOWN_RESULT_STATUS = { labelKey: 'sni_scan_status_rejected', badge: 'badge-warn' };
 
-// Dialog states as data: each names the message that says what it means and
-// what the operator can do. Only these states offer candidate selection.
+// Dialog states as data: each names the label that says what it means, and
+// only the states a compatible candidate can be chosen from offer selection.
+// A state that reuses an existing label reuses the one whose meaning is that
+// state, so a state added later still lands in the gate and the message once.
 const VLESS_SNI_STATES = {
     idle: { messageKey: '', selectable: false },
-    loading: { messageKey: 'sni_scan_state_loading', selectable: false },
-    cancelled: { messageKey: 'sni_scan_state_cancelled', selectable: false },
-    error: { messageKey: 'sni_scan_state_error', selectable: false },
+    loading: { messageKey: 'policy_panel_loading', selectable: false },
+    cancelled: { messageKey: 'gigahost_status_stage_cancelled', selectable: false },
+    error: { messageKey: 'error', selectable: false },
     unavailable: { messageKey: 'sni_scan_state_unavailable', selectable: false },
     empty: { messageKey: 'sni_scan_state_empty', selectable: false },
-    all_rejected: { messageKey: 'sni_scan_state_all_rejected', selectable: false },
+    all_rejected: { messageKey: 'sni_scan_state_results', selectable: false },
     stale: { messageKey: 'sni_scan_state_stale', selectable: false },
-    partial: { messageKey: 'sni_scan_state_partial', selectable: true },
-    complete: { messageKey: 'sni_scan_state_complete', selectable: true },
+    partial: { messageKey: 'sni_scan_state_results', selectable: true },
+    complete: { messageKey: 'sni_scan_state_results', selectable: true },
 };
+// States whose message states the compatible and rejected counts.
+const VLESS_SNI_COUNT_STATES = ['partial', 'complete', 'all_rejected'];
 
 let vlessSniState = 'idle';
 let vlessSniReport = null;
@@ -64,29 +68,25 @@ function vlessSniResults(report) {
     return (report && Array.isArray(report.results)) ? report.results : [];
 }
 
-// Only a measurement taken from the deployment environment (through the SSH
-// tunnel) is selectable; panel-side and unknown origins are unavailable.
-function vlessSniOrigin(report) {
-    if (!report || report.provider_absent || report.not_measured) {
-        return { key: 'provider_absent', selectable: false, detailKey: 'sni_scan_unavailable_provider_absent' };
-    }
-    if (report.fallback_to_panel || report.scope === 'panel_side_proximity') {
-        return {
-            key: 'panel',
-            selectable: false,
-            detailKey: report.fallback_to_panel ? 'sni_scan_unavailable_panel_fallback' : 'sni_scan_unavailable_panel',
-        };
-    }
-    if (report.scope === 'ssh_tunneled_proximity') {
-        return { key: 'ssh_tunnel', selectable: true, detailKey: '' };
-    }
-    return { key: 'unknown', selectable: false, detailKey: 'sni_scan_unavailable_unknown_origin' };
+function vlessSniCompatCounts(report) {
+    const results = vlessSniResults(report);
+    const compatible = results.filter(function(r) { return r && r.status === 'ok'; }).length;
+    return { total: results.length, compatible: compatible, rejected: results.length - compatible };
 }
 
-function vlessSniOriginLabel(origin) {
-    if (origin.key === 'ssh_tunnel') return vlessSniLabel('sni_scan_origin_ssh_tunnel');
-    if (origin.key === 'panel') return vlessSniLabel('sni_scan_origin_panel');
-    return vlessSniLabel('sni_scan_origin_unknown');
+// Only a measurement taken from the deployment environment (through the SSH
+// tunnel) is selectable; panel-side, unmeasured and unknown origins are not.
+function vlessSniOrigin(report) {
+    if (!report || report.provider_absent || report.not_measured) {
+        return { key: 'provider_absent', selectable: false };
+    }
+    if (report.fallback_to_panel || report.scope === 'panel_side_proximity') {
+        return { key: 'panel', selectable: false };
+    }
+    if (report.scope === 'ssh_tunneled_proximity') {
+        return { key: 'ssh_tunnel', selectable: true };
+    }
+    return { key: 'unknown', selectable: false };
 }
 
 function vlessSniIsFresh(report, nowMs) {
@@ -102,30 +102,22 @@ function vlessSniIsFresh(report, nowMs) {
 function vlessSniClassify(report, nowMs) {
     if (!vlessSniOrigin(report).selectable) return 'unavailable';
     if (!vlessSniIsFresh(report, nowMs)) return 'stale';
-    const results = vlessSniResults(report);
-    if (results.length === 0) return 'empty';
-    const compatible = results.filter(function(r) { return r && r.status === 'ok'; }).length;
-    if (compatible === 0) return 'all_rejected';
-    if (compatible < results.length) return 'partial';
+    const counts = vlessSniCompatCounts(report);
+    if (counts.total === 0) return 'empty';
+    if (counts.compatible === 0) return 'all_rejected';
+    if (counts.compatible < counts.total) return 'partial';
     return 'complete';
 }
 
 function vlessSniMessage(state, report, detail) {
-    const results = vlessSniResults(report);
-    const compatible = results.filter(function(r) { return r && r.status === 'ok'; }).length;
-    if (state === 'partial') {
-        return vlessSniLabel('sni_scan_state_partial', {
-            compatible: compatible,
-            rejected: results.length - compatible,
-        });
+    const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
+    if (!def.messageKey) return '';
+    if (VLESS_SNI_COUNT_STATES.indexOf(state) !== -1) {
+        const counts = vlessSniCompatCounts(report);
+        return vlessSniLabel(def.messageKey, { compatible: counts.compatible, rejected: counts.rejected });
     }
-    if (state === 'complete') {
-        return vlessSniLabel('sni_scan_state_complete', { compatible: compatible });
-    }
-    if (state === 'error') {
-        return vlessSniLabel('sni_scan_state_error', { detail: detail || '' });
-    }
-    return VLESS_SNI_STATES[state] ? vlessSniLabel(VLESS_SNI_STATES[state].messageKey) : '';
+    const message = vlessSniLabel(def.messageKey);
+    return (state === 'error' && detail) ? message + ': ' + detail : message;
 }
 
 function vlessSniCompatDetails(result) {
@@ -137,6 +129,14 @@ function vlessSniCompatDetails(result) {
     ];
     if (result.curve) parts.push('curve ' + result.curve);
     return parts.join(' · ');
+}
+
+function vlessSniAppendText(parent, className, text) {
+    const el = document.createElement('div');
+    el.className = className;
+    el.textContent = text;
+    parent.appendChild(el);
+    return el;
 }
 
 function vlessSniResultRow(result, selectable) {
@@ -176,111 +176,78 @@ function vlessSniResultRow(result, selectable) {
     }
     li.appendChild(head);
 
-    const metaParts = [];
-    if (typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms)) {
-        metaParts.push(vlessSniLabel('sni_scan_row_duration', { ms: result.rtt_ms }));
-    } else {
-        metaParts.push(vlessSniLabel('sni_scan_row_duration_unavailable'));
-    }
-    if (typeof result.sample_count === 'number' && Number.isFinite(result.sample_count) && result.sample_count > 0) {
-        metaParts.push(vlessSniLabel('sni_scan_row_samples', { count: result.sample_count }));
-    } else {
-        metaParts.push(vlessSniLabel('sni_scan_row_not_probed'));
-    }
+    // Observed duration, or "Not measured" when the candidate was rejected
+    // before any probe ran.
+    const duration = (typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms))
+        ? result.rtt_ms + ' ' + vlessSniLabel('vpn_unit_ms')
+        : vlessSniLabel('vpn_diag_not_measured');
+    const metaParts = [vlessSniLabel('vpn_diag_duration') + ': ' + duration];
     if (result.country || result.asn) {
         metaParts.push([result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · '));
     }
-    const meta = document.createElement('div');
-    meta.className = 'sni-scan-item-meta';
-    meta.textContent = metaParts.join(' · ');
-    li.appendChild(meta);
+    vlessSniAppendText(li, 'sni-scan-item-meta', metaParts.join(' · '));
 
     const compat = vlessSniCompatDetails(result);
     if (compat) {
-        const compatEl = document.createElement('div');
-        compatEl.className = 'sni-scan-item-meta';
-        compatEl.textContent = vlessSniLabel('sni_scan_row_compatibility', { details: compat });
-        li.appendChild(compatEl);
+        vlessSniAppendText(li, 'sni-scan-item-meta', compat);
     }
-
+    // The server's reason: the rejection reason for a rejected candidate, the
+    // geo filter's note for an accepted one.
     const reason = (typeof result.reason === 'string') ? result.reason : '';
-    if (!compatible) {
-        const reasonEl = document.createElement('div');
-        reasonEl.className = 'sni-scan-item-reason';
-        reasonEl.textContent = vlessSniLabel('sni_scan_rejection_reason', {
-            reason: reason || vlessSniLabel(statusMeta.labelKey),
-        });
-        li.appendChild(reasonEl);
-    } else if (reason) {
-        const noteEl = document.createElement('div');
-        noteEl.className = 'sni-scan-item-reason';
-        noteEl.textContent = vlessSniLabel('sni_scan_row_note', { note: reason });
-        li.appendChild(noteEl);
+    if (reason) {
+        vlessSniAppendText(li, 'sni-scan-item-reason', reason);
     }
     return li;
 }
 
-function vlessSniAppendMeta(metaEl, text) {
-    const item = document.createElement('div');
-    item.className = 'sni-scan-meta-item';
-    item.textContent = text;
-    metaEl.appendChild(item);
-}
-
-function vlessSniRenderMeta(metaEl, state, report) {
+function vlessSniRenderMeta(metaEl, report) {
     metaEl.textContent = '';
     if (!report) return;
-    const origin = vlessSniOrigin(report);
-    vlessSniAppendMeta(metaEl, vlessSniLabel('sni_scan_origin_value', {
-        origin: vlessSniOriginLabel(origin),
-    }));
-
-    const timeItem = document.createElement('div');
-    timeItem.className = 'sni-scan-meta-item';
-    timeItem.appendChild(document.createTextNode(vlessSniLabel('sni_scan_measured_at_label') + ': '));
-    const timeEl = document.createElement('time');
-    if (typeof report.scanned_at === 'string' && report.scanned_at !== '') {
-        timeEl.setAttribute('datetime', report.scanned_at);
-        const parsed = new Date(report.scanned_at);
-        timeEl.textContent = Number.isFinite(parsed.getTime())
-            ? parsed.toLocaleString()
-            : vlessSniLabel('sni_scan_measured_at_unknown');
-    } else {
-        timeEl.textContent = vlessSniLabel('sni_scan_measured_at_unknown');
-    }
-    timeItem.appendChild(timeEl);
-    metaEl.appendChild(timeItem);
-
     const results = vlessSniResults(report);
+    const origin = vlessSniOrigin(report);
+    if (origin.key === 'ssh_tunnel') {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_tunnel'));
+    } else if (origin.key === 'panel') {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_panel'));
+    } else if (origin.key === 'unknown') {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_unknown'));
+    }
+
+    const hasScannedAt = typeof report.scanned_at === 'string' && report.scanned_at !== '';
+    if (hasScannedAt || results.length > 0) {
+        const timeItem = document.createElement('div');
+        timeItem.className = 'sni-scan-meta-item';
+        timeItem.appendChild(document.createTextNode(vlessSniLabel('policy_client_field_evaluated') + ': '));
+        const timeEl = document.createElement('time');
+        timeEl.textContent = vlessSniLabel('container_status_unknown');
+        if (hasScannedAt) {
+            timeEl.setAttribute('datetime', report.scanned_at);
+            const parsed = new Date(report.scanned_at);
+            if (Number.isFinite(parsed.getTime())) {
+                timeEl.textContent = parsed.toLocaleString();
+            }
+        }
+        timeItem.appendChild(timeEl);
+        metaEl.appendChild(timeItem);
+    }
+
     let maxSamples = 0;
     results.forEach(function(r) {
         if (r && typeof r.sample_count === 'number' && Number.isFinite(r.sample_count) && r.sample_count > maxSamples) {
             maxSamples = r.sample_count;
         }
     });
-    vlessSniAppendMeta(metaEl, maxSamples > 0
-        ? vlessSniLabel('sni_scan_samples', { count: maxSamples })
-        : vlessSniLabel('sni_scan_samples_none'));
-
-    if (origin.key === 'ssh_tunnel') {
-        vlessSniAppendMeta(metaEl, vlessSniLabel('sni_scan_duration_scope_tunnel'));
-    } else if (origin.key === 'panel') {
-        vlessSniAppendMeta(metaEl, vlessSniLabel('sni_scan_duration_scope_panel'));
-    } else if (results.length > 0) {
-        vlessSniAppendMeta(metaEl, vlessSniLabel('sni_scan_duration_scope_unknown'));
+    if (maxSamples > 0) {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_samples', { count: maxSamples }));
     }
-
     if (report.server_ip) {
-        vlessSniAppendMeta(metaEl, vlessSniLabel('sni_scan_server_endpoint', { ip: report.server_ip }));
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('gigahost_status_address') + ': ' + report.server_ip);
     }
     if (report.server_country || report.server_asn) {
-        vlessSniAppendMeta(metaEl, vlessSniLabel('sni_scan_geo_note'));
-    }
-    if (state === 'unavailable' && origin.detailKey) {
-        vlessSniAppendMeta(metaEl, vlessSniLabel(origin.detailKey));
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_geo_note'));
     }
     if (report.warning) {
-        vlessSniAppendMeta(metaEl, vlessSniLabel('sni_scan_diagnostic_warning', { warning: report.warning }));
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('vpn_fwd_warning') + ': ' + report.warning);
     }
 }
 
@@ -291,11 +258,11 @@ function vlessSniRenderActions(actionsEl, state) {
     btn.className = 'btn btn-secondary btn-sm';
     if (state === 'loading') {
         btn.id = 'vlessScanCancelBtn';
-        btn.textContent = vlessSniLabel('sni_scan_cancel_button');
+        btn.textContent = vlessSniLabel('cancel');
         btn.addEventListener('click', cancelVlessSniScan);
     } else {
         btn.id = 'vlessScanRetryBtn';
-        btn.textContent = vlessSniLabel('sni_scan_retry_button');
+        btn.textContent = vlessSniLabel('deploy_retry_btn');
         btn.addEventListener('click', startVlessSniScan);
     }
     actionsEl.appendChild(btn);
@@ -336,7 +303,7 @@ function vlessSniRender(state, options) {
         if (opts.announcement) message = message ? message + ' ' + opts.announcement : opts.announcement;
         statusEl.textContent = message;
     }
-    if (metaEl) vlessSniRenderMeta(metaEl, state, report);
+    if (metaEl) vlessSniRenderMeta(metaEl, report);
     if (actionsEl) vlessSniRenderActions(actionsEl, state);
     if (resultsEl) {
         resultsEl.textContent = '';
@@ -383,20 +350,24 @@ function onVlessSniInputChanged() {
     }
 }
 
+// Retire any in-flight scan: advancing the sequence makes its answer inert and
+// aborting the request releases it. Shared by cancel, reset and the start of a
+// new scan.
+function vlessSniRetireRequest() {
+    const controller = vlessSniAbort;
+    vlessSniAbort = null;
+    vlessSniRequestSeq++;
+    if (!controller) return;
+    try {
+        controller.abort();
+    } catch (err) {
+        // Already superseded by the sequence check.
+    }
+}
+
 function cancelVlessSniScan() {
     if (vlessSniState !== 'loading') return;
-    if (vlessSniAbort) {
-        const controller = vlessSniAbort;
-        vlessSniAbort = null;
-        vlessSniRequestSeq++;
-        try {
-            controller.abort();
-        } catch (err) {
-            // Already superseded by the sequence check.
-        }
-    } else {
-        vlessSniRequestSeq++;
-    }
+    vlessSniRetireRequest();
     vlessSniReport = null;
     vlessSniSelected = '';
     vlessSniRender('cancelled', {});
@@ -406,32 +377,15 @@ function cancelVlessSniScan() {
 // the administrator left it; only the previous session's evidence and any
 // in-flight scan are retired.
 function resetVlessSniScanEvidence() {
-    if (vlessSniAbort) {
-        const controller = vlessSniAbort;
-        vlessSniAbort = null;
-        vlessSniRequestSeq++;
-        try {
-            controller.abort();
-        } catch (err) {
-            // Already superseded by the sequence check.
-        }
-    } else {
-        vlessSniRequestSeq++;
-    }
+    vlessSniRetireRequest();
     vlessSniReport = null;
     vlessSniSelected = '';
     vlessSniRender('idle', {});
 }
 
 async function startVlessSniScan() {
-    const seq = ++vlessSniRequestSeq;
-    if (vlessSniAbort) {
-        try {
-            vlessSniAbort.abort();
-        } catch (err) {
-            // Superseded by this new scan.
-        }
-    }
+    vlessSniRetireRequest();
+    const seq = vlessSniRequestSeq;
     const controller = (typeof AbortController === 'function') ? new AbortController() : null;
     vlessSniAbort = controller;
     vlessSniReport = null;
@@ -455,7 +409,7 @@ async function startVlessSniScan() {
     if (seq !== vlessSniRequestSeq) return;
     vlessSniAbort = null;
     if (!res || typeof res !== 'object') {
-        vlessSniRender('error', { detail: vlessSniLabel('sni_scan_empty_response') });
+        vlessSniRender('error', { detail: vlessSniLabel('policy_no_error_detail') });
         return;
     }
     vlessSniReport = res;
