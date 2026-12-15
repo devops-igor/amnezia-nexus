@@ -18,7 +18,6 @@ import (
 	"unicode"
 
 	"github.com/devops-igor/amnezia-nexus/internal/models"
-	"github.com/pkg/sftp"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -91,7 +90,6 @@ type Client struct {
 	// presence is the same wrapper the gossh client uses, kept so validation can
 	// observe which phase of an exchange its budget covered.
 	presence            *presenceConn
-	sftpClient          *sftp.Client
 	isRoot              bool
 	capturedFingerprint string
 	lastActive          atomic.Int64
@@ -200,11 +198,6 @@ func (c *Client) connect(ctx context.Context) error {
 		return err
 	}
 
-	if c.sftpClient != nil {
-		_ = c.sftpClient.Close()
-		c.sftpClient = nil
-	}
-
 	presence := &presenceConn{Conn: sshConn, cfg: c.cfg}
 	c.presence = presence
 	c.sshClient = gossh.NewClient(presence, chans, reqs)
@@ -241,38 +234,59 @@ func (c *Client) buildClientConfig(ctx context.Context) (*gossh.ClientConfig, er
 	}, nil
 }
 
-// getSFTP returns an initialized SFTP client instance, creating one if not present or refreshing if stale.
-func (c *Client) getSFTP() (*sftp.Client, error) {
+// getSFTP opens the SFTP subsystem this operation will use, and for no other.
+//
+// It is never cached: two operations on the same host, even at the same time,
+// get two channels, so neither can retire, stall, cancel or fail the other's
+// requests. A transfer that ends without an answer leaves nothing behind that a
+// later operation has to reclaim — the operation's own channel is closed with it,
+// and what the peer still holds of that channel is unknown to this package.
+func (c *Client) getSFTP(ctx context.Context) (*sftpChannel, error) {
 	c.mu.Lock()
-	cached, transport, closed := c.sftpClient, c.sshClient, c.closed
+	transport, closed := c.sshClient, c.closed
 	c.mu.Unlock()
 	if closed || transport == nil {
 		return nil, ErrNotConnected
 	}
-	if cached != nil {
-		if _, err := cached.Getwd(); err == nil {
-			return cached, nil
+
+	// The channel is built off the caller's goroutine so a peer that withholds
+	// its subsystem answer cannot hold the caller past its own context.
+	//
+	// A completed open then needs an ownership handoff, not a snapshot: a
+	// context read is stale the moment it returns, so it can never decide who
+	// owns the channel. The handoff is the send. opened is unbuffered, so a
+	// send completes only while the caller is still waiting to receive, which
+	// makes "the caller accepted it" and "the caller is gone" mutually
+	// exclusive outcomes: an accepted channel is closed by the operation that
+	// accepted it, and a send nobody takes leaves this goroutine the owner, so
+	// it releases the channel it opened instead of leaving a live session
+	// behind. The context is still sampled once, after the open, so a caller
+	// that had already left is refused without being offered the channel; that
+	// sample can only refuse an open, never publish one.
+	opened := make(chan sftpCallResult[*sftpChannel])
+	go func() {
+		channel, err := openSFTPChannel(ctx, transport)
+		if err == nil && ctx.Err() != nil {
+			channel.close(ctx)
+			channel, err = nil, ctx.Err()
 		}
-		_ = cached.Close()
+		result := sftpCallResult[*sftpChannel]{value: channel, err: err}
+		select {
+		case opened <- result:
+		case <-ctx.Done():
+			channel.close(ctx)
+		}
+	}()
+
+	select {
+	case result := <-opened:
+		if result.err != nil {
+			return nil, fmt.Errorf("failed to initialize sftp client: %w", result.err)
+		}
+		return result.value, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("failed to initialize sftp client: %w", ctx.Err())
 	}
-	candidate, err := sftp.NewClient(transport)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize sftp client: %w", err)
-	}
-	c.mu.Lock()
-	if c.closed || c.sshClient != transport {
-		c.mu.Unlock()
-		_ = candidate.Close()
-		return nil, ErrNotConnected
-	}
-	if current := c.sftpClient; current != nil && current != cached {
-		c.mu.Unlock()
-		_ = candidate.Close()
-		return current, nil
-	}
-	c.sftpClient = candidate
-	c.mu.Unlock()
-	return candidate, nil
 }
 
 // RunCommand executes a command remotely and returns stdout, stderr, and exit code.
@@ -376,11 +390,12 @@ func (c *Client) UploadFile(ctx context.Context, remotePath string, content []by
 		return err
 	}
 	defer c.startOp()()
-	sftpClient, err := c.getSFTP()
+	subsystem, err := c.getSFTP(ctx)
 	if err != nil {
 		return err
 	}
-	return SFTPUpload(ctx, sftpClient, remotePath, content, mode)
+	defer subsystem.close(ctx)
+	return SFTPUpload(ctx, subsystem.client, remotePath, content, mode)
 }
 
 // ErrReplaceOutcomeUnknown reports that an upload may have replaced its
@@ -476,11 +491,12 @@ func (c *Client) DownloadFile(ctx context.Context, remotePath string) ([]byte, e
 		return nil, err
 	}
 	defer c.startOp()()
-	sftpClient, err := c.getSFTP()
+	subsystem, err := c.getSFTP(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return SFTPDownload(ctx, sftpClient, remotePath)
+	defer subsystem.close(ctx)
+	return SFTPDownload(ctx, subsystem.client, remotePath)
 }
 
 // DownloadSudoFile downloads a root-owned remote file, elevating reads for non-root SSH users.
@@ -550,11 +566,12 @@ func (c *Client) FileExists(ctx context.Context, remotePath string) (bool, error
 		return false, err
 	}
 	defer c.startOp()()
-	sftpClient, err := c.getSFTP()
+	subsystem, err := c.getSFTP(ctx)
 	if err != nil {
 		return false, err
 	}
-	return SFTPFileExists(ctx, sftpClient, remotePath)
+	defer subsystem.close(ctx)
+	return SFTPFileExists(ctx, subsystem.client, remotePath)
 }
 
 // TestConnection verifies connectivity and returns OS and kernel details.
@@ -641,31 +658,18 @@ func (c *Client) alive(ctx context.Context) (bool, error) {
 	}
 }
 
-// Close terminates the SFTP and SSH connections.
+// Close terminates the SSH connection. Every SFTP channel an operation opened
+// lives on it, so closing the transport ends them with it.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	c.closed = true
-	sftp := c.sftpClient
 	ssh := c.sshClient
-	c.sftpClient = nil
 	c.sshClient = nil
 	c.presence = nil
 	c.mu.Unlock()
 
-	var errs []error
 	if ssh != nil {
-		if err := ssh.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if sftp != nil {
-		if err := sftp.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
-	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return ssh.Close()
 	}
 	return nil
 }
