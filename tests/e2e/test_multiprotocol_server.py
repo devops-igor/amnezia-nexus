@@ -3,16 +3,16 @@
 Covers:
 - Admin RBAC enforcement on multi-protocol management endpoints (/install, /uninstall, /scan-sni)
 - VLESS+REALITY installation modal UI flow and defaults
-- REALITY SNI scanner UI flow, candidate dropdown, and auto-population
+- REALITY SNI scanner evidence, explicit target selection and scan states
 - NaiveProxy installation modal UI flow, custom port, decoy templates, and submission
 - Protocol uninstallation confirmation modal flow and card state transitions
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import logging
-import time
 from typing import Any, Dict
 import uuid
 
@@ -28,6 +28,31 @@ from tests.e2e.conftest import (
 from tests.e2e.prerequisites import require
 
 logger = logging.getLogger(__name__)
+
+
+def _utc_now_iso() -> str:
+    """Return the current UTC time in the RFC 3339 form the scan API emits."""
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sni_ok_result(domain: str, **overrides: Any) -> Dict[str, Any]:
+    """Build one compatible scan candidate in the API's response shape."""
+    result: Dict[str, Any] = {
+        "domain": domain,
+        "status": "ok",
+        "rtt_ms": 14,
+        "country": "US",
+        "asn": 714,
+        "tls13": True,
+        "x25519": True,
+        "alpn": "h2",
+        "alpn_h2": True,
+        "passed_geo_filter": True,
+        "sample_count": 1,
+        "reason": "country match (US)",
+    }
+    result.update(overrides)
+    return result
 
 
 def _create_scoped_user(
@@ -352,14 +377,15 @@ def test_reality_sni_scanner_ui_flow(
     authenticated_page: Page,
     base_url: str,
 ) -> None:
-    """Verify REALITY SNI scanner UI flow, progress feedback, and candidate selection.
+    """Verify REALITY SNI scan evidence and explicit target selection in the dialog.
 
     Validates that:
-    - Triggering the scan requests candidate domains from the backend scanner.
-    - While scanning, feedback is provided to the user.
-    - Candidate dropdown is populated with tested domains.
-    - Best candidate auto-populates the camouflage SNI input.
-    - Selecting an alternative candidate updates the SNI input.
+    - Triggering the scan requests candidates from the backend scanner.
+    - Evidence is shown compactly: origin, timestamp, compatibility, samples,
+      observed duration and the rejection reason of every rejected candidate.
+    - The prefilled target is never overwritten by a scan.
+    - Selection is explicit: only the candidate's Use this target button writes
+      the input, and a manually typed target survives a rescan.
     """
     page = authenticated_page
     result = api_get(page, "/api/servers")
@@ -375,30 +401,35 @@ def test_reality_sni_scanner_ui_flow(
     modal = page.locator("#installModal")
     expect(modal).to_be_visible()
 
+    scanned_at = _utc_now_iso()
     mock_candidates = {
-        "status": "ok",
+        "scope": "ssh_tunneled_proximity",
+        "scanned_at": scanned_at,
         "server_ip": "198.51.100.1",
+        "server_country": "US",
+        "server_asn": 714,
         "results": [
+            _sni_ok_result("ok-one.example.net"),
+            _sni_ok_result("ok-two.example.net", rtt_ms=26, country="DE", asn=15169),
             {
-                "domain": "gateway.icloud.com",
-                "status": "ok",
-                "rtt_ms": 14,
+                "domain": "bad-tls.example.net",
+                "status": "tls_failed",
+                "rtt_ms": 22,
                 "country": "US",
                 "asn": 714,
+                "tls13": True,
+                "x25519": True,
+                "alpn": "http/1.1",
+                "alpn_h2": False,
+                "sample_count": 1,
+                "reason": "requires ALPN h2 negotiation",
             },
             {
-                "domain": "dl.google.com",
-                "status": "ok",
-                "rtt_ms": 26,
-                "country": "US",
-                "asn": 15169,
-            },
-            {
-                "domain": "swdist.apple.com",
-                "status": "ok",
-                "rtt_ms": 38,
-                "country": "US",
-                "asn": 714,
+                "domain": "geo-rejected.example.net",
+                "status": "rejected_geo_mismatch",
+                "country": "NL",
+                "asn": 12345,
+                "reason": "candidate IP not found in GeoDB",
             },
         ],
     }
@@ -408,7 +439,6 @@ def test_reality_sni_scanner_ui_flow(
     def handle_scan_request(route: Route) -> None:
         nonlocal scan_intercepted
         scan_intercepted = True
-        time.sleep(0.05)
         route.fulfill(
             status=200,
             content_type="application/json",
@@ -418,34 +448,252 @@ def test_reality_sni_scanner_ui_flow(
     page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
 
     try:
-        scan_btn = modal.locator(
-            "#vlessScanBtn, #realityScanBtn, [data-action='scan-reality-sni']"
-        ).first
+        scan_btn = modal.locator("#vlessScanBtn")
         expect(scan_btn).to_be_visible()
 
-        sni_input = modal.locator("#installVlessSni, #vlessSni").first
+        sni_input = modal.locator("#installVlessSni")
         expect(sni_input).to_be_visible()
-
-        # Trigger SNI scan
-        scan_btn.click()
-
-        # Dropdown selector should become visible and populated
-        sni_select = modal.locator("#installVlessSniSelect, #realityScanDropdown").first
-        expect(sni_select).to_be_visible()
-
-        # Verify best candidate auto-populated into input
         expect(sni_input).to_have_value("gateway.icloud.com")
 
-        # Select second candidate from dropdown
-        sni_select.select_option("dl.google.com")
-        sni_select.dispatch_event("change")
+        scan_btn.click()
 
-        # Assert SNI input updated with newly chosen domain
-        expect(sni_input).to_have_value("dl.google.com")
+        region = modal.locator("#vlessScanRegion")
+        expect(region).to_be_visible()
+        expect(region).to_have_attribute("data-state", "partial")
+
+        # The prefilled target is neither replaced nor applied silently.
+        expect(sni_input).to_have_value("gateway.icloud.com")
+
+        # Evidence metadata and every rejection reason are shown.
+        expect(region).to_contain_text("deployment host (probed through an SSH tunnel)")
+        expect(region).to_contain_text("Observed duration includes SSH transport overhead")
+        expect(region).to_contain_text("Samples: 1 per probed candidate")
+        expect(region).to_contain_text("Server endpoint: 198.51.100.1")
+        expect(region).to_contain_text("2 compatible and 2 rejected")
+        expect(region.locator("time")).to_have_attribute("datetime", scanned_at)
+        expect(region).to_contain_text("Rejection reason: requires ALPN h2 negotiation")
+        expect(region).to_contain_text("Rejection reason: candidate IP not found in GeoDB")
+        expect(region).to_contain_text("Not probed")
+
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(4)
+        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(2)
+
+        # Selecting a candidate is an explicit click.
+        modal.locator('button[data-sni-select="ok-two.example.net"]').click()
+        expect(sni_input).to_have_value("ok-two.example.net")
+        expect(
+            modal.locator('#vlessScanResults li[data-domain="ok-two.example.net"]')
+        ).to_have_attribute("data-selected", "true")
+        expect(region).to_contain_text("Selected ok-two.example.net as the target.")
+
+        # A manually typed target is preserved across a rescan.
+        sni_input.fill("manual.example.com")
+        expect(
+            modal.locator('#vlessScanResults li[data-domain="ok-two.example.net"]')
+        ).to_have_attribute("data-selected", "false")
+        scan_btn.click()
+        expect(region).to_have_attribute("data-state", "partial")
+        expect(sni_input).to_have_value("manual.example.com")
+
+        # Choosing after the rescan is again explicit.
+        modal.locator('button[data-sni-select="ok-one.example.net"]').click()
+        expect(sni_input).to_have_value("ok-one.example.net")
 
         # Verify scan button is re-enabled
         expect(scan_btn).to_be_enabled()
         assert scan_intercepted, "REALITY scan API route was not triggered by UI button"
+    finally:
+        page.unroute("**/api/servers/*/reality/scan-sni")
+        modal.locator(".modal-close").click()
+        expect(modal).not_to_be_visible()
+
+
+@pytest.mark.e2e
+def test_reality_sni_scan_evidence_states(
+    authenticated_page: Page,
+    base_url: str,
+) -> None:
+    """Browser coverage for the scan states the operator actually reaches.
+
+    Empty (no candidates), all rejected, SSH failure (panel-side fallback is
+    unavailable evidence) and stale evidence each say what they mean, offer no
+    selectable candidate, and preserve the target the operator typed.
+    """
+    page = authenticated_page
+    result = api_get(page, "/api/servers")
+    servers = result if isinstance(result, list) else result.get("servers", [])
+    require(servers, "No servers available to test REALITY SNI scan states")
+
+    server_id = servers[0]["id"]
+    page.goto(f"{base_url}/server/{server_id}")
+    page.wait_for_load_state("networkidle")
+
+    page.evaluate("openInstallModal('vless')")
+    modal = page.locator("#installModal")
+    expect(modal).to_be_visible()
+
+    state: Dict[str, Any] = {"body": {}}
+
+    def handle_scan_request(route: Route) -> None:
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(state["body"]),
+        )
+
+    page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
+
+    try:
+        scan_btn = modal.locator("#vlessScanBtn")
+        region = modal.locator("#vlessScanRegion")
+        sni_input = modal.locator("#installVlessSni")
+        sni_input.fill("typed.example.com")
+
+        # No candidates tested.
+        state["body"] = {
+            "scope": "ssh_tunneled_proximity",
+            "scanned_at": _utc_now_iso(),
+            "server_ip": "198.51.100.1",
+            "results": [],
+        }
+        scan_btn.click()
+        expect(region).to_have_attribute("data-state", "empty")
+        expect(region).to_contain_text("tested no candidates")
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(0)
+        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
+        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
+        expect(sni_input).to_have_value("typed.example.com")
+
+        # All tested candidates rejected.
+        state["body"] = {
+            "scope": "ssh_tunneled_proximity",
+            "scanned_at": _utc_now_iso(),
+            "server_ip": "198.51.100.1",
+            "results": [
+                {
+                    "domain": "dns-failed.example.net",
+                    "status": "dns_failed",
+                    "reason": "DNS resolution failed: no such host",
+                },
+                {
+                    "domain": "tls-failed.example.net",
+                    "status": "tls_failed",
+                    "rtt_ms": 31,
+                    "tls13": True,
+                    "x25519": False,
+                    "alpn": "h2",
+                    "sample_count": 1,
+                    "reason": "requires X25519 key exchange",
+                },
+            ],
+        }
+        scan_btn.click()
+        expect(region).to_have_attribute("data-state", "all_rejected")
+        expect(region).to_contain_text("none is compatible")
+        expect(region).to_contain_text("Rejection reason: DNS resolution failed")
+        expect(region).to_contain_text("Rejection reason: requires X25519 key exchange")
+        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
+        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
+        expect(sni_input).to_have_value("typed.example.com")
+
+        # SSH failure: the API fell back to panel-side probing.
+        state["body"] = {
+            "scope": "panel_side_proximity",
+            "fallback_to_panel": True,
+            "warning": "SSH tunnel unavailable; probe conducted from panel host",
+            "scanned_at": _utc_now_iso(),
+            "server_ip": "198.51.100.1",
+            "results": [_sni_ok_result("panel-ok.example.net")],
+        }
+        scan_btn.click()
+        expect(region).to_have_attribute("data-state", "unavailable")
+        expect(region).to_contain_text("No measurement from the deployment environment is available")
+        expect(region).to_contain_text("Measurement origin: panel host")
+        expect(region).to_contain_text("SSH tunnel unavailable; probe conducted from panel host")
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(1)
+        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
+        expect(sni_input).to_have_value("typed.example.com")
+
+        # Stale evidence cannot be selected.
+        state["body"] = {
+            "scope": "ssh_tunneled_proximity",
+            "scanned_at": "2020-01-01T00:00:00Z",
+            "server_ip": "198.51.100.1",
+            "results": [_sni_ok_result("old.example.net")],
+        }
+        scan_btn.click()
+        expect(region).to_have_attribute("data-state", "stale")
+        expect(region).to_contain_text("stale or its measurement time cannot be verified")
+        expect(region).to_contain_text("Run the scan again")
+        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
+        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
+        expect(sni_input).to_have_value("typed.example.com")
+    finally:
+        page.unroute("**/api/servers/*/reality/scan-sni")
+        modal.locator(".modal-close").click()
+        expect(modal).not_to_be_visible()
+
+
+@pytest.mark.e2e
+def test_reality_sni_scan_can_be_cancelled(
+    authenticated_page: Page,
+    base_url: str,
+) -> None:
+    """Cancelling an in-flight scan keeps the target and offers a retry."""
+    page = authenticated_page
+    result = api_get(page, "/api/servers")
+    servers = result if isinstance(result, list) else result.get("servers", [])
+    require(servers, "No servers available to test REALITY SNI cancellation")
+
+    server_id = servers[0]["id"]
+    page.goto(f"{base_url}/server/{server_id}")
+    page.wait_for_load_state("networkidle")
+
+    page.evaluate("openInstallModal('vless')")
+    modal = page.locator("#installModal")
+    expect(modal).to_be_visible()
+
+    report = {
+        "scope": "ssh_tunneled_proximity",
+        "scanned_at": _utc_now_iso(),
+        "server_ip": "198.51.100.1",
+        "results": [_sni_ok_result("ok.example.net")],
+    }
+
+    def handle_scan_request(route: Route) -> None:
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(report),
+        )
+
+    page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
+
+    try:
+        region = modal.locator("#vlessScanRegion")
+        sni_input = modal.locator("#installVlessSni")
+        expect(sni_input).to_have_value("gateway.icloud.com")
+
+        # Start the scan and cancel it in the same browser task, so the abort is
+        # exercised without a timing race on a fast local server.
+        page.evaluate(
+            """() => {
+                scanRealitySNI();
+                document.getElementById('vlessScanCancelBtn').click();
+            }"""
+        )
+        expect(region).to_have_attribute("data-state", "cancelled")
+        expect(region).to_contain_text("Scan cancelled")
+        expect(region).to_contain_text("target above is unchanged")
+        expect(modal.locator("#vlessScanCancelBtn")).to_have_count(0)
+        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(0)
+        expect(sni_input).to_have_value("gateway.icloud.com")
+
+        # Retry from the cancelled state completes a fresh scan.
+        modal.locator("#vlessScanRetryBtn").click()
+        expect(region).to_have_attribute("data-state", "complete")
+        expect(sni_input).to_have_value("gateway.icloud.com")
     finally:
         page.unroute("**/api/servers/*/reality/scan-sni")
         modal.locator(".modal-close").click()

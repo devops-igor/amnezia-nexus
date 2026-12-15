@@ -43,7 +43,8 @@ type ScanResult struct {
 	ALPNH2          bool   `json:"alpn_h2,omitempty"`
 	PassedGeoFilter bool   `json:"passed_geo_filter"`
 	ProximityScore  int    `json:"proximity_score,omitempty"`
-	Status          string `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed"
+	SampleCount     int    `json:"sample_count,omitempty"` // probes observed for this candidate; absent when it was never probed
+	Status          string `json:"status"`                 // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "canceled"
 	Reason          string `json:"reason,omitempty"`
 }
 
@@ -56,6 +57,7 @@ type ScanResult struct {
 // that wanted the SSH tunnel but had to probe from the panel.
 type ScanReport struct {
 	Scope           string       `json:"scope,omitempty"`
+	ScannedAt       time.Time    `json:"scanned_at"`
 	FallbackToPanel bool         `json:"fallback_to_panel,omitempty"`
 	Warning         string       `json:"warning,omitempty"`
 	ServerIP        string       `json:"server_ip"`
@@ -192,6 +194,7 @@ func ScanSNI(ctx context.Context, serverHost string, opts ScannerOptions) (*Scan
 	}
 	return &ScanReport{
 		Scope:         scope,
+		ScannedAt:     time.Now().UTC(),
 		ServerIP:      serverIP.String(),
 		ServerCountry: serverCountry,
 		ServerASN:     serverASN,
@@ -296,6 +299,7 @@ func scanCandidateDomain(
 			ALPN:            probeRes.ALPN,
 			ALPNH2:          probeRes.ALPN == "h2",
 			PassedGeoFilter: true,
+			SampleCount:     1,
 			Status:          "tls_failed",
 			Reason:          failReason,
 		}
@@ -315,6 +319,7 @@ func scanCandidateDomain(
 		ALPNH2:          true,
 		PassedGeoFilter: true,
 		ProximityScore:  score,
+		SampleCount:     1,
 		Status:          "ok",
 		Reason:          geoReason,
 	}

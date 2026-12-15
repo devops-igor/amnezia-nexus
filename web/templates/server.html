@@ -94,6 +94,20 @@
     @media (prefers-reduced-motion: reduce) {
         .nav-tab { transition: none; }
     }
+
+    /* REALITY SNI scan evidence, shown inside the existing install dialog.
+       Page-local: the region exists only on this page and its states are read
+       by the dialog's own controller. */
+    .sni-scan-region { margin-top: var(--space-sm); padding: var(--space-sm); border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-input); font-size: 0.85rem; }
+    .sni-scan-status { margin-bottom: var(--space-xs); }
+    .sni-scan-meta { display: flex; flex-direction: column; gap: 2px; color: var(--text-muted); margin-bottom: var(--space-xs); }
+    .sni-scan-actions { display: flex; flex-wrap: wrap; gap: var(--space-xs); margin-bottom: var(--space-xs); }
+    .sni-scan-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-xs); }
+    .sni-scan-item { padding: var(--space-xs); border: 1px solid var(--border-color); border-radius: var(--radius-sm); }
+    .sni-scan-item[data-selected="true"] { border-color: var(--accent); }
+    .sni-scan-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); }
+    .sni-scan-item-meta { color: var(--text-muted); }
+    .sni-scan-item-reason { color: var(--text-secondary); }
 </style>
 {{ end }}
 
@@ -354,12 +368,17 @@
                     <label class="form-label" style="display:flex; justify-content:space-between; align-items:center;">
                         Camouflage SNI / Target
                         <button type="button" class="btn btn-secondary btn-sm" id="vlessScanBtn" onclick="scanRealitySNI()">
-                            <svg class="icon" style="width:12px;height:12px;margin-right:4px;"><use href="#icon-search"></use></svg> Find Best SNIs
+                            <svg class="icon" style="width:12px;height:12px;margin-right:4px;"><use href="#icon-search"></use></svg> {{ _ "sni_scan_button" }}
                         </button>
                     </label>
                     <input class="form-input" type="text" id="installVlessSni" value="gateway.icloud.com" placeholder="e.g. gateway.icloud.com">
-                    <select class="form-select" id="installVlessSniSelect" style="display:none; margin-top:var(--space-xs); font-size:12px;"></select>
-                    <div class="form-hint">Server SNI used for REALITY TLS camouflage and active-probing defense.</div>
+                    <div class="form-hint">{{ _ "sni_target_hint" }}</div>
+                    <div id="vlessScanRegion" class="sni-scan-region" hidden>
+                        <div id="vlessScanStatus" class="sni-scan-status" role="status" aria-live="polite"></div>
+                        <div id="vlessScanMeta" class="sni-scan-meta"></div>
+                        <div id="vlessScanActions" class="sni-scan-actions"></div>
+                        <ul id="vlessScanResults" class="sni-scan-results" aria-live="polite"></ul>
+                    </div>
                 </div>
                 <div class="form-group">
                     <label class="form-label">Flow / Obfuscation</label>
@@ -577,6 +596,7 @@
 
 {{ define "scripts" }}
 <!-- Server Actions & Telemetry Scripts -->
+<script src="{{ asset_url "/static/js/server_vless_sni.js" }}"></script>
 <script src="{{ asset_url "/static/js/server_actions.js" }}"></script>
 <script src="{{ asset_url "/static/js/server_telemetry.js" }}"></script>
 <script>
