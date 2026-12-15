@@ -1,0 +1,463 @@
+/* ===== Amnezia Nexus — VLESS SNI scan evidence & explicit target selection ===== */
+//
+// Presents the scan evidence inside the existing deployment dialog and lets the
+// administrator choose a candidate explicitly: a scan never writes the SNI
+// input, and only a click on an offered candidate replaces it. Evidence that is
+// stale, not measured from the deployment host, or of unknown origin is shown
+// but cannot be selected.
+
+// Evidence older than this is stale and cannot be selected. The symmetric
+// window tolerates ordinary clock skew between the panel and the browser.
+const VLESS_SNI_FRESHNESS_MS = 10 * 60 * 1000;
+
+// Result status vocabulary as data. An unknown status falls through to the
+// rejected entry, so a status this build does not know is never offered.
+const VLESS_SNI_RESULT_STATUS = {
+    ok: { labelKey: 'sni_scan_status_compatible', badge: 'badge-success' },
+    tls_failed: { labelKey: 'sni_scan_status_rejected', badge: 'badge-danger' },
+    rejected_geo_mismatch: { labelKey: 'sni_scan_status_rejected', badge: 'badge-warn' },
+    dns_failed: { labelKey: 'sni_scan_status_rejected', badge: 'badge-warn' },
+    canceled: { labelKey: 'gigahost_status_stage_cancelled', badge: 'badge-warn' },
+};
+const VLESS_SNI_UNKNOWN_RESULT_STATUS = { labelKey: 'sni_scan_status_rejected', badge: 'badge-warn' };
+
+// Dialog states as data: each names the label that says what it means, and
+// only the states a compatible candidate can be chosen from offer selection.
+// A state that reuses an existing label reuses the one whose meaning is that
+// state, so a state added later still lands in the gate and the message once.
+const VLESS_SNI_STATES = {
+    idle: { messageKey: '', selectable: false },
+    loading: { messageKey: 'policy_panel_loading', selectable: false },
+    cancelled: { messageKey: 'gigahost_status_stage_cancelled', selectable: false },
+    error: { messageKey: 'error', selectable: false },
+    unavailable: { messageKey: 'sni_scan_state_unavailable', selectable: false },
+    empty: { messageKey: 'sni_scan_state_empty', selectable: false },
+    all_rejected: { messageKey: 'sni_scan_state_results', selectable: false },
+    stale: { messageKey: 'sni_scan_state_stale', selectable: false },
+    partial: { messageKey: 'sni_scan_state_results', selectable: true },
+    complete: { messageKey: 'sni_scan_state_results', selectable: true },
+};
+// States whose message states the compatible and rejected counts.
+const VLESS_SNI_COUNT_STATES = ['partial', 'complete', 'all_rejected'];
+
+let vlessSniState = 'idle';
+let vlessSniReport = null;
+let vlessSniSelected = '';
+// The target the operator explicitly chose in this dialog session: a clicked
+// candidate or a deliberate manual edit. The prefilled field value on its own
+// is not a choice; the installer asks vlessSniTargetConfirmed() before posting.
+let vlessSniTargetChosen = '';
+let vlessSniRequestSeq = 0;
+let vlessSniAbort = null;
+
+/** Resolve a translation key with {placeholder} substitution. */
+function vlessSniLabel(key, values) {
+    let text = (typeof _ === 'function') ? _(key) : key;
+    if (text === undefined || text === null) {
+        text = key;
+    }
+    if (values) {
+        Object.keys(values).forEach(function(name) {
+            text = text.replace('{' + name + '}', String(values[name]));
+        });
+    }
+    return text;
+}
+
+function vlessSniEl(id) {
+    return document.getElementById(id);
+}
+
+function vlessSniResults(report) {
+    return (report && Array.isArray(report.results)) ? report.results : [];
+}
+
+function vlessSniCompatCounts(report) {
+    const results = vlessSniResults(report);
+    const compatible = results.filter(function(r) { return r && r.status === 'ok'; }).length;
+    return { total: results.length, compatible: compatible, rejected: results.length - compatible };
+}
+
+// Only a measurement taken from the deployment environment (through the SSH
+// tunnel) is selectable; panel-side, unmeasured and unknown origins are not.
+function vlessSniOrigin(report) {
+    if (!report || report.provider_absent || report.not_measured) {
+        return { key: 'provider_absent', selectable: false };
+    }
+    if (report.fallback_to_panel || report.scope === 'panel_side_proximity') {
+        return { key: 'panel', selectable: false };
+    }
+    if (report.scope === 'ssh_tunneled_proximity') {
+        return { key: 'ssh_tunnel', selectable: true };
+    }
+    return { key: 'unknown', selectable: false };
+}
+
+function vlessSniIsFresh(report, nowMs) {
+    if (!report || typeof report.scanned_at !== 'string' || report.scanned_at === '') {
+        return false;
+    }
+    const measured = Date.parse(report.scanned_at);
+    return Number.isFinite(measured) && Math.abs(nowMs - measured) <= VLESS_SNI_FRESHNESS_MS;
+}
+
+// One classification decides the rendered state, the selection gate and the
+// message, so the list and the offered actions cannot disagree about a report.
+function vlessSniClassify(report, nowMs) {
+    if (!vlessSniOrigin(report).selectable) return 'unavailable';
+    if (!vlessSniIsFresh(report, nowMs)) return 'stale';
+    const counts = vlessSniCompatCounts(report);
+    if (counts.total === 0) return 'empty';
+    if (counts.compatible === 0) return 'all_rejected';
+    if (counts.compatible < counts.total) return 'partial';
+    return 'complete';
+}
+
+function vlessSniMessage(state, report, detail) {
+    const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
+    if (!def.messageKey) return '';
+    if (VLESS_SNI_COUNT_STATES.indexOf(state) !== -1) {
+        const counts = vlessSniCompatCounts(report);
+        return vlessSniLabel(def.messageKey, { compatible: counts.compatible, rejected: counts.rejected });
+    }
+    const message = vlessSniLabel(def.messageKey);
+    return (state === 'error' && detail) ? message + ': ' + detail : message;
+}
+
+function vlessSniCompatDetails(result) {
+    if (!result || (result.status !== 'ok' && result.status !== 'tls_failed')) return '';
+    // Negotiation checks are observations only when a TLS handshake completed.
+    // A dial or handshake failure measured none of them; show that instead of
+    // reporting the zero values as measured negatives.
+    if (result.negotiation_measured !== true) {
+        const notMeasured = vlessSniLabel('vpn_diag_not_measured');
+        return [
+            'TLS 1.3 ' + notMeasured,
+            'X25519 ' + notMeasured,
+            'ALPN ' + notMeasured,
+        ].join(' · ');
+    }
+    const parts = [
+        'TLS 1.3 ' + (result.tls13 ? '✓' : '✗'),
+        'X25519 ' + (result.x25519 ? '✓' : '✗'),
+        'ALPN ' + (result.alpn ? result.alpn : '—') + (result.alpn_h2 ? ' ✓' : ' ✗'),
+    ];
+    if (result.curve) parts.push('curve ' + result.curve);
+    return parts.join(' · ');
+}
+
+function vlessSniAppendText(parent, className, text) {
+    const el = document.createElement('div');
+    el.className = className;
+    el.textContent = text;
+    parent.appendChild(el);
+    return el;
+}
+
+function vlessSniResultRow(result, selectable) {
+    const domain = String((result && result.domain) || '');
+    const status = String((result && result.status) || '');
+    const statusMeta = Object.prototype.hasOwnProperty.call(VLESS_SNI_RESULT_STATUS, status)
+        ? VLESS_SNI_RESULT_STATUS[status]
+        : VLESS_SNI_UNKNOWN_RESULT_STATUS;
+    const compatible = status === 'ok';
+
+    const li = document.createElement('li');
+    li.className = 'sni-scan-item';
+    li.dataset.domain = domain;
+    li.dataset.status = status;
+    li.dataset.selected = (vlessSniSelected && vlessSniSelected === domain) ? 'true' : 'false';
+
+    const head = document.createElement('div');
+    head.className = 'sni-scan-item-head';
+    const name = document.createElement('strong');
+    name.textContent = domain;
+    head.appendChild(name);
+
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + statusMeta.badge;
+    badge.textContent = vlessSniLabel(statusMeta.labelKey);
+    head.appendChild(badge);
+
+    if (selectable && compatible) {
+        const useBtn = document.createElement('button');
+        useBtn.type = 'button';
+        useBtn.className = 'btn btn-secondary btn-sm sni-scan-use';
+        useBtn.dataset.sniSelect = domain;
+        useBtn.setAttribute('aria-pressed', (vlessSniSelected === domain) ? 'true' : 'false');
+        useBtn.textContent = vlessSniLabel('sni_scan_use_button');
+        useBtn.addEventListener('click', function() { selectVlessSniCandidate(domain); });
+        head.appendChild(useBtn);
+    }
+    li.appendChild(head);
+
+    // Observed duration, or "Not measured" when no handshake completed. A
+    // completed handshake that rounded to 0 ms is still an observed 0 ms.
+    const duration = (typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms))
+        ? result.rtt_ms + ' ' + vlessSniLabel('vpn_unit_ms')
+        : vlessSniLabel('vpn_diag_not_measured');
+    const metaParts = [vlessSniLabel('vpn_diag_duration') + ': ' + duration];
+    // This row's own probe-attempt count; a row that was never probed says so
+    // rather than inheriting the report's maximum.
+    const probes = (typeof result.sample_count === 'number' && Number.isFinite(result.sample_count))
+        ? String(result.sample_count)
+        : vlessSniLabel('vpn_diag_not_measured');
+    metaParts.push(vlessSniLabel('sni_scan_probes_row', { count: probes }));
+    if (result.country || result.asn) {
+        metaParts.push([result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · '));
+    }
+    vlessSniAppendText(li, 'sni-scan-item-meta', metaParts.join(' · '));
+
+    const compat = vlessSniCompatDetails(result);
+    if (compat) {
+        vlessSniAppendText(li, 'sni-scan-item-meta', compat);
+    }
+    // The server's reason: the rejection reason for a rejected candidate, the
+    // geo filter's note for an accepted one.
+    const reason = (typeof result.reason === 'string') ? result.reason : '';
+    if (reason) {
+        vlessSniAppendText(li, 'sni-scan-item-reason', reason);
+    }
+    return li;
+}
+
+function vlessSniRenderMeta(metaEl, report) {
+    metaEl.textContent = '';
+    if (!report) return;
+    const results = vlessSniResults(report);
+    const origin = vlessSniOrigin(report);
+    if (origin.key === 'ssh_tunnel') {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_tunnel'));
+    } else if (origin.key === 'panel') {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_panel'));
+    } else if (origin.key === 'unknown') {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_unknown'));
+    }
+
+    const hasScannedAt = typeof report.scanned_at === 'string' && report.scanned_at !== '';
+    if (hasScannedAt || results.length > 0) {
+        const timeItem = document.createElement('div');
+        timeItem.className = 'sni-scan-meta-item';
+        timeItem.appendChild(document.createTextNode(vlessSniLabel('policy_client_field_evaluated') + ': '));
+        const timeEl = document.createElement('time');
+        timeEl.textContent = vlessSniLabel('container_status_unknown');
+        if (hasScannedAt) {
+            timeEl.setAttribute('datetime', report.scanned_at);
+            const parsed = new Date(report.scanned_at);
+            if (Number.isFinite(parsed.getTime())) {
+                timeEl.textContent = parsed.toLocaleString();
+            }
+        }
+        timeItem.appendChild(timeEl);
+        metaEl.appendChild(timeItem);
+    }
+
+    if (report.server_ip) {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('gigahost_status_address') + ': ' + report.server_ip);
+    }
+    if (report.server_country || report.server_asn) {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_geo_note'));
+    }
+    if (report.warning) {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('vpn_fwd_warning') + ': ' + report.warning);
+    }
+}
+
+function vlessSniRenderActions(actionsEl, state) {
+    actionsEl.textContent = '';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-secondary btn-sm';
+    if (state === 'loading') {
+        btn.id = 'vlessScanCancelBtn';
+        btn.textContent = vlessSniLabel('cancel');
+        btn.addEventListener('click', cancelVlessSniScan);
+    } else {
+        btn.id = 'vlessScanRetryBtn';
+        btn.textContent = vlessSniLabel('deploy_retry_btn');
+        btn.addEventListener('click', startVlessSniScan);
+    }
+    actionsEl.appendChild(btn);
+}
+
+function vlessSniRender(state, options) {
+    const opts = options || {};
+    const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
+    vlessSniState = state;
+
+    const region = vlessSniEl('vlessScanRegion');
+    if (!region) return;
+    const statusEl = vlessSniEl('vlessScanStatus');
+    const metaEl = vlessSniEl('vlessScanMeta');
+    const actionsEl = vlessSniEl('vlessScanActions');
+    const resultsEl = vlessSniEl('vlessScanResults');
+    const scanBtn = vlessSniEl('vlessScanBtn');
+    if (scanBtn) scanBtn.disabled = (state === 'loading');
+
+    if (state === 'idle') {
+        region.hidden = true;
+        delete region.dataset.state;
+        if (statusEl) statusEl.textContent = '';
+        if (metaEl) metaEl.textContent = '';
+        if (actionsEl) actionsEl.textContent = '';
+        if (resultsEl) resultsEl.textContent = '';
+        return;
+    }
+
+    // Reveal the region before writing its live content, so the state message
+    // and the candidates that arrived with it are announced, not only painted.
+    region.hidden = false;
+    region.dataset.state = state;
+
+    const report = opts.report || null;
+    if (statusEl) {
+        let message = vlessSniMessage(state, report, opts.detail);
+        if (opts.announcement) message = message ? message + ' ' + opts.announcement : opts.announcement;
+        statusEl.textContent = message;
+    }
+    if (metaEl) vlessSniRenderMeta(metaEl, report);
+    if (actionsEl) vlessSniRenderActions(actionsEl, state);
+    if (resultsEl) {
+        resultsEl.textContent = '';
+        vlessSniResults(report).forEach(function(result) {
+            resultsEl.appendChild(vlessSniResultRow(result, def.selectable));
+        });
+    }
+}
+
+/**
+ * Select a compatible candidate after an explicit click. Re-derives the state
+ * at the moment of use, so evidence that aged out while the dialog was open is
+ * shown as stale instead of being applied. The input is only written here.
+ */
+function selectVlessSniCandidate(domain) {
+    if (!domain || !vlessSniReport) return false;
+    const freshState = vlessSniClassify(vlessSniReport, Date.now());
+    const def = VLESS_SNI_STATES[freshState];
+    if (!def || !def.selectable) {
+        vlessSniRender(freshState, { report: vlessSniReport });
+        return false;
+    }
+    const target = vlessSniResults(vlessSniReport).find(function(r) {
+        return r && r.domain === domain && r.status === 'ok';
+    });
+    if (!target) return false;
+    const input = vlessSniEl('installVlessSni');
+    if (input) input.value = domain;
+    vlessSniSelected = domain;
+    vlessSniTargetChosen = domain;
+    vlessSniRender(freshState, {
+        report: vlessSniReport,
+        announcement: vlessSniLabel('sni_scan_selected_announcement', { domain: domain }),
+    });
+    return true;
+}
+
+function onVlessSniInputChanged() {
+    const input = vlessSniEl('installVlessSni');
+    if (!input) return;
+    const value = String(input.value || '').trim();
+    // Typing is a deliberate manual entry; clearing the field is not a choice.
+    vlessSniTargetChosen = value;
+    if (vlessSniSelected && value !== vlessSniSelected) {
+        vlessSniSelected = '';
+        if (vlessSniReport) vlessSniRender(vlessSniState, { report: vlessSniReport });
+    }
+}
+
+/**
+ * True only when the target currently in the field was explicitly chosen by the
+ * operator in this dialog session: a clicked compatible candidate, or a
+ * deliberate manual edit (an input event). The untouched prefill is not a
+ * choice. The installer must ask this before starting progress or posting.
+ */
+function vlessSniTargetConfirmed() {
+    const input = vlessSniEl('installVlessSni');
+    if (!input) return false;
+    const value = String(input.value || '').trim();
+    return value !== '' && vlessSniTargetChosen === value;
+}
+
+// Retire any in-flight scan: advancing the sequence makes its answer inert and
+// aborting the request releases it. Shared by cancel, reset and the start of a
+// new scan.
+function vlessSniRetireRequest() {
+    const controller = vlessSniAbort;
+    vlessSniAbort = null;
+    vlessSniRequestSeq++;
+    if (!controller) return;
+    try {
+        controller.abort();
+    } catch (err) {
+        // Already superseded by the sequence check.
+    }
+}
+
+function cancelVlessSniScan() {
+    if (vlessSniState !== 'loading') return;
+    vlessSniRetireRequest();
+    vlessSniReport = null;
+    vlessSniSelected = '';
+    vlessSniRender('cancelled', {});
+}
+
+// Clear the evidence when the deployment dialog opens. The SNI input is left as
+// the administrator left it, so the prefilled value is not an explicit choice
+// for this dialog session; only a candidate click or manual edit counts. Any
+// in-flight scan is retired.
+function resetVlessSniScanEvidence() {
+    vlessSniRetireRequest();
+    vlessSniReport = null;
+    vlessSniSelected = '';
+    vlessSniTargetChosen = '';
+    vlessSniRender('idle', {});
+}
+
+async function startVlessSniScan() {
+    vlessSniRetireRequest();
+    const seq = vlessSniRequestSeq;
+    const controller = (typeof AbortController === 'function') ? new AbortController() : null;
+    vlessSniAbort = controller;
+    vlessSniReport = null;
+    vlessSniSelected = '';
+    vlessSniRender('loading', {});
+
+    let res;
+    try {
+        const options = controller ? { signal: controller.signal } : {};
+        res = await API.post(`/api/servers/${SERVER_ID}/reality/scan-sni`, {}, options);
+    } catch (err) {
+        if (seq !== vlessSniRequestSeq) return;
+        vlessSniAbort = null;
+        if (err && (err.name === 'AbortError' || err.code === 20)) {
+            vlessSniRender('cancelled', {});
+            return;
+        }
+        vlessSniRender('error', { detail: String((err && err.message) || err || '') });
+        return;
+    }
+    if (seq !== vlessSniRequestSeq) return;
+    vlessSniAbort = null;
+    if (!res || typeof res !== 'object') {
+        vlessSniRender('error', { detail: vlessSniLabel('policy_no_error_detail') });
+        return;
+    }
+    vlessSniReport = res;
+    vlessSniRender(vlessSniClassify(res, Date.now()), { report: res });
+}
+
+function initVlessSniScan() {
+    const input = vlessSniEl('installVlessSni');
+    if (input && input.dataset.vlessSniBound !== 'true') {
+        input.dataset.vlessSniBound = 'true';
+        input.addEventListener('input', onVlessSniInputChanged);
+    }
+}
+
+if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initVlessSniScan);
+    } else {
+        initVlessSniScan();
+    }
+}

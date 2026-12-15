@@ -1181,5 +1181,19 @@
   "gigahost_association_stated_retired": "已记录为删除。撤销声明不会将其恢复。",
   "gigahost_association_stated_live": "仍然在线。撤销声明会停止统计未来的缺失。",
   "gigahost_association_withdraw": "撤销声明",
-  "gigahost_association_withdrawn": "%s：声明已撤销。%s"
+  "gigahost_association_withdrawn": "%s：声明已撤销。%s",
+  "sni_target_hint": "用于 REALITY TLS 伪装和主动探测防护的服务器 SNI。扫描绝不会更改此字段；请显式选择候选目标来替换它。",
+  "sni_scan_use_button": "使用此目标",
+  "sni_scan_status_compatible": "兼容",
+  "sni_scan_status_rejected": "已拒绝",
+  "sni_scan_origin_tunnel": "通过 SSH 从部署主机测量；观测时长包含 SSH 传输开销，并非隔离的远程 RTT。",
+  "sni_scan_origin_panel": "从面板主机测量，而非部署主机；观测时长是面板主机测得的。",
+  "sni_scan_origin_unknown": "测量来源未知；该证据不能用于选择。",
+  "sni_scan_probes_row": "探测尝试次数：{count}",
+  "sni_scan_geo_note": "国家和 ASN 只是描述性元数据，不是邻近性或兼容性的证据。",
+  "sni_scan_state_empty": "扫描没有测试任何候选目标，因此没有可选内容。请重试，或保留您输入的目标。",
+  "sni_scan_state_results": "扫描完成：{compatible} 个兼容，{rejected} 个被拒绝。请选择兼容的候选目标来更改目标；不会自动应用任何内容。",
+  "sni_scan_state_stale": "该证据已过期或其测量时间无法验证，因此无法选择。目标未改变。请重新扫描。",
+  "sni_scan_state_unavailable": "没有来自部署环境的测量结果，因此此处结果无法选择。请重试，或保留您输入的目标。",
+  "sni_scan_selected_announcement": "已选择 {domain} 作为目标。"
 }

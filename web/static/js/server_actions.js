@@ -228,6 +228,11 @@ function openInstallModal(proto) {
     document.getElementById('installForm').classList.remove('hidden');
     document.getElementById('installProgress').classList.add('hidden');
     document.getElementById('installDone').style.display = 'none';
+    // A scan from an earlier dialog session must not remain on screen as if it
+    // described this one; the SNI controller owns that evidence region.
+    if (typeof resetVlessSniScanEvidence === 'function') {
+        resetVlessSniScanEvidence();
+    }
     openModal('installModal');
 }
 
@@ -252,6 +257,15 @@ function appendInstallLogLine(logEl, kind, text) {
 }
 
 async function installProtocol() {
+    // A VLESS install needs an explicitly chosen camouflage target (a clicked
+    // scan candidate or a deliberate manual entry). An untouched prefilled SNI
+    // is not an operator choice, so refuse before any progress state or POST.
+    if (currentInstallProto === 'vless') {
+        if (typeof vlessSniTargetConfirmed !== 'function' || !vlessSniTargetConfirmed()) {
+            UI.toast(_('sni_target_hint'), 'warning');
+            return;
+        }
+    }
     const port = document.getElementById('installPort').value;
     const btn = document.getElementById('installBtn');
     const text = document.getElementById('installBtnText');
@@ -346,45 +360,12 @@ async function installProtocol() {
     }
 }
 
-async function scanRealitySNI() {
-    const scanBtn = document.getElementById('vlessScanBtn');
-    const sniInput = document.getElementById('installVlessSni');
-    const sniSelect = document.getElementById('installVlessSniSelect');
-    if (scanBtn) scanBtn.disabled = true;
-
-    try {
-        UI.toast('Scanning optimal REALITY camouflage domains...', 'info');
-        const res = await API.post(`/api/servers/${SERVER_ID}/reality/scan-sni`, {});
-        if (res && res.results && res.results.length > 0) {
-            if (sniSelect) {
-                sniSelect.innerHTML = '<option value="">-- Select optimal SNI candidate --</option>';
-                res.results.forEach(r => {
-                    if (r.status === 'ok') {
-                        const opt = document.createElement('option');
-                        opt.value = r.domain;
-                        opt.textContent = `${r.domain} (${r.rtt_ms}ms, ${r.country || ''} AS${r.asn || ''})`;
-                        sniSelect.appendChild(opt);
-                    }
-                });
-                sniSelect.style.display = 'block';
-                sniSelect.onchange = () => {
-                    if (sniSelect.value && sniInput) {
-                        sniInput.value = sniSelect.value;
-                    }
-                };
-            }
-            const best = res.results.find(r => r.status === 'ok');
-            if (best && sniInput) {
-                sniInput.value = best.domain;
-            }
-            UI.toast('Camouflage SNI candidates ranked successfully', 'success');
-        } else {
-            UI.toast('No candidate domains passed active probing', 'warning');
-        }
-    } catch (err) {
-        UI.toast('SNI scan failed: ' + (err.message || String(err)), 'error');
-    } finally {
-        if (scanBtn) scanBtn.disabled = false;
+// The dialog's scan button keeps this entry point so a page fixture that loads
+// this controller alone still resolves the handler; the evidence controller in
+// server_vless_sni.js owns the scan itself.
+function scanRealitySNI() {
+    if (typeof startVlessSniScan === 'function') {
+        return startVlessSniScan();
     }
 }
 
