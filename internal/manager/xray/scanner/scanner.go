@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -544,44 +545,274 @@ func ipStrings(ips []net.IP) []string {
 	return out
 }
 
-// ResolveOnHost returns a candidate resolver that resolves every address
-// family the hostname can use on the deployment host over SSH, so scan
-// evidence and its revalidation describe the addresses the deployment host
-// resolves rather than the panel's view. Remote command output is parsed
-// locally and remote stderr is never carried into an error.
+// addressFamily names one DNS address family observed on the deployment host.
+// Its value is the DNS record type, which is also the host(1) and dig(1) query
+// type.
+type addressFamily string
+
+const (
+	addressFamilyV4 addressFamily = "A"
+	addressFamilyV6 addressFamily = "AAAA"
+)
+
+func (f addressFamily) description() string {
+	if f == addressFamilyV6 {
+		return "IPv6 (AAAA)"
+	}
+	return "IPv4 (A)"
+}
+
+func familyOfIP(ip net.IP) addressFamily {
+	if ip.To4() != nil {
+		return addressFamilyV4
+	}
+	return addressFamilyV6
+}
+
+// hostResolverTool is the deployment-host DNS utility used for per-family
+// observation. Both report the resolver's own status for one address family,
+// which an aggregate lookup cannot: glibc's `getent ahosts` exits 0 when one
+// family fails, and `getent`'s per-family queries exit 2 for both "no records"
+// and "lookup failed".
+type hostResolverTool string
+
+const (
+	hostResolverToolHost hostResolverTool = "host"
+	hostResolverToolDig  hostResolverTool = "dig"
+)
+
+// hostResolverProbeCommand reports which status-capable DNS utility the
+// deployment host has, without querying any name.
+const hostResolverProbeCommand = "command -v host 2>/dev/null || command -v dig 2>/dev/null || echo none"
+
+// ResolveOnHost returns a candidate resolver that observes each DNS address
+// family separately on the deployment host over SSH. A family that resolves
+// contributes every address it returned; a family the resolver authoritatively
+// reports as empty contributes none; a family whose lookup could not be
+// classified (resolver failure, unexpected output, no status-capable DNS
+// utility on the host) is an error, so the observation refuses rather than
+// treating unknown coverage as complete. Scan evidence and revalidation use
+// one resolver so both describe what the deployment host resolves. Remote
+// stderr is never carried into an error.
 func ResolveOnHost(client ssh.SSHClient) func(ctx context.Context, host string) ([]net.IP, error) {
+	var (
+		once    sync.Once
+		tool    hostResolverTool
+		toolErr error
+	)
 	return func(ctx context.Context, host string) ([]net.IP, error) {
 		if client == nil {
 			return nil, errors.New("no SSH client for deployment host resolution")
 		}
-		cmd := fmt.Sprintf("getent ahosts %s", ssh.EscapeShellArg(host))
-		out, _, code, err := client.RunCommand(ctx, cmd)
-		if err != nil {
-			return nil, fmt.Errorf("resolve %s on deployment host: %w", host, err)
+		once.Do(func() { tool, toolErr = detectHostResolverTool(ctx, client) })
+		if toolErr != nil {
+			return nil, fmt.Errorf("resolve %s on deployment host: %w", host, toolErr)
 		}
-		if code != 0 {
-			return nil, fmt.Errorf("resolve %s on deployment host: resolver exited %d", host, code)
+		var ips []net.IP
+		for _, family := range []addressFamily{addressFamilyV4, addressFamilyV6} {
+			familyIPs, err := lookupAddressFamilyOnHost(ctx, client, tool, host, family)
+			if err != nil {
+				return nil, err
+			}
+			ips = append(ips, familyIPs...)
 		}
-		ips := parseGetentAddresses(out)
-		if len(ips) == 0 {
+		canonical := canonicalIPs(ips)
+		if len(canonical) == 0 {
 			return nil, fmt.Errorf("resolve %s on deployment host: no address", host)
 		}
-		return ips, nil
+		return canonical, nil
 	}
 }
 
-func parseGetentAddresses(out string) []net.IP {
-	var ips []net.IP
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		ip := net.ParseIP(fields[0])
-		if ip == nil {
-			continue
-		}
-		ips = append(ips, ip)
+// detectHostResolverTool selects the deployment-host DNS utility that can
+// report one address family's resolver status. A host with neither utility
+// cannot distinguish an empty family from a failed lookup, so it refuses.
+func detectHostResolverTool(ctx context.Context, client ssh.SSHClient) (hostResolverTool, error) {
+	out, _, code, err := client.RunCommand(ctx, hostResolverProbeCommand)
+	if err != nil {
+		return "", fmt.Errorf("probe deployment host resolver utilities: %w", err)
 	}
-	return canonicalIPs(ips)
+	if code != 0 {
+		return "", fmt.Errorf("probe deployment host resolver utilities: command exited %d", code)
+	}
+	first := strings.TrimSpace(strings.SplitN(strings.TrimSpace(out), "\n", 2)[0])
+	name := hostResolverTool(path.Base(first))
+	switch name {
+	case hostResolverToolHost, hostResolverToolDig:
+		return name, nil
+	default:
+		return "", errors.New("deployment host has no DNS utility that reports per-family status (need host or dig)")
+	}
+}
+
+// hostFamilyLookupCommand builds the single-family query for the chosen
+// utility. LC_ALL=C keeps host(1) messages predictable; dig(1) reports its DNS
+// status word untranslated. dig applies the resolver search list like the
+// system resolver does.
+func hostFamilyLookupCommand(tool hostResolverTool, host string, family addressFamily) string {
+	target := ssh.EscapeShellArg(host)
+	if tool == hostResolverToolDig {
+		return fmt.Sprintf("LC_ALL=C dig +noall +comments +answer +search -t %s %s", family, target)
+	}
+	return fmt.Sprintf("LC_ALL=C host -t %s %s", family, target)
+}
+
+// lookupAddressFamilyOnHost runs one family-specific lookup on the deployment
+// host. A nil error with no addresses means the resolver authoritatively
+// answered that this family has no records; every other non-answer outcome is
+// an error, so an empty family is never inferred from a lookup that did not
+// complete.
+func lookupAddressFamilyOnHost(
+	ctx context.Context,
+	client ssh.SSHClient,
+	tool hostResolverTool,
+	host string,
+	family addressFamily,
+) ([]net.IP, error) {
+	cmd := hostFamilyLookupCommand(tool, host, family)
+	out, _, code, err := client.RunCommand(ctx, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s on deployment host: %s lookup failed: %w", host, family.description(), err)
+	}
+	ips, parseErr := parseHostFamilyObservation(tool, family, out, code)
+	if parseErr != nil {
+		return nil, fmt.Errorf("resolve %s on deployment host: %s lookup could not be classified: %v", host, family.description(), parseErr)
+	}
+	return ips, nil
+}
+
+// parseHostFamilyObservation classifies one family-specific DNS answer from the
+// chosen utility. A nil error with no addresses is an authoritative empty
+// family; any answer that cannot be classified is an error.
+func parseHostFamilyObservation(tool hostResolverTool, family addressFamily, stdout string, exitCode int) ([]net.IP, error) {
+	if exitCode != 0 {
+		return nil, fmt.Errorf("resolver exited %d", exitCode)
+	}
+	if tool == hostResolverToolDig {
+		return parseDigFamilyAnswer(family, stdout)
+	}
+	return parseBINDHostFamilyAnswer(family, stdout)
+}
+
+// parseBINDHostFamilyAnswer classifies `host -t A|AAAA` output. BIND host exits
+// 0 and prints "has no <type> record" for an authoritative empty family, and
+// exits non-zero for a failed lookup (refused by the caller). Unrecognized
+// output is an error rather than an empty family.
+func parseBINDHostFamilyAnswer(family addressFamily, stdout string) ([]net.IP, error) {
+	recordType := string(family)
+	var ips []net.IP
+	noRecord := false
+	for _, line := range strings.Split(stdout, "\n") {
+		ip, empty, err := parseBINDHostAnswerLine(line, family)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case ip != nil:
+			ips = append(ips, ip)
+		case empty:
+			noRecord = true
+		}
+	}
+	// A valid answer is either addresses or the empty-family record, never both
+	// and never neither.
+	if noRecord != (len(ips) == 0) {
+		return nil, fmt.Errorf("%s answers are missing or conflict with the empty-family record", recordType)
+	}
+	return ips, nil
+}
+
+// parseBINDHostAnswerLine classifies one host(1) output line: an answer of the
+// queried family, the authoritative empty-family record, or unrelated output
+// (for example a CNAME alias line).
+func parseBINDHostAnswerLine(line string, family addressFamily) (net.IP, bool, error) {
+	line = strings.TrimSpace(line)
+	recordType := string(family)
+	if strings.HasSuffix(line, " has no "+recordType+" record") {
+		return nil, true, nil
+	}
+	answerMarker := " has address "
+	if family == addressFamilyV6 {
+		answerMarker = " has IPv6 address "
+	}
+	if !strings.Contains(line, answerMarker) {
+		return nil, false, nil
+	}
+	addr := strings.TrimSpace(line[strings.Index(line, answerMarker)+len(answerMarker):])
+	ip := net.ParseIP(addr)
+	if ip == nil || familyOfIP(ip) != family {
+		return nil, false, fmt.Errorf("unrecognized %s answer %q", recordType, line)
+	}
+	return ip, false, nil
+}
+
+// parseDigFamilyAnswer classifies `dig +noall +comments +answer` output. The
+// header status is the resolver's own answer: NOERROR with no records of the
+// queried type is an authoritative empty family, while SERVFAIL, NXDOMAIN,
+// REFUSED or a missing status is a failed lookup, not an empty family.
+func parseDigFamilyAnswer(family addressFamily, stdout string) ([]net.IP, error) {
+	status, ok := digAnswerStatus(stdout)
+	if !ok {
+		return nil, errors.New("dig output carries no DNS status")
+	}
+	if status != "NOERROR" {
+		return nil, fmt.Errorf("resolver returned status %s", status)
+	}
+	_, answerSection, hasSection := strings.Cut(stdout, ";; ANSWER SECTION:")
+	if !hasSection {
+		return nil, nil
+	}
+	recordType := string(family)
+	var ips []net.IP
+	for _, line := range strings.Split(answerSection, "\n") {
+		ip, isAnswer, err := parseDigAnswerLine(line, recordType, family)
+		if err != nil {
+			return nil, err
+		}
+		if isAnswer {
+			ips = append(ips, ip)
+		}
+	}
+	return ips, nil
+}
+
+// parseDigAnswerLine returns the address on one dig answer line of the queried
+// type. Lines of another record type (a CNAME chain) are not answers of this
+// family; a line that cannot be parsed as an answer is an error.
+func parseDigAnswerLine(line, recordType string, family addressFamily) (net.IP, bool, error) {
+	line = strings.TrimSpace(line)
+	if line == "" || strings.HasPrefix(line, ";;") {
+		return nil, false, nil
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 5 {
+		return nil, false, fmt.Errorf("unrecognized dig answer %q", line)
+	}
+	if fields[2] != "IN" || fields[3] != recordType {
+		return nil, false, nil
+	}
+	ip := net.ParseIP(fields[4])
+	if ip == nil || familyOfIP(ip) != family {
+		return nil, false, fmt.Errorf("unrecognized %s answer %q", recordType, line)
+	}
+	return ip, true, nil
+}
+
+// digAnswerStatus extracts the DNS status word from dig's header comment.
+func digAnswerStatus(stdout string) (string, bool) {
+	for _, line := range strings.Split(stdout, "\n") {
+		if !strings.Contains(line, "->>HEADER<<-") {
+			continue
+		}
+		_, after, found := strings.Cut(line, "status:")
+		if !found {
+			return "", false
+		}
+		status := strings.TrimSpace(strings.SplitN(after, ",", 2)[0])
+		if status == "" {
+			return "", false
+		}
+		return status, true
+	}
+	return "", false
 }

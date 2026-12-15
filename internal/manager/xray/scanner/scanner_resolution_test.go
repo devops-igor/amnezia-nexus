@@ -15,18 +15,48 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
 
-type getentSSHStub struct {
+// dnsCommandSSHStub answers the deployment-host resolver probe and each
+// family-specific lookup from a per-command table, recording every command it
+// was asked to run.
+type dnsCommandSSHStub struct {
 	ssh.SSHClient
-	cmd    string
+	mu       sync.Mutex
+	commands []string
+	replies  map[string]dnsCommandReply
+}
+
+type dnsCommandReply struct {
 	out    string
 	errOut string
 	code   int
 	err    error
 }
 
-func (s *getentSSHStub) RunCommand(_ context.Context, cmd string) (string, string, int, error) {
-	s.cmd = cmd
-	return s.out, s.errOut, s.code, s.err
+func (s *dnsCommandSSHStub) RunCommand(_ context.Context, cmd string) (string, string, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commands = append(s.commands, cmd)
+	reply, ok := s.replies[cmd]
+	if !ok {
+		return "", "", 127, nil
+	}
+	return reply.out, reply.errOut, reply.code, reply.err
+}
+
+func (s *dnsCommandSSHStub) issued() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.commands...)
+}
+
+// hostLookupReplies builds the reply table for a deployment host whose
+// status-capable utility is host(1).
+func hostLookupReplies(host, v4Out string, v4Code int, v6Out string, v6Code int) map[string]dnsCommandReply {
+	return map[string]dnsCommandReply{
+		hostResolverProbeCommand: {out: "/usr/bin/host\n"},
+		hostFamilyLookupCommand(hostResolverToolHost, host, addressFamilyV4): {out: v4Out, code: v4Code},
+		hostFamilyLookupCommand(hostResolverToolHost, host, addressFamilyV6): {out: v6Out, code: v6Code},
+	}
 }
 
 // recordingDialer records every candidate dial address and routes each
@@ -316,43 +346,167 @@ func TestScanSNIDNSFailureCarriesNoResolvedIPs(t *testing.T) {
 	}
 }
 
-// TestResolveOnHostParsesGetentAddresses pins the deployment-host resolver: it
-// uses getent ahosts over SSH, returns the sorted deduplicated IPv4/IPv6 set
-// and never puts remote stderr into its error.
-func TestResolveOnHostParsesGetentAddresses(t *testing.T) {
-	t.Run("parses and sorts deduplicated IPv4 and IPv6 addresses", func(t *testing.T) {
-		stub := &getentSSHStub{out: "10.0.0.9 STREAM example.com\n10.0.0.2 STREAM example.com\n10.0.0.9 DGRAM example.com\n2001:db8::2 STREAM example.com\n2001:db8::1 STREAM example.com\n2001:db8::2 DGRAM example.com\nnot-an-ip STREAM example.com\n"}
-		ips, err := ResolveOnHost(stub)(context.Background(), "example.com")
+// TestResolveOnHostReportsEachAddressFamilySeparately pins the deployment-host
+// resolver: each address family is observed with its own resolver status, so an
+// authoritative empty family passes while a failed lookup refuses, and a host
+// without a status-capable resolver utility refuses instead of approximating.
+func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
+	const domain = "example.com"
+
+	t.Run("reports both families sorted and deduplicated", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			domain+" has address 10.0.0.9\n"+domain+" has address 10.0.0.2\n"+domain+" has address 10.0.0.9\n", 0,
+			domain+" has IPv6 address 2001:db8::2\n"+domain+" has IPv6 address 2001:db8::1\n", 0)}
+		ips, err := ResolveOnHost(stub)(context.Background(), domain)
 		if err != nil {
 			t.Fatalf("ResolveOnHost: %v", err)
 		}
 		if got := strings.Join(ipStrings(ips), ","); got != "10.0.0.2,10.0.0.9,2001:db8::1,2001:db8::2" {
 			t.Fatalf("resolved = %q, want sorted deduplicated IPv4 and IPv6", got)
 		}
-		if stub.cmd != "getent ahosts 'example.com'" {
-			t.Fatalf("command = %q, want shell-escaped getent ahosts", stub.cmd)
+		want := []string{
+			"command -v host 2>/dev/null || command -v dig 2>/dev/null || echo none",
+			"LC_ALL=C host -t A 'example.com'",
+			"LC_ALL=C host -t AAAA 'example.com'",
+		}
+		if got := strings.Join(stub.issued(), "\n"); got != strings.Join(want, "\n") {
+			t.Fatalf("commands =\n%s\nwant\n%s", got, strings.Join(want, "\n"))
 		}
 	})
 
-	t.Run("nonzero exit is an error without remote stderr", func(t *testing.T) {
-		stub := &getentSSHStub{errOut: "SYNTHETIC_REMOTE_MARKER_1043", code: 2}
-		_, err := ResolveOnHost(stub)(context.Background(), "example.com")
-		if err == nil {
-			t.Fatal("expected an error for a nonzero resolver exit")
+	t.Run("A answer with no AAAA record is a complete A-only observation", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			domain+" has address 192.0.2.9\n", 0,
+			domain+" has no AAAA record\n", 0)}
+		ips, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err != nil {
+			t.Fatalf("ResolveOnHost: %v", err)
 		}
-		if !strings.Contains(err.Error(), "resolver exited 2") {
-			t.Fatalf("error = %q, want resolver exit code", err.Error())
+		if got := strings.Join(ipStrings(ips), ","); got != "192.0.2.9" {
+			t.Fatalf("resolved = %q, want the A answer", got)
+		}
+	})
+
+	t.Run("AAAA answer with no A record is a complete IPv6-only observation", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			domain+" has no A record\n", 0,
+			domain+" has IPv6 address 2001:db8::20\n", 0)}
+		ips, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err != nil {
+			t.Fatalf("ResolveOnHost: %v", err)
+		}
+		if got := strings.Join(ipStrings(ips), ","); got != "2001:db8::20" {
+			t.Fatalf("resolved = %q, want the AAAA answer", got)
+		}
+	})
+
+	t.Run("A answer with a failed AAAA lookup refuses", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			domain+" has address 192.0.2.9\n", 0,
+			"Host "+domain+" not found: 2(SERVFAIL)\n", 1)}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil {
+			t.Fatal("a failed AAAA lookup must refuse: the A answer does not cover the IPv6 family")
+		}
+		for _, want := range []string{"IPv6 (AAAA)", "resolver exited 1"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want it to name %q", err.Error(), want)
+			}
+		}
+		if cmds := stub.issued(); len(cmds) != 3 {
+			t.Fatalf("commands = %v, want probe plus both family lookups", cmds)
+		}
+	})
+
+	t.Run("AAAA answer with a failed A lookup refuses", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			"Host "+domain+" not found: 2(SERVFAIL)\n", 1,
+			domain+" has IPv6 address 2001:db8::20\n", 0)}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil {
+			t.Fatal("a failed A lookup must refuse")
+		}
+		for _, want := range []string{"IPv4 (A)", "resolver exited 1"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want it to name %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("both families authoritatively empty refuses with no address", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			domain+" has no A record\n", 0,
+			domain+" has no AAAA record\n", 0)}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil || !strings.Contains(err.Error(), "no address") {
+			t.Fatalf("error = %v, want no address", err)
+		}
+	})
+
+	t.Run("unrecognized output is an error and never an empty family", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			domain+" has address 192.0.2.9\n", 0,
+			"something else entirely\n", 0)}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil || !strings.Contains(err.Error(), "could not be classified") {
+			t.Fatalf("error = %v, want an unclassified-answer refusal", err)
+		}
+		if !strings.Contains(err.Error(), "IPv6 (AAAA)") {
+			t.Fatalf("error = %q, want the unclassified family named", err.Error())
+		}
+	})
+
+	t.Run("remote stderr is never carried into errors", func(t *testing.T) {
+		replies := hostLookupReplies(domain, domain+" has address 192.0.2.9\n", 0, "", 1)
+		aaaa := hostFamilyLookupCommand(hostResolverToolHost, domain, addressFamilyV6)
+		reply := replies[aaaa]
+		reply.errOut = "SYNTHETIC_REMOTE_MARKER_1043"
+		replies[aaaa] = reply
+		stub := &dnsCommandSSHStub{replies: replies}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil {
+			t.Fatal("expected a refusal")
 		}
 		if strings.Contains(err.Error(), "SYNTHETIC_REMOTE_MARKER_1043") {
 			t.Fatalf("error carried remote stderr: %q", err.Error())
 		}
 	})
 
-	t.Run("empty output is an error", func(t *testing.T) {
-		stub := &getentSSHStub{}
-		_, err := ResolveOnHost(stub)(context.Background(), "example.com")
-		if err == nil || !strings.Contains(err.Error(), "no address") {
-			t.Fatalf("error = %v, want no address", err)
+	t.Run("a host without a status-capable DNS utility refuses", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: map[string]dnsCommandReply{
+			hostResolverProbeCommand: {out: "none\n"},
+		}}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil || !strings.Contains(err.Error(), "no DNS utility that reports per-family status") {
+			t.Fatalf("error = %v, want a per-family-status refusal", err)
+		}
+	})
+
+	t.Run("dig fallback reports per-family status", func(t *testing.T) {
+		dig := func(recordType, status string, answer string) dnsCommandReply {
+			out := ";; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: " + status + ", id: 4242\n" +
+				";; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n"
+			if answer != "" {
+				out += "\n;; ANSWER SECTION:\n" + domain + ".		60	IN	" + recordType + "	" + answer + "\n"
+			}
+			return dnsCommandReply{out: out, code: 0}
+		}
+		replies := map[string]dnsCommandReply{
+			hostResolverProbeCommand: {out: "/usr/bin/dig\n"},
+			hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV4): dig("A", "NOERROR", "192.0.2.9"),
+			hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6): dig("AAAA", "NOERROR", ""),
+		}
+		ips, err := ResolveOnHost(&dnsCommandSSHStub{replies: replies})(context.Background(), domain)
+		if err != nil {
+			t.Fatalf("ResolveOnHost (dig): %v", err)
+		}
+		if got := strings.Join(ipStrings(ips), ","); got != "192.0.2.9" {
+			t.Fatalf("resolved = %q, want the A answer with an authoritative empty AAAA family", got)
+		}
+		replies[hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6)] = dig("AAAA", "SERVFAIL", "")
+		_, err = ResolveOnHost(&dnsCommandSSHStub{replies: replies})(context.Background(), domain)
+		if err == nil || !strings.Contains(err.Error(), "IPv6 (AAAA)") || !strings.Contains(err.Error(), "SERVFAIL") {
+			t.Fatalf("error = %v, want the failed AAAA family with its DNS status", err)
 		}
 	})
 
@@ -360,6 +514,90 @@ func TestResolveOnHostParsesGetentAddresses(t *testing.T) {
 		_, err := ResolveOnHost(nil)(context.Background(), "example.com")
 		if err == nil || !strings.Contains(err.Error(), "no SSH client") {
 			t.Fatalf("error = %v, want no SSH client", err)
+		}
+	})
+}
+
+// TestScanSNIWithHostResolverRequiresBothAddressFamilies drives the real scan
+// path through scanner.ResolveOnHost over a command-boundary stub: an A answer
+// with a failed AAAA lookup is a dns_failed result with no dial, while an
+// authoritative A-only host and a compatible dual-stack host still probe every
+// resolved endpoint.
+func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
+	const domain = "deployment-resolved.example.net"
+	server, rootCAs := startScannerTLSServer(t, domain)
+	geoDB := multiAddressGeoDB()
+	routes := map[string]string{
+		"192.0.2.9":    server.Listener.Addr().String(),
+		"192.0.2.10":   server.Listener.Addr().String(),
+		"2001:db8::20": server.Listener.Addr().String(),
+	}
+	scan := func(t *testing.T, stub *dnsCommandSSHStub) (ScanResult, *recordingDialer) {
+		t.Helper()
+		dialer := &recordingDialer{routes: routes}
+		report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+			Concurrency:   1,
+			Timeout:       2 * time.Second,
+			Domains:       []string{domain},
+			GeoDB:         geoDB,
+			RootCAs:       rootCAs,
+			ResolveDomain: ResolveOnHost(stub),
+			DialContext:   dialer.dial,
+		})
+		if err != nil {
+			t.Fatalf("ScanSNI: %v", err)
+		}
+		if len(report.Results) != 1 {
+			t.Fatalf("results = %+v, want one result", report.Results)
+		}
+		return report.Results[0], dialer
+	}
+
+	t.Run("A answer with failed AAAA lookup is dns_failed with no dial", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			domain+" has address 192.0.2.9\n", 0,
+			"Host "+domain+" not found: 2(SERVFAIL)\n", 1)}
+		result, dialer := scan(t, stub)
+		if result.Status != "dns_failed" {
+			t.Fatalf("status = %q (%s), want dns_failed when the AAAA lookup failed", result.Status, result.Reason)
+		}
+		if !strings.Contains(result.Reason, "IPv6 (AAAA)") {
+			t.Fatalf("reason = %q, want the failed family named", result.Reason)
+		}
+		if len(result.ResolvedIPs) != 0 {
+			t.Fatalf("ResolvedIPs = %v, want no address set from an incomplete observation", result.ResolvedIPs)
+		}
+		if len(dialer.snapshot()) != 0 {
+			t.Fatalf("dialed %v, want no probe of an incompletely observed host", dialer.snapshot())
+		}
+	})
+
+	t.Run("legitimate A-only host passes and probes its A endpoint", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			domain+" has address 192.0.2.9\n", 0,
+			domain+" has no AAAA record\n", 0)}
+		result, dialer := scan(t, stub)
+		if result.Status != "ok" {
+			t.Fatalf("status = %q (%s), want ok for an authoritative A-only host", result.Status, result.Reason)
+		}
+		if got := strings.Join(dialer.snapshot(), ","); got != "192.0.2.9:443" {
+			t.Fatalf("dialed = %q, want the A endpoint", got)
+		}
+		if got := strings.Join(result.ResolvedIPs, ","); got != "192.0.2.9" {
+			t.Fatalf("ResolvedIPs = %q, want the A answer", got)
+		}
+	})
+
+	t.Run("compatible dual-stack host probes both endpoints", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			domain+" has address 192.0.2.9\n"+domain+" has address 192.0.2.10\n", 0,
+			domain+" has IPv6 address 2001:db8::20\n", 0)}
+		result, dialer := scan(t, stub)
+		if result.Status != "ok" {
+			t.Fatalf("status = %q (%s), want ok", result.Status, result.Reason)
+		}
+		if got := strings.Join(dialer.snapshot(), ","); got != "192.0.2.9:443,192.0.2.10:443,[2001:db8::20]:443" {
+			t.Fatalf("dialed = %q, want every resolved endpoint", got)
 		}
 	})
 }

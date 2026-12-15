@@ -619,23 +619,22 @@ func (m *XrayManager) prepareConfigBytes(
 ) ([]byte, int, string, string, []XrayClient, error) {
 	if existingCfgBytes == nil || existingParsed == nil || len(existingParsed.Inbounds) == 0 {
 		portHigh := 54321
-		dest := netJoinHostPort(serverName, "443")
-		rendered, err := RenderXrayConfig(portPrimary, portHigh, serverName, dest, privB64, shortIDs, clients)
+		endpoint := resolveInstallEndpoint(nil, server, serverName, hasServerName)
+		rendered, err := RenderXrayConfig(portPrimary, portHigh, endpoint.serverName, endpoint.dest, privB64, shortIDs, clients)
 		if err != nil {
 			return nil, 0, "", "", nil, fmt.Errorf("render xray config: %w", err)
 		}
-		return rendered, portPrimary, serverName, flow, clients, nil
+		return rendered, portPrimary, endpoint.serverName, flow, clients, nil
 	}
 
+	endpoint := resolveInstallEndpoint(existingParsed, server, serverName, hasServerName)
 	existingInbound := existingParsed.Inbounds[0]
 	existingReality := existingInbound.StreamSettings.RealitySettings
 
 	if !hasPort {
 		portPrimary = resolveExistingPort(existingInbound, server, portPrimary)
 	}
-	if !hasServerName {
-		serverName = resolveExistingServerName(existingReality, server, serverName)
-	}
+	serverName = endpoint.serverName
 	if !hasFlow {
 		flow = resolveExistingFlow(existingInbound, server, flow)
 	}
@@ -657,14 +656,14 @@ func (m *XrayManager) prepareConfigBytes(
 		return existingCfgBytes, portPrimary, serverName, flow, clients, nil
 	}
 
-	updated, err := updateExistingConfig(existingCfgBytes, portPrimary, serverName, flow, portChanged, sniChanged, flowChanged)
+	updated, err := updateExistingConfig(existingCfgBytes, portPrimary, serverName, endpoint.dest, flow, portChanged, sniChanged, flowChanged)
 	if err != nil {
 		return nil, 0, "", "", nil, err
 	}
 	return updated, portPrimary, serverName, flow, clients, nil
 }
 
-func updateExistingConfig(existingCfgBytes []byte, portPrimary int, serverName, flow string, portChanged, sniChanged, flowChanged bool) ([]byte, error) {
+func updateExistingConfig(existingCfgBytes []byte, portPrimary int, serverName, dest, flow string, portChanged, sniChanged, flowChanged bool) ([]byte, error) {
 	var doc map[string]any
 	if err := json.Unmarshal(existingCfgBytes, &doc); err != nil {
 		return nil, fmt.Errorf("unmarshal existing xray config: %w", err)
@@ -678,7 +677,7 @@ func updateExistingConfig(existingCfgBytes []byte, portPrimary int, serverName, 
 				if ss, ok := in0["streamSettings"].(map[string]any); ok {
 					if rs, ok := ss["realitySettings"].(map[string]any); ok {
 						rs["serverNames"] = []any{serverName}
-						rs["dest"] = netJoinHostPort(serverName, "443")
+						rs["dest"] = dest
 					}
 				}
 			}
@@ -729,10 +728,11 @@ func (m *XrayManager) ensureConfigRecoverableBeforeUpload(ctx context.Context, c
 	return nil
 }
 
-// revalidateInstallTarget resolves the target this install will write (the
+// revalidateInstallTarget resolves the endpoint this install will apply (the
 // requested server_name, or the existing one when the request keeps it) and
 // revalidates it from the deployment-equivalent environment before any
-// configuration change.
+// configuration change. The destination the applied config dials is checked
+// too: the preflight has to measure the endpoint the runtime uses.
 func (m *XrayManager) revalidateInstallTarget(
 	ctx context.Context,
 	client ssh.SSHClient,
@@ -742,11 +742,11 @@ func (m *XrayManager) revalidateInstallTarget(
 	hasServerName bool,
 	existingParsed *XrayConfig,
 ) error {
-	selectedTarget := serverName
-	if !hasServerName && existingParsed != nil && len(existingParsed.Inbounds) > 0 {
-		selectedTarget = resolveExistingServerName(existingParsed.Inbounds[0].StreamSettings.RealitySettings, server, serverName)
+	endpoint := resolveInstallEndpoint(existingParsed, server, serverName, hasServerName)
+	if err := validateInstallEndpoint(endpoint, existingParsed, hasServerName); err != nil {
+		return err
 	}
-	return m.revalidateTarget(ctx, client, server.Host, selectedTarget, extractVLESSTargetEvidence(params["vless_options"]))
+	return m.revalidateTarget(ctx, client, server.Host, endpoint.serverName, extractVLESSTargetEvidence(params["vless_options"]))
 }
 
 // Install prepares the host, renders VLESS+REALITY configuration, and launches amnezia-xray.

@@ -130,7 +130,11 @@ func probeTargetFromDeployment(ctx context.Context, serverHost, target string, e
 		return nil, fmt.Errorf("%w: revalidation returned no evidence for target %q", ErrTargetRevalidation, target)
 	}
 	if result.Status == "dns_failed" {
-		return nil, fmt.Errorf("%w: target %q could not be resolved from the deployment host", ErrTargetRevalidation, target)
+		reason := strings.TrimSpace(result.Reason)
+		if reason == "" {
+			reason = "resolution failed"
+		}
+		return nil, fmt.Errorf("%w: target %q could not be resolved from the deployment host: %s", ErrTargetRevalidation, target, reason)
 	}
 	if len(canonicalTargetIPs(result.ResolvedIPs)) == 0 {
 		return nil, fmt.Errorf("%w: target %q returned no resolved addresses from the deployment host", ErrTargetRevalidation, target)
