@@ -3,9 +3,20 @@
 //
 // The upstream repository declares no license; the README states the files are
 // a cache of Google's public Chrome UX Report (CrUX) data, which Google
-// licenses under CC BY 4.0 regardless of how it is obtained. No snapshot is
-// bundled with this repository: data is fetched at run time, only when an
-// administrator asks for a refresh, and every response carries attribution.
+// licenses under CC BY 4.0 regardless of how it is obtained. Because the
+// cache's own reuse terms are not established, the refresh stays disabled by
+// default until the owner enables it explicitly (see the handler's
+// SNI_CATALOG_REFRESH_ENABLED switch): no fetch and no write happens while it
+// is off. No snapshot is bundled with this repository: data is fetched at run
+// time, only when an administrator asks for a refresh on an enabled source,
+// and every response carries attribution.
+//
+// Real country files contain ordinary http:// origins as well as eligible one
+// https origin per host. A structurally valid row whose origin is not a bare
+// https DNS hostname is skipped: it is never stored and never rewritten as
+// https, and the rest of the file still imports. Structural damage, invalid
+// buckets, byte and row caps, duplicates among accepted origins and a snapshot
+// with no eligible origin still fail the whole refresh.
 //
 // The importer is read-only: it never probes origins, never treats an imported
 // origin as an authorized deployment target, and has no scheduler of its own.
@@ -83,7 +94,7 @@ type Importer struct {
 // NewImporter returns an importer configured for the public upstream.
 func NewImporter() *Importer {
 	return &Importer{
-		Client:               &http.Client{Timeout: 60 * time.Second},
+		Client:               &http.Client{Timeout: 60 * time.Second, CheckRedirect: refuseRedirect},
 		RawBaseURL:           DefaultRawBaseURL,
 		ContentsBaseURL:      DefaultContentsBaseURL,
 		MaxDownloadBytes:     DefaultMaxDownloadBytes,
@@ -94,10 +105,13 @@ func NewImporter() *Importer {
 	}
 }
 
-// Result is one complete, validated snapshot ready to be stored.
+// Result is one complete, validated snapshot ready to be stored. Skipped is
+// the number of structurally valid rows whose origin is not eligible for the
+// catalog (for example ordinary http origins); those rows are never stored.
 type Result struct {
 	Snapshot models.SNICatalogSnapshot
 	Entries  []models.SNICatalogEntry
+	Skipped  int
 }
 
 // ValidCountry reports whether country is a lowercase ISO-3166-1 alpha-2 code,
@@ -137,11 +151,34 @@ func SnapshotStale(snapshot string, now time.Time) bool {
 	return !now.UTC().Before(staleFrom)
 }
 
+// errRedirectRefused reports an upstream response that would move the download
+// off the documented endpoint. The importer refuses to follow it, so the
+// recorded source URL always names the URL whose bytes were parsed.
+var errRedirectRefused = errors.New("upstream redirect refused")
+
+// refuseRedirect refuses every upstream redirect: the documented endpoints are
+// fixed URLs, and following a redirect would silently change the source that
+// provenance names.
+func refuseRedirect(req *http.Request, via []*http.Request) error {
+	return fmt.Errorf("%w: %s redirects to %s", errRedirectRefused, via[0].URL.Redacted(), req.URL.Redacted())
+}
+
 func (im *Importer) httpClient() *http.Client {
-	if im.Client != nil {
-		return im.Client
+	base := im.Client
+	if base == nil {
+		base = &http.Client{Timeout: 60 * time.Second}
 	}
-	return &http.Client{Timeout: 60 * time.Second}
+	if base.CheckRedirect != nil {
+		return base
+	}
+	// Keep the caller's transport, jar and timeout, but never inherit the
+	// default redirect-following behavior: a redirect would change the source.
+	return &http.Client{
+		Transport:     base.Transport,
+		CheckRedirect: refuseRedirect,
+		Jar:           base.Jar,
+		Timeout:       base.Timeout,
+	}
 }
 
 func (im *Importer) now() time.Time {
@@ -195,8 +232,10 @@ func (im *Importer) maxDirectory() int64 {
 
 // Refresh downloads, validates and parses one country snapshot. An empty
 // snapshot selects the latest monthly file listed in the upstream country
-// directory. Nothing is written by this package: callers persist the returned
-// result atomically or leave the previous snapshot untouched.
+// directory. Structurally valid rows whose origin is not an eligible bare
+// https hostname are skipped and counted, never stored. Nothing is written by
+// this package: callers persist the returned result atomically or leave the
+// previous snapshot untouched.
 func (im *Importer) Refresh(ctx context.Context, country, snapshot string) (*Result, error) {
 	if !ValidCountry(country) {
 		return nil, fmt.Errorf("%w: %q is not a lowercase two-letter country code", ErrInvalidCountry, country)
@@ -224,7 +263,7 @@ func (im *Importer) Refresh(ctx context.Context, country, snapshot string) (*Res
 	if err != nil {
 		return nil, err
 	}
-	entries, err := im.parseCompressedSnapshot(compressed, country, snapshot, sourceURL, now)
+	entries, skipped, err := im.parseCompressedSnapshot(compressed, country, snapshot, sourceURL, now)
 	if err != nil {
 		return nil, err
 	}
@@ -237,23 +276,24 @@ func (im *Importer) Refresh(ctx context.Context, country, snapshot string) (*Res
 			EntryCount: len(entries),
 		},
 		Entries: entries,
+		Skipped: skipped,
 	}, nil
 }
 
 // parseCompressedSnapshot decompresses the bounded download, enforces the
 // decompressed-byte cap and parses the CSV rows.
-func (im *Importer) parseCompressedSnapshot(compressed []byte, country, snapshot, sourceURL string, importedAt time.Time) ([]models.SNICatalogEntry, error) {
+func (im *Importer) parseCompressedSnapshot(compressed []byte, country, snapshot, sourceURL string, importedAt time.Time) ([]models.SNICatalogEntry, int, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
-		return nil, fmt.Errorf("%w: decompress snapshot: %v", ErrMalformedSnapshot, err)
+		return nil, 0, fmt.Errorf("%w: decompress snapshot: %v", ErrMalformedSnapshot, err)
 	}
 	defer func() { _ = gz.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(gz, im.maxUncompressed()+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: decompress snapshot: %v", ErrMalformedSnapshot, err)
+		return nil, 0, fmt.Errorf("%w: decompress snapshot: %v", ErrMalformedSnapshot, err)
 	}
 	if int64(len(raw)) > im.maxUncompressed() {
-		return nil, fmt.Errorf("%w: decompressed snapshot exceeds size cap (%d bytes)", ErrMalformedSnapshot, im.maxUncompressed())
+		return nil, 0, fmt.Errorf("%w: decompressed snapshot exceeds size cap (%d bytes)", ErrMalformedSnapshot, im.maxUncompressed())
 	}
 	return parseSnapshotCSV(bytes.NewReader(raw), country, snapshot, sourceURL, importedAt, im.maxRows())
 }
@@ -339,45 +379,82 @@ func (im *Importer) getBounded(ctx context.Context, rawURL string, limit int64, 
 	return body, nil
 }
 
-// parseSnapshotCSV parses the documented origin,rank CSV. It rejects a missing
-// or wrong header, malformed rows, unsupported schemes, credentials, ports,
-// paths, invalid hostnames, unsupported buckets, duplicates and an empty or
-// oversized list. The bucket is stored as its bucket value, never as a rank.
-func parseSnapshotCSV(r io.Reader, country, snapshot, sourceURL string, importedAt time.Time, maxRows int) ([]models.SNICatalogEntry, error) {
+// snapshotRows accumulates one snapshot's accepted entries while parsing, so a
+// single row's disposition (skipped, duplicate or accepted) lives in one place.
+type snapshotRows struct {
+	country, snapshot, sourceURL string
+	importedAt                   time.Time
+	entries                      []models.SNICatalogEntry
+	firstSeen                    map[string]int
+	skipped                      int
+}
+
+// add classifies one CSV row. An ineligible row is counted and dropped; an
+// eligible row is refused as a duplicate if its hostname was already accepted,
+// otherwise it is appended. Only parseSnapshotRow's structural errors escape.
+func (s *snapshotRows) add(record []string, line int) error {
+	entry, eligible, err := parseSnapshotRow(record, line, s.country, s.snapshot, s.sourceURL, s.importedAt)
+	if err != nil {
+		return err
+	}
+	if !eligible {
+		s.skipped++
+		return nil
+	}
+	if firstLine, dup := s.firstSeen[entry.Hostname]; dup {
+		return fmt.Errorf("%w: line %d: duplicate origin %s (first seen on line %d)", ErrMalformedSnapshot, line, entry.Hostname, firstLine)
+	}
+	s.firstSeen[entry.Hostname] = line
+	s.entries = append(s.entries, entry)
+	return nil
+}
+
+// parseSnapshotCSV parses the documented origin,rank CSV. It fails the whole
+// snapshot on a missing or wrong header, structurally malformed rows, an
+// unsupported bucket, duplicates among accepted origins, and an empty or
+// oversized list. A structurally valid row whose origin is not an eligible
+// bare https hostname (an ordinary http origin, credentials, an explicit port,
+// a path, query, fragment, IP literal or invalid hostname) is skipped: it is
+// never stored and never rewritten, and the snapshot still imports. The bucket
+// is stored as its bucket value, never as a rank. The row cap counts every
+// data row read, skipped rows included.
+func parseSnapshotCSV(r io.Reader, country, snapshot, sourceURL string, importedAt time.Time, maxRows int) ([]models.SNICatalogEntry, int, error) {
 	reader := csv.NewReader(r)
 	reader.FieldsPerRecord = 2
 	if err := readSnapshotHeader(reader); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	entries := make([]models.SNICatalogEntry, 0, 1024)
-	firstSeen := make(map[string]int)
+	rows := &snapshotRows{
+		country:    country,
+		snapshot:   snapshot,
+		sourceURL:  sourceURL,
+		importedAt: importedAt,
+		entries:    make([]models.SNICatalogEntry, 0, 1024),
+		firstSeen:  make(map[string]int),
+	}
+	parsedRows := 0
 	for {
 		record, err := reader.Read()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrMalformedSnapshot, err)
+			return nil, 0, fmt.Errorf("%w: %v", ErrMalformedSnapshot, err)
 		}
 		line, _ := reader.FieldPos(0)
-		if len(entries) >= maxRows {
-			return nil, fmt.Errorf("%w: row limit %d exceeded", ErrMalformedSnapshot, maxRows)
+		if parsedRows >= maxRows {
+			return nil, 0, fmt.Errorf("%w: row limit %d exceeded", ErrMalformedSnapshot, maxRows)
 		}
-		entry, err := parseSnapshotRow(record, line, country, snapshot, sourceURL, importedAt)
-		if err != nil {
-			return nil, err
+		parsedRows++
+		if err := rows.add(record, line); err != nil {
+			return nil, 0, err
 		}
-		if firstLine, dup := firstSeen[entry.Hostname]; dup {
-			return nil, fmt.Errorf("%w: line %d: duplicate origin %s (first seen on line %d)", ErrMalformedSnapshot, line, entry.Hostname, firstLine)
-		}
-		firstSeen[entry.Hostname] = line
-		entries = append(entries, entry)
 	}
-	if len(entries) == 0 {
-		return nil, fmt.Errorf("%w: snapshot contains no origins", ErrMalformedSnapshot)
+	if len(rows.entries) == 0 {
+		return nil, rows.skipped, fmt.Errorf("%w: snapshot contains no eligible https origins (%d row(s) skipped)", ErrMalformedSnapshot, rows.skipped)
 	}
-	return entries, nil
+	return rows.entries, rows.skipped, nil
 }
 
 func readSnapshotHeader(reader *csv.Reader) error {
@@ -398,14 +475,22 @@ func validSnapshotHeader(header []string) bool {
 	return strings.TrimPrefix(header[0], "\ufeff") == "origin" && header[1] == "rank"
 }
 
-func parseSnapshotRow(record []string, line int, country, snapshot, sourceURL string, importedAt time.Time) (models.SNICatalogEntry, error) {
-	hostname, err := parseHTTPSOrigin(strings.TrimSpace(record[0]))
+// parseSnapshotRow validates one CSV row. A well-formed row is either eligible
+// (its origin is a bare https hostname) or ineligible (out of catalog scope,
+// skipped by the caller without storing or rewriting it). Only a structurally
+// bad row — an empty or non-URL origin, or a bucket outside the four CrUX
+// values — returns an error.
+func parseSnapshotRow(record []string, line int, country, snapshot, sourceURL string, importedAt time.Time) (models.SNICatalogEntry, bool, error) {
+	hostname, eligible, err := classifyOrigin(strings.TrimSpace(record[0]))
 	if err != nil {
-		return models.SNICatalogEntry{}, fmt.Errorf("%w: line %d: %v", ErrMalformedSnapshot, line, err)
+		return models.SNICatalogEntry{}, false, fmt.Errorf("%w: line %d: %v", ErrMalformedSnapshot, line, err)
 	}
 	bucket, err := parsePopularityBucket(strings.TrimSpace(record[1]))
 	if err != nil {
-		return models.SNICatalogEntry{}, fmt.Errorf("%w: line %d: %v", ErrMalformedSnapshot, line, err)
+		return models.SNICatalogEntry{}, false, fmt.Errorf("%w: line %d: %v", ErrMalformedSnapshot, line, err)
+	}
+	if !eligible {
+		return models.SNICatalogEntry{}, false, nil
 	}
 	return models.SNICatalogEntry{
 		Country:          country,
@@ -415,31 +500,40 @@ func parseSnapshotRow(record []string, line int, country, snapshot, sourceURL st
 		Snapshot:         snapshot,
 		SourceURL:        sourceURL,
 		ImportedAt:       importedAt,
-	}, nil
+	}, true, nil
 }
 
-// parseHTTPSOrigin validates one upstream origin and returns its normalized
-// lowercase hostname. Only a bare https origin with a full DNS hostname and no
-// credentials, port, path, query or fragment is accepted.
-func parseHTTPSOrigin(raw string) (string, error) {
+// classifyOrigin validates one upstream origin and reports whether it is
+// eligible for the catalog. A bare https origin with a valid DNS hostname is
+// eligible and yields its lowercase hostname. A well-formed absolute URL that
+// is out of scope — an ordinary http (or other scheme) origin, embedded
+// credentials, any explicit port, a path, query or fragment, an IP literal or
+// an invalid hostname — is reported ineligible so the row can be skipped
+// without being stored or rewritten as https; real country files contain
+// thousands of ordinary http origins. A value that is not an absolute URL at
+// all is malformed and fails the snapshot.
+func classifyOrigin(raw string) (hostname string, eligible bool, err error) {
+	if raw == "" {
+		return "", false, errors.New("empty origin")
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid origin %q", raw)
+		return "", false, fmt.Errorf("invalid origin %q", raw)
 	}
-	if u.Scheme != "https" {
-		return "", fmt.Errorf("unsupported scheme %q in origin %q", u.Scheme, raw)
+	if u.Scheme == "" || u.Host == "" {
+		return "", false, fmt.Errorf("origin is not an absolute URL: %q", raw)
 	}
-	if u.User != nil {
-		return "", fmt.Errorf("credentials are not allowed in origin %q", raw)
+	if u.Scheme != "https" || u.User != nil {
+		return "", false, nil
 	}
-	hostname := strings.ToLower(u.Hostname())
-	if err := validateHostname(hostname); err != nil {
-		return "", fmt.Errorf("invalid hostname in origin %q: %v", raw, err)
+	hostname = strings.ToLower(u.Hostname())
+	if validateHostname(hostname) != nil {
+		return "", false, nil
 	}
 	if strings.ToLower(raw) != models.SNICatalogOriginForHostname(hostname) {
-		return "", fmt.Errorf("origin must be a bare https hostname without port, path, query or fragment: %q", raw)
+		return "", false, nil
 	}
-	return hostname, nil
+	return hostname, true, nil
 }
 
 var hostnamePattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)

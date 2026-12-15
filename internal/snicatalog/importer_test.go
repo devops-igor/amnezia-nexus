@@ -220,31 +220,19 @@ func TestParseSnapshotCSVRejectsMalformedSnapshots(t *testing.T) {
 		{"too many columns", "origin,rank\nhttps://example.com,1000,extra\n"},
 		{"too few columns", "origin,rank\nhttps://example.com\n"},
 		{"empty origin", "origin,rank\n,1000\n"},
-		{"http scheme", "origin,rank\nhttp://example.com,1000\n"},
-		{"ftp scheme", "origin,rank\nftp://example.com,1000\n"},
-		{"credentials", "origin,rank\nhttps://user:secret@example.com,1000\n"},
-		{"explicit port", "origin,rank\nhttps://example.com:8443,1000\n"},
-		{"https port", "origin,rank\nhttps://example.com:443,1000\n"},
-		{"path", "origin,rank\nhttps://example.com/news,1000\n"},
-		{"trailing slash", "origin,rank\nhttps://example.com/,1000\n"},
-		{"query", "origin,rank\nhttps://example.com?x=1,1000\n"},
-		{"fragment", "origin,rank\nhttps://example.com#top,1000\n"},
-		{"ipv4 literal", "origin,rank\nhttps://192.0.2.10,1000\n"},
-		{"single label", "origin,rank\nhttps://localhost,1000\n"},
-		{"leading hyphen label", "origin,rank\nhttps://-bad.example.com,1000\n"},
-		{"trailing hyphen label", "origin,rank\nhttps://bad-.example.com,1000\n"},
-		{"underscore label", "origin,rank\nhttps://bad_host.example.com,1000\n"},
-		{"double dot", "origin,rank\nhttps://bad..example.com,1000\n"},
-		{"trailing dot", "origin,rank\nhttps://example.com.,1000\n"},
+		{"origin without scheme", "origin,rank\nexample.com,1000\n"},
 		{"unsupported bucket", "origin,rank\nhttps://example.com,5000\n"},
 		{"non-numeric bucket", "origin,rank\nhttps://example.com,top\n"},
 		{"empty bucket", "origin,rank\nhttps://example.com,\n"},
+		{"unsupported bucket on an ineligible row", "origin,rank\nhttps://example.com,1000\nhttp://other.example,5000\n"},
+		{"only unsupported origins", "origin,rank\nhttp://example.com,1000\nftp://example.org,10000\n"},
 		{"exact duplicate", "origin,rank\nhttps://example.com,1000\nhttps://example.com,10000\n"},
 		{"normalized duplicate", "origin,rank\nhttps://Example.COM,1000\n https://example.com ,10000\n"},
+		{"duplicate with an ineligible row between", "origin,rank\nhttps://example.com,1000\nhttp://other.example,1000\nhttps://example.com,10000\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := parseSnapshotCSV(strings.NewReader(tc.csv), "ru", "202611", "https://example.invalid/snapshot.csv.gz", catalogFixedNow, 100)
+			_, _, err := parseSnapshotCSV(strings.NewReader(tc.csv), "ru", "202611", "https://example.invalid/snapshot.csv.gz", catalogFixedNow, 100)
 			if !errors.Is(err, ErrMalformedSnapshot) {
 				t.Fatalf("error = %v, want ErrMalformedSnapshot", err)
 			}
@@ -254,12 +242,12 @@ func TestParseSnapshotCSVRejectsMalformedSnapshots(t *testing.T) {
 
 func TestParseSnapshotCSVAcceptsBOMHeader(t *testing.T) {
 	csvContent := "\ufefforigin,rank\nhttps://www.example.com,1000\n"
-	entries, err := parseSnapshotCSV(strings.NewReader(csvContent), "ru", "202611", "https://example.invalid/snapshot.csv.gz", catalogFixedNow, 100)
+	entries, skipped, err := parseSnapshotCSV(strings.NewReader(csvContent), "ru", "202611", "https://example.invalid/snapshot.csv.gz", catalogFixedNow, 100)
 	if err != nil {
 		t.Fatalf("parse BOM snapshot: %v", err)
 	}
-	if len(entries) != 1 || entries[0].Hostname != "www.example.com" || entries[0].PopularityBucket != 1000 {
-		t.Fatalf("entries = %+v", entries)
+	if len(entries) != 1 || entries[0].Hostname != "www.example.com" || entries[0].PopularityBucket != 1000 || skipped != 0 {
+		t.Fatalf("entries = %+v, skipped = %d", entries, skipped)
 	}
 }
 

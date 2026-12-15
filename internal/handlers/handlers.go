@@ -133,6 +133,11 @@ type Handlers struct {
 	// the manual catalog refresh. It is constructed with the production
 	// upstream defaults; tests replace it with a fixture server.
 	sniCatalogImporter *snicatalog.Importer
+	// sniCatalogNow returns the evaluation instant for catalog freshness. It
+	// is nil in production, where the handler uses time.Now().UTC(); tests set
+	// it so the seeded snapshot month and the freshness evaluation share one
+	// controlled clock instead of expiring against the wall clock.
+	sniCatalogNow func() time.Time
 }
 
 // lockUser serializes credential admission and user disabling; the lock is shared

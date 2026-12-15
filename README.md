@@ -346,6 +346,10 @@ Set these environment variables in your `docker-compose.yaml` when you need to c
 | **`TRUSTED_PROXIES`** | *(empty)* | Trusted proxy IPs or CIDRs, such as `127.0.0.1, 10.0.0.0/8`, allowed to supply the original client IP through `X-Forwarded-For`. |
 | **`DATA_DIR`** | `/app/data` | Directory for the database, secret key, and backups. |
 | **`DB_PATH`** | `<DATA_DIR>/panel.db` | Path to the SQLite database. |
+| **`SNI_CATALOG_REFRESH_ENABLED`** | `false` | Set to `true` to allow an administrator to refresh the CrUX SNI reference catalog. The upstream cache declares no license, so keep it off until the owner has reviewed the terms; catalog search and the manual scan catalog work without it. |
+
+> [!NOTE]
+> **CrUX SNI catalog license.** `SNI_CATALOG_REFRESH_ENABLED` gates `POST /api/admin/sni-catalog/refresh`. The upstream list repository is a community cache of the public Chrome UX Report (CrUX) country top lists: its GitHub metadata reports `license: null`, there is no `LICENSE` file, and the README's usage paragraph is a description, not a redistribution grant. The underlying CrUX dataset is published under CC BY (attribution required). The importer fetches at run time only (no bundled snapshot, no startup or scheduled fetch) and skips rows that are not eligible `https` origins, but permission for the cache's CSV files is not established; the switch therefore defaults to `false`, and an administrator's refresh is refused before any fetch or write until the owner enables it.
 
 ### HTTPS behind a reverse proxy
 

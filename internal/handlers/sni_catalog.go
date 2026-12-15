@@ -39,11 +39,18 @@ type sniCatalogSnapshotResponse struct {
 
 // SNICatalogRefreshHandler handles POST /api/admin/sni-catalog/refresh.
 //
-// It downloads, validates and stores one country snapshot on demand. A failed
-// refresh writes nothing, so the previous snapshot and entries stay intact;
-// there is no background refresher for this source.
+// It downloads, validates and stores one country snapshot on demand. The
+// source is disabled unless the owner enables SNI_CATALOG_REFRESH_ENABLED:
+// the upstream cache declares no license, so a default-disabled server
+// refuses even an Admin refresh before any fetch or write. A failed refresh
+// writes nothing, so the previous snapshot and entries stay intact; there is
+// no background refresher for this source.
 func (h *Handlers) SNICatalogRefreshHandler(w http.ResponseWriter, r *http.Request) {
 	if !h.requireSNICatalogAdmin(w, r) {
+		return
+	}
+	if !h.sniCatalogRefreshEnabled() {
+		h.JSONError(w, http.StatusForbidden, "sni_catalog_disabled", "The CrUX catalog refresh source is disabled; the upstream cache declares no license, so the owner must set SNI_CATALOG_REFRESH_ENABLED before this source is used")
 		return
 	}
 	country, snapshot, ok := h.decodeSNICatalogRefreshRequest(w, r)
@@ -77,6 +84,7 @@ func (h *Handlers) SNICatalogRefreshHandler(w http.ResponseWriter, r *http.Reque
 		"country":  result.Snapshot.Country,
 		"snapshot": result.Snapshot.Snapshot,
 		"imported": len(result.Entries),
+		"skipped":  result.Skipped,
 	})
 	h.JSONOK(w, map[string]any{
 		"country":        result.Snapshot.Country,
@@ -84,11 +92,20 @@ func (h *Handlers) SNICatalogRefreshHandler(w http.ResponseWriter, r *http.Reque
 		"source_url":     result.Snapshot.SourceURL,
 		"imported_at":    result.Snapshot.ImportedAt,
 		"imported":       len(result.Entries),
+		"skipped":        result.Skipped,
 		"reference_only": true,
 		"attribution":    snicatalog.Attribution,
 		"bucket_note":    snicatalog.BucketNote,
 		"country_note":   snicatalog.CountryNote,
 	})
+}
+
+// sniCatalogRefreshEnabled reports whether the owner has enabled the manual
+// CrUX refresh source. It is off by default because the upstream cache
+// declares no license; a disabled source refuses even an Admin refresh before
+// any request or write, while search over retained rows stays available.
+func (h *Handlers) sniCatalogRefreshEnabled() bool {
+	return h != nil && h.cfg != nil && h.cfg.SNICatalogRefreshEnabled
 }
 
 func (h *Handlers) decodeSNICatalogRefreshRequest(w http.ResponseWriter, r *http.Request) (string, string, bool) {
@@ -162,8 +179,10 @@ func (h *Handlers) SNICatalogSearchHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// One evaluation time for every freshness flag in this response.
-	catalog := sniCatalogMeta(snapshots, country, time.Now().UTC())
+	// One evaluation time for every freshness flag in this response. Tests
+	// inject it so the seeded snapshot month and the freshness check share one
+	// controlled clock instead of expiring against the wall clock.
+	catalog := sniCatalogMeta(snapshots, country, h.sniCatalogEvaluatedAt())
 
 	h.JSONOK(w, map[string]any{
 		"entries":        entries,
@@ -176,6 +195,16 @@ func (h *Handlers) SNICatalogSearchHandler(w http.ResponseWriter, r *http.Reques
 		"bucket_note":    snicatalog.BucketNote,
 		"country_note":   snicatalog.CountryNote,
 	})
+}
+
+// sniCatalogEvaluatedAt returns the instant catalog freshness is evaluated at.
+// Production uses the wall clock; tests inject one controlled clock so the
+// seeded snapshot month and the freshness check can never disagree.
+func (h *Handlers) sniCatalogEvaluatedAt() time.Time {
+	if h != nil && h.sniCatalogNow != nil {
+		return h.sniCatalogNow().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func parseSNICatalogLimit(raw string) (int, error) {

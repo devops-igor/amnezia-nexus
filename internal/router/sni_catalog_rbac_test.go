@@ -106,6 +106,26 @@ func TestSNICatalogRBAC(t *testing.T) {
 		}
 	})
 
+	t.Run("admin refresh is disabled by default", func(t *testing.T) {
+		// The shipped configuration leaves the CrUX source off. A valid Admin
+		// refresh is refused before any upstream request or catalog write.
+		if cfg.SNICatalogRefreshEnabled {
+			t.Fatal("test configuration must not enable the catalog source by default")
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, newRequest(http.MethodPost, refreshTarget, refreshBody, models.RoleAdmin))
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("admin refresh with source disabled status = %d (body: %s)", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), `"sni_catalog_disabled"`) {
+			t.Fatalf("disabled refresh body = %s", w.Body.String())
+		}
+	})
+
+	// Turning the source on explicitly lets the same Admin route reach request
+	// validation.
+	cfg.SNICatalogRefreshEnabled = true
+
 	t.Run("admin refresh reaches validation", func(t *testing.T) {
 		// An invalid body proves the route is reachable for admin without
 		// performing an upstream download in the router test.

@@ -97,14 +97,24 @@ func sniCatalogListing(t *testing.T, names ...string) []byte {
 	return body
 }
 
+// setupSNICatalogHandlers builds a handler with the refresh source explicitly
+// enabled and one controlled clock shared by the importer fixture and the
+// search freshness evaluation.
 func setupSNICatalogHandlers(t *testing.T, fixture *sniCatalogFixtureServer, now time.Time) (*Handlers, *database.DB) {
 	t.Helper()
-	h, db, _ := setupTestHandlers(t)
+	return setupSNICatalogHandlersWithSwitch(t, fixture, now, true)
+}
+
+func setupSNICatalogHandlersWithSwitch(t *testing.T, fixture *sniCatalogFixtureServer, now time.Time, enabled bool) (*Handlers, *database.DB) {
+	t.Helper()
+	h, db, cfg := setupTestHandlers(t)
+	cfg.SNICatalogRefreshEnabled = enabled
 	imp := snicatalog.NewImporter()
 	imp.RawBaseURL = fixture.server.URL
 	imp.ContentsBaseURL = fixture.server.URL
 	imp.Now = func() time.Time { return now }
 	h.sniCatalogImporter = imp
+	h.sniCatalogNow = func() time.Time { return now }
 	return h, db
 }
 
@@ -136,6 +146,7 @@ type sniCatalogRefreshResponse struct {
 	SourceURL     string    `json:"source_url"`
 	ImportedAt    time.Time `json:"imported_at"`
 	Imported      int       `json:"imported"`
+	Skipped       int       `json:"skipped"`
 	ReferenceOnly bool      `json:"reference_only"`
 	Attribution   string    `json:"attribution"`
 	BucketNote    string    `json:"bucket_note"`

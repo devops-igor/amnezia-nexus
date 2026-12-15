@@ -1,0 +1,172 @@
+package handlers
+
+import (
+	"net/http"
+	"testing"
+	"time"
+)
+
+// TestSNICatalogRefreshMixedSourceSkipsUnsupportedRows proves that a
+// structurally valid country file containing ordinary http origins still
+// refreshes: only the eligible https origin is stored and searchable, every
+// unsupported row is skipped and counted, and an eligible row is never
+// rewritten to https from an http row.
+func TestSNICatalogRefreshMixedSourceSkipsUnsupportedRows(t *testing.T) {
+	fixture := newSNICatalogFixtureServer(t, map[string][]byte{
+		"/data/country/ru": sniCatalogListing(t, "202611.csv.gz"),
+		"/data/country/ru/202611.csv.gz": sniCatalogGzipCSV(t,
+			"origin,rank\n"+
+				"http://plain.example,1000\n"+
+				"https://eligible.example,1000\n"+
+				"http://plain.example,10000\n"+
+				"http://only-http.example,100000\n"),
+	})
+	h, db := setupSNICatalogHandlers(t, fixture, sniCatalogHandlerNow)
+
+	w, refresh := performSNICatalogRefresh(t, h, `{"country":"ru"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("mixed-source refresh status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if refresh.Country != "ru" || refresh.Snapshot != "202611" || refresh.Imported != 1 || refresh.Skipped != 3 {
+		t.Fatalf("mixed-source refresh response = %+v", refresh)
+	}
+
+	_, all := performSNICatalogSearch(t, h, "/api/admin/sni-catalog/search?country=ru&limit=10")
+	if all.Count != 1 || all.Total != 1 || len(all.Entries) != 1 {
+		t.Fatalf("mixed-source search counts = count %d total %d entries %d", all.Count, all.Total, len(all.Entries))
+	}
+	entry := all.Entries[0]
+	if entry.Hostname != "eligible.example" || entry.Origin != "https://eligible.example" || entry.PopularityBucket != 1000 {
+		t.Fatalf("mixed-source search entry = %+v", entry)
+	}
+	if len(all.Catalog) != 1 || all.Catalog[0].EntryCount != 1 {
+		t.Fatalf("mixed-source catalog meta = %+v", all.Catalog)
+	}
+
+	// The unsupported http origins were never stored under any spelling.
+	for _, host := range []string{"plain.example", "only-http.example"} {
+		_, search := performSNICatalogSearch(t, h, "/api/admin/sni-catalog/search?q="+host)
+		if search.Total != 0 || len(search.Entries) != 0 {
+			t.Fatalf("unsupported origin %q is searchable: %+v", host, search.Entries)
+		}
+	}
+	durable, total, err := db.SearchSNICatalog(t.Context(), "", "", 50)
+	if err != nil {
+		t.Fatalf("durable search: %v", err)
+	}
+	if total != 1 || len(durable) != 1 || durable[0].Hostname != "eligible.example" || durable[0].Origin != "https://eligible.example" {
+		t.Fatalf("durable rows after mixed-source refresh = total %d entries %+v", total, durable)
+	}
+
+	// The existing refusal path still refuses: a file whose only rows are
+	// unsupported has zero accepted origins, so the refresh fails and the last
+	// known good snapshot stays searchable.
+	fixture.setFile("/data/country/ru/202611.csv.gz", sniCatalogGzipCSV(t,
+		"origin,rank\nhttp://plain.example,1000\nhttp://only-http.example,10000\n"))
+	w, resp := performSNICatalogRefresh(t, h, `{"country":"ru"}`)
+	if w.Code != http.StatusBadGateway || resp.Error != "sni_catalog_refresh_failed" {
+		t.Fatalf("only-unsupported refresh status = %d error = %q body = %s", w.Code, resp.Error, w.Body.String())
+	}
+	_, retained := performSNICatalogSearch(t, h, "/api/admin/sni-catalog/search?country=ru&limit=10")
+	if retained.Total != 1 || len(retained.Entries) != 1 || retained.Entries[0].Hostname != "eligible.example" {
+		t.Fatalf("retained rows after refused refresh = %+v", retained.Entries)
+	}
+	if len(retained.Catalog) != 1 || retained.Catalog[0].Snapshot != "202611" || retained.Catalog[0].EntryCount != 1 {
+		t.Fatalf("retained catalog meta = %+v", retained.Catalog)
+	}
+}
+
+// TestSNICatalogRefreshDisabledByDefault proves the source is off until the
+// owner enables it: with the shipped default an Admin refresh neither fetches
+// from the upstream nor writes rows, while search over retained rows still
+// works. The enabled fixture proves the same path works once turned on.
+func TestSNICatalogRefreshDisabledByDefault(t *testing.T) {
+	fixture := newSNICatalogFixtureServer(t, map[string][]byte{
+		"/data/country/ru":               sniCatalogListing(t, "202611.csv.gz"),
+		"/data/country/ru/202611.csv.gz": sniCatalogGzipCSV(t, "origin,rank\nhttps://gated.example,1000\n"),
+	})
+	h, db := setupSNICatalogHandlersWithSwitch(t, fixture, sniCatalogHandlerNow, false)
+
+	w, resp := performSNICatalogRefresh(t, h, `{"country":"ru"}`)
+	if w.Code != http.StatusForbidden || resp.Error != "sni_catalog_disabled" {
+		t.Fatalf("disabled refresh status = %d error = %q body = %s", w.Code, resp.Error, w.Body.String())
+	}
+	if got := fixture.requests(); got != 0 {
+		t.Fatalf("disabled refresh contacted the upstream %d time(s)", got)
+	}
+	snapshots, err := db.GetSNICatalogSnapshots(t.Context())
+	if err != nil {
+		t.Fatalf("snapshots after disabled refresh: %v", err)
+	}
+	if len(snapshots) != 0 {
+		t.Fatalf("disabled refresh wrote snapshots: %+v", snapshots)
+	}
+	entries, total, err := db.SearchSNICatalog(t.Context(), "", "", 50)
+	if err != nil {
+		t.Fatalf("search after disabled refresh: %v", err)
+	}
+	if len(entries) != 0 || total != 0 {
+		t.Fatalf("disabled refresh wrote entries: len=%d total=%d", len(entries), total)
+	}
+	// Search stays available while the refresh source is off.
+	if w, search := performSNICatalogSearch(t, h, "/api/admin/sni-catalog/search?country=ru"); w.Code != http.StatusOK || search.Count != 0 {
+		t.Fatalf("search while refresh disabled: status = %d count = %d body = %s", w.Code, search.Count, w.Body.String())
+	}
+
+	// The enabled fixture proves the same request path works once the owner
+	// turns the source on.
+	enabled, enabledDB := setupSNICatalogHandlersWithSwitch(t, fixture, sniCatalogHandlerNow, true)
+	w, resp = performSNICatalogRefresh(t, enabled, `{"country":"ru"}`)
+	if w.Code != http.StatusOK || resp.Imported != 1 {
+		t.Fatalf("enabled refresh status = %d imported = %d body = %s", w.Code, resp.Imported, w.Body.String())
+	}
+	if got := fixture.requests(); got != 2 {
+		t.Fatalf("enabled refresh upstream requests = %d, want 2 (listing + snapshot)", got)
+	}
+	_, search := performSNICatalogSearch(t, enabled, "/api/admin/sni-catalog/search?q=gated")
+	if search.Total != 1 || len(search.Entries) != 1 || search.Entries[0].Hostname != "gated.example" {
+		t.Fatalf("enabled search = %+v", search.Entries)
+	}
+	enabledSnapshots, err := enabledDB.GetSNICatalogSnapshots(t.Context())
+	if err != nil || len(enabledSnapshots) != 1 {
+		t.Fatalf("enabled refresh snapshots = %+v, err = %v", enabledSnapshots, err)
+	}
+}
+
+// TestSNICatalogSearchFreshnessSharesOneControlledClock proves the seeded
+// snapshot month and the freshness evaluation use the same test clock, so the
+// fresh positive never expires against the wall clock, and that the stale
+// boundary is deterministic.
+func TestSNICatalogSearchFreshnessSharesOneControlledClock(t *testing.T) {
+	fixture := newSNICatalogFixtureServer(t, map[string][]byte{
+		"/data/country/ru":               sniCatalogListing(t, "202611.csv.gz"),
+		"/data/country/ru/202611.csv.gz": sniCatalogGzipCSV(t, "origin,rank\nhttps://fresh.example,1000\n"),
+	})
+	h, _ := setupSNICatalogHandlers(t, fixture, sniCatalogHandlerNow)
+	if w, _ := performSNICatalogRefresh(t, h, `{"country":"ru"}`); w.Code != http.StatusOK {
+		t.Fatalf("refresh status = %d body = %s", w.Code, w.Body.String())
+	}
+
+	cases := []struct {
+		name      string
+		evaluated time.Time
+		wantStale bool
+	}{
+		{"fresh at the fixture clock", sniCatalogHandlerNow, false},
+		{"fresh before the boundary", time.Date(2027, 1, 14, 23, 59, 59, 0, time.UTC), false},
+		{"stale at the boundary", time.Date(2027, 1, 15, 0, 0, 0, 0, time.UTC), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h.sniCatalogNow = func() time.Time { return tc.evaluated }
+			_, search := performSNICatalogSearch(t, h, "/api/admin/sni-catalog/search?country=ru")
+			if len(search.Catalog) != 1 {
+				t.Fatalf("catalog meta = %+v", search.Catalog)
+			}
+			meta := search.Catalog[0]
+			if meta.Snapshot != "202611" || meta.Stale != tc.wantStale {
+				t.Fatalf("at %s: snapshot = %q stale = %v, want stale %v", tc.evaluated, meta.Snapshot, meta.Stale, tc.wantStale)
+			}
+		})
+	}
+}
