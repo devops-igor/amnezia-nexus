@@ -111,6 +111,7 @@ sources = [
   "web/static/js/settings_save.js",
   "web/templates/settings_save_controls.html",
   "web/static/js/server_telemetry.js",
+  "web/static/js/server_vless_sni.js",
   "web/static/css/server.css",
 ]
 suites = [
