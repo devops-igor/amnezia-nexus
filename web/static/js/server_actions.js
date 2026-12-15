@@ -262,7 +262,7 @@ async function installProtocol() {
     // is not an operator choice, so refuse before any progress state or POST.
     if (currentInstallProto === 'vless') {
         if (typeof vlessSniTargetConfirmed !== 'function' || !vlessSniTargetConfirmed()) {
-            UI.toast(_('sni_target_required'), 'warning');
+            UI.toast(_('sni_target_hint'), 'warning');
             return;
         }
     }

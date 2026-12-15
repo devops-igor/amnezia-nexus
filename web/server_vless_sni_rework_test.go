@@ -58,8 +58,10 @@ func TestVlessSniInstallRefusesUntouchedPrefill(t *testing.T) {
     await w.installProtocol();
     assert.strictEqual(installCalls.length, 0, 'an untouched prefill after a scan must post no install request');
     assert.strictEqual(fetchCalls.length, requestsAfterScan, 'refusing the submit must not issue any request');
-    assert(toasts.length > 0 && toasts[toasts.length - 1].message.indexOf('Choose a compatible scan candidate') !== -1,
-        'the refusal must tell the operator to choose a candidate or type the SNI');
+    assert(toasts.length > 0 && toasts[toasts.length - 1].message.indexOf('choose a candidate explicitly') !== -1,
+        'the refusal must tell the operator to choose a candidate explicitly');
+    assert.strictEqual(toasts[toasts.length - 1].type, 'warning',
+        'the refusal must be a warning toast');
     assert.strictEqual(d.getElementById('installForm').classList.contains('hidden'), false,
         'a refused submit must leave the installation form visible');
     assert.strictEqual(d.getElementById('installProgress').classList.contains('hidden'), true,
@@ -109,10 +111,10 @@ func TestVlessSniInstallRefusesUntouchedPrefill(t *testing.T) {
 `, "VLESS_SNI_INSTALL_GATE_PASS")
 }
 
-// TestVlessSniScanDialogProbeCountsArePerRowAndReportMaximum proves each row
-// shows its own probe-attempt count (or explicit unavailable) while the report
-// meta shows only a labelled report-level maximum.
-func TestVlessSniScanDialogProbeCountsArePerRowAndReportMaximum(t *testing.T) {
+// TestVlessSniScanDialogProbeCountsArePerRow proves each row shows its own
+// probe-attempt count (or explicit unavailable) and that the report meta never
+// presents an aggregate count as if it were per-candidate.
+func TestVlessSniScanDialogProbeCountsArePerRow(t *testing.T) {
 	runVlessSniScript(t, `
 (async () => {
     resetScan();
@@ -130,8 +132,8 @@ func TestVlessSniScanDialogProbeCountsArePerRowAndReportMaximum(t *testing.T) {
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'partial', 'the fixture is the partial state');
-    assert(metaEl.textContent.indexOf('Probe attempts: up to 2 per candidate in this scan (report-level maximum; each attempt is one TCP dial and TLS handshake, including a curve retry).') !== -1,
-        'the report must show the maximum labelled as report-level, with what an attempt means');
+    assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
+        'the report meta must not present a probe-attempt aggregate as a per-candidate count');
     assert.strictEqual(metaEl.textContent.indexOf('Samples:'), -1,
         'a report-level maximum must not be presented as a per-candidate sample count');
 
@@ -232,7 +234,8 @@ func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
     assert.strictEqual(row.textContent.indexOf('ALPN — ✗'), -1, 'a TCP timeout must not claim measured ALPN failure');
     assert(row.textContent.indexOf('Duration: Not measured') !== -1, 'no handshake duration was measured');
     assert(row.textContent.indexOf('Probe attempts: 1') !== -1, 'the dial attempt that ran is counted');
-    assert(metaEl.textContent.indexOf('up to 1 per candidate') !== -1, 'the report shows the report-level maximum');
+    assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
+        'the report meta must not present a probe-attempt aggregate as a per-candidate count');
     assert.strictEqual(useButtons().length, 0, 'a rejected candidate offers no selection');
 
     console.log('VLESS_SNI_WIRE_PRESENCE_PASS');

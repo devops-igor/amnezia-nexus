@@ -399,10 +399,9 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
     assert.strictEqual(timeEl.getAttribute('datetime'), report.scanned_at, 'the time element must carry the measured timestamp');
     assert(timeEl.textContent.trim().length > 0, 'the measurement time must be readable');
     assert(metaEl.textContent.indexOf('Sampled at') !== -1, 'the measurement time must be labelled');
-    assert(metaEl.textContent.indexOf('Probe attempts: up to 1 per candidate in this scan') !== -1, 'the report-level probe maximum must be labelled as a report-level maximum');
-    assert(metaEl.textContent.indexOf('report-level maximum') !== -1, 'the probe maximum must say it is report-level');
-    assert(metaEl.textContent.indexOf('each attempt is one TCP dial and TLS handshake, including a curve retry') !== -1, 'the probe count must state what it means');
-    assert(metaEl.textContent.indexOf('Samples:') === -1, 'a maximum must not be presented as a per-candidate sample count');
+    assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
+        'the report meta must not present a probe-attempt aggregate as a per-candidate count');
+    assert(metaEl.textContent.indexOf('Samples:') === -1, 'no aggregate sample count may be presented as a per-candidate count');
     assert(metaEl.textContent.indexOf('Address: 198.51.100.1') !== -1, 'the scanned server endpoint must be shown');
     assert(metaEl.textContent.indexOf('Country and ASN are descriptive metadata') !== -1, 'geo metadata must be labelled descriptive');
 
@@ -412,11 +411,13 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
     assert(badRow.textContent.indexOf('Rejected') !== -1, 'a tls_failed candidate must be labelled rejected');
     assert(badRow.textContent.indexOf('requires ALPN h2 negotiation') !== -1, 'a rejected candidate must show its rejection reason');
     assert(badRow.textContent.indexOf('Duration: 22 ms') !== -1, 'a probed candidate must show its observed duration');
+    assert(badRow.textContent.indexOf('Probe attempts: 1') !== -1, 'a probed candidate must show its own probe-attempt count');
     assert(badRow.textContent.indexOf('TLS 1.3') !== -1, 'the compatibility diagnostics must be shown');
     const geoRow = rowFor('geo-rejected.example.net');
     assert(geoRow.textContent.indexOf('Rejected') !== -1, 'a geo rejection must be labelled rejected');
     assert(geoRow.textContent.indexOf('server country=US') !== -1, 'a geo rejection must show its rejection reason');
     assert(geoRow.textContent.indexOf('Duration: Not measured') !== -1, 'a candidate rejected before probing must say the duration was not measured');
+    assert(geoRow.textContent.indexOf('Probe attempts: Not measured') !== -1, 'a candidate rejected before probing must say its probe count was not measured');
     assert.strictEqual(geoRow.querySelector('button[data-sni-select]'), null, 'a rejected candidate must not be selectable');
 
     const buttons = useButtons();
@@ -698,7 +699,6 @@ func TestVlessSniScanDialogRequestFailureOffersRetry(t *testing.T) {
 // referenced by shipped source and carries distinct text in every locale.
 var vlessSniLocaleKeys = []string{
 	"sni_target_hint",
-	"sni_target_required",
 	"sni_scan_use_button",
 	"sni_scan_status_compatible",
 	"sni_scan_status_rejected",
@@ -706,7 +706,6 @@ var vlessSniLocaleKeys = []string{
 	"sni_scan_origin_panel",
 	"sni_scan_origin_unknown",
 	"sni_scan_probes_row",
-	"sni_scan_probes_report",
 	"sni_scan_geo_note",
 	"sni_scan_state_empty",
 	"sni_scan_state_results",
@@ -853,7 +852,6 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 		"sni_scan_state_results":         {"{compatible}", "{rejected}"},
 		"sni_scan_selected_announcement": {"{domain}"},
 		"sni_scan_probes_row":            {"{count}"},
-		"sni_scan_probes_report":         {"{count}"},
 	}
 	for key, tokens := range placeholders {
 		for _, locale := range requiredLocales {

@@ -252,16 +252,6 @@ function vlessSniRenderMeta(metaEl, report) {
         metaEl.appendChild(timeItem);
     }
 
-    let maxProbes = 0;
-    results.forEach(function(r) {
-        if (r && typeof r.sample_count === 'number' && Number.isFinite(r.sample_count) && r.sample_count > maxProbes) {
-            maxProbes = r.sample_count;
-        }
-    });
-    if (maxProbes > 0) {
-        // Report-level maximum, labelled as such: each row shows its own count.
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_probes_report', { count: maxProbes }));
-    }
     if (report.server_ip) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('gigahost_status_address') + ': ' + report.server_ip);
     }

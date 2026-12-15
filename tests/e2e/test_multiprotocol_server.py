@@ -500,11 +500,12 @@ def test_reality_sni_scanner_ui_flow(
         # Evidence metadata and every rejection reason are shown.
         expect(region).to_contain_text("Measured from the deployment host over SSH")
         expect(region).to_contain_text("observed duration includes SSH transport overhead")
-        expect(region).to_contain_text(
-            "Probe attempts: up to 1 per candidate in this scan "
-            "(report-level maximum; each attempt is one TCP dial and TLS handshake, "
-            "including a curve retry)."
-        )
+        # Probe counts are per candidate: a probed row states its own count and a
+        # never-probed row says it was not measured; the report meta carries no
+        # aggregate count that could read as per-candidate.
+        expect(region).to_contain_text("Probe attempts: 1")
+        expect(region).to_contain_text("Probe attempts: Not measured")
+        expect(region.locator("#vlessScanMeta")).not_to_contain_text("Probe attempts")
         expect(region).to_contain_text("Address: 198.51.100.1")
         expect(region).to_contain_text("2 compatible, 2 rejected")
         expect(region.locator("time")).to_have_attribute("datetime", scanned_at)
