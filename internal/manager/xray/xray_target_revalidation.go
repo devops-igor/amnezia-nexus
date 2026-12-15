@@ -1,13 +1,12 @@
 package xray
 
 import (
-	"bytes"
 	"context"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
-	"sort"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -116,6 +115,9 @@ func probeTargetFromDeployment(ctx context.Context, serverHost, target string, e
 		RootCAs:       env.rootCAs,
 		DialContext:   env.dialContext,
 		ResolveDomain: env.resolveHost,
+		// Geography is a discovery heuristic: a compatible manually entered
+		// or retained target is measured by deployment DNS and TLS alone.
+		SkipGeoFilter: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: could not revalidate target %q from the deployment host: %v", ErrTargetRevalidation, target, err)
@@ -161,10 +163,10 @@ func compareTargetEvidence(target string, evidence *models.VLESSTargetScanEviden
 
 // validateTargetEvidence rejects evidence that cannot be compared: wrong
 // domain, an origin other than the deployment host, a malformed measurement
-// time, an address set that is missing or not IPv4, or a scan result that was
-// not itself compatible. Evidence is compared against a fresh deployment-host
-// observation, so an age window is not used; the fresh observation is the
-// authority on the target's current state.
+// time, an address set that is missing or not IP addresses, or a scan result
+// that was not itself compatible. Evidence is compared against a fresh
+// deployment-host observation, so an age window is not used; the fresh
+// observation is the authority on the target's current state.
 func validateTargetEvidence(target string, evidence *models.VLESSTargetScanEvidence) error {
 	if evidence == nil {
 		return nil
@@ -182,16 +184,15 @@ func validateTargetEvidence(target string, evidence *models.VLESSTargetScanEvide
 	if !evidenceCompatible(evidence) {
 		return errors.New("scan evidence does not describe a compatible target")
 	}
-	return validateEvidenceIPv4List(evidence.ResolvedIPs)
+	return validateEvidenceAddressList(evidence.ResolvedIPs)
 }
 
-func validateEvidenceIPv4List(addresses []string) error {
+func validateEvidenceAddressList(addresses []string) error {
 	if len(addresses) == 0 {
 		return errors.New("scan evidence carries no resolved address set")
 	}
 	for _, raw := range addresses {
-		ip := net.ParseIP(strings.TrimSpace(raw))
-		if ip == nil || ip.To4() == nil {
+		if _, err := netip.ParseAddr(strings.TrimSpace(raw)); err != nil {
 			return fmt.Errorf("scan evidence carries an invalid resolved address %q", raw)
 		}
 	}
@@ -234,28 +235,11 @@ func targetFailureReason(result *scanner.ScanResult) string {
 	}
 }
 
+// canonicalTargetIPs returns the canonical sorted IPv4/IPv6 address set using
+// the scanner's own normalization, so evidence and fresh observations are
+// deduplicated and ordered identically.
 func canonicalTargetIPs(addresses []string) []string {
-	seen := make(map[string]struct{}, len(addresses))
-	ips := make([]net.IP, 0, len(addresses))
-	for _, raw := range addresses {
-		ip := net.ParseIP(strings.TrimSpace(raw))
-		if ip == nil || ip.To4() == nil {
-			continue
-		}
-		v4 := ip.To4()
-		key := v4.String()
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		ips = append(ips, v4)
-	}
-	sort.Slice(ips, func(i, j int) bool { return bytes.Compare(ips[i], ips[j]) < 0 })
-	out := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		out = append(out, ip.String())
-	}
-	return out
+	return scanner.CanonicalIPStrings(addresses)
 }
 
 func equalStringSlices(left, right []string) bool {

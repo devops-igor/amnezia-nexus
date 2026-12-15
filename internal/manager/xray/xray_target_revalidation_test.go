@@ -34,6 +34,11 @@ import (
 func revalidationTLSServer(t *testing.T, domain string, nextProtos []string) (string, *x509.CertPool) {
 	t.Helper()
 	cert, rootCAs := revalidationTestCertificate(t, domain)
+	return startRevalidationTLSServer(t, cert, nextProtos), rootCAs
+}
+
+func startRevalidationTLSServer(t *testing.T, cert tls.Certificate, nextProtos []string) string {
+	t.Helper()
 	if nextProtos == nil {
 		nextProtos = []string{"h2", "http/1.1"}
 	}
@@ -47,7 +52,7 @@ func revalidationTLSServer(t *testing.T, domain string, nextProtos []string) (st
 	}
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	return server.Listener.Addr().String(), rootCAs
+	return server.Listener.Addr().String()
 }
 
 func revalidationTestCertificate(t *testing.T, domain string) (tls.Certificate, *x509.CertPool) {

@@ -421,11 +421,22 @@ function vlessSniRetireRequest() {
     }
 }
 
+// Discard the scan report together with any choice made from it. A target
+// picked from a scan stops counting as chosen once that evidence is gone, so
+// Install cannot turn a lost observation into an implied manual entry; a
+// deliberate manual edit stays a choice of its own.
+function vlessSniDiscardReport() {
+    if (vlessSniSelected && vlessSniTargetChosen === vlessSniSelected) {
+        vlessSniTargetChosen = '';
+    }
+    vlessSniSelected = '';
+    vlessSniReport = null;
+}
+
 function cancelVlessSniScan() {
     if (vlessSniState !== 'loading') return;
     vlessSniRetireRequest();
-    vlessSniReport = null;
-    vlessSniSelected = '';
+    vlessSniDiscardReport();
     vlessSniRender('cancelled', {});
 }
 
@@ -435,8 +446,7 @@ function cancelVlessSniScan() {
 // in-flight scan is retired.
 function resetVlessSniScanEvidence() {
     vlessSniRetireRequest();
-    vlessSniReport = null;
-    vlessSniSelected = '';
+    vlessSniDiscardReport();
     vlessSniTargetChosen = '';
     vlessSniRender('idle', {});
 }
@@ -446,8 +456,7 @@ async function startVlessSniScan() {
     const seq = vlessSniRequestSeq;
     const controller = (typeof AbortController === 'function') ? new AbortController() : null;
     vlessSniAbort = controller;
-    vlessSniReport = null;
-    vlessSniSelected = '';
+    vlessSniDiscardReport();
     vlessSniRender('loading', {});
 
     let res;

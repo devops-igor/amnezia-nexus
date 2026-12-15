@@ -17,17 +17,22 @@ import (
 func startScannerTLSServer(t *testing.T, domain string) (*httptest.Server, *x509.CertPool) {
 	t.Helper()
 	certificate, rootCAs := generateTestCertificate(t, domain)
+	return startScannerTLSServerWithCert(t, certificate, []string{"h2", "http/1.1"}), rootCAs
+}
+
+func startScannerTLSServerWithCert(t *testing.T, certificate tls.Certificate, nextProtos []string) *httptest.Server {
+	t.Helper()
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	server.TLS = &tls.Config{
 		Certificates: []tls.Certificate{certificate},
-		NextProtos:   []string{"h2", "http/1.1"},
+		NextProtos:   nextProtos,
 		MinVersion:   tls.VersionTLS13,
 	}
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	return server, rootCAs
+	return server
 }
 
 func TestProbeTLSH2UsesDialContext(t *testing.T) {
