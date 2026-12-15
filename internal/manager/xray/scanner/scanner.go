@@ -47,8 +47,10 @@ type ScanResult struct {
 	ALPN                string `json:"alpn,omitempty"`
 	ALPNH2              bool   `json:"alpn_h2"`
 	NegotiationMeasured bool   `json:"negotiation_measured"`
-	// CurveIncompatible and CurveInconclusive separate a conclusive X25519
-	// rejection from the record that a first handshake was measured.
+	// CurveIncompatible is a conclusive X25519 rejection measured by a
+	// completed negotiation; CurveInconclusive records that the first
+	// handshake was measured but the retry did not complete one. Generic peer
+	// alerts never set CurveIncompatible.
 	CurveIncompatible bool   `json:"curve_incompatible,omitempty"`
 	CurveInconclusive bool   `json:"curve_inconclusive,omitempty"`
 	PassedGeoFilter   bool   `json:"passed_geo_filter"`

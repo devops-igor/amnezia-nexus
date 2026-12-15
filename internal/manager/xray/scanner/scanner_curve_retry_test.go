@@ -4,20 +4,28 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
+type mixedCurvePeer struct {
+	supportsX25519 bool
+	wrongALPN      bool
+}
+
 // startMixedCurveServer prefers P-256 on the broad offer so the prober takes
-// its X25519-only retry. When supportsX25519 is false the retry is rejected by
-// the peer; otherwise the retry negotiates X25519.
-func startMixedCurveServer(t *testing.T, supportsX25519 bool) (*httptest.Server, *x509.CertPool) {
+// its X25519-only retry. When supportsX25519 is false the peer answers that
+// retry with its generic handshake_failure alert; otherwise the retry
+// negotiates X25519, optionally with only http/1.1 available for ALPN.
+func startMixedCurveServer(t *testing.T, cfg mixedCurvePeer) (*httptest.Server, *x509.CertPool) {
 	t.Helper()
 	certificate, roots := generateTestCertificate(t, scanFixtureDomain)
 	peer := httptest.NewUnstartedServer(http.NotFoundHandler())
@@ -30,8 +38,11 @@ func startMixedCurveServer(t *testing.T, supportsX25519 bool) (*httptest.Server,
 		chosen := peer.TLS.Clone()
 		chosen.GetConfigForClient = nil
 		chosen.CurvePreferences = []tls.CurveID{tls.CurveP256}
-		if supportsX25519 && !slices.Contains(hello.SupportedCurves, tls.CurveP256) {
+		if cfg.supportsX25519 && !slices.Contains(hello.SupportedCurves, tls.CurveP256) {
 			chosen.CurvePreferences = []tls.CurveID{tls.X25519}
+			if cfg.wrongALPN {
+				chosen.NextProtos = []string{"http/1.1"}
+			}
 		}
 		return chosen, nil
 	}
@@ -44,25 +55,32 @@ func TestScanSNICurveRetryVerdicts(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		supportsX25519 bool
+		wrongALPN      bool
 		timeoutRetry   bool
 		wantOutcome    Outcome
 		wantStatus     string
 		wantX25519     bool
 		wantCurve      string
+		wantALPN       string
 		wantReason     []string
 		rejectReason   string
 		incompatible   bool
 		inconclusive   bool
 	}{
 		{
-			name:           "definite rejection",
+			// The peer's X25519-only rejection is a generic handshake_failure
+			// alert: it does not attribute the failure to curve support, so
+			// the scan keeps the first observation and reports failed.
+			name:           "generic peer rejection is inconclusive",
 			supportsX25519: false,
-			wantOutcome:    OutcomeNoCompatibleTarget,
+			wantOutcome:    OutcomeFailed,
 			wantStatus:     "tls_failed",
 			wantX25519:     false,
 			wantCurve:      "CurveP256",
-			wantReason:     []string{"NIST CurveP256 without X25519 support"},
-			incompatible:   true,
+			wantALPN:       "h2",
+			wantReason:     []string{"NIST CurveP256", "X25519 retry inconclusive", "tls handshake failed"},
+			rejectReason:   "without X25519 support",
+			inconclusive:   true,
 		},
 		{
 			name:           "completed X25519 retry",
@@ -71,6 +89,7 @@ func TestScanSNICurveRetryVerdicts(t *testing.T) {
 			wantStatus:     "ok",
 			wantX25519:     true,
 			wantCurve:      "X25519",
+			wantALPN:       "h2",
 		},
 		{
 			name:           "inconclusive retry timeout",
@@ -80,13 +99,29 @@ func TestScanSNICurveRetryVerdicts(t *testing.T) {
 			wantStatus:     "tls_failed",
 			wantX25519:     false,
 			wantCurve:      "CurveP256",
+			wantALPN:       "h2",
 			wantReason:     []string{"NIST CurveP256", "X25519 retry inconclusive", "tcp dial timed out"},
 			rejectReason:   "without X25519 support",
 			inconclusive:   true,
 		},
+		{
+			// A completed X25519 retry rejected only for ALPN is a measured
+			// ALPN rejection, never a curve rejection.
+			name:           "completed X25519 with wrong ALPN",
+			supportsX25519: true,
+			wrongALPN:      true,
+			wantOutcome:    OutcomeNoCompatibleTarget,
+			wantStatus:     "tls_failed",
+			wantX25519:     true,
+			wantCurve:      "X25519",
+			wantALPN:       "http/1.1",
+			wantReason:     []string{"negotiated ALPN \"http/1.1\" instead of h2"},
+			rejectReason:   "without X25519 support",
+			inconclusive:   false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			peer, roots := startMixedCurveServer(t, tc.supportsX25519)
+			peer, roots := startMixedCurveServer(t, mixedCurvePeer{supportsX25519: tc.supportsX25519, wrongALPN: tc.wrongALPN})
 			dials := 0
 			report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 				Concurrency: 1, Timeout: 2 * time.Second,
@@ -104,7 +139,7 @@ func TestScanSNICurveRetryVerdicts(t *testing.T) {
 				t.Fatalf("invalid controlled report: %+v %v", report, err)
 			}
 			row := report.Results[0]
-			if dials != 2 || !row.NegotiationMeasured || !row.TLS13 || row.SampleCount != 2 || row.X25519 != tc.wantX25519 || row.Curve != tc.wantCurve {
+			if dials != 2 || !row.NegotiationMeasured || !row.TLS13 || row.SampleCount != 2 || row.X25519 != tc.wantX25519 || row.Curve != tc.wantCurve || row.ALPN != tc.wantALPN {
 				t.Fatalf("dial attempts=%d row=%+v, want two attempts and observed negotiation", dials, row)
 			}
 			if row.CurveIncompatible != tc.incompatible || row.CurveInconclusive != tc.inconclusive {
@@ -135,8 +170,77 @@ func TestScanSNICurveRetryVerdicts(t *testing.T) {
 	}
 }
 
+// A same-peer transient TLS configuration failure answers the X25519-only
+// retry with the generic internal_error alert. That alert does not attribute
+// the failure to curve support, so the scan must stay inconclusive and the
+// same peer's next scan must still complete X25519/h2.
+func TestScanSNICurveRetryTransientPeerAlertStaysInconclusive(t *testing.T) {
+	certificate, roots := generateTestCertificate(t, scanFixtureDomain)
+	peer := httptest.NewUnstartedServer(http.NotFoundHandler())
+	base := &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		NextProtos:   []string{"h2", "http/1.1"},
+		MinVersion:   tls.VersionTLS13,
+	}
+	var narrow atomic.Int32
+	peer.TLS = base.Clone()
+	peer.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		chosen := base.Clone()
+		if slices.Contains(hello.SupportedCurves, tls.CurveP256) {
+			chosen.CurvePreferences = []tls.CurveID{tls.CurveP256}
+			return chosen, nil
+		}
+		if !slices.Equal(hello.SupportedCurves, []tls.CurveID{tls.X25519}) {
+			return nil, errors.New("unexpected fixture curve offer")
+		}
+		if narrow.Add(1) == 1 {
+			return nil, errors.New("fixture temporarily unavailable TLS config")
+		}
+		chosen.CurvePreferences = []tls.CurveID{tls.X25519}
+		return chosen, nil
+	}
+	peer.StartTLS()
+	t.Cleanup(peer.Close)
+
+	scan := func() (*ScanReport, int) {
+		t.Helper()
+		dials := 0
+		report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
+			Concurrency: 1, Timeout: 2 * time.Second,
+			Inventory: testInventory(t, scanFixtureDomain),
+			LookupIP:  scanFixtureLookup, GeoDB: scanFixtureGeoDB(), RootCAs: roots,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				dials++
+				return (&net.Dialer{}).DialContext(ctx, network, peer.Listener.Addr().String())
+			},
+		})
+		if err != nil || report == nil || len(report.Results) != 1 {
+			t.Fatalf("controlled report=%+v err=%v", report, err)
+		}
+		return report, dials
+	}
+
+	firstReport, firstDials := scan()
+	first := firstReport.Results[0]
+	if narrow.Load() != 1 || firstDials != 2 || !first.NegotiationMeasured || first.SampleCount != 2 || first.Curve != "CurveP256" || first.X25519 {
+		t.Fatalf("transient alert arm did not observe two real handshakes: narrow=%d dials=%d row=%+v", narrow.Load(), firstDials, first)
+	}
+	if firstReport.Outcome != OutcomeFailed || first.Status != "tls_failed" || first.CurveIncompatible || !first.CurveInconclusive {
+		t.Fatalf("a generic peer alert must not become a definitive curve rejection: outcome=%s row=%+v", firstReport.Outcome, first)
+	}
+	if !strings.Contains(first.Reason, "X25519 retry inconclusive") || strings.Contains(first.Reason, "without X25519 support") {
+		t.Fatalf("reason = %q, want inconclusive retry reason without a curve-support claim", first.Reason)
+	}
+
+	controlReport, controlDials := scan()
+	control := controlReport.Results[0]
+	if narrow.Load() != 2 || controlDials != 2 || controlReport.Outcome != OutcomeMeasured || control.Status != "ok" || !control.X25519 || control.ALPN != "h2" || control.CurveIncompatible || control.CurveInconclusive {
+		t.Fatalf("same-peer recovery control failed: narrow=%d dials=%d outcome=%s row=%+v", narrow.Load(), controlDials, controlReport.Outcome, control)
+	}
+}
+
 func TestScanSNICurveRetryHandshakeTimeoutIsInconclusive(t *testing.T) {
-	peer, roots := startMixedCurveServer(t, true)
+	peer, roots := startMixedCurveServer(t, mixedCurvePeer{supportsX25519: true})
 	silent, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
