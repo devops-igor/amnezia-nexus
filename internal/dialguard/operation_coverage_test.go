@@ -151,6 +151,9 @@ func checkNewExchangeRoutes(t *testing.T, rel string, fn *ast.FuncDecl) {
 // channel or protocol dispatch outside the reviewed set, and every reviewed
 // session opener that is not invoked on the transport parameter its route names.
 func newExchangeRouteFindings(rel string, fn *ast.FuncDecl) []string {
+	// The SFTP subsystem opens one session channel on the transport connect
+	// built over presenceConn, so its channel open and subsystem request pass
+	// the admission seam this test asserts, and it carries no command.
 	allowed := map[string]reviewedRoute{
 		"internal/manager/ssh/client_channel.go:OpenChannel:OpenChannel":                              {},
 		"internal/manager/ssh/client_channel.go:SendRequest:SendRequest":                              {},
@@ -159,6 +162,7 @@ func newExchangeRouteFindings(rel string, fn *ast.FuncDecl) []string {
 		"internal/manager/ssh/client.go:alive:SendGatedRequest":                                       {},
 		"internal/manager/ssh/client.go:alive:SendRequest":                                            {},
 		"internal/manager/ssh/exec.go:RunSession:NewSession":                                          {binding: "client"},
+		"internal/manager/ssh/sftp.go:openSFTPChannel:NewSession":                                     {binding: "transport"},
 		"internal/vpn/tunnel/health_qualify.go:QualifyProxyTraffic:qualifyProxyTraffic":               {},
 		"internal/vpn/tunnel/health_qualify.go:qualifyProxyTraffic:qualifyVLESS":                      {},
 		"internal/vpn/tunnel/health_qualify.go:qualifyVLESS:ProbeVLESSTraffic":                        {},
