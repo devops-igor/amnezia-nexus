@@ -62,6 +62,12 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 	if okRes.SampleCount != 1 {
 		t.Fatalf("ok result SampleCount = %d, want 1", okRes.SampleCount)
 	}
+	if !okRes.NegotiationMeasured {
+		t.Fatal("ok result must report measured negotiation")
+	}
+	if okRes.RTTMS == nil {
+		t.Fatal("ok result must carry the observed handshake duration")
+	}
 
 	rejected, rejectedFound := byDomain["127.0.0.2"]
 	if !rejectedFound || rejected.Status != "rejected_geo_mismatch" {
@@ -70,12 +76,19 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 	if rejected.SampleCount != 0 {
 		t.Fatalf("rejected candidate SampleCount = %d, want 0 (never probed)", rejected.SampleCount)
 	}
+	if rejected.NegotiationMeasured {
+		t.Fatal("never-probed candidate must not claim measured negotiation")
+	}
+	if rejected.RTTMS != nil {
+		t.Fatal("never-probed candidate must not carry a duration")
+	}
 	if strings.TrimSpace(rejected.Reason) == "" {
 		t.Fatal("rejected candidate must carry its rejection reason")
 	}
 
 	// The JSON shape the API returns is what the dialog reads: a timestamp
-	// string and a per-candidate sample count, absent for a never-probed row.
+	// string, explicit negotiation presence, an observed duration and a
+	// per-candidate probe-attempt count, absent for a never-probed row.
 	raw, err := json.Marshal(report)
 	if err != nil {
 		t.Fatalf("marshal report: %v", err)
@@ -83,8 +96,10 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 	var decoded struct {
 		ScannedAt string `json:"scanned_at"`
 		Results   []struct {
-			Domain      string `json:"domain"`
-			SampleCount *int   `json:"sample_count"`
+			Domain              string `json:"domain"`
+			SampleCount         *int   `json:"sample_count"`
+			NegotiationMeasured *bool  `json:"negotiation_measured"`
+			RTTMS               *int64 `json:"rtt_ms"`
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -99,9 +114,21 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 			if res.SampleCount == nil || *res.SampleCount != 1 {
 				t.Fatalf("json sample_count for %s = %v, want 1", res.Domain, res.SampleCount)
 			}
+			if res.NegotiationMeasured == nil || !*res.NegotiationMeasured {
+				t.Fatalf("json negotiation_measured for %s = %v, want true", res.Domain, res.NegotiationMeasured)
+			}
+			if res.RTTMS == nil {
+				t.Fatalf("json rtt_ms for %s must be present for a completed handshake", res.Domain)
+			}
 		case "127.0.0.2":
 			if res.SampleCount != nil {
 				t.Fatalf("json sample_count for %s = %d, want omitted for a never-probed candidate", res.Domain, *res.SampleCount)
+			}
+			if res.NegotiationMeasured == nil || *res.NegotiationMeasured {
+				t.Fatalf("json negotiation_measured for %s = %v, want present false", res.Domain, res.NegotiationMeasured)
+			}
+			if res.RTTMS != nil {
+				t.Fatalf("json rtt_ms for %s = %d, want omitted for a never-probed candidate", res.Domain, *res.RTTMS)
 			}
 		}
 	}

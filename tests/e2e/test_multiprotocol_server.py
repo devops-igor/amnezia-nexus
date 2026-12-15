@@ -43,6 +43,7 @@ def _sni_ok_result(domain: str, **overrides: Any) -> Dict[str, Any]:
         "rtt_ms": 14,
         "country": "US",
         "asn": 714,
+        "negotiation_measured": True,
         "tls13": True,
         "x25519": True,
         "alpn": "h2",
@@ -341,9 +342,20 @@ def test_vless_reality_install_modal_ui(
     page.route("**/api/servers/*/install", handle_install)
 
     try:
-        # Submit installation
+        # The untouched prefill is not an explicit SNI choice: Install must be
+        # refused before any request or progress, and the form stays visible.
         submit_btn = modal.locator("#installBtn")
         expect(submit_btn).to_be_visible()
+        submit_btn.click()
+        expect(modal.locator("#installForm")).to_be_visible()
+        assert not captured_install, (
+            "an untouched prefilled SNI must not dispatch an install request"
+        )
+
+        # Enter the target explicitly, then install.
+        sni_input.fill("")
+        sni_input.fill("gateway.icloud.com")
+        expect(sni_input).to_have_value("gateway.icloud.com")
         submit_btn.click()
 
         # Progress view should replace form
@@ -421,6 +433,7 @@ def test_reality_sni_scanner_ui_flow(
                 "x25519": True,
                 "alpn": "http/1.1",
                 "alpn_h2": False,
+                "negotiation_measured": True,
                 "sample_count": 1,
                 "reason": "requires ALPN h2 negotiation",
             },
@@ -447,6 +460,18 @@ def test_reality_sni_scanner_ui_flow(
 
     page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
 
+    install_requests: list[Dict[str, Any]] = []
+
+    def handle_install_probe(route: Route, request: Request) -> None:
+        install_requests.append(request.post_data_json or {})
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"status": "ok", "log": ["unexpected install"]}),
+        )
+
+    page.route("**/api/servers/*/install", handle_install_probe)
+
     try:
         scan_btn = modal.locator("#vlessScanBtn")
         expect(scan_btn).to_be_visible()
@@ -464,10 +489,22 @@ def test_reality_sni_scanner_ui_flow(
         # The prefilled target is neither replaced nor applied silently.
         expect(sni_input).to_have_value("gateway.icloud.com")
 
+        # Scan plus an untouched prefill must not install: the submit is refused
+        # before any install request and the form stays visible.
+        modal.locator("#installBtn").click()
+        expect(modal.locator("#installForm")).to_be_visible()
+        assert install_requests == [], (
+            "scan plus untouched prefill must not dispatch an install request"
+        )
+
         # Evidence metadata and every rejection reason are shown.
         expect(region).to_contain_text("Measured from the deployment host over SSH")
         expect(region).to_contain_text("observed duration includes SSH transport overhead")
-        expect(region).to_contain_text("Samples: 1 per probed candidate")
+        expect(region).to_contain_text(
+            "Probe attempts: up to 1 per candidate in this scan "
+            "(report-level maximum; each attempt is one TCP dial and TLS handshake, "
+            "including a curve retry)."
+        )
         expect(region).to_contain_text("Address: 198.51.100.1")
         expect(region).to_contain_text("2 compatible, 2 rejected")
         expect(region.locator("time")).to_have_attribute("datetime", scanned_at)
@@ -504,6 +541,7 @@ def test_reality_sni_scanner_ui_flow(
         assert scan_intercepted, "REALITY scan API route was not triggered by UI button"
     finally:
         page.unroute("**/api/servers/*/reality/scan-sni")
+        page.unroute("**/api/servers/*/install")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
 

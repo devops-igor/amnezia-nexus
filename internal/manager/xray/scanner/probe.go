@@ -22,18 +22,25 @@ type ProbeOptions struct {
 }
 
 // ProbeResult contains TLS handshake, curve, and ALPN verification details.
+//
+// Attempts counts the TCP dial/TLS handshake attempts actually performed for
+// this probe, including the X25519-only retry after a non-X25519 negotiation.
+// Negotiated records whether a TLS handshake completed: only then are TLS13,
+// X25519, ALPN and the handshake duration observations rather than zero values.
 type ProbeResult struct {
-	Domain    string        `json:"domain"`
-	RTT       time.Duration `json:"rtt"`
-	RTTMS     int64         `json:"rtt_ms"`
-	TLS13     bool          `json:"tls13"`
-	Curve     string        `json:"curve,omitempty"`
-	X25519    bool          `json:"x25519"`
-	ALPN      string        `json:"alpn"`
-	CertValid bool          `json:"cert_valid"`
-	Issuer    string        `json:"issuer,omitempty"`
-	Error     string        `json:"error,omitempty"`
-	cause     error
+	Domain     string        `json:"domain"`
+	RTT        time.Duration `json:"rtt"`
+	RTTMS      int64         `json:"rtt_ms"`
+	TLS13      bool          `json:"tls13"`
+	Curve      string        `json:"curve,omitempty"`
+	X25519     bool          `json:"x25519"`
+	ALPN       string        `json:"alpn"`
+	CertValid  bool          `json:"cert_valid"`
+	Issuer     string        `json:"issuer,omitempty"`
+	Error      string        `json:"error,omitempty"`
+	Attempts   int           `json:"attempts,omitempty"`
+	Negotiated bool          `json:"negotiated,omitempty"`
+	cause      error
 }
 
 // ProbeTLSH2 performs a TLS 1.3 handshake with curve inspection asserting X25519 key exchange
@@ -80,9 +87,10 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 	rawConn, err := dialContext(candCtx, "tcp", targetAddr)
 	if err != nil {
 		return ProbeResult{
-			Domain: domain,
-			Error:  fmt.Sprintf("tcp dial failed: %v", err),
-			cause:  err,
+			Domain:   domain,
+			Error:    fmt.Sprintf("tcp dial failed: %v", err),
+			cause:    err,
+			Attempts: 1,
 		}
 	}
 	defer func() {
@@ -105,36 +113,45 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 	tlsConn := tls.Client(rawConn, tlsCfg)
 	if err := tlsConn.HandshakeContext(candCtx); err != nil {
 		return ProbeResult{
-			Domain: domain,
-			Error:  fmt.Sprintf("tls handshake failed: %v", err),
+			Domain:   domain,
+			Error:    fmt.Sprintf("tls handshake failed: %v", err),
+			Attempts: 1,
 		}
 	}
 
 	rtt := time.Since(start)
 	cs := tlsConn.ConnectionState()
+	curveName := cs.CurveID.String()
+	isX25519 := cs.CurveID == tls.X25519
 
 	if cs.Version != tls.VersionTLS13 {
 		return ProbeResult{
-			Domain: domain,
-			RTT:    rtt,
-			RTTMS:  rtt.Milliseconds(),
-			Error:  fmt.Sprintf("unsupported TLS version 0x%04x (requires TLS 1.3)", cs.Version),
+			Domain:     domain,
+			RTT:        rtt,
+			RTTMS:      rtt.Milliseconds(),
+			TLS13:      false,
+			Curve:      curveName,
+			X25519:     isX25519,
+			ALPN:       cs.NegotiatedProtocol,
+			Error:      fmt.Sprintf("unsupported TLS version 0x%04x (requires TLS 1.3)", cs.Version),
+			Attempts:   1,
+			Negotiated: true,
 		}
 	}
-
-	curveName := cs.CurveID.String()
-	isX25519 := cs.CurveID == tls.X25519
 
 	// Curve inspection: REALITY strictly requires X25519 key exchange support.
 	// Reject candidates that negotiate NIST CurveP256 or any other non-X25519 curve.
 	if !isX25519 {
+		attempts := 1
 		// If the server selected a non-X25519 curve (e.g. CurveP256 due to server curve preference),
 		// verify whether it actually supports X25519 when offered exclusively.
 		if len(opts.CurvePreferences) == 0 {
 			retryOpts := opts
 			retryOpts.CurvePreferences = []tls.CurveID{tls.X25519}
 			retryRes := ProbeTLSH2(ctx, domain, retryOpts)
+			attempts += retryRes.Attempts
 			if retryRes.Error == "" && retryRes.X25519 {
+				retryRes.Attempts = attempts
 				return retryRes
 			}
 		}
@@ -144,28 +161,32 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 			errMsg = "negotiated NIST CurveP256 without X25519 support"
 		}
 		return ProbeResult{
-			Domain: domain,
-			RTT:    rtt,
-			RTTMS:  rtt.Milliseconds(),
-			TLS13:  true,
-			Curve:  curveName,
-			X25519: false,
-			ALPN:   cs.NegotiatedProtocol,
-			Error:  errMsg,
+			Domain:     domain,
+			RTT:        rtt,
+			RTTMS:      rtt.Milliseconds(),
+			TLS13:      true,
+			Curve:      curveName,
+			X25519:     false,
+			ALPN:       cs.NegotiatedProtocol,
+			Error:      errMsg,
+			Attempts:   attempts,
+			Negotiated: true,
 		}
 	}
 
 	// Enforce ALPN h2 negotiation
 	if cs.NegotiatedProtocol != "h2" {
 		return ProbeResult{
-			Domain: domain,
-			RTT:    rtt,
-			RTTMS:  rtt.Milliseconds(),
-			TLS13:  true,
-			Curve:  curveName,
-			X25519: true,
-			ALPN:   cs.NegotiatedProtocol,
-			Error:  fmt.Sprintf("negotiated ALPN %q instead of h2", cs.NegotiatedProtocol),
+			Domain:     domain,
+			RTT:        rtt,
+			RTTMS:      rtt.Milliseconds(),
+			TLS13:      true,
+			Curve:      curveName,
+			X25519:     true,
+			ALPN:       cs.NegotiatedProtocol,
+			Error:      fmt.Sprintf("negotiated ALPN %q instead of h2", cs.NegotiatedProtocol),
+			Attempts:   1,
+			Negotiated: true,
 		}
 	}
 
@@ -176,14 +197,16 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 	}
 
 	return ProbeResult{
-		Domain:    domain,
-		RTT:       rtt,
-		RTTMS:     rtt.Milliseconds(),
-		TLS13:     true,
-		Curve:     curveName,
-		X25519:    true,
-		ALPN:      cs.NegotiatedProtocol,
-		CertValid: certValid,
-		Issuer:    issuer,
+		Domain:     domain,
+		RTT:        rtt,
+		RTTMS:      rtt.Milliseconds(),
+		TLS13:      true,
+		Curve:      curveName,
+		X25519:     true,
+		ALPN:       cs.NegotiatedProtocol,
+		CertValid:  certValid,
+		Issuer:     issuer,
+		Attempts:   1,
+		Negotiated: true,
 	}
 }

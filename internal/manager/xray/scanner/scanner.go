@@ -30,22 +30,31 @@ var DefaultCandidateDomains = []string{
 }
 
 // ScanResult contains diagnostic and compatibility information for a candidate domain.
+//
+// Presence is explicit: NegotiationMeasured says whether a TLS handshake
+// completed, and only then are TLS13/X25519/ALPN/ALPNH2 observations (including
+// an observed false). RTTMS is a pointer so an observed 0 ms stays distinct from
+// a duration that was not measured. SampleCount is the number of probe attempts
+// actually performed for this candidate (a TCP dial and handshake each, plus the
+// X25519-only retry when one happened); it is absent when the candidate was
+// never probed.
 type ScanResult struct {
-	cause           error
-	Domain          string `json:"domain"`
-	Country         string `json:"country,omitempty"`
-	ASN             uint32 `json:"asn,omitempty"`
-	RTTMS           int64  `json:"rtt_ms,omitempty"`
-	TLS13           bool   `json:"tls13"`
-	Curve           string `json:"curve,omitempty"`
-	X25519          bool   `json:"x25519,omitempty"`
-	ALPN            string `json:"alpn,omitempty"`
-	ALPNH2          bool   `json:"alpn_h2,omitempty"`
-	PassedGeoFilter bool   `json:"passed_geo_filter"`
-	ProximityScore  int    `json:"proximity_score,omitempty"`
-	SampleCount     int    `json:"sample_count,omitempty"` // probes observed for this candidate; absent when it was never probed
-	Status          string `json:"status"`                 // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "canceled"
-	Reason          string `json:"reason,omitempty"`
+	cause               error
+	Domain              string `json:"domain"`
+	Country             string `json:"country,omitempty"`
+	ASN                 uint32 `json:"asn,omitempty"`
+	RTTMS               *int64 `json:"rtt_ms,omitempty"`
+	TLS13               bool   `json:"tls13"`
+	Curve               string `json:"curve,omitempty"`
+	X25519              bool   `json:"x25519"`
+	ALPN                string `json:"alpn,omitempty"`
+	ALPNH2              bool   `json:"alpn_h2"`
+	NegotiationMeasured bool   `json:"negotiation_measured"`
+	PassedGeoFilter     bool   `json:"passed_geo_filter"`
+	ProximityScore      int    `json:"proximity_score,omitempty"`
+	SampleCount         int    `json:"sample_count,omitempty"`
+	Status              string `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "canceled"
+	Reason              string `json:"reason,omitempty"`
 }
 
 // ScanReport encapsulates scan results against a target server.
@@ -202,6 +211,15 @@ func ScanSNI(ctx context.Context, serverHost string, opts ScannerOptions) (*Scan
 	}, nil
 }
 
+// scanResultRTTMS reads the observed duration for ranking; an absent duration
+// sorts first, matching the zero value the ranking used before presence existed.
+func scanResultRTTMS(r ScanResult) int64 {
+	if r.RTTMS == nil {
+		return 0
+	}
+	return *r.RTTMS
+}
+
 // RankScanResults sorts scan results in-place per production ranking rules:
 // "ok" status candidates appear first, ordered by ProximityScore descending,
 // then RTTMS ascending. Non-"ok" results follow, ordered alphabetically by domain.
@@ -213,7 +231,7 @@ func RankScanResults(results []ScanResult) {
 			if results[i].ProximityScore != results[j].ProximityScore {
 				return results[i].ProximityScore > results[j].ProximityScore
 			}
-			return results[i].RTTMS < results[j].RTTMS
+			return scanResultRTTMS(results[i]) < scanResultRTTMS(results[j])
 		}
 		if iOk && !jOk {
 			return true
@@ -223,6 +241,16 @@ func RankScanResults(results []ScanResult) {
 		}
 		return results[i].Domain < results[j].Domain
 	})
+}
+
+// probeDuration returns the observed handshake duration only when a TLS
+// handshake completed; a dial or handshake failure has no measurement.
+func probeDuration(p ProbeResult) *int64 {
+	if !p.Negotiated {
+		return nil
+	}
+	ms := p.RTTMS
+	return &ms
 }
 
 func scanCandidateDomain(
@@ -274,6 +302,9 @@ func scanCandidateDomain(
 	if errors.Is(probeRes.cause, ssh.ErrProviderAbsent) {
 		return ScanResult{Domain: domain, cause: probeRes.cause}
 	}
+	// Only a completed handshake produced negotiation and timing observations;
+	// a dial or handshake failure did not measure any of them.
+	rttMS := probeDuration(probeRes)
 	if probeRes.Error != "" || !probeRes.TLS13 || !probeRes.X25519 || probeRes.ALPN != "h2" {
 		failReason := probeRes.Error
 		if failReason == "" {
@@ -289,38 +320,40 @@ func scanCandidateDomain(
 			}
 		}
 		return ScanResult{
-			Domain:          domain,
-			Country:         candCountry,
-			ASN:             candASN,
-			RTTMS:           probeRes.RTTMS,
-			TLS13:           probeRes.TLS13,
-			Curve:           probeRes.Curve,
-			X25519:          probeRes.X25519,
-			ALPN:            probeRes.ALPN,
-			ALPNH2:          probeRes.ALPN == "h2",
-			PassedGeoFilter: true,
-			SampleCount:     1,
-			Status:          "tls_failed",
-			Reason:          failReason,
+			Domain:              domain,
+			Country:             candCountry,
+			ASN:                 candASN,
+			RTTMS:               rttMS,
+			TLS13:               probeRes.TLS13,
+			Curve:               probeRes.Curve,
+			X25519:              probeRes.X25519,
+			ALPN:                probeRes.ALPN,
+			ALPNH2:              probeRes.ALPN == "h2",
+			NegotiationMeasured: probeRes.Negotiated,
+			PassedGeoFilter:     true,
+			SampleCount:         probeRes.Attempts,
+			Status:              "tls_failed",
+			Reason:              failReason,
 		}
 	}
 
 	score := calculateProximityScore(serverCountry, serverASN, candCountry, candASN)
 
 	return ScanResult{
-		Domain:          domain,
-		Country:         candCountry,
-		ASN:             candASN,
-		RTTMS:           probeRes.RTTMS,
-		TLS13:           true,
-		Curve:           probeRes.Curve,
-		X25519:          true,
-		ALPN:            probeRes.ALPN,
-		ALPNH2:          true,
-		PassedGeoFilter: true,
-		ProximityScore:  score,
-		SampleCount:     1,
-		Status:          "ok",
-		Reason:          geoReason,
+		Domain:              domain,
+		Country:             candCountry,
+		ASN:                 candASN,
+		RTTMS:               rttMS,
+		TLS13:               true,
+		Curve:               probeRes.Curve,
+		X25519:              true,
+		ALPN:                probeRes.ALPN,
+		ALPNH2:              true,
+		NegotiationMeasured: probeRes.Negotiated,
+		PassedGeoFilter:     true,
+		ProximityScore:      score,
+		SampleCount:         probeRes.Attempts,
+		Status:              "ok",
+		Reason:              geoReason,
 	}
 }

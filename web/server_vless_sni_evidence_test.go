@@ -164,6 +164,7 @@ function okResult(domain, extra) {
         rtt_ms: 14,
         country: 'US',
         asn: 714,
+        negotiation_measured: true,
         tls13: true,
         x25519: true,
         alpn: 'h2',
@@ -366,6 +367,7 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
             rtt_ms: 22,
             country: 'US',
             asn: 714,
+            negotiation_measured: true,
             tls13: true,
             x25519: true,
             alpn: 'http/1.1',
@@ -397,7 +399,10 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
     assert.strictEqual(timeEl.getAttribute('datetime'), report.scanned_at, 'the time element must carry the measured timestamp');
     assert(timeEl.textContent.trim().length > 0, 'the measurement time must be readable');
     assert(metaEl.textContent.indexOf('Sampled at') !== -1, 'the measurement time must be labelled');
-    assert(metaEl.textContent.indexOf('Samples: 1 per probed candidate') !== -1, 'the sample count must be shown');
+    assert(metaEl.textContent.indexOf('Probe attempts: up to 1 per candidate in this scan') !== -1, 'the report-level probe maximum must be labelled as a report-level maximum');
+    assert(metaEl.textContent.indexOf('report-level maximum') !== -1, 'the probe maximum must say it is report-level');
+    assert(metaEl.textContent.indexOf('each attempt is one TCP dial and TLS handshake, including a curve retry') !== -1, 'the probe count must state what it means');
+    assert(metaEl.textContent.indexOf('Samples:') === -1, 'a maximum must not be presented as a per-candidate sample count');
     assert(metaEl.textContent.indexOf('Address: 198.51.100.1') !== -1, 'the scanned server endpoint must be shown');
     assert(metaEl.textContent.indexOf('Country and ASN are descriptive metadata') !== -1, 'geo metadata must be labelled descriptive');
 
@@ -492,6 +497,7 @@ func TestVlessSniScanDialogEmptyAndAllRejectedStates(t *testing.T) {
             domain: 'tls-failed.example.net',
             status: 'tls_failed',
             rtt_ms: 31,
+            negotiation_measured: true,
             tls13: true,
             x25519: false,
             alpn: 'h2',
@@ -692,13 +698,15 @@ func TestVlessSniScanDialogRequestFailureOffersRetry(t *testing.T) {
 // referenced by shipped source and carries distinct text in every locale.
 var vlessSniLocaleKeys = []string{
 	"sni_target_hint",
+	"sni_target_required",
 	"sni_scan_use_button",
 	"sni_scan_status_compatible",
 	"sni_scan_status_rejected",
 	"sni_scan_origin_tunnel",
 	"sni_scan_origin_panel",
 	"sni_scan_origin_unknown",
-	"sni_scan_samples",
+	"sni_scan_probes_row",
+	"sni_scan_probes_report",
 	"sni_scan_geo_note",
 	"sni_scan_state_empty",
 	"sni_scan_state_results",
@@ -747,7 +755,11 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read server_vless_sni.js: %v", err)
 	}
-	source := string(serverBytes) + "\n" + string(moduleBytes)
+	actionsBytes, err := fs.ReadFile(staticFS, "js/server_actions.js")
+	if err != nil {
+		t.Fatalf("read server_actions.js: %v", err)
+	}
+	source := string(serverBytes) + "\n" + string(moduleBytes) + "\n" + string(actionsBytes)
 
 	// All sni_ keys the source mentions must be in the declared list, so a new
 	// label added to code without locale coverage is caught here.
@@ -840,7 +852,8 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 	placeholders := map[string][]string{
 		"sni_scan_state_results":         {"{compatible}", "{rejected}"},
 		"sni_scan_selected_announcement": {"{domain}"},
-		"sni_scan_samples":               {"{count}"},
+		"sni_scan_probes_row":            {"{count}"},
+		"sni_scan_probes_report":         {"{count}"},
 	}
 	for key, tokens := range placeholders {
 		for _, locale := range requiredLocales {

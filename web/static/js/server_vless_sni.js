@@ -43,6 +43,10 @@ const VLESS_SNI_COUNT_STATES = ['partial', 'complete', 'all_rejected'];
 let vlessSniState = 'idle';
 let vlessSniReport = null;
 let vlessSniSelected = '';
+// The target the operator explicitly chose in this dialog session: a clicked
+// candidate or a deliberate manual edit. The prefilled field value on its own
+// is not a choice; the installer asks vlessSniTargetConfirmed() before posting.
+let vlessSniTargetChosen = '';
 let vlessSniRequestSeq = 0;
 let vlessSniAbort = null;
 
@@ -122,6 +126,17 @@ function vlessSniMessage(state, report, detail) {
 
 function vlessSniCompatDetails(result) {
     if (!result || (result.status !== 'ok' && result.status !== 'tls_failed')) return '';
+    // Negotiation checks are observations only when a TLS handshake completed.
+    // A dial or handshake failure measured none of them; show that instead of
+    // reporting the zero values as measured negatives.
+    if (result.negotiation_measured !== true) {
+        const notMeasured = vlessSniLabel('vpn_diag_not_measured');
+        return [
+            'TLS 1.3 ' + notMeasured,
+            'X25519 ' + notMeasured,
+            'ALPN ' + notMeasured,
+        ].join(' · ');
+    }
     const parts = [
         'TLS 1.3 ' + (result.tls13 ? '✓' : '✗'),
         'X25519 ' + (result.x25519 ? '✓' : '✗'),
@@ -176,12 +191,18 @@ function vlessSniResultRow(result, selectable) {
     }
     li.appendChild(head);
 
-    // Observed duration, or "Not measured" when the candidate was rejected
-    // before any probe ran.
+    // Observed duration, or "Not measured" when no handshake completed. A
+    // completed handshake that rounded to 0 ms is still an observed 0 ms.
     const duration = (typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms))
         ? result.rtt_ms + ' ' + vlessSniLabel('vpn_unit_ms')
         : vlessSniLabel('vpn_diag_not_measured');
     const metaParts = [vlessSniLabel('vpn_diag_duration') + ': ' + duration];
+    // This row's own probe-attempt count; a row that was never probed says so
+    // rather than inheriting the report's maximum.
+    const probes = (typeof result.sample_count === 'number' && Number.isFinite(result.sample_count))
+        ? String(result.sample_count)
+        : vlessSniLabel('vpn_diag_not_measured');
+    metaParts.push(vlessSniLabel('sni_scan_probes_row', { count: probes }));
     if (result.country || result.asn) {
         metaParts.push([result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · '));
     }
@@ -231,14 +252,15 @@ function vlessSniRenderMeta(metaEl, report) {
         metaEl.appendChild(timeItem);
     }
 
-    let maxSamples = 0;
+    let maxProbes = 0;
     results.forEach(function(r) {
-        if (r && typeof r.sample_count === 'number' && Number.isFinite(r.sample_count) && r.sample_count > maxSamples) {
-            maxSamples = r.sample_count;
+        if (r && typeof r.sample_count === 'number' && Number.isFinite(r.sample_count) && r.sample_count > maxProbes) {
+            maxProbes = r.sample_count;
         }
     });
-    if (maxSamples > 0) {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_samples', { count: maxSamples }));
+    if (maxProbes > 0) {
+        // Report-level maximum, labelled as such: each row shows its own count.
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_probes_report', { count: maxProbes }));
     }
     if (report.server_ip) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('gigahost_status_address') + ': ' + report.server_ip);
@@ -333,6 +355,7 @@ function selectVlessSniCandidate(domain) {
     const input = vlessSniEl('installVlessSni');
     if (input) input.value = domain;
     vlessSniSelected = domain;
+    vlessSniTargetChosen = domain;
     vlessSniRender(freshState, {
         report: vlessSniReport,
         announcement: vlessSniLabel('sni_scan_selected_announcement', { domain: domain }),
@@ -344,10 +367,25 @@ function onVlessSniInputChanged() {
     const input = vlessSniEl('installVlessSni');
     if (!input) return;
     const value = String(input.value || '').trim();
+    // Typing is a deliberate manual entry; clearing the field is not a choice.
+    vlessSniTargetChosen = value;
     if (vlessSniSelected && value !== vlessSniSelected) {
         vlessSniSelected = '';
         if (vlessSniReport) vlessSniRender(vlessSniState, { report: vlessSniReport });
     }
+}
+
+/**
+ * True only when the target currently in the field was explicitly chosen by the
+ * operator in this dialog session: a clicked compatible candidate, or a
+ * deliberate manual edit (an input event). The untouched prefill is not a
+ * choice. The installer must ask this before starting progress or posting.
+ */
+function vlessSniTargetConfirmed() {
+    const input = vlessSniEl('installVlessSni');
+    if (!input) return false;
+    const value = String(input.value || '').trim();
+    return value !== '' && vlessSniTargetChosen === value;
 }
 
 // Retire any in-flight scan: advancing the sequence makes its answer inert and
@@ -374,12 +412,14 @@ function cancelVlessSniScan() {
 }
 
 // Clear the evidence when the deployment dialog opens. The SNI input is left as
-// the administrator left it; only the previous session's evidence and any
-// in-flight scan are retired.
+// the administrator left it, so the prefilled value is not an explicit choice
+// for this dialog session; only a candidate click or manual edit counts. Any
+// in-flight scan is retired.
 function resetVlessSniScanEvidence() {
     vlessSniRetireRequest();
     vlessSniReport = null;
     vlessSniSelected = '';
+    vlessSniTargetChosen = '';
     vlessSniRender('idle', {});
 }
 

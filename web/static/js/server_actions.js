@@ -257,6 +257,15 @@ function appendInstallLogLine(logEl, kind, text) {
 }
 
 async function installProtocol() {
+    // A VLESS install needs an explicitly chosen camouflage target (a clicked
+    // scan candidate or a deliberate manual entry). An untouched prefilled SNI
+    // is not an operator choice, so refuse before any progress state or POST.
+    if (currentInstallProto === 'vless') {
+        if (typeof vlessSniTargetConfirmed !== 'function' || !vlessSniTargetConfirmed()) {
+            UI.toast(_('sni_target_required'), 'warning');
+            return;
+        }
+    }
     const port = document.getElementById('installPort').value;
     const btn = document.getElementById('installBtn');
     const text = document.getElementById('installBtnText');
