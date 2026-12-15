@@ -31,6 +31,7 @@ import (
 
 const (
 	sshClientFile     = "internal/manager/ssh/client.go"
+	sshSFTPFile       = "internal/manager/ssh/sftp.go"
 	sshPoolFile       = "internal/manager/ssh/pool.go"
 	sshHandshakeFile  = "internal/manager/ssh/handshake.go"
 	tunnelHealthFile  = "internal/vpn/tunnel/health.go"
@@ -69,7 +70,7 @@ var dialSites = []dialSite{
 	{sshClientFile, "net.Dialer", viaBoundarySSH, "the single TCP dial of an SSH session; refuses before the socket exists"},
 	{sshClientFile, "DialContext", viaBoundarySSH, "same dial"},
 	{sshClientFile, "gossh.NewClient", viaBoundarySSH, "SSH client construction, after the admitted dial"},
-	{sshClientFile, "sftp.NewClient", viaNotAServer, "SFTP client over an SSH connection the transport already admitted"},
+	{sshSFTPFile, "sftp.NewClientPipe", viaNotAServer, "SFTP client over the pipes of a session channel the transport already admitted"},
 	{sshPoolFile, "ssh.Config{", viaBoundarySSH, "builds the config from the server row, carrying its absence observation"},
 	{sshPoolFile, "alive", viaBoundarySSH, "checkout and maintenance use refusal-aware validation; refusal parks instead of evicting"},
 	{sshClientFile, "alive", viaBoundarySSH, "public liveness delegates to refusal-aware validation"},
@@ -148,7 +149,7 @@ var dialSites = []dialSite{
 // watchedSelectors are the constructs collected from the tree.
 var watchedSelectors = map[string]bool{
 	"Dial": true, "DialTimeout": true, "Dialer": true, "DialContext": true,
-	"NewClient": true, "NewClientConn": true, "DialFromServer": true,
+	"NewClient": true, "NewClientPipe": true, "NewClientConn": true, "DialFromServer": true,
 	"ProbeAWGEndpointRange": true, "PerformAWGHandshake": true,
 	"ProbeVLESSReality": true, "ProbeNaiveProxy": true,
 	"probeEndpoint": true, "ProbeTunnel": true, "GetWithConfig": true, "GetSSHClient": true,
