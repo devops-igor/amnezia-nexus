@@ -114,6 +114,9 @@ func assertInstallUnmutated(t *testing.T, mockSSH *mockXraySSHClient, oldCfg []b
 	if !bytes.Equal(mockSSH.files[XrayConfigPath], oldCfg) {
 		t.Fatal("a refused revalidation must leave the previous configuration bytes intact (no upload)")
 	}
+	if n := mockSSH.uploadCount(); n != 0 {
+		t.Fatalf("a refused revalidation must not upload a configuration; saw %d upload(s)", n)
+	}
 	for _, cmd := range mockSSH.commands {
 		for _, forbidden := range []string{"docker run", "docker stop", "docker rename", "mkdir -p"} {
 			if strings.Contains(cmd, forbidden) {
@@ -224,8 +227,8 @@ func (m *dnsAnsweringSSH) issuedDNSCommands() []string {
 func deploymentDNSReplies(target, aAnswer string, aCode int, aaaaAnswer string, aaaaCode int) map[string]dnsReply {
 	return map[string]dnsReply{
 		"command -v host 2>/dev/null || command -v dig 2>/dev/null || echo none": {out: "/usr/bin/host\n"},
-		"LC_ALL=C host -t A '" + target + "'":                                    {out: aAnswer, code: aCode},
-		"LC_ALL=C host -t AAAA '" + target + "'":                                 {out: aaaaAnswer, code: aaaaCode},
+		"LC_ALL=C host -v -t A '" + target + "'":                                 {out: aAnswer, code: aCode},
+		"LC_ALL=C host -v -t AAAA '" + target + "'":                              {out: aaaaAnswer, code: aaaaCode},
 	}
 }
 
@@ -234,9 +237,27 @@ func deploymentDNSReplies(target, aAnswer string, aCode int, aaaaAnswer string, 
 // destination that differ (or a destination that is not dialable).
 func retainedRealityConfig(t *testing.T, serverNames []string, dest string) []byte {
 	t.Helper()
+	return retainedRealityConfigWith(t, serverNames, dest, nil)
+}
+
+// retainedRealityConfigWith renders a retained REALITY config carrying extra
+// realitySettings fields exactly as written, such as a modern target override.
+func retainedRealityConfigWith(t *testing.T, serverNames []string, dest string, extra map[string]any) []byte {
+	t.Helper()
 	key, _, err := GenerateRealityKeypair()
 	if err != nil {
 		t.Fatalf("GenerateRealityKeypair: %v", err)
+	}
+	realitySettings := map[string]any{
+		"show":        false,
+		"dest":        dest,
+		"xver":        0,
+		"serverNames": serverNames,
+		"privateKey":  key,
+		"shortIds":    []any{"0123456789abcdef"},
+	}
+	for name, value := range extra {
+		realitySettings[name] = value
 	}
 	doc := map[string]any{
 		"log": map[string]any{"loglevel": "none"},
@@ -249,16 +270,9 @@ func retainedRealityConfig(t *testing.T, serverNames []string, dest string) []by
 					"decryption": "none",
 				},
 				"streamSettings": map[string]any{
-					"network":  "tcp",
-					"security": "reality",
-					"realitySettings": map[string]any{
-						"show":        false,
-						"dest":        dest,
-						"xver":        0,
-						"serverNames": serverNames,
-						"privateKey":  key,
-						"shortIds":    []any{"0123456789abcdef"},
-					},
+					"network":         "tcp",
+					"security":        "reality",
+					"realitySettings": realitySettings,
 				},
 			},
 		},
@@ -346,7 +360,7 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(target,
-				target+" has address 192.0.2.9\n", 0,
+				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "192.0.2.9")}, nil), 0,
 				"Host "+target+" not found: 2(SERVFAIL)\n", 1),
 		}
 		cert, rootCAs := revalidationTestCertificate(t, target)
@@ -384,8 +398,8 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(target,
-				target+" has address 192.0.2.9\n", 0,
-				target+" has no AAAA record\n", 0),
+				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "192.0.2.9")}, nil), 0,
+				surfaceHostVerboseReply(target, "AAAA", "NOERROR", nil, []string{surfaceDNSSOA(target)}), 0),
 		}
 		cert, rootCAs := revalidationTestCertificate(t, target)
 		good := startRevalidationTLSServer(t, cert, nil)
@@ -425,8 +439,11 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(target,
-				target+" has address 192.0.2.9\n"+target+" has address 192.0.2.10\n", 0,
-				target+" has IPv6 address 2001:db8::20\n", 0),
+				surfaceHostVerboseReply(target, "A", "NOERROR", []string{
+					surfaceDNSRecord(target, "A", "192.0.2.9"),
+					surfaceDNSRecord(target, "A", "192.0.2.10"),
+				}, nil), 0,
+				surfaceHostVerboseReply(target, "AAAA", "NOERROR", []string{surfaceDNSRecord(target, "AAAA", "2001:db8::20")}, nil), 0),
 		}
 		cert, rootCAs := revalidationTestCertificate(t, target)
 		good := startRevalidationTLSServer(t, cert, nil)
@@ -563,8 +580,8 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(sni,
-				sni+" has address 192.0.2.9\n", 0,
-				sni+" has no AAAA record\n", 0),
+				surfaceHostVerboseReply(sni, "A", "NOERROR", []string{surfaceDNSRecord(sni, "A", "192.0.2.9")}, nil), 0,
+				surfaceHostVerboseReply(sni, "AAAA", "NOERROR", nil, []string{surfaceDNSSOA(sni)}), 0),
 		}
 		cert, rootCAs := revalidationTestCertificate(t, sni)
 		good := startRevalidationTLSServer(t, cert, nil)

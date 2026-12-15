@@ -64,12 +64,18 @@ type XrayStreamSettings struct {
 
 //nolint:revive
 type XrayRealitySettings struct {
-	Show        bool     `json:"show"`
-	Dest        string   `json:"dest"`
-	Xver        int      `json:"xver"`
-	ServerNames []string `json:"serverNames"`
-	PrivateKey  string   `json:"privateKey"`
-	ShortIDs    []string `json:"shortIds"`
+	Show bool `json:"show"`
+	// Target is the modern engine's destination override. It is kept raw
+	// because the engine accepts either a host:port string or a bare port
+	// number, and a JSON null means the field is absent. The modern engine
+	// replaces the legacy dest with target whenever target is present, so a
+	// retained config's effective destination cannot be read from dest alone.
+	Target      *json.RawMessage `json:"target,omitempty"`
+	Dest        string           `json:"dest"`
+	Xver        int              `json:"xver"`
+	ServerNames []string         `json:"serverNames"`
+	PrivateKey  string           `json:"privateKey"`
+	ShortIDs    []string         `json:"shortIds"`
 }
 
 //nolint:revive

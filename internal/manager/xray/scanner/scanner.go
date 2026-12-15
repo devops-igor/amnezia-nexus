@@ -646,22 +646,24 @@ func detectHostResolverTool(ctx context.Context, client ssh.SSHClient) (hostReso
 }
 
 // hostFamilyLookupCommand builds the single-family query for the chosen
-// utility. LC_ALL=C keeps host(1) messages predictable; dig(1) reports its DNS
-// status word untranslated. dig applies the resolver search list like the
-// system resolver does.
+// utility. Both forms print the complete resolver reply — header status, flags
+// and the answer and authority sections — because a terminal negative answer is
+// proven by the SOA record in the authority section, which the short `host`
+// form and an authority-less `dig` invocation hide. LC_ALL=C keeps host(1)
+// messages predictable; dig(1) reports its DNS status word untranslated. dig
+// applies the resolver search list like the system resolver does.
 func hostFamilyLookupCommand(tool hostResolverTool, host string, family addressFamily) string {
 	target := ssh.EscapeShellArg(host)
 	if tool == hostResolverToolDig {
-		return fmt.Sprintf("LC_ALL=C dig +noall +comments +answer +search -t %s %s", family, target)
+		return fmt.Sprintf("LC_ALL=C dig +noall +comments +answer +authority +search -t %s %s", family, target)
 	}
-	return fmt.Sprintf("LC_ALL=C host -t %s %s", family, target)
+	return fmt.Sprintf("LC_ALL=C host -v -t %s %s", family, target)
 }
 
 // lookupAddressFamilyOnHost runs one family-specific lookup on the deployment
-// host. A nil error with no addresses means the resolver authoritatively
-// answered that this family has no records; every other non-answer outcome is
-// an error, so an empty family is never inferred from a lookup that did not
-// complete.
+// host. A nil error with no addresses means the resolver proved a terminal
+// negative answer for this family; every other outcome is an error, so an
+// empty family is never inferred from a lookup that did not finish.
 func lookupAddressFamilyOnHost(
 	ctx context.Context,
 	client ssh.SSHClient,
@@ -674,145 +676,255 @@ func lookupAddressFamilyOnHost(
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s on deployment host: %s lookup failed: %w", host, family.description(), err)
 	}
-	ips, parseErr := parseHostFamilyObservation(tool, family, out, code)
+	ips, parseErr := parseFamilyObservation(family, out, code)
 	if parseErr != nil {
 		return nil, fmt.Errorf("resolve %s on deployment host: %s lookup could not be classified: %v", host, family.description(), parseErr)
 	}
 	return ips, nil
 }
 
-// parseHostFamilyObservation classifies one family-specific DNS answer from the
-// chosen utility. A nil error with no addresses is an authoritative empty
-// family; any answer that cannot be classified is an error.
-func parseHostFamilyObservation(tool hostResolverTool, family addressFamily, stdout string, exitCode int) ([]net.IP, error) {
+// dnsResponseBlock is one resolver reply printed in the verbose section format
+// that both dig(1) and host(1) -v emit: the header status, the truncation flag
+// and the raw answer and authority section lines.
+type dnsResponseBlock struct {
+	status    string
+	truncated bool
+	answer    []string
+	authority []string
+}
+
+// Verbose resolver output section names this package reads.
+const (
+	dnsSectionAnswer    = "answer"
+	dnsSectionAuthority = "authority"
+)
+
+// parseFamilyObservation classifies one family-specific DNS reply. A nil error
+// with no addresses is a terminal negative answer for this family: NOERROR with
+// an SOA in the authority section and no delegation. Any reply that does not
+// prove a terminal positive or negative answer is an error, so an unfinished
+// lookup can never read as an empty family.
+func parseFamilyObservation(family addressFamily, stdout string, exitCode int) ([]net.IP, error) {
 	if exitCode != 0 {
 		return nil, fmt.Errorf("resolver exited %d", exitCode)
 	}
-	if tool == hostResolverToolDig {
-		return parseDigFamilyAnswer(family, stdout)
+	block, err := finalDNSResponseBlock(stdout)
+	if err != nil {
+		return nil, err
 	}
-	return parseBINDHostFamilyAnswer(family, stdout)
+	if err := checkDNSResponseHeader(block); err != nil {
+		return nil, err
+	}
+	ips, aliased, err := parseFamilyAnswerSection(family, block.answer)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) > 0 {
+		return ips, nil
+	}
+	if err := requireTerminalNegativeAnswer(block.authority, aliased); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
-// parseBINDHostFamilyAnswer classifies `host -t A|AAAA` output. BIND host exits
-// 0 and prints "has no <type> record" for an authoritative empty family, and
-// exits non-zero for a failed lookup (refused by the caller). Unrecognized
-// output is an error rather than an empty family.
-func parseBINDHostFamilyAnswer(family addressFamily, stdout string) ([]net.IP, error) {
-	recordType := string(family)
-	var ips []net.IP
-	noRecord := false
+// finalDNSResponseBlock returns the last reply block printed by the resolver
+// utility; a retried or search-list query prints earlier blocks that were not
+// the answer the utility settled on.
+func finalDNSResponseBlock(stdout string) (dnsResponseBlock, error) {
+	blocks, err := parseDNSResponseBlocks(stdout)
+	if err != nil {
+		return dnsResponseBlock{}, err
+	}
+	return blocks[len(blocks)-1], nil
+}
+
+// parseDNSResponseBlocks splits verbose resolver output into reply blocks.
+func parseDNSResponseBlocks(stdout string) ([]dnsResponseBlock, error) {
+	var (
+		blocks  []dnsResponseBlock
+		section string
+	)
 	for _, line := range strings.Split(stdout, "\n") {
-		ip, empty, err := parseBINDHostAnswerLine(line, family)
-		if err != nil {
-			return nil, err
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, "->>HEADER<<-") {
+			status, ok := dnsHeaderStatus(line)
+			if !ok {
+				return nil, errors.New("resolver output carries no DNS status")
+			}
+			blocks = append(blocks, dnsResponseBlock{status: status})
+			section = ""
+			continue
 		}
-		switch {
-		case ip != nil:
-			ips = append(ips, ip)
-		case empty:
-			noRecord = true
+		if len(blocks) == 0 {
+			continue
 		}
+		section = applyDNSResponseLine(&blocks[len(blocks)-1], line, section)
 	}
-	// A valid answer is either addresses or the empty-family record, never both
-	// and never neither.
-	if noRecord != (len(ips) == 0) {
-		return nil, fmt.Errorf("%s answers are missing or conflict with the empty-family record", recordType)
+	if len(blocks) == 0 {
+		return nil, errors.New("resolver output carries no DNS response")
 	}
-	return ips, nil
+	return blocks, nil
 }
 
-// parseBINDHostAnswerLine classifies one host(1) output line: an answer of the
-// queried family, the authoritative empty-family record, or unrelated output
-// (for example a CNAME alias line).
-func parseBINDHostAnswerLine(line string, family addressFamily) (net.IP, bool, error) {
-	line = strings.TrimSpace(line)
+// applyDNSResponseLine adds one non-header reply line to its block and returns
+// the section that subsequent record lines belong to. A blank line ends the
+// current section, as it does in the verbose output itself.
+func applyDNSResponseLine(block *dnsResponseBlock, line, section string) string {
+	switch {
+	case line == "":
+		return ""
+	case strings.HasPrefix(line, ";; flags:"):
+		block.truncated = dnsFlagsTruncated(line)
+	case strings.HasSuffix(line, "SECTION:"):
+		return dnsSectionName(line)
+	case strings.HasPrefix(line, ";"):
+		// Comments carry no records.
+	case section == dnsSectionAnswer:
+		block.answer = append(block.answer, line)
+	case section == dnsSectionAuthority:
+		block.authority = append(block.authority, line)
+	}
+	return section
+}
+
+// dnsSectionName maps a verbose section marker to the section its following
+// record lines belong to; sections this package does not read map to "".
+func dnsSectionName(marker string) string {
+	switch {
+	case strings.Contains(marker, "ANSWER SECTION"):
+		return dnsSectionAnswer
+	case strings.Contains(marker, "AUTHORITY SECTION"):
+		return dnsSectionAuthority
+	default:
+		return ""
+	}
+}
+
+// dnsHeaderStatus extracts the DNS status word from a verbose header line.
+func dnsHeaderStatus(header string) (string, bool) {
+	_, after, found := strings.Cut(header, "status:")
+	if !found {
+		return "", false
+	}
+	status := strings.TrimSpace(strings.SplitN(after, ",", 2)[0])
+	if status == "" {
+		return "", false
+	}
+	return status, true
+}
+
+// dnsFlagsTruncated reports whether the reply carried the TC (truncated) flag;
+// a truncated reply may hold only part of the family's address set.
+func dnsFlagsTruncated(line string) bool {
+	_, after, _ := strings.Cut(line, ";; flags:")
+	flags, _, _ := strings.Cut(after, ";")
+	for _, flag := range strings.Fields(flags) {
+		if strings.EqualFold(flag, "tc") {
+			return true
+		}
+	}
+	return false
+}
+
+// checkDNSResponseHeader refuses a reply that cannot be a complete terminal
+// answer: a truncated response omits records, and any status other than
+// NOERROR is a failed lookup.
+func checkDNSResponseHeader(block dnsResponseBlock) error {
+	if block.truncated {
+		return errors.New("resolver reply is truncated; the answer may be incomplete")
+	}
+	if block.status != "NOERROR" {
+		return fmt.Errorf("resolver returned status %s", block.status)
+	}
+	return nil
+}
+
+// requireTerminalNegativeAnswer refuses an empty family that the reply does
+// not prove to be a terminal negative answer. RFC 2308 section 2.2: a negative
+// answer is NOERROR with no record of the queried type and an SOA record for
+// the final name of any CNAME chain in the authority section; a delegation
+// instead carries NS records and no SOA, so it is not a negative answer.
+func requireTerminalNegativeAnswer(authority []string, aliased bool) error {
+	soa, delegation, err := classifyAuthoritySection(authority)
+	if err != nil {
+		return err
+	}
+	if delegation {
+		return errors.New("resolver authority section carries a delegation (NS), not a terminal negative answer")
+	}
+	if !soa {
+		return missingAuthorityProofError(aliased)
+	}
+	return nil
+}
+
+// missingAuthorityProofError names the shape that lacked a terminal proof.
+func missingAuthorityProofError(aliased bool) error {
+	if aliased {
+		return errors.New("alias chain has no terminal answer: authority section carries no SOA")
+	}
+	return errors.New("empty answer has no terminal negative answer: authority section carries no SOA")
+}
+
+// classifyAuthoritySection reports whether the authority section carries the
+// SOA that proves a negative answer and whether it carries delegation NS
+// records. A record it cannot parse is an error rather than a proof.
+func classifyAuthoritySection(lines []string) (soa, delegation bool, err error) {
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[2] != "IN" {
+			return false, false, fmt.Errorf("unrecognized authority record %q", line)
+		}
+		switch fields[3] {
+		case "SOA":
+			soa = true
+		case "NS":
+			delegation = true
+		}
+	}
+	return soa, delegation, nil
+}
+
+// parseFamilyAnswerSection extracts the queried family's addresses and whether
+// a CNAME alias chain appears in the answer section.
+func parseFamilyAnswerSection(family addressFamily, lines []string) ([]net.IP, bool, error) {
+	var (
+		ips     []net.IP
+		aliased bool
+	)
+	for _, line := range lines {
+		ip, isAlias, err := parseFamilyAnswerLine(line, family)
+		if err != nil {
+			return nil, false, err
+		}
+		if isAlias {
+			aliased = true
+		}
+		if ip != nil {
+			ips = append(ips, ip)
+		}
+	}
+	return ips, aliased, nil
+}
+
+// parseFamilyAnswerLine classifies one answer record: an address of the queried
+// family, a CNAME alias in the chain, or an error for any other record.
+func parseFamilyAnswerLine(line string, family addressFamily) (net.IP, bool, error) {
 	recordType := string(family)
-	if strings.HasSuffix(line, " has no "+recordType+" record") {
+	fields := strings.Fields(line)
+	if len(fields) < 5 || fields[2] != "IN" {
+		return nil, false, fmt.Errorf("unrecognized answer record %q", line)
+	}
+	if fields[3] == "CNAME" {
 		return nil, true, nil
 	}
-	answerMarker := " has address "
-	if family == addressFamilyV6 {
-		answerMarker = " has IPv6 address "
-	}
-	if !strings.Contains(line, answerMarker) {
-		return nil, false, nil
-	}
-	addr := strings.TrimSpace(line[strings.Index(line, answerMarker)+len(answerMarker):])
-	ip := net.ParseIP(addr)
-	if ip == nil || familyOfIP(ip) != family {
-		return nil, false, fmt.Errorf("unrecognized %s answer %q", recordType, line)
-	}
-	return ip, false, nil
-}
-
-// parseDigFamilyAnswer classifies `dig +noall +comments +answer` output. The
-// header status is the resolver's own answer: NOERROR with no records of the
-// queried type is an authoritative empty family, while SERVFAIL, NXDOMAIN,
-// REFUSED or a missing status is a failed lookup, not an empty family.
-func parseDigFamilyAnswer(family addressFamily, stdout string) ([]net.IP, error) {
-	status, ok := digAnswerStatus(stdout)
-	if !ok {
-		return nil, errors.New("dig output carries no DNS status")
-	}
-	if status != "NOERROR" {
-		return nil, fmt.Errorf("resolver returned status %s", status)
-	}
-	_, answerSection, hasSection := strings.Cut(stdout, ";; ANSWER SECTION:")
-	if !hasSection {
-		return nil, nil
-	}
-	recordType := string(family)
-	var ips []net.IP
-	for _, line := range strings.Split(answerSection, "\n") {
-		ip, isAnswer, err := parseDigAnswerLine(line, recordType, family)
-		if err != nil {
-			return nil, err
-		}
-		if isAnswer {
-			ips = append(ips, ip)
-		}
-	}
-	return ips, nil
-}
-
-// parseDigAnswerLine returns the address on one dig answer line of the queried
-// type. Lines of another record type (a CNAME chain) are not answers of this
-// family; a line that cannot be parsed as an answer is an error.
-func parseDigAnswerLine(line, recordType string, family addressFamily) (net.IP, bool, error) {
-	line = strings.TrimSpace(line)
-	if line == "" || strings.HasPrefix(line, ";;") {
-		return nil, false, nil
-	}
-	fields := strings.Fields(line)
-	if len(fields) < 5 {
-		return nil, false, fmt.Errorf("unrecognized dig answer %q", line)
-	}
-	if fields[2] != "IN" || fields[3] != recordType {
-		return nil, false, nil
+	if fields[3] != recordType {
+		return nil, false, fmt.Errorf("unexpected %s record in a %s answer: %q", fields[3], recordType, line)
 	}
 	ip := net.ParseIP(fields[4])
 	if ip == nil || familyOfIP(ip) != family {
 		return nil, false, fmt.Errorf("unrecognized %s answer %q", recordType, line)
 	}
-	return ip, true, nil
-}
-
-// digAnswerStatus extracts the DNS status word from dig's header comment.
-func digAnswerStatus(stdout string) (string, bool) {
-	for _, line := range strings.Split(stdout, "\n") {
-		if !strings.Contains(line, "->>HEADER<<-") {
-			continue
-		}
-		_, after, found := strings.Cut(line, "status:")
-		if !found {
-			return "", false
-		}
-		status := strings.TrimSpace(strings.SplitN(after, ",", 2)[0])
-		if status == "" {
-			return "", false
-		}
-		return status, true
-	}
-	return "", false
+	return ip, false, nil
 }

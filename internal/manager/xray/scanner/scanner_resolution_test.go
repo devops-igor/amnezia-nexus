@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -346,17 +347,229 @@ func TestScanSNIDNSFailureCarriesNoResolvedIPs(t *testing.T) {
 	}
 }
 
+// dnsRecord renders one verbose-format record line in the shape `host -v` and
+// dig print: owner, TTL, class, type and rdata.
+func dnsRecord(owner, recordType, value string) string {
+	return strings.TrimSuffix(owner, ".") + ".	60	IN	" + recordType + "	" + value
+}
+
+func dnsSOA(zone string) string {
+	return dnsRecord(zone, "SOA", "ns."+zone+". hostmaster."+zone+". 1 7200 900 1209600 86400")
+}
+
+func dnsNS(zone string) string {
+	return dnsRecord(zone, "NS", "ns1."+zone+".")
+}
+
+// verboseReply renders one resolver reply with its header, flags and the answer
+// and authority sections, the shape `host -v` and dig print.
+func verboseReply(family addressFamily, status, flags string, answers, authority []string) string {
+	var b strings.Builder
+	b.WriteString(";; ->>HEADER<<- opcode: QUERY, status: " + status + ", id: 4242\n")
+	b.WriteString(";; flags: " + flags + "; QUERY: 1, ANSWER: " + strconv.Itoa(len(answers)) +
+		", AUTHORITY: " + strconv.Itoa(len(authority)) + ", ADDITIONAL: 0\n\n")
+	b.WriteString(";; QUESTION SECTION:\n;query.example.			IN	" + string(family) + "\n\n")
+	if len(answers) > 0 {
+		b.WriteString(";; ANSWER SECTION:\n" + strings.Join(answers, "\n") + "\n\n")
+	}
+	if len(authority) > 0 {
+		b.WriteString(";; AUTHORITY SECTION:\n" + strings.Join(authority, "\n") + "\n\n")
+	}
+	return b.String()
+}
+
+// hostVerboseReply renders one `host -v` reply, including the Trying and
+// Received lines BIND prints around the sections.
+func hostVerboseReply(domain string, family addressFamily, status string, answers, authority []string) string {
+	return "Trying \"" + domain + "\"\n" +
+		verboseReply(family, status, "qr rd ra", answers, authority) +
+		"Received 61 bytes from 127.0.0.53#53 in 18 ms\n"
+}
+
+// TestParseFamilyObservationClassifiesTerminalAnswers pins the reply
+// classification at the parser boundary: a terminal positive answer, a proven
+// terminal negative answer (with or without an alias chain), and every
+// unfinished shape that must refuse instead of reading as an empty family.
+func TestParseFamilyObservationClassifiesTerminalAnswers(t *testing.T) {
+	const zone = "example.com"
+	const aaaa = addressFamilyV6
+	tests := []struct {
+		name    string
+		family  addressFamily
+		stdout  string
+		code    int
+		wantIPs string
+		wantErr string
+	}{
+		{
+			name:    "terminal A answer",
+			family:  addressFamilyV4,
+			stdout:  verboseReply(addressFamilyV4, "NOERROR", "qr rd ra", []string{dnsRecord(zone, "A", "192.0.2.9")}, nil),
+			wantIPs: "192.0.2.9",
+		},
+		{
+			name:   "terminal negative answer with SOA",
+			family: aaaa,
+			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra", nil, []string{dnsSOA(zone)}),
+		},
+		{
+			name:   "terminal negative answer at the end of an alias chain",
+			family: aaaa,
+			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
+				[]string{dnsRecord(zone, "CNAME", "target.example.net.")}, []string{dnsSOA("example.net")}),
+		},
+		{
+			name:   "alias chain to a terminal positive answer",
+			family: addressFamilyV4,
+			stdout: verboseReply(addressFamilyV4, "NOERROR", "qr rd ra",
+				[]string{dnsRecord(zone, "CNAME", "target.example.net."), dnsRecord("target.example.net", "A", "192.0.2.9")}, nil),
+			wantIPs: "192.0.2.9",
+		},
+		{
+			name:    "delegation with NS authority is not a negative answer",
+			family:  aaaa,
+			stdout:  verboseReply(aaaa, "NOERROR", "qr rd", nil, []string{dnsNS(zone)}),
+			wantErr: "delegation (NS)",
+		},
+		{
+			name:    "delegation authority refuses even beside a SOA",
+			family:  aaaa,
+			stdout:  verboseReply(aaaa, "NOERROR", "qr rd", nil, []string{dnsSOA(zone), dnsNS(zone)}),
+			wantErr: "delegation (NS)",
+		},
+		{
+			name:   "alias chain without a terminal answer refuses",
+			family: aaaa,
+			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
+				[]string{dnsRecord(zone, "CNAME", "target.example.net.")}, nil),
+			wantErr: "alias chain has no terminal answer",
+		},
+		{
+			name:    "empty answer without SOA proof refuses",
+			family:  aaaa,
+			stdout:  verboseReply(aaaa, "NOERROR", "qr rd ra", nil, nil),
+			wantErr: "no terminal negative answer",
+		},
+		{
+			name:    "truncated reply refuses even with an answer",
+			family:  addressFamilyV4,
+			stdout:  verboseReply(addressFamilyV4, "NOERROR", "qr rd ra tc", []string{dnsRecord(zone, "A", "192.0.2.9")}, nil),
+			wantErr: "truncated",
+		},
+		{
+			name:    "non-NOERROR status refuses",
+			family:  aaaa,
+			stdout:  verboseReply(aaaa, "SERVFAIL", "qr rd ra", nil, []string{dnsSOA(zone)}),
+			wantErr: "status SERVFAIL",
+		},
+		{
+			name:    "non-zero exit refuses",
+			family:  aaaa,
+			stdout:  "Host example.com not found: 2(SERVFAIL)\n",
+			code:    1,
+			wantErr: "resolver exited 1",
+		},
+		{
+			name:    "output without a header refuses",
+			family:  aaaa,
+			stdout:  "example.com has no AAAA record\n",
+			wantErr: "no DNS response",
+		},
+		{
+			name:    "header without a status refuses",
+			family:  aaaa,
+			stdout:  ";; ->>HEADER<<- opcode: QUERY, id: 7\n",
+			wantErr: "no DNS status",
+		},
+		{
+			name:   "unexpected record type in the answer refuses",
+			family: aaaa,
+			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
+				[]string{dnsRecord(zone, "TXT", `"text"`)}, []string{dnsSOA(zone)}),
+			wantErr: "unexpected TXT record",
+		},
+		{
+			name:   "answer record of the other family refuses",
+			family: aaaa,
+			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
+				[]string{dnsRecord(zone, "AAAA", "192.0.2.9")}, nil),
+			wantErr: "unrecognized AAAA answer",
+		},
+		{
+			name:   "malformed answer record refuses",
+			family: aaaa,
+			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
+				[]string{"truncated-record"}, []string{dnsSOA(zone)}),
+			wantErr: "unrecognized answer record",
+		},
+		{
+			name:   "malformed authority record refuses",
+			family: aaaa,
+			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
+				nil, []string{"not-a-record"}),
+			wantErr: "unrecognized authority record",
+		},
+		{
+			name:   "the final reply block is the one classified",
+			family: aaaa,
+			stdout: verboseReply(aaaa, "SERVFAIL", "qr rd ra", nil, nil) +
+				verboseReply(aaaa, "NOERROR", "qr rd ra", nil, []string{dnsSOA(zone)}),
+		},
+		{
+			name:   "an earlier terminal block does not hide the final referral",
+			family: aaaa,
+			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra", nil, []string{dnsSOA(zone)}) +
+				verboseReply(aaaa, "NOERROR", "qr rd", nil, []string{dnsNS(zone)}),
+			wantErr: "delegation (NS)",
+		},
+		{
+			name:   "OPT pseudosection and comments are ignored",
+			family: aaaa,
+			stdout: ";; Got answer:\n" + verboseReply(aaaa, "NOERROR", "qr rd ra", nil, []string{dnsSOA(zone)}) +
+				";; OPT PSEUDOSECTION:\n; EDNS: version: 0, flags:; udp: 65494\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ips, err := parseFamilyObservation(tt.family, tt.stdout, tt.code)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want it to name %q", err, tt.wantErr)
+				}
+				if len(ips) != 0 {
+					t.Fatalf("ips = %v, want none on a refusal", ipStrings(ips))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseFamilyObservation: %v", err)
+			}
+			if got := strings.Join(ipStrings(ips), ","); got != tt.wantIPs {
+				t.Fatalf("ips = %q, want %q", got, tt.wantIPs)
+			}
+		})
+	}
+}
+
 // TestResolveOnHostReportsEachAddressFamilySeparately pins the deployment-host
-// resolver: each address family is observed with its own resolver status, so an
-// authoritative empty family passes while a failed lookup refuses, and a host
-// without a status-capable resolver utility refuses instead of approximating.
+// resolver: each address family is observed with its own resolver status and
+// reply sections, so a terminal positive or proven terminal negative passes
+// while a delegation, an unfinished alias chain or a failed lookup refuses
+// instead of approximating an empty family.
 func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 	const domain = "example.com"
 
 	t.Run("reports both families sorted and deduplicated", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			domain+" has address 10.0.0.9\n"+domain+" has address 10.0.0.2\n"+domain+" has address 10.0.0.9\n", 0,
-			domain+" has IPv6 address 2001:db8::2\n"+domain+" has IPv6 address 2001:db8::1\n", 0)}
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{
+				dnsRecord(domain, "A", "10.0.0.9"),
+				dnsRecord(domain, "A", "10.0.0.2"),
+				dnsRecord(domain, "A", "10.0.0.9"),
+			}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", []string{
+				dnsRecord(domain, "AAAA", "2001:db8::2"),
+				dnsRecord(domain, "AAAA", "2001:db8::1"),
+			}, nil), 0)}
 		ips, err := ResolveOnHost(stub)(context.Background(), domain)
 		if err != nil {
 			t.Fatalf("ResolveOnHost: %v", err)
@@ -366,18 +579,18 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 		}
 		want := []string{
 			"command -v host 2>/dev/null || command -v dig 2>/dev/null || echo none",
-			"LC_ALL=C host -t A 'example.com'",
-			"LC_ALL=C host -t AAAA 'example.com'",
+			"LC_ALL=C host -v -t A 'example.com'",
+			"LC_ALL=C host -v -t AAAA 'example.com'",
 		}
 		if got := strings.Join(stub.issued(), "\n"); got != strings.Join(want, "\n") {
 			t.Fatalf("commands =\n%s\nwant\n%s", got, strings.Join(want, "\n"))
 		}
 	})
 
-	t.Run("A answer with no AAAA record is a complete A-only observation", func(t *testing.T) {
+	t.Run("A answer with proven AAAA NODATA is a complete A-only observation", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			domain+" has address 192.0.2.9\n", 0,
-			domain+" has no AAAA record\n", 0)}
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", nil, []string{dnsSOA(domain)}), 0)}
 		ips, err := ResolveOnHost(stub)(context.Background(), domain)
 		if err != nil {
 			t.Fatalf("ResolveOnHost: %v", err)
@@ -387,10 +600,27 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 		}
 	})
 
-	t.Run("AAAA answer with no A record is a complete IPv6-only observation", func(t *testing.T) {
+	t.Run("CNAME-fronted A answer with terminal AAAA NODATA is complete", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			domain+" has no A record\n", 0,
-			domain+" has IPv6 address 2001:db8::20\n", 0)}
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{
+				dnsRecord(domain, "CNAME", "target.example.net."),
+				dnsRecord("target.example.net", "A", "192.0.2.9"),
+			}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR",
+				[]string{dnsRecord(domain, "CNAME", "target.example.net.")}, []string{dnsSOA("example.net")}), 0)}
+		ips, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err != nil {
+			t.Fatalf("ResolveOnHost: %v", err)
+		}
+		if got := strings.Join(ipStrings(ips), ","); got != "192.0.2.9" {
+			t.Fatalf("resolved = %q, want the aliased A answer", got)
+		}
+	})
+
+	t.Run("AAAA answer with proven A NODATA is a complete IPv6-only observation", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", nil, []string{dnsSOA(domain)}), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", []string{dnsRecord(domain, "AAAA", "2001:db8::20")}, nil), 0)}
 		ips, err := ResolveOnHost(stub)(context.Background(), domain)
 		if err != nil {
 			t.Fatalf("ResolveOnHost: %v", err)
@@ -402,7 +632,7 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 
 	t.Run("A answer with a failed AAAA lookup refuses", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			domain+" has address 192.0.2.9\n", 0,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
 			"Host "+domain+" not found: 2(SERVFAIL)\n", 1)}
 		_, err := ResolveOnHost(stub)(context.Background(), domain)
 		if err == nil {
@@ -421,7 +651,7 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 	t.Run("AAAA answer with a failed A lookup refuses", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
 			"Host "+domain+" not found: 2(SERVFAIL)\n", 1,
-			domain+" has IPv6 address 2001:db8::20\n", 0)}
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", []string{dnsRecord(domain, "AAAA", "2001:db8::20")}, nil), 0)}
 		_, err := ResolveOnHost(stub)(context.Background(), domain)
 		if err == nil {
 			t.Fatal("a failed A lookup must refuse")
@@ -433,10 +663,56 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 		}
 	})
 
-	t.Run("both families authoritatively empty refuses with no address", func(t *testing.T) {
+	t.Run("an AAAA delegation refuses instead of reading as an empty family", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			domain+" has no A record\n", 0,
-			domain+" has no AAAA record\n", 0)}
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", nil, []string{dnsNS("example.com")}), 0)}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil {
+			t.Fatal("a delegation is not a terminal negative answer: the lookup must refuse")
+		}
+		for _, want := range []string{"IPv6 (AAAA)", "delegation (NS)"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want it to name %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("an A delegation refuses even when AAAA answered", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", nil, []string{dnsNS("example.com")}), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", []string{dnsRecord(domain, "AAAA", "2001:db8::20")}, nil), 0)}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil {
+			t.Fatal("a failed A family must refuse even when AAAA answered")
+		}
+		for _, want := range []string{"IPv4 (A)", "delegation (NS)"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want it to name %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("an AAAA alias chain without a terminal answer refuses", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR",
+				[]string{dnsRecord(domain, "CNAME", "target.example.net.")}, nil), 0)}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil {
+			t.Fatal("an alias chain without a terminal state must refuse")
+		}
+		for _, want := range []string{"IPv6 (AAAA)", "alias chain has no terminal answer"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want it to name %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("both families proven empty refuses with no address", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", nil, []string{dnsSOA(domain)}), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", nil, []string{dnsSOA(domain)}), 0)}
 		_, err := ResolveOnHost(stub)(context.Background(), domain)
 		if err == nil || !strings.Contains(err.Error(), "no address") {
 			t.Fatalf("error = %v, want no address", err)
@@ -445,7 +721,7 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 
 	t.Run("unrecognized output is an error and never an empty family", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			domain+" has address 192.0.2.9\n", 0,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
 			"something else entirely\n", 0)}
 		_, err := ResolveOnHost(stub)(context.Background(), domain)
 		if err == nil || !strings.Contains(err.Error(), "could not be classified") {
@@ -457,7 +733,8 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 	})
 
 	t.Run("remote stderr is never carried into errors", func(t *testing.T) {
-		replies := hostLookupReplies(domain, domain+" has address 192.0.2.9\n", 0, "", 1)
+		replies := hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0, "", 1)
 		aaaa := hostFamilyLookupCommand(hostResolverToolHost, domain, addressFamilyV6)
 		reply := replies[aaaa]
 		reply.errOut = "SYNTHETIC_REMOTE_MARKER_1043"
@@ -482,28 +759,37 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 		}
 	})
 
-	t.Run("dig fallback reports per-family status", func(t *testing.T) {
-		dig := func(recordType, status string, answer string) dnsCommandReply {
-			out := ";; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: " + status + ", id: 4242\n" +
-				";; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n"
-			if answer != "" {
-				out += "\n;; ANSWER SECTION:\n" + domain + ".		60	IN	" + recordType + "	" + answer + "\n"
+	t.Run("dig fallback proves terminal answers with the authority section", func(t *testing.T) {
+		dig := func(family addressFamily, status string, answers, authority []string) dnsCommandReply {
+			return dnsCommandReply{
+				out:  ";; Got answer:\n" + verboseReply(family, status, "qr rd ra", answers, authority),
+				code: 0,
 			}
-			return dnsCommandReply{out: out, code: 0}
 		}
 		replies := map[string]dnsCommandReply{
 			hostResolverProbeCommand: {out: "/usr/bin/dig\n"},
-			hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV4): dig("A", "NOERROR", "192.0.2.9"),
-			hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6): dig("AAAA", "NOERROR", ""),
+			hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV4): dig(addressFamilyV4, "NOERROR",
+				[]string{dnsRecord(domain, "A", "192.0.2.9")}, nil),
+			hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6): dig(addressFamilyV6, "NOERROR",
+				nil, []string{dnsSOA(domain)}),
 		}
 		ips, err := ResolveOnHost(&dnsCommandSSHStub{replies: replies})(context.Background(), domain)
 		if err != nil {
 			t.Fatalf("ResolveOnHost (dig): %v", err)
 		}
 		if got := strings.Join(ipStrings(ips), ","); got != "192.0.2.9" {
-			t.Fatalf("resolved = %q, want the A answer with an authoritative empty AAAA family", got)
+			t.Fatalf("resolved = %q, want the A answer with a proven empty AAAA family", got)
 		}
-		replies[hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6)] = dig("AAAA", "SERVFAIL", "")
+		if cmd := hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6); !strings.Contains(cmd, "+authority") {
+			t.Fatalf("dig lookup command %q must request the authority section", cmd)
+		}
+		replies[hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6)] = dig(addressFamilyV6, "NOERROR",
+			nil, []string{dnsNS(domain)})
+		_, err = ResolveOnHost(&dnsCommandSSHStub{replies: replies})(context.Background(), domain)
+		if err == nil || !strings.Contains(err.Error(), "delegation (NS)") {
+			t.Fatalf("error = %v, want a delegation refusal from the dig path", err)
+		}
+		replies[hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6)] = dig(addressFamilyV6, "SERVFAIL", nil, nil)
 		_, err = ResolveOnHost(&dnsCommandSSHStub{replies: replies})(context.Background(), domain)
 		if err == nil || !strings.Contains(err.Error(), "IPv6 (AAAA)") || !strings.Contains(err.Error(), "SERVFAIL") {
 			t.Fatalf("error = %v, want the failed AAAA family with its DNS status", err)
@@ -520,9 +806,9 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 
 // TestScanSNIWithHostResolverRequiresBothAddressFamilies drives the real scan
 // path through scanner.ResolveOnHost over a command-boundary stub: an A answer
-// with a failed AAAA lookup is a dns_failed result with no dial, while an
-// authoritative A-only host and a compatible dual-stack host still probe every
-// resolved endpoint.
+// with a failed or non-terminal AAAA reply is a dns_failed result with no dial,
+// while a legitimate A-only host (direct or CNAME-backed) and a compatible
+// dual-stack host still probe every resolved endpoint.
 func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 	const domain = "deployment-resolved.example.net"
 	server, rootCAs := startScannerTLSServer(t, domain)
@@ -555,7 +841,7 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 
 	t.Run("A answer with failed AAAA lookup is dns_failed with no dial", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			domain+" has address 192.0.2.9\n", 0,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
 			"Host "+domain+" not found: 2(SERVFAIL)\n", 1)}
 		result, dialer := scan(t, stub)
 		if result.Status != "dns_failed" {
@@ -572,10 +858,31 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 		}
 	})
 
+	t.Run("AAAA delegation is dns_failed with no dial", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", nil, []string{dnsNS("example.net")}), 0)}
+		result, dialer := scan(t, stub)
+		if result.Status != "dns_failed" {
+			t.Fatalf("status = %q (%s), want dns_failed for a delegation", result.Status, result.Reason)
+		}
+		for _, want := range []string{"IPv6 (AAAA)", "delegation (NS)"} {
+			if !strings.Contains(result.Reason, want) {
+				t.Fatalf("reason = %q, want it to name %q", result.Reason, want)
+			}
+		}
+		if len(result.ResolvedIPs) != 0 {
+			t.Fatalf("ResolvedIPs = %v, want no address set from a referral", result.ResolvedIPs)
+		}
+		if len(dialer.snapshot()) != 0 {
+			t.Fatalf("dialed %v, want no probe of an incompletely observed host", dialer.snapshot())
+		}
+	})
+
 	t.Run("legitimate A-only host passes and probes its A endpoint", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			domain+" has address 192.0.2.9\n", 0,
-			domain+" has no AAAA record\n", 0)}
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", nil, []string{dnsSOA(domain)}), 0)}
 		result, dialer := scan(t, stub)
 		if result.Status != "ok" {
 			t.Fatalf("status = %q (%s), want ok for an authoritative A-only host", result.Status, result.Reason)
@@ -588,10 +895,31 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 		}
 	})
 
+	t.Run("CNAME-backed A-only host passes and probes its A endpoint", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{
+				dnsRecord(domain, "CNAME", "origin.example.net."),
+				dnsRecord("origin.example.net", "A", "192.0.2.9"),
+			}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR",
+				[]string{dnsRecord(domain, "CNAME", "origin.example.net.")}, []string{dnsSOA("example.net")}), 0)}
+		result, dialer := scan(t, stub)
+		if result.Status != "ok" {
+			t.Fatalf("status = %q (%s), want ok for a CNAME-backed A-only host", result.Status, result.Reason)
+		}
+		if got := strings.Join(dialer.snapshot(), ","); got != "192.0.2.9:443" {
+			t.Fatalf("dialed = %q, want the A endpoint", got)
+		}
+	})
+
 	t.Run("compatible dual-stack host probes both endpoints", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			domain+" has address 192.0.2.9\n"+domain+" has address 192.0.2.10\n", 0,
-			domain+" has IPv6 address 2001:db8::20\n", 0)}
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{
+				dnsRecord(domain, "A", "192.0.2.9"),
+				dnsRecord(domain, "A", "192.0.2.10"),
+			}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR",
+				[]string{dnsRecord(domain, "AAAA", "2001:db8::20")}, nil), 0)}
 		result, dialer := scan(t, stub)
 		if result.Status != "ok" {
 			t.Fatalf("status = %q (%s), want ok", result.Status, result.Reason)

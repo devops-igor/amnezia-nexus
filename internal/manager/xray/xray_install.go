@@ -616,10 +616,14 @@ func (m *XrayManager) prepareConfigBytes(
 	shortIDs []string,
 	clients []XrayClient,
 	server *models.Server,
+	profile EngineProfile,
 ) ([]byte, int, string, string, []XrayClient, error) {
 	if existingCfgBytes == nil || existingParsed == nil || len(existingParsed.Inbounds) == 0 {
 		portHigh := 54321
-		endpoint := resolveInstallEndpoint(nil, server, serverName, hasServerName)
+		endpoint, err := resolveInstallEndpoint(nil, server, profile, serverName, hasServerName)
+		if err != nil {
+			return nil, 0, "", "", nil, err
+		}
 		rendered, err := RenderXrayConfig(portPrimary, portHigh, endpoint.serverName, endpoint.dest, privB64, shortIDs, clients)
 		if err != nil {
 			return nil, 0, "", "", nil, fmt.Errorf("render xray config: %w", err)
@@ -627,7 +631,10 @@ func (m *XrayManager) prepareConfigBytes(
 		return rendered, portPrimary, endpoint.serverName, flow, clients, nil
 	}
 
-	endpoint := resolveInstallEndpoint(existingParsed, server, serverName, hasServerName)
+	endpoint, err := resolveInstallEndpoint(existingParsed, server, profile, serverName, hasServerName)
+	if err != nil {
+		return nil, 0, "", "", nil, err
+	}
 	existingInbound := existingParsed.Inbounds[0]
 	existingReality := existingInbound.StreamSettings.RealitySettings
 
@@ -656,7 +663,10 @@ func (m *XrayManager) prepareConfigBytes(
 		return existingCfgBytes, portPrimary, serverName, flow, clients, nil
 	}
 
-	updated, err := updateExistingConfig(existingCfgBytes, portPrimary, serverName, endpoint.dest, flow, portChanged, sniChanged, flowChanged)
+	// An SNI change writes the legacy dest field to the new target; a
+	// retained modern target, if any, stays exactly as written.
+	updatedDest := netJoinHostPort(endpoint.serverName, "443")
+	updated, err := updateExistingConfig(existingCfgBytes, portPrimary, serverName, updatedDest, flow, portChanged, sniChanged, flowChanged)
 	if err != nil {
 		return nil, 0, "", "", nil, err
 	}
@@ -741,8 +751,12 @@ func (m *XrayManager) revalidateInstallTarget(
 	serverName string,
 	hasServerName bool,
 	existingParsed *XrayConfig,
+	profile EngineProfile,
 ) error {
-	endpoint := resolveInstallEndpoint(existingParsed, server, serverName, hasServerName)
+	endpoint, err := resolveInstallEndpoint(existingParsed, server, profile, serverName, hasServerName)
+	if err != nil {
+		return err
+	}
 	if err := validateInstallEndpoint(endpoint, existingParsed, hasServerName); err != nil {
 		return err
 	}
@@ -791,7 +805,7 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 
 	// Revalidate the selected deployment target from the deployment-equivalent
 	// environment before any configuration change is applied.
-	if err := m.revalidateInstallTarget(ctx, client, server, params, serverName, hasServerName, existingParsed); err != nil {
+	if err := m.revalidateInstallTarget(ctx, client, server, params, serverName, hasServerName, existingParsed, profile.Name); err != nil {
 		return err
 	}
 
@@ -810,6 +824,7 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 	cfgBytes, portPrimary, serverName, flow, clients, err := m.prepareConfigBytes(
 		existingCfgBytes, existingParsed, portPrimary, serverName, flow,
 		hasPort, hasServerName, hasFlow, privB64, shortIDs, clients, server,
+		profile.Name,
 	)
 	if err != nil {
 		return err

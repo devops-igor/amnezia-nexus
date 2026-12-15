@@ -22,6 +22,7 @@ type mockXraySSHClient struct {
 	mu                   sync.Mutex
 	commands             []string
 	files                map[string][]byte
+	uploads              int
 	dockerAlive          bool
 	backupContainerAlive bool
 	existingContainer    *bool
@@ -172,6 +173,7 @@ func (m *mockXraySSHClient) UploadSudoFile(ctx context.Context, remotePath strin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.files[remotePath] = append([]byte(nil), content...)
+	m.uploads++
 	return nil
 }
 

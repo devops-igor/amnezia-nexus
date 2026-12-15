@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"strconv"
@@ -20,16 +21,19 @@ type installEndpoint struct {
 }
 
 // resolveInstallEndpoint returns the effective REALITY endpoint of the
-// configuration install will apply. A fresh config and an SNI change both
-// write dest = serverName:443; otherwise the destination retained in the
-// existing config is preserved exactly as written. The retained config is the
-// one the runtime reads, so its destination is the endpoint that must be
-// measured.
-func resolveInstallEndpoint(existingParsed *XrayConfig, server *models.Server, requestedSNI string, hasServerName bool) installEndpoint {
+// configuration install will apply for the selected engine profile.
+//
+// A fresh config and an SNI change both write dest = serverName:443; otherwise
+// the destination retained in the existing config is kept as written. The
+// selected engine decides what the applied config actually dials: the modern
+// engine replaces dest with a present realitySettings.target, while the legacy
+// engine reads only dest. The retained config is the one the runtime reads, so
+// its effective destination is the endpoint that must be measured.
+func resolveInstallEndpoint(existingParsed *XrayConfig, server *models.Server, profile EngineProfile, requestedSNI string, hasServerName bool) (installEndpoint, error) {
 	sni := requestedSNI
-	dest := netJoinHostPort(sni, "443")
+	writtenDest := netJoinHostPort(sni, "443")
 	if existingParsed == nil || len(existingParsed.Inbounds) == 0 {
-		return installEndpoint{serverName: sni, dest: dest}
+		return installEndpoint{serverName: sni, dest: writtenDest}, nil
 	}
 	reality := existingParsed.Inbounds[0].StreamSettings.RealitySettings
 	if !hasServerName {
@@ -37,9 +41,52 @@ func resolveInstallEndpoint(existingParsed *XrayConfig, server *models.Server, r
 	}
 	sniChanged := hasServerName && (len(reality.ServerNames) == 0 || reality.ServerNames[0] != sni)
 	if !sniChanged {
-		dest = reality.Dest
+		writtenDest = reality.Dest
 	}
-	return installEndpoint{serverName: sni, dest: dest}
+	dest, err := effectiveRealityDestination(reality, profile, writtenDest)
+	if err != nil {
+		return installEndpoint{}, err
+	}
+	return installEndpoint{serverName: sni, dest: dest}, nil
+}
+
+// effectiveRealityDestination returns the destination the selected engine
+// dials when the applied configuration carries writtenDest in its legacy dest
+// field. The modern engine (pinned v26.10.31) replaces dest with
+// realitySettings.target whenever that field is present, and its REALITY
+// server dials the compiled destination; the legacy engine (v1.8.24) reads
+// only dest. An override the engine would dial but this package cannot decode
+// is an error, never a silent fallback to dest.
+func effectiveRealityDestination(reality XrayRealitySettings, profile EngineProfile, writtenDest string) (string, error) {
+	if profile != EngineProfileModernPQ {
+		return writtenDest, nil
+	}
+	target, present, err := modernRealityTarget(reality.Target)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrTargetRevalidation, err)
+	}
+	if present {
+		return target, nil
+	}
+	return writtenDest, nil
+}
+
+// modernRealityTarget decodes the modern realitySettings.target field the way
+// the pinned engine config builder does: a host:port string, or a bare port
+// number which the engine turns into localhost:<port>. A JSON null is absent.
+func modernRealityTarget(raw *json.RawMessage) (string, bool, error) {
+	if raw == nil {
+		return "", false, nil
+	}
+	var hostPort string
+	if err := json.Unmarshal(*raw, &hostPort); err == nil {
+		return hostPort, true, nil
+	}
+	var port uint16
+	if err := json.Unmarshal(*raw, &port); err != nil {
+		return "", false, fmt.Errorf("realitySettings.target %s is not a destination host:port or a port number", strings.TrimSpace(string(*raw)))
+	}
+	return "localhost:" + strconv.Itoa(int(port)), true, nil
 }
 
 // validateInstallEndpoint refuses when the applied configuration would dial an
