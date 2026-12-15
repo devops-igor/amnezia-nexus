@@ -1,6 +1,7 @@
 package dialguard
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"testing"
@@ -119,36 +120,169 @@ func isPresenceAdmission(stmt ast.Stmt) bool {
 	return ok && len(ret.Results) > 0 && mentions(ret.Results[len(ret.Results)-1], "err")
 }
 
+// reviewedRoute is one new-exchange route this package has reviewed.
+//
+// binding names the function parameter the exchange must be invoked on, so the
+// review covers the transport value the function received rather than the
+// spelling of the selector. Every reviewed session opener must name that
+// parameter: an entry that omits it is reported, so a registration cannot skip
+// the binding rule by leaving the field out. Routes that invoke a package-level
+// sender, or a method on the receiver that already carries the admission
+// wrapper, have no such parameter and leave it empty.
+type reviewedRoute struct {
+	binding string
+}
+
+// sessionOpener is the exchange that opens a new SSH session. It is the route
+// that runs on a transport the function received, so each registration of it
+// names the parameter that carries that transport.
+const sessionOpener = "NewSession"
+
+// checkNewExchangeRoutes reports every finding newExchangeRouteFindings returns
+// for one function.
 func checkNewExchangeRoutes(t *testing.T, rel string, fn *ast.FuncDecl) {
 	t.Helper()
-	allowed := map[string]bool{
-		"internal/manager/ssh/client_channel.go:OpenChannel:OpenChannel":                              true,
-		"internal/manager/ssh/client_channel.go:SendRequest:SendRequest":                              true,
-		"internal/manager/ssh/client_channel.go:SendGatedRequest:SendRequest":                         true,
-		"internal/manager/ssh/client_channel.go:SendRequest:SendGatedRequest":                         true,
-		"internal/manager/ssh/client.go:alive:SendGatedRequest":                                       true,
-		"internal/manager/ssh/client.go:alive:SendRequest":                                            true,
-		"internal/manager/ssh/exec.go:RunSession:NewSession":                                          true,
-		"internal/vpn/tunnel/health_qualify.go:QualifyProxyTraffic:qualifyProxyTraffic":               true,
-		"internal/vpn/tunnel/health_qualify.go:qualifyProxyTraffic:qualifyVLESS":                      true,
-		"internal/vpn/tunnel/health_qualify.go:qualifyVLESS:ProbeVLESSTraffic":                        true,
-		"internal/vpn/tunnel/health_qualify.go:qualifyProxyTraffic:ProbeNaiveProxyTunnel":             true,
-		"internal/vpn/backend_enable.go:prepareNaiveCandidateDevice:EnsureReady":                      true,
-		"internal/vpn/tunnel/health_canary_proxy.go:probeVLESSViaEgress:ProbeVLESSTrafficViaDialerTo": true,
-		"internal/vpn/tunnel/health_canary_proxy.go:probeVLESSViaEgress:ProbeVLESSTrafficViaDialer":   true,
-		"internal/manager/xray/xray.go:NewXrayManager:ProbeVLESSTraffic":                              true,
+	for _, finding := range newExchangeRouteFindings(rel, fn) {
+		t.Error(finding)
+	}
+}
+
+// newExchangeRouteFindings reports every exchange that opens a new session,
+// channel or protocol dispatch outside the reviewed set, and every reviewed
+// session opener that is not invoked on the transport parameter its route names.
+func newExchangeRouteFindings(rel string, fn *ast.FuncDecl) []string {
+	// The SFTP subsystem opens one session channel on the transport connect
+	// built over presenceConn, so its channel open and subsystem request pass
+	// the admission seam this test asserts, and it carries no command.
+	allowed := map[string]reviewedRoute{
+		"internal/manager/ssh/client_channel.go:OpenChannel:OpenChannel":                              {},
+		"internal/manager/ssh/client_channel.go:SendRequest:SendRequest":                              {},
+		"internal/manager/ssh/client_channel.go:SendGatedRequest:SendRequest":                         {},
+		"internal/manager/ssh/client_channel.go:SendRequest:SendGatedRequest":                         {},
+		"internal/manager/ssh/client.go:alive:SendGatedRequest":                                       {},
+		"internal/manager/ssh/client.go:alive:SendRequest":                                            {},
+		"internal/manager/ssh/exec.go:RunSession:NewSession":                                          {binding: "client"},
+		"internal/manager/ssh/sftp.go:openSFTPChannel:NewSession":                                     {binding: "transport"},
+		"internal/vpn/tunnel/health_qualify.go:QualifyProxyTraffic:qualifyProxyTraffic":               {},
+		"internal/vpn/tunnel/health_qualify.go:qualifyProxyTraffic:qualifyVLESS":                      {},
+		"internal/vpn/tunnel/health_qualify.go:qualifyVLESS:ProbeVLESSTraffic":                        {},
+		"internal/vpn/tunnel/health_qualify.go:qualifyProxyTraffic:ProbeNaiveProxyTunnel":             {},
+		"internal/vpn/backend_enable.go:prepareNaiveCandidateDevice:EnsureReady":                      {},
+		"internal/vpn/tunnel/health_canary_proxy.go:probeVLESSViaEgress:ProbeVLESSTrafficViaDialerTo": {},
+		"internal/vpn/tunnel/health_canary_proxy.go:probeVLESSViaEgress:ProbeVLESSTrafficViaDialer":   {},
+		"internal/manager/xray/xray.go:NewXrayManager:ProbeVLESSTraffic":                              {},
 	}
 	watched := map[string]bool{"OpenChannel": true, "SendRequest": true, "SendGatedRequest": true, "NewSession": true, "ProbeVLESSTraffic": true, "ProbeVLESSTrafficWithTarget": true, "ProbeVLESSTrafficViaDialer": true, "ProbeVLESSTrafficViaDialerTo": true, "ProbeNaiveProxyTunnel": true, "EnsureReady": true, "qualifyProxyTraffic": true, "qualifyVLESS": true}
+
+	label := rel + ":" + fn.Name.Name
+	var findings []string
 	ast.Inspect(fn.Body, func(node ast.Node) bool {
 		if ident, ok := node.(*ast.Ident); ok && (ident.Name == "qualifyVLESS" || ident.Name == "qualifyProxyTraffic") {
-			if !allowed[rel+":"+fn.Name.Name+":"+ident.Name] {
-				t.Errorf("%s:%s adds unreviewed qualification dispatch %s", rel, fn.Name.Name, ident.Name)
+			if _, reviewed := allowed[label+":"+ident.Name]; !reviewed {
+				findings = append(findings, fmt.Sprintf("%s adds unreviewed qualification dispatch %s", label, ident.Name))
 			}
 		}
 		sel, ok := node.(*ast.SelectorExpr)
-		if ok && watched[sel.Sel.Name] && !allowed[rel+":"+fn.Name.Name+":"+sel.Sel.Name] {
-			t.Errorf("%s:%s adds unreviewed new-exchange route %s", rel, fn.Name.Name, sel.Sel.Name)
+		if !ok || !watched[sel.Sel.Name] {
+			return true
+		}
+		key := label + ":" + sel.Sel.Name
+		route, reviewed := allowed[key]
+		if !reviewed {
+			findings = append(findings, fmt.Sprintf("%s adds unreviewed new-exchange route %s", label, sel.Sel.Name))
+			return true
+		}
+		if sel.Sel.Name == sessionOpener && route.binding == "" {
+			findings = append(findings, fmt.Sprintf("%s is reviewed without naming the transport parameter %s opens on", key, sessionOpener))
+			return true
+		}
+		if route.binding != "" {
+			if reason := bindingMismatch(fn, sel, route.binding); reason != "" {
+				findings = append(findings, fmt.Sprintf("%s opens %s %s, so the reviewed route does not admit it", key, sel.Sel.Name, reason))
+			}
 		}
 		return true
 	})
+	return findings
+}
+
+// bindingMismatch reports why sel is not invoked on the transport parameter the
+// reviewed route names, or "" when it is.
+//
+// The receiver is resolved through the parser's object table, so the check
+// follows the declaration rather than the spelling: a local reusing the
+// parameter's name declares its own object, a parameter grouped with another of
+// the same type is a different object, and any other expression is not a
+// parameter at all. Object identity alone cannot tell the parameter from a
+// reassigned one, because an assignment keeps the parameter's object, so the
+// body is also required not to replace the parameter anywhere in the function.
+// That covers a replacement written after the opener as well, which a goroutine
+// or a retained method value would otherwise read.
+func bindingMismatch(fn *ast.FuncDecl, sel *ast.SelectorExpr, binding string) string {
+	receiver, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return fmt.Sprintf("on an expression that is not the transport parameter %s", binding)
+	}
+	param := parameterObject(fn, binding)
+	if param == nil {
+		return fmt.Sprintf("on %s, and %s declares no parameter named %s", receiver.Name, fn.Name.Name, binding)
+	}
+	if receiver.Obj != param {
+		return fmt.Sprintf("on %s, which is not the transport parameter %s", receiver.Name, binding)
+	}
+	if replacesParameter(fn.Body, param) {
+		return fmt.Sprintf("on %s, which the function replaces", binding)
+	}
+	return ""
+}
+
+// parameterObject returns the parser object of fn's parameter with the given
+// name. The object, not the field, is the identity: parameters grouped in one
+// field declaration each have their own.
+func parameterObject(fn *ast.FuncDecl, name string) *ast.Object { //nolint:staticcheck // SA1019: the guard's fixtures are parse-only, so the parser-resolved parameter identity is the only one available.
+	for _, param := range fn.Type.Params.List {
+		for _, ident := range param.Names {
+			if ident.Name == name {
+				return ident.Obj
+			}
+		}
+	}
+	return nil
+}
+
+// replacesParameter reports any assignment to the parameter object in the body.
+// It compares objects, so a new local that reuses the name is not mistaken for
+// a replacement of the parameter, and a short declaration that assigns the
+// existing parameter is not mistaken for a new local.
+func replacesParameter(body *ast.BlockStmt, param *ast.Object) bool { //nolint:staticcheck // SA1019: compares the declaration object a parameter ident resolves to, which is what the parse-only fixtures can supply.
+	replaced := false
+	ast.Inspect(body, func(node ast.Node) bool {
+		if replaced {
+			return false
+		}
+		switch n := node.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range n.Lhs {
+				if refersToObject(lhs, param) {
+					replaced = true
+				}
+			}
+		case *ast.IncDecStmt:
+			if refersToObject(n.X, param) {
+				replaced = true
+			}
+		case *ast.RangeStmt:
+			if n.Tok == token.ASSIGN && (refersToObject(n.Key, param) || refersToObject(n.Value, param)) {
+				replaced = true
+			}
+		}
+		return !replaced
+	})
+	return replaced
+}
+
+// refersToObject reports whether expr is a plain identifier bound to obj.
+func refersToObject(expr ast.Expr, obj *ast.Object) bool { //nolint:staticcheck // SA1019: same parser-resolved parameter object; the identifier must be the declared parameter, not merely spelled like it.
+	ident, ok := expr.(*ast.Ident)
+	return ok && ident.Obj == obj
 }

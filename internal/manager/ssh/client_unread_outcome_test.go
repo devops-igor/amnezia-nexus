@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pkg/sftp"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -133,20 +134,23 @@ func (p *uploadStepPeer) commands() []string {
 	return append([]string(nil), p.seen...)
 }
 
-// awaitExec reads requests until it finds the exec request and returns it with
-// the command line the client sent.
-func (p *uploadStepPeer) awaitExec(reqs <-chan *gossh.Request) (*gossh.Request, string, bool) {
+// awaitRequest reads requests until it finds the exec request or the subsystem
+// request the upload's byte step opens, returning which it is and the command
+// line the client sent for an exec.
+func (p *uploadStepPeer) awaitRequest(reqs <-chan *gossh.Request) (request *gossh.Request, subsystem bool, command string, ok bool) {
 	for request := range reqs {
-		if request.Type != "exec" {
-			continue
+		switch request.Type {
+		case "exec":
+			var payload struct{ Command string }
+			if err := gossh.Unmarshal(request.Payload, &payload); err != nil {
+				return nil, false, "", false
+			}
+			return request, false, payload.Command, true
+		case "subsystem":
+			return request, true, "", true
 		}
-		var payload struct{ Command string }
-		if err := gossh.Unmarshal(request.Payload, &payload); err != nil {
-			return nil, "", false
-		}
-		return request, payload.Command, true
 	}
-	return nil, "", false
+	return nil, false, "", false
 }
 
 // startUploadStepPeer starts the peer and returns it with a connected client.
@@ -178,7 +182,7 @@ func startUploadStepPeer(t *testing.T, answer func(index int, command string) up
 		defer func() { _ = server.Close() }()
 		go gossh.DiscardRequests(requests)
 
-		for index := 0; ; index++ {
+		for index := 0; ; {
 			var requested gossh.NewChannel
 			select {
 			case requested = <-incoming:
@@ -192,9 +196,21 @@ func startUploadStepPeer(t *testing.T, answer func(index int, command string) up
 			if err != nil {
 				return
 			}
-			request, command, ok := peer.awaitExec(reqs)
+			request, subsystem, command, ok := peer.awaitRequest(reqs)
 			if !ok {
 				_ = channel.Close()
+				continue
+			}
+			if subsystem {
+				// The upload's byte step opens its own SFTP subsystem, so the peer
+				// serves an in-memory file system for it rather than a scripted
+				// command answer. The upload stays on the real transport path; this
+				// channel does not consume a scripted command index.
+				if request.Reply(true, nil) != nil {
+					_ = channel.Close()
+					continue
+				}
+				_ = sftp.NewRequestServer(channel, sftp.InMemHandler()).Serve()
 				continue
 			}
 			peer.mu.Lock()
@@ -221,6 +237,7 @@ func startUploadStepPeer(t *testing.T, answer func(index int, command string) up
 			// The session is only complete for the client once the channel ends;
 			// the exit status above is queued on the same connection first.
 			_ = channel.Close()
+			index++
 		}
 	}()
 
@@ -248,12 +265,12 @@ func startUploadStepPeer(t *testing.T, answer func(index int, command string) up
 	return peer
 }
 
-// uploadStepClient wires the peer into this package's Client with an in-memory
-// SFTP transport, so the byte-transfer step succeeds without a second protocol
-// fixture.
+// uploadStepClient wires the peer into this package's Client. The peer serves
+// both the scripted exec answers and the in-memory SFTP subsystem the upload's
+// byte step opens, so nothing about the upload path is stubbed.
 func uploadStepClient(t *testing.T, peer *uploadStepPeer) *Client {
 	t.Helper()
-	return &Client{sshClient: peer.client, sftpClient: newOrderedSFTPClient(t, &orderedSFTP{}), isRoot: true}
+	return &Client{sshClient: peer.client, isRoot: true}
 }
 
 // TestUploadSudoFileOutcomeBoundaryIsTheReplaceStep is the raw-save site's

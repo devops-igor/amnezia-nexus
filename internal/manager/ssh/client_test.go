@@ -666,7 +666,12 @@ func TestClient_UploadSudoFile_CleanupOnMoveFailure(t *testing.T) {
 	}
 }
 
-func TestClient_StaleSFTPRefresh(t *testing.T) {
+// TestClient_RepeatedSFTPOperations pins the observable content of the retired
+// cached-SFTP test: successive transfers on one connection each return the bytes
+// of their own operation. There is no cached SFTP client to make stale any more —
+// every operation opens and closes its own channel — so the case exercises the
+// public path instead of poking internal cache state.
+func TestClient_RepeatedSFTPOperations(t *testing.T) {
 	server := NewMockSSHServer(t, "root", "pass")
 	defer server.Close()
 
@@ -692,19 +697,12 @@ func TestClient_StaleSFTPRefresh(t *testing.T) {
 		t.Fatalf("initial upload failed: %v", err)
 	}
 
-	// 2. Force close internal sftp client to make it stale
-	client.mu.Lock()
-	if client.sftpClient != nil {
-		_ = client.sftpClient.Close()
-	}
-	client.mu.Unlock()
-
-	// 3. Subsequent SFTP upload should detect stale client, refresh it, and succeed
+	// 2. A second upload on the same connection replaces the content.
 	if err := client.UploadFile(ctx, testPath, []byte("refreshed"), 0644); err != nil {
-		t.Fatalf("upload after stale sftp client failed: %v", err)
+		t.Fatalf("second upload failed: %v", err)
 	}
 
-	// 4. Verify downloaded content
+	// 3. Verify downloaded content
 	content, err := client.DownloadFile(ctx, testPath)
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
