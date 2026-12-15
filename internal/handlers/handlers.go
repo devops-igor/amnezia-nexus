@@ -30,6 +30,7 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/provider/gigahost"
 	"github.com/devops-igor/amnezia-nexus/internal/service/upstream"
 	"github.com/devops-igor/amnezia-nexus/internal/service/userops"
+	"github.com/devops-igor/amnezia-nexus/internal/snicatalog"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn"
 )
 
@@ -128,6 +129,10 @@ type Handlers struct {
 	// an entry still being present.
 	catalogCacheOnce  sync.Once
 	catalogCacheState *gigahostCatalogCache
+	// sniCatalogImporter downloads and parses one CrUX country snapshot for
+	// the manual catalog refresh. It is constructed with the production
+	// upstream defaults; tests replace it with a fixture server.
+	sniCatalogImporter *snicatalog.Importer
 }
 
 // lockUser serializes credential admission and user disabling; the lock is shared
@@ -177,6 +182,10 @@ func NewHandlers(deps Dependencies) *Handlers {
 		notificationSvc: deps.NotificationService,
 		gigahostClient:  deps.GigahostClient,
 		updaterSvc:      deps.UpdaterService,
+	}
+
+	if h.sniCatalogImporter == nil {
+		h.sniCatalogImporter = snicatalog.NewImporter()
 	}
 
 	if h.notificationSvc == nil && h.db != nil {

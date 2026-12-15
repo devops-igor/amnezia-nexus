@@ -73,6 +73,9 @@ func (d *DB) runMigrationsLocked(ctx context.Context) error {
 	if err := d.migrateGigahostAssociationAuthorityUnstatedOrders(ctx); err != nil {
 		return err
 	}
+	if err := d.migrateSNICatalog(ctx); err != nil {
+		return err
+	}
 	return d.migratePeerLifecycle(ctx)
 }
 

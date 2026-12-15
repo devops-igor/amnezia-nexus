@@ -1,0 +1,176 @@
+package database
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/devops-igor/amnezia-nexus/internal/models"
+)
+
+// ErrSNICatalogSnapshotRegression reports a refresh whose snapshot is older
+// than the one already stored for the same country. The stored snapshot and its
+// entries are kept untouched.
+var ErrSNICatalogSnapshotRegression = errors.New("sni catalog: offered snapshot is older than the stored snapshot")
+
+// ReplaceSNICatalogSnapshot atomically replaces one country's imported CrUX
+// catalog. A failed write leaves the previous snapshot and entries intact, and
+// an older snapshot can never replace a newer one. An empty entry set is
+// refused so a refresh can never empty a country's catalog.
+func (d *DB) ReplaceSNICatalogSnapshot(ctx context.Context, snapshot models.SNICatalogSnapshot, entries []models.SNICatalogEntry) error {
+	if len(entries) == 0 {
+		return errors.New("sni catalog: refusing to replace a snapshot with no entries")
+	}
+
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
+	tx, err := d.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sni catalog: begin replace transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := sniCatalogCheckRegression(ctx, tx, snapshot.Country, snapshot.Snapshot); err != nil {
+		return err
+	}
+	if err := sniCatalogWriteSnapshot(ctx, tx, snapshot, entries); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sni catalog: commit replace for %s: %w", snapshot.Country, err)
+	}
+	return nil
+}
+
+// sniCatalogCheckRegression refuses an offered snapshot older than the stored
+// one for the same country, inside the transaction that would replace it.
+func sniCatalogCheckRegression(ctx context.Context, tx *sql.Tx, country, snapshot string) error {
+	var stored string
+	err := tx.QueryRowContext(ctx,
+		`SELECT snapshot FROM sni_catalog_snapshots WHERE country = ?`, country).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("sni catalog: read stored snapshot for %s: %w", country, err)
+	}
+	if snapshot < stored {
+		return fmt.Errorf("%w: stored %s, offered %s", ErrSNICatalogSnapshotRegression, stored, snapshot)
+	}
+	return nil
+}
+
+func sniCatalogWriteSnapshot(ctx context.Context, tx *sql.Tx, snapshot models.SNICatalogSnapshot, entries []models.SNICatalogEntry) error {
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM sni_catalog_entries WHERE country = ?`, snapshot.Country); err != nil {
+		return fmt.Errorf("sni catalog: clear entries for %s: %w", snapshot.Country, err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM sni_catalog_snapshots WHERE country = ?`, snapshot.Country); err != nil {
+		return fmt.Errorf("sni catalog: clear snapshot for %s: %w", snapshot.Country, err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO sni_catalog_snapshots (country, snapshot, source_url, imported_at, entry_count)
+		 VALUES (?, ?, ?, ?, ?)`,
+		snapshot.Country, snapshot.Snapshot, snapshot.SourceURL, formatTime(snapshot.ImportedAt), len(entries),
+	); err != nil {
+		return fmt.Errorf("sni catalog: insert snapshot for %s: %w", snapshot.Country, err)
+	}
+
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO sni_catalog_entries (country, hostname, popularity_bucket) VALUES (?, ?, ?)`)
+	if err != nil {
+		return fmt.Errorf("sni catalog: prepare entry insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, entry := range entries {
+		if _, err := stmt.ExecContext(ctx, snapshot.Country, entry.Hostname, entry.PopularityBucket); err != nil {
+			return fmt.Errorf("sni catalog: insert entry %q: %w", entry.Hostname, err)
+		}
+	}
+	return nil
+}
+
+// GetSNICatalogSnapshots returns the provenance row of every country whose
+// catalog has been imported, ordered by country code.
+func (d *DB) GetSNICatalogSnapshots(ctx context.Context) ([]models.SNICatalogSnapshot, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	rows, err := d.sqlDB.QueryContext(ctx,
+		`SELECT country, snapshot, source_url, imported_at, entry_count
+		 FROM sni_catalog_snapshots ORDER BY country ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("sni catalog: list snapshots: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	snapshots := make([]models.SNICatalogSnapshot, 0)
+	for rows.Next() {
+		var s models.SNICatalogSnapshot
+		var importedAt string
+		if err := rows.Scan(&s.Country, &s.Snapshot, &s.SourceURL, &importedAt, &s.EntryCount); err != nil {
+			return nil, fmt.Errorf("sni catalog: scan snapshot: %w", err)
+		}
+		s.ImportedAt = parseTime(importedAt)
+		snapshots = append(snapshots, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sni catalog: read snapshots: %w", err)
+	}
+	return snapshots, nil
+}
+
+// SearchSNICatalog returns imported origins matching a hostname substring and
+// optional country filter, ordered by country, popularity bucket and hostname.
+// It is a read-only reference lookup: callers must not treat a result as an
+// authorized deployment target.
+func (d *DB) SearchSNICatalog(ctx context.Context, query, country string, limit int) ([]models.SNICatalogEntry, int, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	var total int
+	if err := d.sqlDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sni_catalog_entries e
+		 WHERE (? = '' OR e.country = ?)
+		   AND (? = '' OR instr(e.hostname, ?) > 0)`,
+		country, country, query, query).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("sni catalog: count entries: %w", err)
+	}
+
+	rows, err := d.sqlDB.QueryContext(ctx,
+		`SELECT e.country, e.hostname, e.popularity_bucket, s.snapshot, s.source_url, s.imported_at
+		 FROM sni_catalog_entries e
+		 JOIN sni_catalog_snapshots s ON s.country = e.country
+		 WHERE (? = '' OR e.country = ?)
+		   AND (? = '' OR instr(e.hostname, ?) > 0)
+		 ORDER BY e.country ASC, e.popularity_bucket ASC, e.hostname ASC
+		 LIMIT ?`, country, country, query, query, limit)
+	if err != nil {
+		return nil, 0, fmt.Errorf("sni catalog: search entries: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	entries := make([]models.SNICatalogEntry, 0)
+	for rows.Next() {
+		var e models.SNICatalogEntry
+		var importedAt string
+		if err := rows.Scan(&e.Country, &e.Hostname, &e.PopularityBucket, &e.Snapshot, &e.SourceURL, &importedAt); err != nil {
+			return nil, 0, fmt.Errorf("sni catalog: scan entry: %w", err)
+		}
+		e.Origin = models.SNICatalogOriginForHostname(e.Hostname)
+		e.ImportedAt = parseTime(importedAt)
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("sni catalog: read entries: %w", err)
+	}
+	return entries, total, nil
+}
