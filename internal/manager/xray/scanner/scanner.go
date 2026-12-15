@@ -47,11 +47,15 @@ type ScanResult struct {
 	ALPN                string `json:"alpn,omitempty"`
 	ALPNH2              bool   `json:"alpn_h2"`
 	NegotiationMeasured bool   `json:"negotiation_measured"`
-	PassedGeoFilter     bool   `json:"passed_geo_filter"`
-	ProximityScore      int    `json:"proximity_score,omitempty"`
-	SampleCount         int    `json:"sample_count,omitempty"`
-	Status              string `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "rejected_destination", "canceled"
-	Reason              string `json:"reason,omitempty"`
+	// CurveIncompatible and CurveInconclusive separate a conclusive X25519
+	// rejection from the record that a first handshake was measured.
+	CurveIncompatible bool   `json:"curve_incompatible,omitempty"`
+	CurveInconclusive bool   `json:"curve_inconclusive,omitempty"`
+	PassedGeoFilter   bool   `json:"passed_geo_filter"`
+	ProximityScore    int    `json:"proximity_score,omitempty"`
+	SampleCount       int    `json:"sample_count,omitempty"`
+	Status            string `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "rejected_destination", "canceled"
+	Reason            string `json:"reason,omitempty"`
 }
 
 // ScanReport encapsulates scan results against a target server.
@@ -203,7 +207,7 @@ func scanOutcome(results []ScanResult) Outcome {
 		case r.Status == "ok":
 			compatible++
 			conclusive++
-		case r.NegotiationMeasured, r.Status == "rejected_geo_mismatch", r.Status == "rejected_destination":
+		case r.NegotiationMeasured && !r.CurveInconclusive, r.Status == "rejected_geo_mismatch", r.Status == "rejected_destination":
 			conclusive++
 		}
 	}
@@ -307,6 +311,8 @@ func candidateResult(domain, serverCountry, candCountry string, serverASN, candA
 		ALPN:                probeRes.ALPN,
 		ALPNH2:              probeRes.ALPN == "h2",
 		NegotiationMeasured: probeRes.Negotiated,
+		CurveIncompatible:   probeRes.CurveIncompatible,
+		CurveInconclusive:   probeRes.CurveInconclusive,
 		PassedGeoFilter:     true,
 		SampleCount:         probeRes.Attempts,
 		Status:              "tls_failed",

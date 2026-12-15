@@ -11,13 +11,13 @@ import (
 )
 
 func TestScanRealitySNIManagedAliasesAndExclusions(t *testing.T) {
-	excluded, err := parseScanExclusions([]string{"3001:1::/48", "::ffff:11.0.0.1"})
+	excluded, err := parseScanExclusions([]string{"2601:1::/48", "::ffff:11.0.0.1"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	v4 := netip.AddrFrom4([4]byte{11, 0, 0, 2})
-	v6 := netip.MustParseAddr("3001:2::1")
-	hosts := []string{"[3001:3::1]:443", "managed.example.test:22"}
+	v6 := netip.MustParseAddr("2601:2::1")
+	hosts := []string{"[2601:3::1]:443", "managed.example.test:22"}
 	excluded, err = resolveScanInfrastructure(t.Context(), hosts, excluded, func(_ context.Context, family, host string) ([]netip.Addr, error) {
 		if family != "ip" || host != "managed.example.test" {
 			t.Fatalf("wrong managed hostname lookup: %s %s", family, host)
@@ -27,7 +27,7 @@ func TestScanRealitySNIManagedAliasesAndExclusions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, addr := range []netip.Addr{v4, v6, netip.MustParseAddr("3001:3::1"), netip.MustParseAddr("3001:1::5"), netip.AddrFrom4([4]byte{11, 0, 0, 1})} {
+	for _, addr := range []netip.Addr{v4, v6, netip.MustParseAddr("2601:3::1"), netip.MustParseAddr("2601:1::5"), netip.AddrFrom4([4]byte{11, 0, 0, 1})} {
 		if scanner.DestinationAllowed(addr, excluded) {
 			t.Fatalf("managed address %v was not excluded", addr)
 		}

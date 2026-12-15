@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
@@ -159,8 +160,9 @@ func scanRequestOptions(req ScanRealitySNIRequest) (ScanRealitySNIRequest, []str
 }
 
 func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server, opts scanner.ScannerOptions) (*scanner.ScanReport, error) {
-	// This scan owns the connection. A timeout can close outstanding channel
-	// opens without closing a transport shared with an unrelated SSH operation.
+	// This scan owns the connection. Whole-scan cancellation closes the
+	// transport, while one candidate's timeout only cancels its own attempt so
+	// the remaining candidates keep measuring on the same connection.
 	sshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	client, err := ssh.DialFromServer(sshCtx, server, h.db)
 	cancel()
@@ -170,13 +172,24 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 	if err != nil {
 		return scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), nil
 	}
-	defer func() { _ = client.Close() }()
-	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
-	defer stop()
+	var closeOnce sync.Once
+	closeTransport := func() { closeOnce.Do(func() { _ = client.Close() }) }
+	stop := context.AfterFunc(ctx, closeTransport)
+	var opener *scanChannelOpener
+	defer func() {
+		stop()
+		closeTransport()
+		if opener != nil {
+			opener.wait()
+		}
+	}()
 	raw := client.GetUnderlyingClient()
 	if raw == nil {
 		return scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), nil
 	}
+	opener = newScanChannelOpener(func(network, address string) (net.Conn, error) {
+		return raw.Dial(network, address)
+	})
 	endpoint, err := netip.ParseAddrPort(raw.RemoteAddr().String())
 	if err != nil {
 		return nil, err
@@ -185,13 +198,7 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 	if err != nil {
 		return scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
 	}
-	opts.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		// OpenChannel itself is not cancellable. Close this scan's transport
-		// rather than leaving opens queued beyond the worker limit.
-		stop := context.AfterFunc(ctx, func() { _ = client.Close() })
-		defer stop()
-		return raw.Dial(network, address)
-	}
+	opts.DialContext = opener.dial
 	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
 }
 

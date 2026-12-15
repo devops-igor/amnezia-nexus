@@ -43,7 +43,16 @@ type ProbeResult struct {
 	Error      string        `json:"error,omitempty"`
 	Attempts   int           `json:"attempts,omitempty"`
 	Negotiated bool          `json:"negotiated,omitempty"`
-	cause      error
+	// CurveIncompatible is a conclusive X25519 rejection: the peer completed a
+	// handshake with another curve and the X25519-only retry was rejected by
+	// the peer rather than lost to a timeout or transport failure.
+	CurveIncompatible bool `json:"curve_incompatible,omitempty"`
+	// CurveInconclusive means the first handshake was observed but the retry
+	// did not decide X25519 support. Negotiated remains true for that
+	// observation.
+	CurveInconclusive bool `json:"curve_inconclusive,omitempty"`
+	cause             error
+	handshakeErr      error
 }
 
 // ProbeTLSH2 performs a TLS 1.3 handshake with curve inspection asserting X25519 key exchange
@@ -116,9 +125,10 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 	tlsConn := tls.Client(rawConn, tlsCfg)
 	if err := tlsConn.HandshakeContext(candCtx); err != nil {
 		return ProbeResult{
-			Domain:   domain,
-			Error:    fmt.Sprintf("tls handshake failed: %v", err),
-			Attempts: 1,
+			Domain:       domain,
+			Error:        fmt.Sprintf("tls handshake failed: %v", err),
+			Attempts:     1,
+			handshakeErr: err,
 		}
 	}
 
@@ -146,6 +156,8 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 	// Reject candidates that negotiate NIST CurveP256 or any other non-X25519 curve.
 	if !isX25519 {
 		attempts := 1
+		inconclusive := false
+		retryFailure := ""
 		// If the server selected a non-X25519 curve (e.g. CurveP256 due to server curve preference),
 		// verify whether it actually supports X25519 when offered exclusively.
 		if len(opts.CurvePreferences) == 0 {
@@ -160,23 +172,37 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 				retryRes.Attempts = attempts
 				return retryRes
 			}
+			// A retry can fail without deciding X25519 support: only a completed
+			// negotiation or a peer TLS rejection is conclusive.
+			if !conclusiveCurveRetry(retryRes) {
+				inconclusive = true
+				retryFailure = safeRetryFailure(retryRes)
+			}
 		}
 
 		errMsg := fmt.Sprintf("negotiated unsupported curve %v (requires X25519)", cs.CurveID)
 		if cs.CurveID == tls.CurveP256 {
 			errMsg = "negotiated NIST CurveP256 without X25519 support"
 		}
+		if inconclusive {
+			errMsg = fmt.Sprintf("negotiated %s; X25519 retry inconclusive: %s", curveName, retryFailure)
+			if cs.CurveID == tls.CurveP256 {
+				errMsg = fmt.Sprintf("negotiated NIST CurveP256; X25519 retry inconclusive: %s", retryFailure)
+			}
+		}
 		return ProbeResult{
-			Domain:     domain,
-			RTT:        rtt,
-			RTTMS:      rtt.Milliseconds(),
-			TLS13:      true,
-			Curve:      curveName,
-			X25519:     false,
-			ALPN:       cs.NegotiatedProtocol,
-			Error:      errMsg,
-			Attempts:   attempts,
-			Negotiated: true,
+			Domain:            domain,
+			RTT:               rtt,
+			RTTMS:             rtt.Milliseconds(),
+			TLS13:             true,
+			Curve:             curveName,
+			X25519:            false,
+			ALPN:              cs.NegotiatedProtocol,
+			Error:             errMsg,
+			Attempts:          attempts,
+			Negotiated:        true,
+			CurveIncompatible: !inconclusive,
+			CurveInconclusive: inconclusive,
 		}
 	}
 
@@ -214,5 +240,47 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 		Issuer:     issuer,
 		Attempts:   1,
 		Negotiated: true,
+	}
+}
+
+// conclusiveCurveRetry reports whether the X25519-only retry decided support.
+// Only a completed X25519 handshake or a TLS rejection from the peer proves
+// incompatibility; a dial error, cancellation or timeout leaves it unknown.
+func conclusiveCurveRetry(retry ProbeResult) bool {
+	if retry.Negotiated {
+		return retry.X25519
+	}
+	if retry.cause != nil || retry.handshakeErr == nil {
+		return false
+	}
+	if errors.Is(retry.handshakeErr, context.DeadlineExceeded) || errors.Is(retry.handshakeErr, context.Canceled) {
+		return false
+	}
+	return peerTLSRejection(retry.handshakeErr)
+}
+
+func peerTLSRejection(err error) bool {
+	var alert tls.AlertError
+	if errors.As(err, &alert) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "remote error"
+}
+
+// safeRetryFailure names the retry's failure without exposing peer addresses
+// or raw transport errors.
+func safeRetryFailure(retry ProbeResult) string {
+	switch {
+	case errors.Is(retry.cause, context.DeadlineExceeded):
+		return "tcp dial timed out"
+	case retry.cause != nil:
+		return "tcp dial failed"
+	case errors.Is(retry.handshakeErr, context.DeadlineExceeded):
+		return "tls handshake timed out"
+	case retry.handshakeErr != nil:
+		return "tls handshake failed"
+	default:
+		return "no X25519 negotiation"
 	}
 }

@@ -82,12 +82,16 @@ func TestAdmitTargets(t *testing.T) {
 }
 
 func TestDestinationAllowed(t *testing.T) {
-	excluded := []netip.Prefix{netip.PrefixFrom(scanFixtureAddress, 32), netip.MustParsePrefix("3000::/48")}
+	excluded := []netip.Prefix{netip.PrefixFrom(scanFixtureAddress, 32), netip.MustParsePrefix("2601:2::/48")}
 	for _, address := range []string{
 		"127.0.0.1", "::1", "10.0.0.1", "fc00::1", "169.254.1.1", "fe80::1",
 		"100.64.0.1", "198.18.0.1", "240.0.0.1", "192.0.2.1", "2001:db8::1",
 		"2002::1", "64:ff9b::1", "ff02::1", "::ffff:127.0.0.1", "3000::9%zone", "3fff::1",
-		scanFixtureAddress.String(), "3000::9",
+		scanFixtureAddress.String(), "2601:2::1",
+		// IANA-reserved blocks inside the 2000::/3 allocatable envelope.
+		"2000::1", "2004::1", "2420::1", "2d00::1", "2e00::1",
+		"3000::9", "3001::1", "3800::1", "3c00::1", "3e00::1", "3f00::1",
+		"3f80::1", "3fc0::1", "3fe0::1", "3ff0::1", "3ff8::1", "3ffc::1", "3ffe::1",
 	} {
 		t.Run(address, func(t *testing.T) {
 			if DestinationAllowed(netip.MustParseAddr(address), excluded) {
@@ -95,10 +99,16 @@ func TestDestinationAllowed(t *testing.T) {
 			}
 		})
 	}
-	for _, address := range []netip.Addr{scanFixtureAddress.Next(), netip.MustParseAddr("3001::1")} {
-		if !DestinationAllowed(address, excluded) {
-			t.Fatalf("public-class fixture was rejected: %v", address)
-		}
+	for _, address := range []string{
+		scanFixtureAddress.Next().String(), "2600::1", "2606:4700:4700::1111",
+		"2003::1", "2404:6800::1", "2001:4860:4860::8888",
+		"2630::1", "2a00:1450:4001:800::1", "2c0f:fb50::1",
+	} {
+		t.Run(address, func(t *testing.T) {
+			if !DestinationAllowed(netip.MustParseAddr(address), excluded) {
+				t.Fatal("allocated public-class fixture was rejected")
+			}
+		})
 	}
 }
 
@@ -112,6 +122,8 @@ func TestScanSNIAdmissionBeforeDial(t *testing.T) {
 	}{
 		{"mixed answer", []netip.Addr{scanFixtureAddress, netip.IPv6Loopback()}, nil, "rejected_destination", OutcomeNoCompatibleTarget},
 		{"managed answer", []netip.Addr{scanFixtureAddress}, []netip.Prefix{netip.PrefixFrom(scanFixtureAddress, 32)}, "rejected_destination", OutcomeNoCompatibleTarget},
+		{"reserved IPv6 answer", []netip.Addr{netip.MustParseAddr("3001::9")}, nil, "rejected_destination", OutcomeNoCompatibleTarget},
+		{"allocated plus reserved IPv6 answer", []netip.Addr{netip.MustParseAddr("2600::9"), netip.MustParseAddr("3001::9")}, nil, "rejected_destination", OutcomeNoCompatibleTarget},
 		{"too many answers", slices.Repeat([]netip.Addr{scanFixtureAddress}, maxDNSAnswers+1), nil, "dns_failed", OutcomeFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,12 +144,12 @@ func TestScanSNIAdmissionBeforeDial(t *testing.T) {
 }
 
 func TestGuardedDialRequiresAdmittedLiteralAndPort(t *testing.T) {
-	selected := netip.MustParseAddr("3001::1")
+	selected := netip.MustParseAddr("2600::1")
 	var calls int
 	fixtureError := errors.New("fixture reached")
 	fixture := func(context.Context, string, string) (net.Conn, error) { calls++; return nil, fixtureError }
 	dial := guardedDial(fixture, selected, nil)
-	for _, addr := range []string{"[3001::2]:443", "[3001::1]:8443", "candidate.example.test:443"} {
+	for _, addr := range []string{"[2600::2]:443", "[2600::1]:8443", "[3001::1]:443", "candidate.example.test:443"} {
 		if _, err := dial(t.Context(), "tcp", addr); !errors.Is(err, errUnsafeDestination) {
 			t.Fatalf("unapproved dial address %s: %v", addr, err)
 		}
@@ -145,8 +157,30 @@ func TestGuardedDialRequiresAdmittedLiteralAndPort(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("unapproved dial reached boundary %d times", calls)
 	}
-	if _, err := dial(t.Context(), "tcp", "[3001::1]:443"); !errors.Is(err, fixtureError) || calls != 1 {
+	if _, err := dial(t.Context(), "tcp", "[2600::1]:443"); !errors.Is(err, fixtureError) || calls != 1 {
 		t.Fatalf("admitted IPv6 address did not reach boundary exactly once: %d, %v", calls, err)
+	}
+}
+
+func TestScanSNIAllocatedIPv6AdmitsExactNumericDial(t *testing.T) {
+	allocated := netip.MustParseAddr("2600::9")
+	var dialed []string
+	report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
+		Inventory: testInventory(t, scanFixtureDomain), GeoDB: geodb.NewGeoDBFromRanges(nil),
+		LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{allocated}, nil
+		},
+		DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
+			dialed = append(dialed, network+" "+address)
+			return nil, errors.New("fixture dial reached")
+		},
+	})
+	if err != nil || report == nil || report.Outcome != OutcomeFailed || len(report.Results) != 1 {
+		t.Fatalf("allocated IPv6 report=%+v error=%v", report, err)
+	}
+	row := report.Results[0]
+	if row.Status != "tls_failed" || row.SampleCount != 1 || row.NegotiationMeasured || !slices.Equal(dialed, []string{"tcp [2600::9]:443"}) {
+		t.Fatalf("allocated IPv6 row=%+v dialed=%v", row, dialed)
 	}
 }
 

@@ -24,7 +24,48 @@ var (
 	errUnsafeDestination    = errors.New("destination address is not permitted")
 	errCandidateDNS         = errors.New("DNS resolution failed or returned too many addresses")
 	dnsNamePattern          = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
-	ipv6GlobalUnicast       = netip.MustParsePrefix("2000::/3")
+	// IANA IPv6 Global Unicast Address Space allocations inside the
+	// assignable 2000::/3 envelope (registry last updated 2025-10-10).
+	// Any block in 2000::/3 not listed as allocated is reserved for future
+	// allocation, so envelope membership alone does not prove allocation.
+	ipv6Allocated = []netip.Prefix{
+		netip.MustParsePrefix("2001::/23"), // partially special-purpose; specialUse excludes it below
+		netip.MustParsePrefix("2001:200::/23"),
+		netip.MustParsePrefix("2001:400::/23"),
+		netip.MustParsePrefix("2001:600::/23"),
+		netip.MustParsePrefix("2001:800::/22"),
+		netip.MustParsePrefix("2001:c00::/23"),
+		netip.MustParsePrefix("2001:e00::/23"),
+		netip.MustParsePrefix("2001:1200::/23"),
+		netip.MustParsePrefix("2001:1400::/22"),
+		netip.MustParsePrefix("2001:1800::/23"),
+		netip.MustParsePrefix("2001:1a00::/23"),
+		netip.MustParsePrefix("2001:1c00::/22"),
+		netip.MustParsePrefix("2001:2000::/19"),
+		netip.MustParsePrefix("2001:4000::/23"),
+		netip.MustParsePrefix("2001:4200::/23"),
+		netip.MustParsePrefix("2001:4400::/23"),
+		netip.MustParsePrefix("2001:4600::/23"),
+		netip.MustParsePrefix("2001:4800::/23"),
+		netip.MustParsePrefix("2001:4a00::/23"),
+		netip.MustParsePrefix("2001:4c00::/23"),
+		netip.MustParsePrefix("2001:5000::/20"),
+		netip.MustParsePrefix("2001:8000::/19"),
+		netip.MustParsePrefix("2001:a000::/20"),
+		netip.MustParsePrefix("2001:b000::/20"),
+		netip.MustParsePrefix("2002::/16"), // 6to4; specialUse excludes it below
+		netip.MustParsePrefix("2003::/18"),
+		netip.MustParsePrefix("2400::/12"),
+		netip.MustParsePrefix("2410::/12"),
+		netip.MustParsePrefix("2600::/12"),
+		netip.MustParsePrefix("2610::/23"),
+		netip.MustParsePrefix("2620::/23"),
+		netip.MustParsePrefix("2630::/12"),
+		netip.MustParsePrefix("2800::/12"),
+		netip.MustParsePrefix("2a00::/12"),
+		netip.MustParsePrefix("2a10::/12"),
+		netip.MustParsePrefix("2c00::/12"),
+	}
 	// Special-purpose ranges not all covered by netip's address predicates.
 	specialUse = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
@@ -104,7 +145,7 @@ func DestinationAllowed(ip netip.Addr, excluded []netip.Prefix) bool {
 		return false
 	}
 	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || (ip.Is6() && !ipv6GlobalUnicast.Contains(ip)) {
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || (ip.Is6() && !matchesPrefix(ip, ipv6Allocated)) {
 		return false
 	}
 	return !matchesPrefix(ip, specialUse) && !matchesPrefix(ip, excluded)

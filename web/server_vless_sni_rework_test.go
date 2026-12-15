@@ -170,9 +170,10 @@ func webScanInventory(t *testing.T) scanner.TargetInventory {
 	return inventory
 }
 
-// Return a synthetic public-class answer. The fixture's dial never leaves loopback.
+// Return a synthetic allocated public-class answer. The fixture's dial never
+// leaves loopback.
 func webScanLookup(context.Context, string, string) ([]netip.Addr, error) {
-	return []netip.Addr{netip.MustParseAddr("3001::1")}, nil
+	return []netip.Addr{netip.MustParseAddr("2600::1")}, nil
 }
 
 func vlessSniWebGeoDB() *geodb.GeoDB {
