@@ -144,7 +144,7 @@ func TestRevalidateSelectedTarget_CompatibleEvidenceAndChangedAddressSet(t *test
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, nil)
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs)
 		evidence := compatibleTargetEvidence(domain, []string{"127.0.0.1"})
-		if err := revalidateSelectedTarget(context.Background(), serverHost, domain, evidence, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
 	})
@@ -153,7 +153,7 @@ func TestRevalidateSelectedTarget_CompatibleEvidenceAndChangedAddressSet(t *test
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, nil)
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.2")}, dialAddr, rootCAs)
 		evidence := compatibleTargetEvidence(domain, []string{"127.0.0.1"})
-		err := revalidateSelectedTarget(context.Background(), serverHost, domain, evidence, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}
@@ -168,7 +168,7 @@ func TestRevalidateSelectedTarget_CompatibleEvidenceAndChangedAddressSet(t *test
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, []string{"http/1.1"})
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs)
 		evidence := compatibleTargetEvidence(domain, []string{"127.0.0.1"})
-		err := revalidateSelectedTarget(context.Background(), serverHost, domain, evidence, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}
@@ -254,7 +254,7 @@ func TestRevalidateSelectedTarget_InvalidEvidenceFailsBeforeProbing(t *testing.T
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			env, calls := newEnv()
-			err := revalidateSelectedTarget(context.Background(), "192.0.2.200", domain, tt.evidence, env)
+			err := revalidateSelectedTarget(context.Background(), "192.0.2.200", tcpEndpointScope(domain), tt.evidence, env)
 			if !errors.Is(err, ErrTargetRevalidation) {
 				t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 			}
@@ -278,7 +278,7 @@ func TestRevalidateSelectedTarget_ManualTargetUsesFreshCheck(t *testing.T) {
 	t.Run("compatible manual target passes", func(t *testing.T) {
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, nil)
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs)
-		if err := revalidateSelectedTarget(context.Background(), serverHost, domain, nil, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
 	})
@@ -286,7 +286,7 @@ func TestRevalidateSelectedTarget_ManualTargetUsesFreshCheck(t *testing.T) {
 	t.Run("incompatible manual target is refused", func(t *testing.T) {
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, []string{"http/1.1"})
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs)
-		err := revalidateSelectedTarget(context.Background(), serverHost, domain, nil, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}
@@ -304,7 +304,7 @@ func TestRevalidateSelectedTarget_ManualTargetUsesFreshCheck(t *testing.T) {
 				return nil, errors.New("must not dial")
 			},
 		}
-		err := revalidateSelectedTarget(context.Background(), serverHost, domain, nil, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}
@@ -360,8 +360,8 @@ func TestXrayInstall_RevalidatesTargetAndAppliesCompatibleTarget(t *testing.T) {
 	probeCalled := false
 
 	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
-	mgr.SetTargetRevalidator(func(ctx context.Context, client ssh.SSHClient, serverHost, selectedTarget string, evidence *models.VLESSTargetScanEvidence) error {
-		return revalidateSelectedTarget(ctx, serverHost, selectedTarget, evidence, controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs))
+	mgr.SetTargetRevalidator(func(ctx context.Context, client ssh.SSHClient, serverHost string, scope RealityEndpointScope, evidence *models.VLESSTargetScanEvidence) error {
+		return revalidateSelectedTarget(ctx, serverHost, scope, evidence, controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs))
 	})
 	mgr.SetVLESSProbeFunc(func(_ context.Context, _ string, params models.VLESSRealityParams, _ time.Duration) (int64, error) {
 		probeCalled = true
@@ -446,9 +446,9 @@ func TestXrayInstall_FailsSafelyOnChangedDNS(t *testing.T) {
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), oldCfg...)
 
 	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
-	mgr.SetTargetRevalidator(func(ctx context.Context, client ssh.SSHClient, serverHost, selectedTarget string, evidence *models.VLESSTargetScanEvidence) error {
+	mgr.SetTargetRevalidator(func(ctx context.Context, client ssh.SSHClient, serverHost string, scope RealityEndpointScope, evidence *models.VLESSTargetScanEvidence) error {
 		// The scan recorded 127.0.0.1; the deployment host now resolves 127.0.0.2.
-		return revalidateSelectedTarget(ctx, serverHost, selectedTarget, evidence, controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.2")}, dialAddr, rootCAs))
+		return revalidateSelectedTarget(ctx, serverHost, scope, evidence, controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.2")}, dialAddr, rootCAs))
 	})
 	probeCalled := false
 	mgr.SetVLESSProbeFunc(func(context.Context, string, models.VLESSRealityParams, time.Duration) (int64, error) {
@@ -512,8 +512,8 @@ func TestXrayInstall_RollsBackAfterFailedReadiness(t *testing.T) {
 	ordered := &orderedRestoreMock{mockXraySSHClient: baseMock}
 
 	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: ordered}, awg.NewServerLockRegistry())
-	mgr.SetTargetRevalidator(func(ctx context.Context, client ssh.SSHClient, serverHost, selectedTarget string, evidence *models.VLESSTargetScanEvidence) error {
-		return revalidateSelectedTarget(ctx, serverHost, selectedTarget, evidence, controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs))
+	mgr.SetTargetRevalidator(func(ctx context.Context, client ssh.SSHClient, serverHost string, scope RealityEndpointScope, evidence *models.VLESSTargetScanEvidence) error {
+		return revalidateSelectedTarget(ctx, serverHost, scope, evidence, controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs))
 	})
 	mgr.SetVLESSProbeFunc(func(context.Context, string, models.VLESSRealityParams, time.Duration) (int64, error) {
 		return 0, errors.New("readiness handshake refused")

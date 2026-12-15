@@ -15,8 +15,14 @@ import (
 // real scanner probe against a controlled TLS endpoint and rollback after a
 // failed readiness check, is covered by xray_target_revalidation_test.go.
 
-func noTargetRevalidation(context.Context, ssh.SSHClient, string, string, *models.VLESSTargetScanEvidence) error {
+func noTargetRevalidation(context.Context, ssh.SSHClient, string, RealityEndpointScope, *models.VLESSTargetScanEvidence) error {
 	return nil
+}
+
+// tcpEndpointScope is the endpoint scope of a plain tcp REALITY listener that
+// reaches both address families, for tests that exercise the proof directly.
+func tcpEndpointScope(target string) RealityEndpointScope {
+	return RealityEndpointScope{Target: target, Networks: []RealityDialNetwork{RealityDialTCP}}
 }
 
 func newTestXrayManager(pool SSHProvider) *XrayManager {

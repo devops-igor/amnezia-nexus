@@ -260,6 +260,59 @@ func TestUpdateExistingConfigSNIChangeMirrorsRealityListeners(t *testing.T) {
 		}
 	})
 
+	t.Run("mirrored listener keeps its additional accepted names", func(t *testing.T) {
+		raw := marshal(
+			realityInboundDoc(8443, "reality", []string{oldSNI}, oldSNI+":443", nil, false),
+			realityInboundDoc(54321, "reality", []string{oldSNI, "alias.example.net"}, oldSNI+":443", nil, false),
+		)
+		updated, err := updateExistingConfig(raw, 8444, newSNI, newSNI+":443", "", false, true, false)
+		if err != nil {
+			t.Fatalf("updateExistingConfig: %v", err)
+		}
+		secondary := realityOf(t, updated, 1)
+		names, _ := secondary["serverNames"].([]any)
+		if len(names) != 2 || names[0] != newSNI || names[1] != "alias.example.net" {
+			t.Fatalf("serverNames = %v, want [%s alias.example.net]", names, newSNI)
+		}
+		if secondary["dest"] != newSNI+":443" {
+			t.Fatalf("dest = %v, want %q", secondary["dest"], newSNI+":443")
+		}
+	})
+
+	t.Run("managed inbound keeps its additional accepted names", func(t *testing.T) {
+		raw := marshal(
+			realityInboundDoc(8443, "reality", []string{oldSNI, "managed-alias.example.net"}, oldSNI+":443", nil, false),
+		)
+		updated, err := updateExistingConfig(raw, 8444, newSNI, newSNI+":443", "", false, true, false)
+		if err != nil {
+			t.Fatalf("updateExistingConfig: %v", err)
+		}
+		primary := realityOf(t, updated, 0)
+		names, _ := primary["serverNames"].([]any)
+		if len(names) != 2 || names[0] != newSNI || names[1] != "managed-alias.example.net" {
+			t.Fatalf("serverNames = %v, want [%s managed-alias.example.net]", names, newSNI)
+		}
+	})
+
+	t.Run("listener that does not present the old primary name stays as written", func(t *testing.T) {
+		raw := marshal(
+			realityInboundDoc(8443, "reality", []string{oldSNI}, oldSNI+":443", nil, false),
+			realityInboundDoc(54321, "reality", []string{"alias.example.net", oldSNI}, oldSNI+":443", nil, false),
+		)
+		updated, err := updateExistingConfig(raw, 8444, newSNI, newSNI+":443", "", false, true, false)
+		if err != nil {
+			t.Fatalf("updateExistingConfig: %v", err)
+		}
+		secondary := realityOf(t, updated, 1)
+		names, _ := secondary["serverNames"].([]any)
+		if len(names) != 2 || names[0] != "alias.example.net" || names[1] != oldSNI {
+			t.Fatalf("serverNames = %v, want the retained [alias.example.net %s] untouched", names, oldSNI)
+		}
+		if secondary["dest"] != oldSNI+":443" {
+			t.Fatalf("dest = %v, want the retained destination untouched", secondary["dest"])
+		}
+	})
+
 	t.Run("listener that mirrored only one field stays as written", func(t *testing.T) {
 		raw := marshal(
 			realityInboundDoc(8443, "reality", []string{oldSNI}, oldSNI+":443", nil, false),
@@ -309,22 +362,63 @@ func assertRetainedTargetInbound(t *testing.T, cfgBytes []byte, inbound int, wan
 	}
 }
 
-// TestRealityDialDestinationFollowsSelectedBuilderSemantics pins the engine
+// TestRealityDialCompilationFollowsSelectedBuilderSemantics pins the engine
 // field semantics the applied-config derivation relies on: target presence
 // including explicit null, bare port numbers, unix paths and dial types.
-func TestRealityDialDestinationFollowsSelectedBuilderSemantics(t *testing.T) {
+func TestRealityDialCompilationFollowsSelectedBuilderSemantics(t *testing.T) {
 	tests := []struct {
-		name    string
-		reality XrayRealitySettings
-		profile EngineProfile
-		want    string
-		wantErr string
+		name        string
+		reality     XrayRealitySettings
+		profile     EngineProfile
+		want        string
+		wantNetwork RealityDialNetwork
+		wantErr     string
 	}{
 		{
-			name:    "legacy reads dest",
-			reality: XrayRealitySettings{Dest: "dest.example.net:443"},
+			name:        "legacy reads dest and infers tcp",
+			reality:     XrayRealitySettings{Dest: "dest.example.net:443"},
+			profile:     EngineProfileLegacy,
+			want:        "dest.example.net:443",
+			wantNetwork: RealityDialTCP,
+		},
+		{
+			name:        "legacy configured tcp is kept",
+			reality:     XrayRealitySettings{Type: "tcp", Dest: "dest.example.net:443"},
+			profile:     EngineProfileLegacy,
+			want:        "dest.example.net:443",
+			wantNetwork: RealityDialTCP,
+		},
+		{
+			name:        "legacy configured tcp4 is kept",
+			reality:     XrayRealitySettings{Type: "tcp4", Dest: "dest.example.net:443"},
+			profile:     EngineProfileLegacy,
+			want:        "dest.example.net:443",
+			wantNetwork: RealityDialTCP4,
+		},
+		{
+			name:        "legacy configured tcp6 is kept",
+			reality:     XrayRealitySettings{Type: "tcp6", Dest: "dest.example.net:443"},
+			profile:     EngineProfileLegacy,
+			want:        "dest.example.net:443",
+			wantNetwork: RealityDialTCP6,
+		},
+		{
+			name:    "legacy unix dial type cannot be verified",
+			reality: XrayRealitySettings{Type: "unix", Dest: "/tmp/reality.sock"},
 			profile: EngineProfileLegacy,
-			want:    "dest.example.net:443",
+			wantErr: `"unix" cannot be verified`,
+		},
+		{
+			name:    "legacy unknown dial type cannot be verified",
+			reality: XrayRealitySettings{Type: "udp", Dest: "dest.example.net:443"},
+			profile: EngineProfileLegacy,
+			wantErr: `"udp" cannot be verified`,
+		},
+		{
+			name:    "legacy unset type with a path dest needs an unmeasurable unix dial",
+			reality: XrayRealitySettings{Dest: "/tmp/reality.sock"},
+			profile: EngineProfileLegacy,
+			wantErr: "unix dial network",
 		},
 		{
 			name:    "legacy empty dest refuses",
@@ -333,40 +427,46 @@ func TestRealityDialDestinationFollowsSelectedBuilderSemantics(t *testing.T) {
 			wantErr: `empty "dest"`,
 		},
 		{
-			name:    "legacy ignores a retained target",
-			reality: XrayRealitySettings{Target: json.RawMessage(`"orig.example.net:443"`), Dest: "dest.example.net:443"},
-			profile: EngineProfileLegacy,
-			want:    "dest.example.net:443",
+			name:        "legacy ignores a retained target",
+			reality:     XrayRealitySettings{Target: json.RawMessage(`"orig.example.net:443"`), Dest: "dest.example.net:443"},
+			profile:     EngineProfileLegacy,
+			want:        "dest.example.net:443",
+			wantNetwork: RealityDialTCP,
 		},
 		{
-			name:    "modern target string wins over dest",
-			reality: XrayRealitySettings{Target: json.RawMessage(`"tls.example.net:8443"`), Dest: "dest.example.net:443"},
-			profile: EngineProfileModernPQ,
-			want:    "tls.example.net:8443",
+			name:        "modern target string wins over dest",
+			reality:     XrayRealitySettings{Target: json.RawMessage(`"tls.example.net:8443"`), Dest: "dest.example.net:443"},
+			profile:     EngineProfileModernPQ,
+			want:        "tls.example.net:8443",
+			wantNetwork: RealityDialTCP,
 		},
 		{
-			name:    "modern explicit null compiles to localhost port zero",
-			reality: XrayRealitySettings{Target: json.RawMessage("null"), Dest: "dest.example.net:443"},
-			profile: EngineProfileModernPQ,
-			want:    "localhost:0",
+			name:        "modern explicit null compiles to localhost port zero",
+			reality:     XrayRealitySettings{Target: json.RawMessage("null"), Dest: "dest.example.net:443"},
+			profile:     EngineProfileModernPQ,
+			want:        "localhost:0",
+			wantNetwork: RealityDialTCP,
 		},
 		{
-			name:    "modern bare port target compiles to localhost",
-			reality: XrayRealitySettings{Target: json.RawMessage("8443"), Dest: "dest.example.net:443"},
-			profile: EngineProfileModernPQ,
-			want:    "localhost:8443",
+			name:        "modern bare port target compiles to localhost",
+			reality:     XrayRealitySettings{Target: json.RawMessage("8443"), Dest: "dest.example.net:443"},
+			profile:     EngineProfileModernPQ,
+			want:        "localhost:8443",
+			wantNetwork: RealityDialTCP,
 		},
 		{
-			name:    "modern quoted port target compiles to localhost",
-			reality: XrayRealitySettings{Target: json.RawMessage(`"8443"`), Dest: "dest.example.net:443"},
-			profile: EngineProfileModernPQ,
-			want:    "localhost:8443",
+			name:        "modern quoted port target compiles to localhost",
+			reality:     XrayRealitySettings{Target: json.RawMessage(`"8443"`), Dest: "dest.example.net:443"},
+			profile:     EngineProfileModernPQ,
+			want:        "localhost:8443",
+			wantNetwork: RealityDialTCP,
 		},
 		{
-			name:    "modern omitted target reads dest",
-			reality: XrayRealitySettings{Dest: "dest.example.net:443"},
-			profile: EngineProfileModernPQ,
-			want:    "dest.example.net:443",
+			name:        "modern omitted target reads dest",
+			reality:     XrayRealitySettings{Dest: "dest.example.net:443"},
+			profile:     EngineProfileModernPQ,
+			want:        "dest.example.net:443",
+			wantNetwork: RealityDialTCP,
 		},
 		{
 			name:    "modern empty target string refuses",
@@ -411,15 +511,22 @@ func TestRealityDialDestinationFollowsSelectedBuilderSemantics(t *testing.T) {
 			wantErr: `"unix" cannot be verified`,
 		},
 		{
-			name:    "modern explicit tcp dial type keeps the destination",
-			reality: XrayRealitySettings{Target: json.RawMessage(`"tls.example.net:443"`), Type: "tcp", Dest: "dest.example.net:443"},
+			name:    "modern explicit tcp6 dial type refuses",
+			reality: XrayRealitySettings{Target: json.RawMessage(`"tls.example.net:443"`), Type: "tcp6", Dest: "dest.example.net:443"},
 			profile: EngineProfileModernPQ,
-			want:    "tls.example.net:443",
+			wantErr: `"tcp6" cannot be verified`,
+		},
+		{
+			name:        "modern explicit tcp dial type keeps the destination",
+			reality:     XrayRealitySettings{Target: json.RawMessage(`"tls.example.net:443"`), Type: "tcp", Dest: "dest.example.net:443"},
+			profile:     EngineProfileModernPQ,
+			want:        "tls.example.net:443",
+			wantNetwork: RealityDialTCP,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := realityDialDestination(tt.reality, tt.profile)
+			got, err := compileRealityDial(tt.reality, tt.profile)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("error = %v, want it to name %q", err, tt.wantErr)
@@ -427,10 +534,16 @@ func TestRealityDialDestinationFollowsSelectedBuilderSemantics(t *testing.T) {
 				return
 			}
 			if err != nil {
-				t.Fatalf("realityDialDestination: %v", err)
+				t.Fatalf("compileRealityDial: %v", err)
 			}
-			if got != tt.want {
-				t.Fatalf("destination = %q, want %q", got, tt.want)
+			if got.destination != tt.want {
+				t.Fatalf("destination = %q, want %q", got.destination, tt.want)
+			}
+			if tt.wantNetwork == "" {
+				t.Fatal("fixture row must state the expected dial network")
+			}
+			if got.network != tt.wantNetwork {
+				t.Fatalf("dial network = %q, want %q", got.network, tt.wantNetwork)
 			}
 		})
 	}
@@ -476,7 +589,7 @@ func TestAppliedRealityEndpointsRefuseUnprovableListeners(t *testing.T) {
 	})
 
 	t.Run("dot-only primary server name refuses", func(t *testing.T) {
-		listeners := []appliedRealityListener{{serverName: ".", dest: "a.example.net:443"}}
+		listeners := []appliedRealityListener{{serverNames: []string{"."}, dest: "a.example.net:443", network: RealityDialTCP}}
 		if _, err := validateAppliedRealityEndpoints(listeners); err == nil || !strings.Contains(err.Error(), "no target hostname") {
 			t.Fatalf("error = %v, want a target-hostname refusal", err)
 		}
@@ -484,11 +597,58 @@ func TestAppliedRealityEndpointsRefuseUnprovableListeners(t *testing.T) {
 
 	t.Run("secondary without server name refuses", func(t *testing.T) {
 		listeners := []appliedRealityListener{
-			{serverName: "a.example.net", dest: "a.example.net:443"},
-			{inbound: 1, serverName: "", dest: "a.example.net:443"},
+			{serverNames: []string{"a.example.net"}, dest: "a.example.net:443", network: RealityDialTCP},
+			{inbound: 1, dest: "a.example.net:443", network: RealityDialTCP},
 		}
 		if _, err := validateAppliedRealityEndpoints(listeners); err == nil || !strings.Contains(err.Error(), "inbound 1 names no server_name") {
 			t.Fatalf("error = %v, want a secondary server_name refusal", err)
+		}
+	})
+
+	t.Run("listener without a compiled dial network refuses", func(t *testing.T) {
+		listeners := []appliedRealityListener{
+			{serverNames: []string{"a.example.net"}, dest: "a.example.net:443"},
+		}
+		if _, err := validateAppliedRealityEndpoints(listeners); err == nil || !strings.Contains(err.Error(), "no verifiable dial network") {
+			t.Fatalf("error = %v, want a dial-network refusal", err)
+		}
+	})
+
+	t.Run("listener with additional accepted names keeps its primary and scope", func(t *testing.T) {
+		listeners, err := appliedRealityListeners(&XrayConfig{Inbounds: []XrayInbound{
+			{Port: 443, StreamSettings: XrayStreamSettings{Security: "reality", RealitySettings: XrayRealitySettings{
+				Dest: "a.example.net:443", ServerNames: []string{"a.example.net", "alias.example.net"}, Type: "tcp4",
+			}}},
+			{Port: 8443, StreamSettings: XrayStreamSettings{Security: "reality", RealitySettings: XrayRealitySettings{
+				Dest: "a.example.net:443", ServerNames: []string{"a.example.net", "second.example.net"}, Type: "tcp6",
+			}}},
+		}}, EngineProfileLegacy)
+		if err != nil {
+			t.Fatalf("appliedRealityListeners: %v", err)
+		}
+		scope, err := validateAppliedRealityEndpoints(listeners)
+		if err != nil {
+			t.Fatalf("validateAppliedRealityEndpoints: %v", err)
+		}
+		if scope.Target != "a.example.net" {
+			t.Fatalf("scope target = %q, want a.example.net", scope.Target)
+		}
+		if len(scope.Networks) != 2 || scope.Networks[0] != RealityDialTCP4 || scope.Networks[1] != RealityDialTCP6 {
+			t.Fatalf("scope networks = %v, want the two listeners' compiled networks", scope.Networks)
+		}
+		if got := listeners[1].serverNames; len(got) != 2 || got[1] != "second.example.net" {
+			t.Fatalf("accepted SNIs = %v, want the complete retained set", got)
+		}
+	})
+
+	t.Run("secondary presenting a different primary SNI names the accepted set", func(t *testing.T) {
+		listeners := []appliedRealityListener{
+			{serverNames: []string{"a.example.net"}, dest: "a.example.net:443", network: RealityDialTCP},
+			{inbound: 1, serverNames: []string{"old.example.net", "alias.example.net"}, dest: "a.example.net:443", network: RealityDialTCP},
+		}
+		_, err := validateAppliedRealityEndpoints(listeners)
+		if err == nil || !strings.Contains(err.Error(), "alias.example.net") || !strings.Contains(err.Error(), "accepted SNIs") {
+			t.Fatalf("error = %v, want the accepted SNI set named in the refusal", err)
 		}
 	})
 
@@ -502,7 +662,7 @@ func TestAppliedRealityEndpointsRefuseUnprovableListeners(t *testing.T) {
 		if err != nil {
 			t.Fatalf("appliedRealityListeners: %v", err)
 		}
-		if len(listeners) != 2 || listeners[1].inbound != 2 || listeners[1].serverName != "b.example.net" {
+		if len(listeners) != 2 || listeners[1].inbound != 2 || listeners[1].serverName() != "b.example.net" {
 			t.Fatalf("listeners = %+v, want the two REALITY listeners with their inbound indexes", listeners)
 		}
 	})

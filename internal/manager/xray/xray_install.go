@@ -680,7 +680,8 @@ func updateExistingConfig(existingCfgBytes []byte, portPrimary int, serverName, 
 				if ss, ok := in0["streamSettings"].(map[string]any); ok {
 					if rs, ok := ss["realitySettings"].(map[string]any); ok {
 						oldName, oldDest := retainedRealityIdentity(rs)
-						rs["serverNames"] = []any{serverName}
+						accepted, _ := retainedRealityServerNames(rs)
+						rs["serverNames"] = followRealityServerNames(accepted, oldName, serverName)
 						rs["dest"] = dest
 						syncMirroredRealityInbounds(inbounds, oldName, oldDest, serverName, dest)
 					}
@@ -755,11 +756,11 @@ func (m *XrayManager) revalidateInstallTarget(
 	if err != nil {
 		return err
 	}
-	target, err := validateAppliedRealityEndpoints(listeners)
+	scope, err := validateAppliedRealityEndpoints(listeners)
 	if err != nil {
 		return err
 	}
-	return m.revalidateTarget(ctx, client, server.Host, target, extractVLESSTargetEvidence(params["vless_options"]))
+	return m.revalidateTarget(ctx, client, server.Host, scope, extractVLESSTargetEvidence(params["vless_options"]))
 }
 
 // Install prepares the host, renders VLESS+REALITY configuration, and launches amnezia-xray.

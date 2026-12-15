@@ -28,8 +28,10 @@ var ErrTargetRevalidation = errors.New("selected target revalidation failed")
 
 // TargetRevalidatorFn revalidates a selected SNI target before an Xray
 // configuration change is applied. Nil uses the SSH-backed deployment
-// environment of the server's connection.
-type TargetRevalidatorFn func(ctx context.Context, client ssh.SSHClient, serverHost, target string, evidence *models.VLESSTargetScanEvidence) error
+// environment of the server's connection. The scope is the endpoint set the
+// applied configuration compiles: the target hostname and the dial network of
+// every REALITY listener that dials it.
+type TargetRevalidatorFn func(ctx context.Context, client ssh.SSHClient, serverHost string, scope RealityEndpointScope, evidence *models.VLESSTargetScanEvidence) error
 
 // targetRevalidationEnv is the deployment-equivalent environment a target is
 // revalidated in: address resolution as the deployment host performs it, and the
@@ -41,21 +43,21 @@ type targetRevalidationEnv struct {
 	geoDB       *geodb.GeoDB
 }
 
-func (m *XrayManager) revalidateTarget(ctx context.Context, client ssh.SSHClient, serverHost, target string, evidence *models.VLESSTargetScanEvidence) error {
+func (m *XrayManager) revalidateTarget(ctx context.Context, client ssh.SSHClient, serverHost string, scope RealityEndpointScope, evidence *models.VLESSTargetScanEvidence) error {
 	m.mu.Lock()
 	fn := m.targetRevalidator
 	m.mu.Unlock()
 	if fn == nil {
 		fn = revalidateTargetOnDeploymentHost
 	}
-	return fn(ctx, client, serverHost, target, evidence)
+	return fn(ctx, client, serverHost, scope, evidence)
 }
 
 // revalidateTargetOnDeploymentHost revalidates the target in the server's own
 // deployment environment. It fails closed when the SSH tunnel or the deployment
 // host's resolver cannot be reached: the check must be completed there, not
 // approximated from the panel.
-func revalidateTargetOnDeploymentHost(ctx context.Context, client ssh.SSHClient, serverHost, target string, evidence *models.VLESSTargetScanEvidence) error {
+func revalidateTargetOnDeploymentHost(ctx context.Context, client ssh.SSHClient, serverHost string, scope RealityEndpointScope, evidence *models.VLESSTargetScanEvidence) error {
 	if client == nil {
 		return fmt.Errorf("%w: no SSH client to the deployment host", ErrTargetRevalidation)
 	}
@@ -63,7 +65,7 @@ func revalidateTargetOnDeploymentHost(ctx context.Context, client ssh.SSHClient,
 	if underlying == nil {
 		return fmt.Errorf("%w: SSH tunnel to the deployment host is unavailable", ErrTargetRevalidation)
 	}
-	return revalidateSelectedTarget(ctx, serverHost, target, evidence, targetRevalidationEnv{
+	return revalidateSelectedTarget(ctx, serverHost, scope, evidence, targetRevalidationEnv{
 		resolveHost: scanner.ResolveOnHost(client),
 		dialContext: underlying.DialContext,
 	})
@@ -73,14 +75,19 @@ func revalidateTargetOnDeploymentHost(ctx context.Context, client ssh.SSHClient,
 // path in the deployment-equivalent environment. A scan-selected target must
 // still resolve to the scanned address set and present the same compatible TLS
 // profile; a manually entered target (no evidence) must pass the same fresh
-// compatibility check. Anything that cannot be checked is refused.
+// compatibility check. The proof measures only the resolved addresses the
+// applied configuration's dial networks can use: every endpoint the runtime
+// could dial is verified, and a dial network with no usable resolved address
+// is refused before any configuration change. Anything that cannot be checked
+// is refused.
 func revalidateSelectedTarget(
 	ctx context.Context,
-	serverHost, target string,
+	serverHost string,
+	scope RealityEndpointScope,
 	evidence *models.VLESSTargetScanEvidence,
 	env targetRevalidationEnv,
 ) error {
-	target = strings.TrimSuffix(strings.TrimSpace(target), ".")
+	target := normalizeRealityServerName(scope.Target)
 	if target == "" {
 		return fmt.Errorf("%w: no target hostname was selected", ErrTargetRevalidation)
 	}
@@ -90,23 +97,45 @@ func revalidateSelectedTarget(
 	if env.dialContext == nil || env.resolveHost == nil {
 		return fmt.Errorf("%w: deployment-equivalent environment is unavailable", ErrTargetRevalidation)
 	}
+	if err := scope.validate(); err != nil {
+		return fmt.Errorf("%w: %v", ErrTargetRevalidation, err)
+	}
 	if evidence != nil {
 		if err := validateTargetEvidence(target, evidence); err != nil {
 			return fmt.Errorf("%w: %v", ErrTargetRevalidation, err)
 		}
 	}
 
-	result, err := probeTargetFromDeployment(ctx, serverHost, target, env)
+	result, err := probeTargetFromDeployment(ctx, serverHost, target, scope, env)
 	if err != nil {
 		return err
 	}
-	return compareTargetEvidence(target, evidence, result)
+	return compareTargetEvidence(target, scope, evidence, result)
+}
+
+// usableDialResolver narrows a deployment-host resolver to the addresses the
+// applied dial networks can use, so the scan probes only endpoints the runtime
+// could dial and refuses a resolution that contains no such endpoint.
+func usableDialResolver(scope RealityEndpointScope, resolve func(context.Context, string) ([]net.IP, error)) func(context.Context, string) ([]net.IP, error) {
+	return func(ctx context.Context, host string) ([]net.IP, error) {
+		ips, err := resolve(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if err := scope.requireUsable(ips); err != nil {
+			return nil, err
+		}
+		return scope.usableIPs(ips), nil
+	}
 }
 
 // probeTargetFromDeployment runs the existing scan path for the one selected
-// target and returns the fresh deployment-environment observation. Every
-// outcome that is not a completed compatible observation is a refusal here.
-func probeTargetFromDeployment(ctx context.Context, serverHost, target string, env targetRevalidationEnv) (*scanner.ScanResult, error) {
+// target and returns the fresh deployment-environment observation. The
+// resolver handed to the scan is narrowed to the addresses the applied dial
+// networks can use, so only usable endpoints are probed and a network with no
+// usable resolved address refuses here instead of being approximated by
+// another family.
+func probeTargetFromDeployment(ctx context.Context, serverHost, target string, scope RealityEndpointScope, env targetRevalidationEnv) (*scanner.ScanResult, error) {
 	report, err := scanner.ScanSNI(ctx, serverHost, scanner.ScannerOptions{
 		Concurrency:   1,
 		Timeout:       targetRevalidationTimeout,
@@ -114,7 +143,7 @@ func probeTargetFromDeployment(ctx context.Context, serverHost, target string, e
 		GeoDB:         env.geoDB,
 		RootCAs:       env.rootCAs,
 		DialContext:   env.dialContext,
-		ResolveDomain: env.resolveHost,
+		ResolveDomain: usableDialResolver(scope, env.resolveHost),
 		// Geography is a discovery heuristic: a compatible manually entered
 		// or retained target is measured by deployment DNS and TLS alone.
 		SkipGeoFilter: true,
@@ -144,8 +173,10 @@ func probeTargetFromDeployment(ctx context.Context, serverHost, target string, e
 
 // compareTargetEvidence checks the fresh deployment-environment observation for
 // compatibility and, when the target was chosen from a scan, that its resolved
-// address set is unchanged.
-func compareTargetEvidence(target string, evidence *models.VLESSTargetScanEvidence, result *scanner.ScanResult) error {
+// address set is unchanged. Both sides are compared over the addresses the
+// applied dial networks can use: an address family no listener can dial is not
+// an endpoint of this configuration, and the list must not be empty.
+func compareTargetEvidence(target string, scope RealityEndpointScope, evidence *models.VLESSTargetScanEvidence, result *scanner.ScanResult) error {
 	if !targetResultCompatible(result) {
 		reason := targetFailureReason(result)
 		if evidence != nil {
@@ -156,7 +187,11 @@ func compareTargetEvidence(target string, evidence *models.VLESSTargetScanEviden
 	if evidence == nil {
 		return nil
 	}
-	scannedIPs := canonicalTargetIPs(evidence.ResolvedIPs)
+	scannedIPs := canonicalTargetIPs(scope.usableAddressStrings(evidence.ResolvedIPs))
+	if len(scannedIPs) == 0 {
+		return fmt.Errorf("%w: scan evidence for target %q carries no address the applied %s dial network can use",
+			ErrTargetRevalidation, target, scope.describeNetworks())
+	}
 	freshIPs := canonicalTargetIPs(result.ResolvedIPs)
 	if !equalStringSlices(scannedIPs, freshIPs) {
 		return fmt.Errorf("%w: target %q resolved address set changed since the scan (scanned %v, deployment host resolves %v)",

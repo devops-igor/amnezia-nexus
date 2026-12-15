@@ -13,7 +13,7 @@ import (
 // that has no deployment tunnel. Revalidation itself is covered directly in
 // the xray package and mapped to the API response in xray_install_error_test.go.
 func allowXrayTargetRevalidation(mgr *xray.XrayManager) *xray.XrayManager {
-	mgr.SetTargetRevalidator(func(context.Context, ssh.SSHClient, string, string, *models.VLESSTargetScanEvidence) error {
+	mgr.SetTargetRevalidator(func(context.Context, ssh.SSHClient, string, xray.RealityEndpointScope, *models.VLESSTargetScanEvidence) error {
 		return nil
 	})
 	return mgr

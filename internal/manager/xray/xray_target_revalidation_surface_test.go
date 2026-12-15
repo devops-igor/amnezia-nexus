@@ -84,8 +84,8 @@ func installTargetWithRevalidation(
 	oldCfg := setupInitialXrayConfig(t, "f1111111-2222-4333-8444-555555555555")
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), oldCfg...)
 	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
-	mgr.SetTargetRevalidator(func(ctx context.Context, _ ssh.SSHClient, host, selected string, ev *models.VLESSTargetScanEvidence) error {
-		return revalidateSelectedTarget(ctx, host, selected, ev, env)
+	mgr.SetTargetRevalidator(func(ctx context.Context, _ ssh.SSHClient, host string, scope RealityEndpointScope, ev *models.VLESSTargetScanEvidence) error {
+		return revalidateSelectedTarget(ctx, host, scope, ev, env)
 	})
 	mgr.SetVLESSProbeFunc(func(context.Context, string, models.VLESSRealityParams, time.Duration) (int64, error) {
 		return 15, nil
@@ -304,8 +304,8 @@ func installWithDeploymentDNS(
 	env, dialed := routedRevalidationEnv(nil, routes, rootCAs)
 	env.resolveHost = scanner.ResolveOnHost(mockSSH)
 	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
-	mgr.SetTargetRevalidator(func(ctx context.Context, _ ssh.SSHClient, host, selected string, ev *models.VLESSTargetScanEvidence) error {
-		return revalidateSelectedTarget(ctx, host, selected, ev, env)
+	mgr.SetTargetRevalidator(func(ctx context.Context, _ ssh.SSHClient, host string, scope RealityEndpointScope, ev *models.VLESSTargetScanEvidence) error {
+		return revalidateSelectedTarget(ctx, host, scope, ev, env)
 	})
 	mgr.SetVLESSProbeFunc(func(context.Context, string, models.VLESSRealityParams, time.Duration) (int64, error) {
 		return 15, nil
@@ -330,7 +330,7 @@ func installWithRetainedConfig(t *testing.T, serverID int64, retained []byte, pa
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), retained...)
 	revalidationCalls := 0
 	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
-	mgr.SetTargetRevalidator(func(context.Context, ssh.SSHClient, string, string, *models.VLESSTargetScanEvidence) error {
+	mgr.SetTargetRevalidator(func(context.Context, ssh.SSHClient, string, RealityEndpointScope, *models.VLESSTargetScanEvidence) error {
 		revalidationCalls++
 		return nil
 	})
@@ -631,7 +631,7 @@ func TestRevalidateSelectedTarget_CompatibleMultiAnswerIsOrderAndDuplicateIndepe
 		env, dialed := routedRevalidationEnv(parseResolvedIPs(answer...), map[string]string{
 			"192.0.2.9": good, "192.0.2.10": good, "2001:db8::20": good,
 		}, rootCAs)
-		if err := revalidateSelectedTarget(context.Background(), serverHost, domain, evidence, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget (answer %v): %v", answer, err)
 		}
 		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443,192.0.2.10:443,[2001:db8::20]:443" {
@@ -654,7 +654,7 @@ func TestRevalidateSelectedTarget_GeographyDoesNotVetoCompatibleTarget(t *testin
 	t.Run("compatible manual target passes", func(t *testing.T) {
 		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": good}, rootCAs)
 		env.geoDB = geoDB
-		if err := revalidateSelectedTarget(context.Background(), serverHost, domain, nil, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
 		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
@@ -666,7 +666,7 @@ func TestRevalidateSelectedTarget_GeographyDoesNotVetoCompatibleTarget(t *testin
 		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": good}, rootCAs)
 		env.geoDB = geoDB
 		evidence := compatibleTargetEvidence(domain, []string{"192.0.2.9"})
-		if err := revalidateSelectedTarget(context.Background(), serverHost, domain, evidence, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
 		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
@@ -677,7 +677,7 @@ func TestRevalidateSelectedTarget_GeographyDoesNotVetoCompatibleTarget(t *testin
 	t.Run("real TLS incompatibility is still refused after probing", func(t *testing.T) {
 		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": bad}, rootCAs)
 		env.geoDB = geoDB
-		err := revalidateSelectedTarget(context.Background(), serverHost, domain, nil, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}
@@ -705,8 +705,8 @@ func TestXrayInstall_RetainsCompatibleNonLocalTarget(t *testing.T) {
 	oldCfg := setupInitialXrayConfig(t, "a2222222-2222-4333-8444-555555555555")
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), oldCfg...)
 	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
-	mgr.SetTargetRevalidator(func(ctx context.Context, _ ssh.SSHClient, host, selected string, ev *models.VLESSTargetScanEvidence) error {
-		return revalidateSelectedTarget(ctx, host, selected, ev, env)
+	mgr.SetTargetRevalidator(func(ctx context.Context, _ ssh.SSHClient, host string, scope RealityEndpointScope, ev *models.VLESSTargetScanEvidence) error {
+		return revalidateSelectedTarget(ctx, host, scope, ev, env)
 	})
 	probeCalled := false
 	mgr.SetVLESSProbeFunc(func(context.Context, string, models.VLESSRealityParams, time.Duration) (int64, error) {
