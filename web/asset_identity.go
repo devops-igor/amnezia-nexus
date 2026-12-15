@@ -79,6 +79,7 @@ var DeliveredAssets = []string{
 	"/static/js/policy_routing.js",
 	"/static/js/server_actions.js",
 	"/static/js/server_telemetry.js",
+	"/static/js/server_vless_sni.js",
 	"/static/js/settings.js",
 	"/static/js/settings_nav.js",
 	"/static/js/tables.js",

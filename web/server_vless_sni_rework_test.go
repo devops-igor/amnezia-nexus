@@ -1,0 +1,352 @@
+package web
+
+// Regression coverage for the SNI dialog's evidence guarantees: explicit SNI
+// choice before Install, truthful probe-attempt counts, and explicit
+// measurement presence in the scanner wire rendered by the dialog.
+//
+// These tests reuse the shipped-markup harness in
+// server_vless_sni_evidence_test.go (runVlessSniScript) and drive the real
+// scanner wire into the shipped renderer.
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/devops-igor/amnezia-nexus/internal/geodb"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
+)
+
+// TestVlessSniInstallRefusesUntouchedPrefill proves the install control itself
+// gates on an explicit SNI choice: after a scan, an untouched prefill posts no
+// install request and starts no progress; a clicked candidate and a deliberate
+// manual entry each post exactly one request with that exact target.
+func TestVlessSniInstallRefusesUntouchedPrefill(t *testing.T) {
+	runVlessSniScript(t, `
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    assert.strictEqual(input.value, 'gateway.icloud.com', 'the dialog starts with the shipped prefill');
+
+    const installCalls = [];
+    let scanCalls = 0;
+    pendingImpl = function(url, options) {
+        if (url.indexOf('/reality/scan-sni') !== -1) {
+            scanCalls++;
+            return Promise.resolve(jsonResponse(200, sshReport([okResult('ok-one.example.net')])));
+        }
+        if (url.indexOf('/install') !== -1) {
+            installCalls.push(JSON.parse(options.body));
+            return Promise.resolve(jsonResponse(200, { status: 'ok', log: ['VLESS installed'] }));
+        }
+        throw new Error('unexpected request ' + url);
+    };
+
+    await w.scanRealitySNI();
+    assert.strictEqual(scanCalls, 1, 'the scan must issue its own request');
+    assert.strictEqual(region.dataset.state, 'complete', 'the scan completes with a compatible candidate');
+    assert.strictEqual(input.value, 'gateway.icloud.com', 'a scan leaves the prefilled target untouched');
+
+    const requestsAfterScan = fetchCalls.length;
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 0, 'an untouched prefill after a scan must post no install request');
+    assert.strictEqual(fetchCalls.length, requestsAfterScan, 'refusing the submit must not issue any request');
+    assert(toasts.length > 0 && toasts[toasts.length - 1].message.indexOf('choose a candidate explicitly') !== -1,
+        'the refusal must tell the operator to choose a candidate explicitly');
+    assert.strictEqual(toasts[toasts.length - 1].type, 'warning',
+        'the refusal must be a warning toast');
+    assert.strictEqual(d.getElementById('installForm').classList.contains('hidden'), false,
+        'a refused submit must leave the installation form visible');
+    assert.strictEqual(d.getElementById('installProgress').classList.contains('hidden'), true,
+        'a refused submit must not start the progress view');
+    assert.strictEqual(d.getElementById('installBtn').disabled, false,
+        'a refused submit must leave the Install control usable');
+
+    // Positive control: an explicitly clicked candidate installs with that exact target.
+    useButtons()[0].click();
+    assert.strictEqual(input.value, 'ok-one.example.net', 'clicking a candidate sets the exact target');
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 1, 'a chosen candidate must post one install request');
+    assert.strictEqual(installCalls[0].protocol, 'vless', 'the install keeps the VLESS protocol contract');
+    assert.strictEqual(installCalls[0].vless_options.server_name, 'ok-one.example.net',
+        'the install must send the exact chosen candidate');
+    assert.strictEqual(String(installCalls[0].vless_options.port), '443', 'the install payload keeps the port');
+    assert.strictEqual(installCalls[0].vless_options.flow, 'xtls-rprx-vision', 'the install payload keeps the flow');
+
+    // Reopening the dialog clears the earlier session's choice: the value left
+    // in the field is not an explicit choice for the new install attempt.
+    w.openInstallModal('vless');
+    await w.scanRealitySNI();
+    assert.strictEqual(scanCalls, 2, 'the second scan issues a request');
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 1, 'a leftover field value after reopening must not install');
+
+    // Positive control: a deliberate manual entry installs with that exact target.
+    input.value = 'manual.example.com';
+    input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 2, 'a deliberate manual entry must post one install request');
+    assert.strictEqual(installCalls[1].vless_options.server_name, 'manual.example.com',
+        'the install must send the exact manual target');
+
+    // Other protocols keep their unchanged submit path with no SNI choice.
+    w.openInstallModal('awg');
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 3, 'a non-VLESS protocol still installs without an SNI choice');
+    assert.strictEqual(installCalls[2].protocol, 'awg', 'the non-VLESS payload stays unchanged');
+
+    console.log('VLESS_SNI_INSTALL_GATE_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, "VLESS_SNI_INSTALL_GATE_PASS")
+}
+
+// TestVlessSniScanDialogProbeCountsArePerRow proves each row shows its own
+// probe-attempt count (or explicit unavailable) and that the report meta never
+// presents an aggregate count as if it were per-candidate.
+func TestVlessSniScanDialogProbeCountsArePerRow(t *testing.T) {
+	runVlessSniScript(t, `
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    const report = sshReport([
+        okResult('retried.example.net', { sample_count: 2 }),
+        okResult('single.example.net', { sample_count: 1 }),
+        {
+            domain: 'geo-rejected.example.net',
+            status: 'rejected_geo_mismatch',
+            reason: 'server country=US (AS714), candidate country=NL (AS12345), non-CDN ASN',
+        },
+    ]);
+    pendingImpl = function() { return Promise.resolve(jsonResponse(200, report)); };
+    await w.scanRealitySNI();
+
+    assert.strictEqual(region.dataset.state, 'partial', 'the fixture is the partial state');
+    assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
+        'the report meta must not present a probe-attempt aggregate as a per-candidate count');
+    assert.strictEqual(metaEl.textContent.indexOf('Samples:'), -1,
+        'a report-level maximum must not be presented as a per-candidate sample count');
+
+    const retried = rowFor('retried.example.net');
+    const single = rowFor('single.example.net');
+    const geo = rowFor('geo-rejected.example.net');
+    assert(retried.textContent.indexOf('Probe attempts: 2') !== -1,
+        'a retried candidate must show its own two probe attempts');
+    assert.strictEqual(retried.textContent.indexOf('Probe attempts: 1'), -1,
+        'a retried candidate must not show another row count');
+    assert(single.textContent.indexOf('Probe attempts: 1') !== -1,
+        'a single-attempt candidate must show its own one probe attempt');
+    assert.strictEqual(single.textContent.indexOf('Probe attempts: 2'), -1,
+        'a single-attempt row must not inherit the report maximum');
+    assert(geo.textContent.indexOf('Probe attempts: Not measured') !== -1,
+        'a never-probed candidate must show an explicit unavailable count instead of a sibling count');
+
+    console.log('VLESS_SNI_PROBE_COUNTS_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, "VLESS_SNI_PROBE_COUNTS_PASS")
+}
+
+func vlessSniWebGeoDB() *geodb.GeoDB {
+	return geodb.NewGeoDBFromRanges([]geodb.IPRange{{
+		StartIP: 0x7F000001,
+		EndIP:   0x7F000001,
+		ASN:     13335,
+		Country: [2]byte{'U', 'S'},
+	}})
+}
+
+func startWebPinnedCurveScannerServer(t *testing.T, curves []tls.CurveID) (*httptest.Server, *x509.CertPool) {
+	t.Helper()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.TLS = &tls.Config{
+		NextProtos:       []string{"h2", "http/1.1"},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: curves,
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	return server, pool
+}
+
+func scannerWireJSON(t *testing.T, report *scanner.ScanReport) string {
+	t.Helper()
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal scanner report: %v", err)
+	}
+	return string(raw)
+}
+
+// TestVlessSniScanEvidenceWirePresenceToRenderer feeds a real scanner TCP
+// connect timeout through the scanner's JSON into the shipped renderer: the
+// negotiation checks were not performed and must render as Not measured, never
+// as measured TLS/X25519/ALPN negatives, while the TCP reason stays visible.
+func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
+	report, err := scanner.ScanSNI(context.Background(), "127.0.0.1", scanner.ScannerOptions{
+		Concurrency: 1,
+		Timeout:     2 * time.Second,
+		Domains:     []string{"127.0.0.1"},
+		GeoDB:       vlessSniWebGeoDB(),
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, context.DeadlineExceeded
+		},
+	})
+	if err != nil {
+		t.Fatalf("ScanSNI: %v", err)
+	}
+	wire := scannerWireJSON(t, report)
+	runVlessSniScript(t, fmt.Sprintf(`
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    const wire = %s;
+    pendingImpl = function() { return Promise.resolve(jsonResponse(200, wire)); };
+    await w.scanRealitySNI();
+
+    assert.strictEqual(region.dataset.state, 'all_rejected', 'a TCP timeout is a rejected candidate');
+    const row = rowFor('127.0.0.1');
+    assert(row, 'the timed-out candidate must be listed');
+    assert(row.textContent.indexOf('tcp dial failed') !== -1, 'the TCP reason must stay visible');
+    assert(row.textContent.indexOf('Rejected') !== -1, 'the row keeps its rejection badge');
+    assert(row.textContent.indexOf('TLS 1.3 Not measured') !== -1, 'an unperformed TLS 1.3 check must say Not measured');
+    assert(row.textContent.indexOf('X25519 Not measured') !== -1, 'an unperformed X25519 check must say Not measured');
+    assert(row.textContent.indexOf('ALPN Not measured') !== -1, 'an unperformed ALPN check must say Not measured');
+    assert.strictEqual(row.textContent.indexOf('TLS 1.3 ✗'), -1, 'a TCP timeout must not claim measured TLS 1.3 failure');
+    assert.strictEqual(row.textContent.indexOf('X25519 ✗'), -1, 'a TCP timeout must not claim measured X25519 failure');
+    assert.strictEqual(row.textContent.indexOf('ALPN — ✗'), -1, 'a TCP timeout must not claim measured ALPN failure');
+    assert(row.textContent.indexOf('Duration: Not measured') !== -1, 'no handshake duration was measured');
+    assert(row.textContent.indexOf('Probe attempts: 1') !== -1, 'the dial attempt that ran is counted');
+    assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
+        'the report meta must not present a probe-attempt aggregate as a per-candidate count');
+    assert.strictEqual(useButtons().length, 0, 'a rejected candidate offers no selection');
+
+    console.log('VLESS_SNI_WIRE_PRESENCE_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, wire), "VLESS_SNI_WIRE_PRESENCE_PASS")
+}
+
+// TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer distinguishes
+// a completed handshake's observed false (X25519 ✗) and observed 0 ms duration
+// from an unmeasured check and an absent duration.
+func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T) {
+	// A completed loopback handshake with a server offering only P-256: the
+	// scanner measured TLS 1.3, observed X25519=false and retried once.
+	server, rootCAs := startWebPinnedCurveScannerServer(t, []tls.CurveID{tls.CurveP256})
+	observed, err := scanner.ScanSNI(context.Background(), "127.0.0.1", scanner.ScannerOptions{
+		Concurrency: 1,
+		Timeout:     2 * time.Second,
+		Domains:     []string{"127.0.0.1"},
+		GeoDB:       vlessSniWebGeoDB(),
+		RootCAs:     rootCAs,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("ScanSNI (completed handshake): %v", err)
+	}
+	observedWire := scannerWireJSON(t, observed)
+	runVlessSniScript(t, fmt.Sprintf(`
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    const wire = %s;
+    pendingImpl = function() { return Promise.resolve(jsonResponse(200, wire)); };
+    await w.scanRealitySNI();
+
+    assert.strictEqual(region.dataset.state, 'all_rejected', 'the P-256-only candidate is rejected');
+    const row = rowFor('127.0.0.1');
+    assert(row, 'the completed-handshake candidate must be listed');
+    assert(row.textContent.indexOf('TLS 1.3 ✓') !== -1, 'a completed TLS 1.3 handshake is shown as observed true');
+    assert(row.textContent.indexOf('X25519 ✗') !== -1, 'a completed handshake that negotiated P-256 is shown as observed X25519 false');
+    assert(row.textContent.indexOf('ALPN h2 ✓') !== -1, 'the observed ALPN stays visible');
+    assert.strictEqual(row.textContent.indexOf('TLS 1.3 Not measured'), -1,
+        'observed TLS 1.3 must not be rendered as Not measured');
+    assert.strictEqual(row.textContent.indexOf('X25519 Not measured'), -1,
+        'observed X25519 must not be rendered as Not measured');
+    assert.strictEqual(row.textContent.indexOf('ALPN Not measured'), -1,
+        'observed ALPN must not be rendered as Not measured');
+    assert(/Duration: \d+ ms/.test(row.textContent), 'a completed handshake carries a numeric duration, including 0 ms');
+    assert(row.textContent.indexOf('Probe attempts: 2') !== -1, 'the curve retry is counted truthfully');
+
+    console.log('VLESS_SNI_OBSERVED_FALSE_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, observedWire), "VLESS_SNI_OBSERVED_FALSE_PASS")
+
+	// A scanner-shaped report whose completed handshake rounded to 0 ms: the
+	// observed zero stays distinct from an absent duration.
+	zero := int64(0)
+	zeroReport := scanner.ScanReport{
+		Scope:     "ssh_tunneled_proximity",
+		ScannedAt: time.Now().UTC(),
+		ServerIP:  "198.51.100.1",
+		Results: []scanner.ScanResult{{
+			Domain:              "zero.example.net",
+			Status:              "ok",
+			Country:             "US",
+			ASN:                 714,
+			RTTMS:               &zero,
+			TLS13:               true,
+			Curve:               "X25519",
+			X25519:              true,
+			ALPN:                "h2",
+			ALPNH2:              true,
+			NegotiationMeasured: true,
+			PassedGeoFilter:     true,
+			SampleCount:         1,
+			Reason:              "country match (US)",
+		}},
+	}
+	zeroWire := scannerWireJSON(t, &zeroReport)
+	runVlessSniScript(t, fmt.Sprintf(`
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    const wire = %s;
+    pendingImpl = function() { return Promise.resolve(jsonResponse(200, wire)); };
+    await w.scanRealitySNI();
+
+    assert.strictEqual(region.dataset.state, 'complete', 'the zero-duration candidate is compatible');
+    const row = rowFor('zero.example.net');
+    assert(row, 'the zero-duration candidate must be listed');
+    assert(row.textContent.indexOf('Duration: 0 ms') !== -1, 'an observed duration rounded to zero renders as 0 ms');
+    assert.strictEqual(row.textContent.indexOf('Duration: Not measured'), -1,
+        'an observed zero duration must not be rendered as not measured');
+    assert(row.textContent.indexOf('TLS 1.3 ✓') !== -1, 'the handshake checks are observed');
+    assert(row.textContent.indexOf('X25519 ✓') !== -1, 'the observed X25519 is shown');
+    assert(row.textContent.indexOf('ALPN h2 ✓') !== -1, 'the observed ALPN is shown');
+
+    console.log('VLESS_SNI_ZERO_DURATION_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, zeroWire), "VLESS_SNI_ZERO_DURATION_PASS")
+}

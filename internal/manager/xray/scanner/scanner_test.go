@@ -282,10 +282,10 @@ func TestRankScanResults_DirectProductionSort(t *testing.T) {
 	input := []ScanResult{
 		{Domain: "z-failed.com", Status: "dns_failed"},
 		{Domain: "b-failed.com", Status: "tls_failed"},
-		{Domain: "low-score.com", Status: "ok", ProximityScore: 40, RTTMS: 10},
-		{Domain: "high-score-slow.com", Status: "ok", ProximityScore: 100, RTTMS: 80},
-		{Domain: "high-score-fast.com", Status: "ok", ProximityScore: 100, RTTMS: 20},
-		{Domain: "mid-score.com", Status: "ok", ProximityScore: 80, RTTMS: 30},
+		{Domain: "low-score.com", Status: "ok", ProximityScore: 40, RTTMS: int64Ptr(10)},
+		{Domain: "high-score-slow.com", Status: "ok", ProximityScore: 100, RTTMS: int64Ptr(80)},
+		{Domain: "high-score-fast.com", Status: "ok", ProximityScore: 100, RTTMS: int64Ptr(20)},
+		{Domain: "mid-score.com", Status: "ok", ProximityScore: 80, RTTMS: int64Ptr(30)},
 		{Domain: "a-failed.com", Status: "rejected_geo_mismatch"},
 	}
 
