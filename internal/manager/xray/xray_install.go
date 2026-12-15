@@ -616,32 +616,25 @@ func (m *XrayManager) prepareConfigBytes(
 	shortIDs []string,
 	clients []XrayClient,
 	server *models.Server,
-	profile EngineProfile,
 ) ([]byte, int, string, string, []XrayClient, error) {
 	if existingCfgBytes == nil || existingParsed == nil || len(existingParsed.Inbounds) == 0 {
 		portHigh := 54321
-		endpoint, err := resolveInstallEndpoint(nil, server, profile, serverName, hasServerName)
-		if err != nil {
-			return nil, 0, "", "", nil, err
-		}
-		rendered, err := RenderXrayConfig(portPrimary, portHigh, endpoint.serverName, endpoint.dest, privB64, shortIDs, clients)
+		rendered, err := RenderXrayConfig(portPrimary, portHigh, serverName, netJoinHostPort(serverName, "443"), privB64, shortIDs, clients)
 		if err != nil {
 			return nil, 0, "", "", nil, fmt.Errorf("render xray config: %w", err)
 		}
-		return rendered, portPrimary, endpoint.serverName, flow, clients, nil
+		return rendered, portPrimary, serverName, flow, clients, nil
 	}
 
-	endpoint, err := resolveInstallEndpoint(existingParsed, server, profile, serverName, hasServerName)
-	if err != nil {
-		return nil, 0, "", "", nil, err
-	}
 	existingInbound := existingParsed.Inbounds[0]
 	existingReality := existingInbound.StreamSettings.RealitySettings
 
+	if !hasServerName {
+		serverName = resolveExistingServerName(existingReality, server, serverName)
+	}
 	if !hasPort {
 		portPrimary = resolveExistingPort(existingInbound, server, portPrimary)
 	}
-	serverName = endpoint.serverName
 	if !hasFlow {
 		flow = resolveExistingFlow(existingInbound, server, flow)
 	}
@@ -665,7 +658,7 @@ func (m *XrayManager) prepareConfigBytes(
 
 	// An SNI change writes the legacy dest field to the new target; a
 	// retained modern target, if any, stays exactly as written.
-	updatedDest := netJoinHostPort(endpoint.serverName, "443")
+	updatedDest := netJoinHostPort(serverName, "443")
 	updated, err := updateExistingConfig(existingCfgBytes, portPrimary, serverName, updatedDest, flow, portChanged, sniChanged, flowChanged)
 	if err != nil {
 		return nil, 0, "", "", nil, err
@@ -686,8 +679,10 @@ func updateExistingConfig(existingCfgBytes []byte, portPrimary int, serverName, 
 			if sniChanged {
 				if ss, ok := in0["streamSettings"].(map[string]any); ok {
 					if rs, ok := ss["realitySettings"].(map[string]any); ok {
+						oldName, oldDest := retainedRealityIdentity(rs)
 						rs["serverNames"] = []any{serverName}
 						rs["dest"] = dest
+						syncMirroredRealityInbounds(inbounds, oldName, oldDest, serverName, dest)
 					}
 				}
 			}
@@ -738,29 +733,33 @@ func (m *XrayManager) ensureConfigRecoverableBeforeUpload(ctx context.Context, c
 	return nil
 }
 
-// revalidateInstallTarget resolves the endpoint this install will apply (the
-// requested server_name, or the existing one when the request keeps it) and
-// revalidates it from the deployment-equivalent environment before any
-// configuration change. The destination the applied config dials is checked
-// too: the preflight has to measure the endpoint the runtime uses.
+// revalidateInstallTarget derives the REALITY listeners the selected engine
+// serves from the exact configuration bytes install is about to upload, and
+// revalidates the target from the deployment-equivalent environment before any
+// configuration change. Every listener the engine serves must present the
+// revalidated SNI and dial the destination the deployment host measured; a
+// configuration whose effective endpoint cannot be proved is refused here.
 func (m *XrayManager) revalidateInstallTarget(
 	ctx context.Context,
 	client ssh.SSHClient,
 	server *models.Server,
 	params map[string]any,
-	serverName string,
-	hasServerName bool,
-	existingParsed *XrayConfig,
+	appliedCfgBytes []byte,
 	profile EngineProfile,
 ) error {
-	endpoint, err := resolveInstallEndpoint(existingParsed, server, profile, serverName, hasServerName)
+	appliedParsed, err := ParseXrayConfig(appliedCfgBytes)
+	if err != nil {
+		return fmt.Errorf("%w: the applied configuration cannot be decoded: %v", ErrTargetRevalidation, err)
+	}
+	listeners, err := appliedRealityListeners(appliedParsed, profile)
 	if err != nil {
 		return err
 	}
-	if err := validateInstallEndpoint(endpoint, existingParsed, hasServerName); err != nil {
+	target, err := validateAppliedRealityEndpoints(listeners)
+	if err != nil {
 		return err
 	}
-	return m.revalidateTarget(ctx, client, server.Host, endpoint.serverName, extractVLESSTargetEvidence(params["vless_options"]))
+	return m.revalidateTarget(ctx, client, server.Host, target, extractVLESSTargetEvidence(params["vless_options"]))
 }
 
 // Install prepares the host, renders VLESS+REALITY configuration, and launches amnezia-xray.
@@ -803,33 +802,36 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 		return err
 	}
 
-	// Revalidate the selected deployment target from the deployment-equivalent
-	// environment before any configuration change is applied.
-	if err := m.revalidateInstallTarget(ctx, client, server, params, serverName, hasServerName, existingParsed, profile.Name); err != nil {
-		return err
-	}
-
-	// 4. Create directory structure
-	mkdirCmd := fmt.Sprintf("mkdir -p %s && chmod 0700 %s", ssh.EscapeShellArg(XrayConfigDir), ssh.EscapeShellArg(XrayConfigDir))
-	if _, errOut, code, err := client.RunSudoCommand(ctx, mkdirCmd); err != nil || code != 0 {
-		return fmt.Errorf("failed to create xray config directory (code %d): %s: %w", code, errOut, err)
-	}
-
-	// 5. Pre-pull / validate container image BEFORE mutating live configuration on disk.
-	if err := m.pullImage(ctx, client, profile.Image); err != nil {
-		return err
-	}
-
-	// 6. Render or preserve and upload config.json
+	// 4. Render or preserve the exact configuration bytes this install applies.
+	// Preparing in memory before any host mutation lets the preflight below
+	// derive the effective endpoint from the bytes that will be written rather
+	// than from a parallel reading of the retained config.
 	cfgBytes, portPrimary, serverName, flow, clients, err := m.prepareConfigBytes(
 		existingCfgBytes, existingParsed, portPrimary, serverName, flow,
 		hasPort, hasServerName, hasFlow, privB64, shortIDs, clients, server,
-		profile.Name,
 	)
 	if err != nil {
 		return err
 	}
 
+	// Revalidate every REALITY listener of the applied configuration from the
+	// deployment-equivalent environment before any configuration change.
+	if err := m.revalidateInstallTarget(ctx, client, server, params, cfgBytes, profile.Name); err != nil {
+		return err
+	}
+
+	// 5. Create directory structure
+	mkdirCmd := fmt.Sprintf("mkdir -p %s && chmod 0700 %s", ssh.EscapeShellArg(XrayConfigDir), ssh.EscapeShellArg(XrayConfigDir))
+	if _, errOut, code, err := client.RunSudoCommand(ctx, mkdirCmd); err != nil || code != 0 {
+		return fmt.Errorf("failed to create xray config directory (code %d): %s: %w", code, errOut, err)
+	}
+
+	// 6. Pre-pull / validate container image BEFORE mutating live configuration on disk.
+	if err := m.pullImage(ctx, client, profile.Image); err != nil {
+		return err
+	}
+
+	// 7. Upload the exact prepared config.json
 	if err := client.UploadSudoFile(ctx, XrayConfigPath, cfgBytes, 0600); err != nil {
 		if len(existingCfgBytes) > 0 {
 			recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)

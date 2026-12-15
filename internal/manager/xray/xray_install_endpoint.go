@@ -2,133 +2,217 @@ package xray
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
-
-	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
-// installEndpoint is the REALITY endpoint the configuration that install
-// applies actually uses: the SNI clients present and the destination host:port
-// the runtime dials. Config preparation and target revalidation both derive it
-// from resolveInstallEndpoint, so the endpoint that is checked cannot drift
-// from the endpoint that is written.
-type installEndpoint struct {
+// appliedRealityListener is one REALITY listener the selected engine serves
+// from the configuration install applies: the SNI it presents and the
+// destination it dials under that engine's own builder semantics.
+type appliedRealityListener struct {
+	inbound    int
 	serverName string
 	dest       string
 }
 
-// resolveInstallEndpoint returns the effective REALITY endpoint of the
-// configuration install will apply for the selected engine profile.
+// appliedRealityListeners derives every REALITY listener the selected engine
+// will serve from the configuration that install applies, reading each field
+// the way that engine's config builder reads it. The applied bytes are the
+// authority: nothing here reinterprets the retained config with a different
+// reading, so the endpoint that is checked cannot drift from the endpoint the
+// runtime serves.
 //
-// A fresh config and an SNI change both write dest = serverName:443; otherwise
-// the destination retained in the existing config is kept as written. The
-// selected engine decides what the applied config actually dials: the modern
-// engine replaces dest with a present realitySettings.target, while the legacy
-// engine reads only dest. The retained config is the one the runtime reads, so
-// its effective destination is the endpoint that must be measured.
-func resolveInstallEndpoint(existingParsed *XrayConfig, server *models.Server, profile EngineProfile, requestedSNI string, hasServerName bool) (installEndpoint, error) {
-	sni := requestedSNI
-	writtenDest := netJoinHostPort(sni, "443")
-	if existingParsed == nil || len(existingParsed.Inbounds) == 0 {
-		return installEndpoint{serverName: sni, dest: writtenDest}, nil
+// The modern engine (pinned v26.10.31, infra/conf/transport_security.go)
+// replaces dest with realitySettings.target whenever the field is present —
+// explicit JSON null is present bytes, replaces dest, and compiles to the
+// localhost:0 dial — while the legacy engine (v1.8.24) has no target field and
+// reads only dest. Every retained REALITY inbound is returned because the
+// engine selector decides what each of them dials.
+func appliedRealityListeners(cfg *XrayConfig, profile EngineProfile) ([]appliedRealityListener, error) {
+	if cfg == nil || len(cfg.Inbounds) == 0 {
+		return nil, fmt.Errorf("%w: the applied configuration has no inbound to verify", ErrTargetRevalidation)
 	}
-	reality := existingParsed.Inbounds[0].StreamSettings.RealitySettings
-	if !hasServerName {
-		sni = resolveExistingServerName(reality, server, requestedSNI)
+	var listeners []appliedRealityListener
+	for i, inbound := range cfg.Inbounds {
+		listener, ok, err := deriveAppliedRealityListener(i, inbound, profile)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			listeners = append(listeners, listener)
+		}
 	}
-	sniChanged := hasServerName && (len(reality.ServerNames) == 0 || reality.ServerNames[0] != sni)
-	if !sniChanged {
-		writtenDest = reality.Dest
+	if len(listeners) == 0 {
+		return nil, fmt.Errorf("%w: the applied configuration has no REALITY inbound to verify", ErrTargetRevalidation)
 	}
-	dest, err := effectiveRealityDestination(reality, profile, writtenDest)
-	if err != nil {
-		return installEndpoint{}, err
+	if listeners[0].inbound != 0 {
+		return nil, fmt.Errorf("%w: the applied configuration's first inbound is not a REALITY listener", ErrTargetRevalidation)
 	}
-	return installEndpoint{serverName: sni, dest: dest}, nil
+	return listeners, nil
 }
 
-// effectiveRealityDestination returns the destination the selected engine
-// dials when the applied configuration carries writtenDest in its legacy dest
-// field. The modern engine (pinned v26.10.31) replaces dest with
-// realitySettings.target whenever that field is present, and its REALITY
-// server dials the compiled destination; the legacy engine (v1.8.24) reads
-// only dest. An override the engine would dial but this package cannot decode
-// is an error, never a silent fallback to dest.
-func effectiveRealityDestination(reality XrayRealitySettings, profile EngineProfile, writtenDest string) (string, error) {
+// deriveAppliedRealityListener derives one inbound when it is a REALITY
+// listener the selected engine serves, or reports that the inbound serves no
+// REALITY dial.
+func deriveAppliedRealityListener(index int, inbound XrayInbound, profile EngineProfile) (appliedRealityListener, bool, error) {
+	stream := inbound.StreamSettings
+	if !strings.EqualFold(stream.Security, "reality") {
+		return appliedRealityListener{}, false, nil
+	}
+	reality := stream.RealitySettings
+	dest, err := realityDialDestination(reality, profile)
+	if err != nil {
+		return appliedRealityListener{}, false, fmt.Errorf("%w: inbound %d: %v", ErrTargetRevalidation, index, err)
+	}
+	name := ""
+	if len(reality.ServerNames) > 0 {
+		name = strings.TrimSpace(reality.ServerNames[0])
+	}
+	return appliedRealityListener{inbound: index, serverName: name, dest: dest}, true, nil
+}
+
+// realityDialDestination returns the destination the selected engine's config
+// builder compiles for one REALITY inbound.
+func realityDialDestination(reality XrayRealitySettings, profile EngineProfile) (string, error) {
 	if profile != EngineProfileModernPQ {
-		return writtenDest, nil
+		return legacyRealityDestination(reality.Dest)
 	}
-	target, present, err := modernRealityTarget(reality.Target)
+	return modernRealityDialDestination(reality)
+}
+
+// legacyRealityDestination is the destination the legacy builder reads: only
+// its dest field, which must name something to dial.
+func legacyRealityDestination(dest string) (string, error) {
+	if strings.TrimSpace(dest) == "" {
+		return "", errors.New(`the legacy engine reads an empty "dest"`)
+	}
+	return dest, nil
+}
+
+// modernRealityDialDestination mirrors the modern builder's field semantics:
+// target wins over dest whenever present, a bare port number becomes
+// localhost:<port>, an explicit JSON null decodes as the zero port the engine
+// compiles, and only an empty or "tcp" dial type is verifiable here.
+func modernRealityDialDestination(reality XrayRealitySettings) (string, error) {
+	raw, label, err := modernRealityDestinationSource(reality)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrTargetRevalidation, err)
+		return "", err
 	}
-	if present {
-		return target, nil
+	dest, err := decodeModernRealityDestination(raw, label)
+	if err != nil {
+		return "", err
 	}
-	return writtenDest, nil
+	return resolveModernDialType(reality.Type, dest, label)
 }
 
-// modernRealityTarget decodes the modern realitySettings.target field the way
-// the pinned engine config builder does: a host:port string, or a bare port
-// number which the engine turns into localhost:<port>. A JSON null is absent.
-func modernRealityTarget(raw *json.RawMessage) (string, bool, error) {
-	if raw == nil {
-		return "", false, nil
+// modernRealityDestinationSource selects the JSON destination value the modern
+// builder reads: realitySettings.target whenever the field is present,
+// otherwise dest. Presence is byte presence, so explicit JSON null is the
+// value the builder uses rather than an omitted field.
+func modernRealityDestinationSource(reality XrayRealitySettings) (json.RawMessage, string, error) {
+	if len(reality.Target) > 0 {
+		return reality.Target, "realitySettings.target " + strings.TrimSpace(string(reality.Target)), nil
 	}
-	var hostPort string
-	if err := json.Unmarshal(*raw, &hostPort); err == nil {
-		return hostPort, true, nil
+	if strings.TrimSpace(reality.Dest) == "" {
+		return nil, "", errors.New(`the modern engine has neither "target" nor "dest" to dial`)
 	}
+	raw, _ := json.Marshal(reality.Dest)
+	return raw, fmt.Sprintf("dest %q", reality.Dest), nil
+}
+
+// resolveModernDialType mirrors the modern builder's type derivation on the
+// decoded destination: an explicit type is kept, and an unset type becomes
+// "tcp" only for a host:port (or a port number, after the localhost prefix).
+// A unix path or an explicit non-tcp type cannot be measured here.
+func resolveModernDialType(configuredType, dest, label string) (string, error) {
+	if configuredType != "" {
+		if configuredType != "tcp" {
+			return "", fmt.Errorf("realitySettings.type %q cannot be verified; only a tcp dial can be measured", configuredType)
+		}
+		return dest, nil
+	}
+	if strings.HasPrefix(dest, "@") || strings.HasPrefix(dest, "/") {
+		return "", fmt.Errorf("%s is not a destination host:port the engine can dial over tcp", label)
+	}
+	if _, err := strconv.Atoi(dest); err == nil {
+		dest = "localhost:" + dest
+	}
+	if _, _, err := net.SplitHostPort(dest); err != nil {
+		return "", fmt.Errorf("%s is not a destination host:port the engine can dial", label)
+	}
+	return dest, nil
+}
+
+// decodeModernRealityDestination mirrors the modern builder's dest decoding:
+// a JSON number decodes as a uint16 port, otherwise the value decodes as a
+// string. JSON null decodes into the untouched zero uint16 without error,
+// which is the engine's localhost:0 dial; malformed value shapes are refused
+// here instead of silently becoming an empty destination.
+func decodeModernRealityDestination(raw json.RawMessage, label string) (string, error) {
 	var port uint16
-	if err := json.Unmarshal(*raw, &port); err != nil {
-		return "", false, fmt.Errorf("realitySettings.target %s is not a destination host:port or a port number", strings.TrimSpace(string(*raw)))
+	if err := json.Unmarshal(raw, &port); err == nil {
+		return strconv.Itoa(int(port)), nil
 	}
-	return "localhost:" + strconv.Itoa(int(port)), true, nil
+	var dest string
+	if err := json.Unmarshal(raw, &dest); err != nil || dest == "" {
+		return "", fmt.Errorf("%s is not a destination host:port or a port number", label)
+	}
+	return dest, nil
 }
 
-// validateInstallEndpoint refuses when the applied configuration would dial an
-// endpoint that the deployment-host revalidation does not measure. Revalidation
-// resolves the effective SNI on the deployment host and probes every resolved
-// address on port 443 with that SNI, so the applied destination must be exactly
-// that hostname on port 443. A retained destination that names a different
-// host, a different port, an IP literal or no dialable host:port cannot be
-// covered and is refused before any configuration change rather than rewritten.
-func validateInstallEndpoint(endpoint installEndpoint, existingParsed *XrayConfig, hasServerName bool) error {
-	target := strings.TrimSuffix(strings.TrimSpace(endpoint.serverName), ".")
+// validateAppliedRealityEndpoints refuses when any REALITY listener the
+// selected engine serves from the applied configuration would dial a
+// destination or present an SNI that the deployment-host revalidation does not
+// measure. Revalidation resolves the primary listener's SNI on the deployment
+// host and probes every resolved address on port 443 with that SNI, so every
+// listener must present that same SNI and dial that same hostname on port 443.
+// A retained destination that names a different host, a different port, an IP
+// literal or no dialable host:port cannot be covered and is refused before any
+// configuration change rather than rewritten.
+func validateAppliedRealityEndpoints(listeners []appliedRealityListener) (string, error) {
+	primary := listeners[0]
+	target := strings.TrimSuffix(strings.TrimSpace(primary.serverName), ".")
 	if target == "" {
-		return fmt.Errorf("%w: no target hostname was selected", ErrTargetRevalidation)
+		if strings.TrimSpace(primary.serverName) == "" {
+			return "", fmt.Errorf("%w: the applied configuration names no server_name on inbound %d, so the presented SNI cannot be verified",
+				ErrTargetRevalidation, primary.inbound)
+		}
+		return "", fmt.Errorf("%w: no target hostname was selected", ErrTargetRevalidation)
 	}
-	if err := validateRetainedServerName(existingParsed, hasServerName); err != nil {
-		return err
+	for _, listener := range listeners {
+		if err := validateAppliedRealityListener(listener, target); err != nil {
+			return "", err
+		}
 	}
-	host, port, err := net.SplitHostPort(strings.TrimSpace(endpoint.dest))
+	return target, nil
+}
+
+// validateAppliedRealityListener checks one REALITY listener of the applied
+// configuration against the target the deployment host measured.
+func validateAppliedRealityListener(listener appliedRealityListener, target string) error {
+	name := strings.TrimSuffix(strings.TrimSpace(listener.serverName), ".")
+	if name == "" {
+		return fmt.Errorf("%w: inbound %d names no server_name, so the presented SNI cannot be verified", ErrTargetRevalidation, listener.inbound)
+	}
+	if !strings.EqualFold(name, target) {
+		return fmt.Errorf("%w: inbound %d presents SNI %q, not the revalidated target %q",
+			ErrTargetRevalidation, listener.inbound, listener.serverName, target)
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listener.dest))
 	if err != nil || host == "" || port == "" {
-		return fmt.Errorf("%w: destination %q is not a dialable host:port", ErrTargetRevalidation, endpoint.dest)
+		return fmt.Errorf("%w: destination %q of inbound %d is not a dialable host:port",
+			ErrTargetRevalidation, listener.dest, listener.inbound)
 	}
 	if !strings.EqualFold(strings.TrimSuffix(host, "."), target) {
-		return fmt.Errorf("%w: destination %q is not the revalidated target %q; the endpoint the runtime dials cannot be verified",
-			ErrTargetRevalidation, endpoint.dest, target)
+		return fmt.Errorf("%w: inbound %d destination %q is not the revalidated target %q; the endpoint the runtime dials cannot be verified",
+			ErrTargetRevalidation, listener.inbound, listener.dest, target)
 	}
 	if portNumber, err := strconv.Atoi(port); err != nil || portNumber != 443 {
-		return fmt.Errorf("%w: destination %q uses port %s; only the measured port 443 can be verified",
-			ErrTargetRevalidation, endpoint.dest, port)
-	}
-	return nil
-}
-
-// validateRetainedServerName refuses when the retained configuration is kept
-// without a requested SNI and names no server_name, because the SNI the
-// runtime presents then cannot be established from the config that is applied.
-func validateRetainedServerName(existingParsed *XrayConfig, hasServerName bool) error {
-	if existingParsed == nil || hasServerName || len(existingParsed.Inbounds) == 0 {
-		return nil
-	}
-	serverNames := existingParsed.Inbounds[0].StreamSettings.RealitySettings.ServerNames
-	if len(serverNames) == 0 || strings.TrimSpace(serverNames[0]) == "" {
-		return fmt.Errorf("%w: the retained configuration names no server_name, so the presented SNI cannot be verified", ErrTargetRevalidation)
+		return fmt.Errorf("%w: inbound %d destination %q uses port %s; only the measured port 443 can be verified",
+			ErrTargetRevalidation, listener.inbound, listener.dest, port)
 	}
 	return nil
 }

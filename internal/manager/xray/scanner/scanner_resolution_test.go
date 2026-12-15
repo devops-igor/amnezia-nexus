@@ -363,12 +363,12 @@ func dnsNS(zone string) string {
 
 // verboseReply renders one resolver reply with its header, flags and the answer
 // and authority sections, the shape `host -v` and dig print.
-func verboseReply(family addressFamily, status, flags string, answers, authority []string) string {
+func verboseReply(qname string, family addressFamily, status, flags string, answers, authority []string) string {
 	var b strings.Builder
 	b.WriteString(";; ->>HEADER<<- opcode: QUERY, status: " + status + ", id: 4242\n")
 	b.WriteString(";; flags: " + flags + "; QUERY: 1, ANSWER: " + strconv.Itoa(len(answers)) +
 		", AUTHORITY: " + strconv.Itoa(len(authority)) + ", ADDITIONAL: 0\n\n")
-	b.WriteString(";; QUESTION SECTION:\n;query.example.			IN	" + string(family) + "\n\n")
+	b.WriteString(";; QUESTION SECTION:\n;" + qname + ".			IN	" + string(family) + "\n\n")
 	if len(answers) > 0 {
 		b.WriteString(";; ANSWER SECTION:\n" + strings.Join(answers, "\n") + "\n\n")
 	}
@@ -382,173 +382,8 @@ func verboseReply(family addressFamily, status, flags string, answers, authority
 // Received lines BIND prints around the sections.
 func hostVerboseReply(domain string, family addressFamily, status string, answers, authority []string) string {
 	return "Trying \"" + domain + "\"\n" +
-		verboseReply(family, status, "qr rd ra", answers, authority) +
+		verboseReply(domain, family, status, "qr rd ra", answers, authority) +
 		"Received 61 bytes from 127.0.0.53#53 in 18 ms\n"
-}
-
-// TestParseFamilyObservationClassifiesTerminalAnswers pins the reply
-// classification at the parser boundary: a terminal positive answer, a proven
-// terminal negative answer (with or without an alias chain), and every
-// unfinished shape that must refuse instead of reading as an empty family.
-func TestParseFamilyObservationClassifiesTerminalAnswers(t *testing.T) {
-	const zone = "example.com"
-	const aaaa = addressFamilyV6
-	tests := []struct {
-		name    string
-		family  addressFamily
-		stdout  string
-		code    int
-		wantIPs string
-		wantErr string
-	}{
-		{
-			name:    "terminal A answer",
-			family:  addressFamilyV4,
-			stdout:  verboseReply(addressFamilyV4, "NOERROR", "qr rd ra", []string{dnsRecord(zone, "A", "192.0.2.9")}, nil),
-			wantIPs: "192.0.2.9",
-		},
-		{
-			name:   "terminal negative answer with SOA",
-			family: aaaa,
-			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra", nil, []string{dnsSOA(zone)}),
-		},
-		{
-			name:   "terminal negative answer at the end of an alias chain",
-			family: aaaa,
-			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
-				[]string{dnsRecord(zone, "CNAME", "target.example.net.")}, []string{dnsSOA("example.net")}),
-		},
-		{
-			name:   "alias chain to a terminal positive answer",
-			family: addressFamilyV4,
-			stdout: verboseReply(addressFamilyV4, "NOERROR", "qr rd ra",
-				[]string{dnsRecord(zone, "CNAME", "target.example.net."), dnsRecord("target.example.net", "A", "192.0.2.9")}, nil),
-			wantIPs: "192.0.2.9",
-		},
-		{
-			name:    "delegation with NS authority is not a negative answer",
-			family:  aaaa,
-			stdout:  verboseReply(aaaa, "NOERROR", "qr rd", nil, []string{dnsNS(zone)}),
-			wantErr: "delegation (NS)",
-		},
-		{
-			name:    "delegation authority refuses even beside a SOA",
-			family:  aaaa,
-			stdout:  verboseReply(aaaa, "NOERROR", "qr rd", nil, []string{dnsSOA(zone), dnsNS(zone)}),
-			wantErr: "delegation (NS)",
-		},
-		{
-			name:   "alias chain without a terminal answer refuses",
-			family: aaaa,
-			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
-				[]string{dnsRecord(zone, "CNAME", "target.example.net.")}, nil),
-			wantErr: "alias chain has no terminal answer",
-		},
-		{
-			name:    "empty answer without SOA proof refuses",
-			family:  aaaa,
-			stdout:  verboseReply(aaaa, "NOERROR", "qr rd ra", nil, nil),
-			wantErr: "no terminal negative answer",
-		},
-		{
-			name:    "truncated reply refuses even with an answer",
-			family:  addressFamilyV4,
-			stdout:  verboseReply(addressFamilyV4, "NOERROR", "qr rd ra tc", []string{dnsRecord(zone, "A", "192.0.2.9")}, nil),
-			wantErr: "truncated",
-		},
-		{
-			name:    "non-NOERROR status refuses",
-			family:  aaaa,
-			stdout:  verboseReply(aaaa, "SERVFAIL", "qr rd ra", nil, []string{dnsSOA(zone)}),
-			wantErr: "status SERVFAIL",
-		},
-		{
-			name:    "non-zero exit refuses",
-			family:  aaaa,
-			stdout:  "Host example.com not found: 2(SERVFAIL)\n",
-			code:    1,
-			wantErr: "resolver exited 1",
-		},
-		{
-			name:    "output without a header refuses",
-			family:  aaaa,
-			stdout:  "example.com has no AAAA record\n",
-			wantErr: "no DNS response",
-		},
-		{
-			name:    "header without a status refuses",
-			family:  aaaa,
-			stdout:  ";; ->>HEADER<<- opcode: QUERY, id: 7\n",
-			wantErr: "no DNS status",
-		},
-		{
-			name:   "unexpected record type in the answer refuses",
-			family: aaaa,
-			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
-				[]string{dnsRecord(zone, "TXT", `"text"`)}, []string{dnsSOA(zone)}),
-			wantErr: "unexpected TXT record",
-		},
-		{
-			name:   "answer record of the other family refuses",
-			family: aaaa,
-			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
-				[]string{dnsRecord(zone, "AAAA", "192.0.2.9")}, nil),
-			wantErr: "unrecognized AAAA answer",
-		},
-		{
-			name:   "malformed answer record refuses",
-			family: aaaa,
-			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
-				[]string{"truncated-record"}, []string{dnsSOA(zone)}),
-			wantErr: "unrecognized answer record",
-		},
-		{
-			name:   "malformed authority record refuses",
-			family: aaaa,
-			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra",
-				nil, []string{"not-a-record"}),
-			wantErr: "unrecognized authority record",
-		},
-		{
-			name:   "the final reply block is the one classified",
-			family: aaaa,
-			stdout: verboseReply(aaaa, "SERVFAIL", "qr rd ra", nil, nil) +
-				verboseReply(aaaa, "NOERROR", "qr rd ra", nil, []string{dnsSOA(zone)}),
-		},
-		{
-			name:   "an earlier terminal block does not hide the final referral",
-			family: aaaa,
-			stdout: verboseReply(aaaa, "NOERROR", "qr rd ra", nil, []string{dnsSOA(zone)}) +
-				verboseReply(aaaa, "NOERROR", "qr rd", nil, []string{dnsNS(zone)}),
-			wantErr: "delegation (NS)",
-		},
-		{
-			name:   "OPT pseudosection and comments are ignored",
-			family: aaaa,
-			stdout: ";; Got answer:\n" + verboseReply(aaaa, "NOERROR", "qr rd ra", nil, []string{dnsSOA(zone)}) +
-				";; OPT PSEUDOSECTION:\n; EDNS: version: 0, flags:; udp: 65494\n",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ips, err := parseFamilyObservation(tt.family, tt.stdout, tt.code)
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("error = %v, want it to name %q", err, tt.wantErr)
-				}
-				if len(ips) != 0 {
-					t.Fatalf("ips = %v, want none on a refusal", ipStrings(ips))
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("parseFamilyObservation: %v", err)
-			}
-			if got := strings.Join(ipStrings(ips), ","); got != tt.wantIPs {
-				t.Fatalf("ips = %q, want %q", got, tt.wantIPs)
-			}
-		})
-	}
 }
 
 // TestResolveOnHostReportsEachAddressFamilySeparately pins the deployment-host
@@ -627,6 +462,45 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 		}
 		if got := strings.Join(ipStrings(ips), ","); got != "2001:db8::20" {
 			t.Fatalf("resolved = %q, want the AAAA answer", got)
+		}
+	})
+
+	t.Run("an AAAA alias resolved into another zone with only the source-zone SOA refuses", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR",
+				[]string{dnsRecord(domain, "CNAME", "origin.example.net.")}, []string{dnsSOA(domain)}), 0)}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil {
+			t.Fatal("an SOA for the source zone does not prove absence at the alias destination")
+		}
+		for _, want := range []string{"IPv6 (AAAA)", "does not cover the destination", "origin.example.net"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want it to name %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("a covering SOA with same-zone NS is valid Type 1 NODATA", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", nil, []string{dnsSOA(domain), dnsNS(domain)}), 0)}
+		ips, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err != nil {
+			t.Fatalf("ResolveOnHost (Type 1 NODATA): %v", err)
+		}
+		if got := strings.Join(ipStrings(ips), ","); got != "192.0.2.9" {
+			t.Fatalf("resolved = %q, want the A answer", got)
+		}
+	})
+
+	t.Run("a covering SOA with a child-zone referral NS refuses", func(t *testing.T) {
+		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV6, "NOERROR", nil, []string{dnsSOA(domain), dnsNS("sub.example.com")}), 0)}
+		_, err := ResolveOnHost(stub)(context.Background(), domain)
+		if err == nil || !strings.Contains(err.Error(), "delegation (NS)") {
+			t.Fatalf("error = %v, want a referral refusal", err)
 		}
 	})
 
@@ -762,7 +636,7 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 	t.Run("dig fallback proves terminal answers with the authority section", func(t *testing.T) {
 		dig := func(family addressFamily, status string, answers, authority []string) dnsCommandReply {
 			return dnsCommandReply{
-				out:  ";; Got answer:\n" + verboseReply(family, status, "qr rd ra", answers, authority),
+				out:  ";; Got answer:\n" + verboseReply(domain, family, status, "qr rd ra", answers, authority),
 				code: 0,
 			}
 		}
@@ -788,6 +662,19 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 		_, err = ResolveOnHost(&dnsCommandSSHStub{replies: replies})(context.Background(), domain)
 		if err == nil || !strings.Contains(err.Error(), "delegation (NS)") {
 			t.Fatalf("error = %v, want a delegation refusal from the dig path", err)
+		}
+		replies[hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6)] = dig(addressFamilyV6, "NOERROR",
+			[]string{dnsRecord(domain, "CNAME", "origin.example.net.")}, []string{dnsSOA(domain)})
+		_, err = ResolveOnHost(&dnsCommandSSHStub{replies: replies})(context.Background(), domain)
+		if err == nil || !strings.Contains(err.Error(), "does not cover the destination") {
+			t.Fatalf("error = %v, want an unrelated-SOA refusal from the dig path", err)
+		}
+		replies[hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6)] = dig(addressFamilyV6, "NOERROR",
+			nil, []string{dnsSOA(domain), dnsNS(domain)})
+		if ips, err := ResolveOnHost(&dnsCommandSSHStub{replies: replies})(context.Background(), domain); err != nil {
+			t.Fatalf("ResolveOnHost (dig Type 1 NODATA): %v", err)
+		} else if got := strings.Join(ipStrings(ips), ","); got != "192.0.2.9" {
+			t.Fatalf("resolved = %q, want the A answer", got)
 		}
 		replies[hostFamilyLookupCommand(hostResolverToolDig, domain, addressFamilyV6)] = dig(addressFamilyV6, "SERVFAIL", nil, nil)
 		_, err = ResolveOnHost(&dnsCommandSSHStub{replies: replies})(context.Background(), domain)

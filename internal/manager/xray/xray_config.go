@@ -65,17 +65,22 @@ type XrayStreamSettings struct {
 //nolint:revive
 type XrayRealitySettings struct {
 	Show bool `json:"show"`
-	// Target is the modern engine's destination override. It is kept raw
-	// because the engine accepts either a host:port string or a bare port
-	// number, and a JSON null means the field is absent. The modern engine
-	// replaces the legacy dest with target whenever target is present, so a
-	// retained config's effective destination cannot be read from dest alone.
-	Target      *json.RawMessage `json:"target,omitempty"`
-	Dest        string           `json:"dest"`
-	Xver        int              `json:"xver"`
-	ServerNames []string         `json:"serverNames"`
-	PrivateKey  string           `json:"privateKey"`
-	ShortIDs    []string         `json:"shortIds"`
+	// Target is the modern engine's destination override, kept as a value
+	// json.RawMessage so presence is preserved: an omitted field is nil while
+	// an explicit JSON null is present bytes, which the modern config builder
+	// treats as a destination override. The engine accepts a host:port string
+	// or a bare port number, and replaces dest with target whenever the field
+	// is present, so a retained config's effective destination cannot be read
+	// from dest alone.
+	Target json.RawMessage `json:"target,omitempty"`
+	// Type is the compiled dial type the modern builder derives when unset;
+	// anything other than an empty value or "tcp" cannot be measured here.
+	Type        string   `json:"type,omitempty"`
+	Dest        string   `json:"dest"`
+	Xver        int      `json:"xver"`
+	ServerNames []string `json:"serverNames"`
+	PrivateKey  string   `json:"privateKey"`
+	ShortIDs    []string `json:"shortIds"`
 }
 
 //nolint:revive

@@ -26,12 +26,12 @@ func assertRetainedTarget(t *testing.T, cfgBytes []byte, want string) {
 	t.Helper()
 	parsed := mustParseXrayConfig(t, cfgBytes)
 	raw := parsed.Inbounds[0].StreamSettings.RealitySettings.Target
-	if raw == nil {
+	if len(raw) == 0 {
 		t.Fatal("retained realitySettings.target is absent; want it kept as written")
 	}
 	var got string
-	if err := json.Unmarshal(*raw, &got); err != nil {
-		t.Fatalf("unmarshal retained target %s: %v", string(*raw), err)
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal retained target %s: %v", string(raw), err)
 	}
 	if got != want {
 		t.Fatalf("retained target = %q, want %q", got, want)
@@ -234,31 +234,92 @@ func TestXrayInstall_AppliesMatchedModernAndLegacyRealityDestinations(t *testing
 		assertRetainedTarget(t, uploaded, newSNI+":443")
 	})
 
-	t.Run("null modern target falls back to the legacy dest", func(t *testing.T) {
+	t.Run("modern engine refuses an explicit null target before upload", func(t *testing.T) {
 		const target = "null-target.example.net"
 		retained := retainedRealityConfigWith(t, []string{target}, target+":443", map[string]any{"target": nil})
+		mockSSH, server, calls, err := installWithRetainedConfig(t, 996, retained,
+			map[string]any{"port": 8444, "engine_profile": "modern_pq"})
+		if !errors.Is(err, ErrTargetRevalidation) {
+			t.Fatalf("error = %v, want ErrTargetRevalidation for an explicit null modern target", err)
+		}
+		// The pinned modern builder replaces dest with the present null bytes
+		// and compiles the zero port, so the server would dial localhost:0
+		// instead of the revalidated origin.
+		for _, want := range []string{"localhost:0", target} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want it to name %q", err.Error(), want)
+			}
+		}
+		if *calls != 0 {
+			t.Fatalf("revalidation called %d times, want refusal before any target lookup", *calls)
+		}
+		if cmds := mockSSH.issuedDNSCommands(); len(cmds) != 0 {
+			t.Fatalf("DNS commands = %v, want none before the refusal", cmds)
+		}
+		assertInstallUnmutated(t, mockSSH.mockXraySSHClient, retained, server)
+		parsed := mustParseXrayConfig(t, mockSSH.files[XrayConfigPath])
+		if got := string(parsed.Inbounds[0].StreamSettings.RealitySettings.Target); got != "null" {
+			t.Fatalf("retained target = %q, want the explicit null kept as written", got)
+		}
+	})
+
+	t.Run("modern engine with target omitted falls back to dest and installs", func(t *testing.T) {
+		const target = "omitted-target.example.net"
+		retained := retainedRealityConfigWith(t, []string{target}, target+":443", nil)
 		mockSSH := &dnsAnsweringSSH{mockXraySSHClient: newMockXraySSHClient(), replies: dnsReplies(target)}
 		cert, rootCAs := revalidationTestCertificate(t, target)
 		good := startRevalidationTLSServer(t, cert, nil)
-		_, dialed, err := installWithDeploymentDNS(t, 996, retained,
+		_, dialed, err := installWithDeploymentDNS(t, 998, retained,
 			map[string]any{"port": 8444, "engine_profile": "modern_pq"},
 			mockSSH, map[string]string{"192.0.2.9": good}, rootCAs)
 		if err != nil {
-			t.Fatalf("Install (null modern target): %v", err)
+			t.Fatalf("Install (modern omitted target): %v", err)
 		}
 		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
-			t.Fatalf("dialed = %q, want the legacy dest endpoint", got)
+			t.Fatalf("dialed = %q, want the resolved legacy dest endpoint", got)
+		}
+		if n := mockSSH.uploadCount(); n != 1 {
+			t.Fatalf("uploads = %d, want the single replacement config upload", n)
 		}
 		parsed := mustParseXrayConfig(t, mockSSH.files[XrayConfigPath])
 		reality := parsed.Inbounds[0].StreamSettings.RealitySettings
-		if reality.Target != nil {
-			t.Fatalf("target = %s, want a null target to stay absent", string(*reality.Target))
+		if len(reality.Target) != 0 {
+			t.Fatalf("target = %s, want an omitted target to stay omitted", string(reality.Target))
 		}
 		if reality.Dest != target+":443" {
 			t.Fatalf("dest = %q, want the retained hostname %q", reality.Dest, target+":443")
 		}
-		if parsed.Inbounds[0].Port != 8444 {
-			t.Fatalf("listen port = %d, want 8444", parsed.Inbounds[0].Port)
+	})
+
+	t.Run("legacy engine ignores an explicit null target and keeps it written", func(t *testing.T) {
+		const target = "legacy-null.example.net"
+		retained := retainedRealityConfigWith(t, []string{target}, target+":443", map[string]any{"target": nil})
+		mockSSH := &dnsAnsweringSSH{mockXraySSHClient: newMockXraySSHClient(), replies: dnsReplies(target)}
+		cert, rootCAs := revalidationTestCertificate(t, target)
+		good := startRevalidationTLSServer(t, cert, nil)
+		_, dialed, err := installWithDeploymentDNS(t, 999, retained,
+			map[string]any{"port": 8444, "engine_profile": "legacy"},
+			mockSSH, map[string]string{"192.0.2.9": good}, rootCAs)
+		if err != nil {
+			t.Fatalf("Install (legacy null target): %v", err)
+		}
+		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
+			t.Fatalf("dialed = %q, want the legacy dest endpoint", got)
+		}
+		if n := mockSSH.uploadCount(); n != 1 {
+			t.Fatalf("uploads = %d, want the single replacement config upload", n)
+		}
+		uploaded := mockSSH.files[XrayConfigPath]
+		if !strings.Contains(string(uploaded), `"target": null`) {
+			t.Fatalf("uploaded config dropped the retained explicit null target: %s", uploaded)
+		}
+		parsed := mustParseXrayConfig(t, uploaded)
+		reality := parsed.Inbounds[0].StreamSettings.RealitySettings
+		if got := string(reality.Target); got != "null" {
+			t.Fatalf("retained target = %q, want the explicit null kept as written", got)
+		}
+		if reality.Dest != target+":443" {
+			t.Fatalf("dest = %q, want the retained hostname %q", reality.Dest, target+":443")
 		}
 	})
 
