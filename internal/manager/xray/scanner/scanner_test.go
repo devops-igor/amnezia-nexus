@@ -12,12 +12,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 )
 
 // generateTestCertificate generates an in-memory CA and server certificate valid for domain and 127.0.0.1.
@@ -227,25 +226,16 @@ func TestProbeTLSH2_InvalidCert(t *testing.T) {
 }
 
 func TestScanSNI_WorkerPool(t *testing.T) {
-	// Create mock GeoDB with test ranges
-	ranges := []geodb.IPRange{
-		{
-			StartIP: 0x7F000001, // 127.0.0.1
-			EndIP:   0x7F000001,
-			ASN:     13335, // Cloudflare
-			Country: [2]byte{'U', 'S'},
-		},
-	}
-	geoDB := geodb.NewGeoDBFromRanges(ranges)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	report, err := ScanSNI(ctx, "127.0.0.1", ScannerOptions{
+	report, err := ScanSNI(ctx, netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 		Concurrency: 2,
 		Timeout:     1 * time.Second,
-		Domains:     []string{"127.0.0.1.nip.io", "nonexistent.domain.test"},
-		GeoDB:       geoDB,
+		Inventory:   testInventory(t, scanFixtureDomain, "nonexistent.domain.test"),
+		LookupIP:    scanFixtureLookup,
+		GeoDB:       scanFixtureGeoDB(),
+		DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, context.DeadlineExceeded },
 	})
 	if err != nil {
 		t.Fatalf("ScanSNI failed: %v", err)
@@ -254,11 +244,8 @@ func TestScanSNI_WorkerPool(t *testing.T) {
 	if report.ServerIP != "127.0.0.1" {
 		t.Errorf("expected server IP 127.0.0.1, got %q", report.ServerIP)
 	}
-	if report.Scope != "panel_side_proximity" {
-		t.Errorf("scope = %q, want panel_side_proximity", report.Scope)
-	}
-	if report.FallbackToPanel || report.Warning != "" {
-		t.Errorf("scanner alone must not set fallback markers: %+v", report)
+	if report.Scope != "ssh_tunneled_proximity" || report.Outcome != OutcomeFailed {
+		t.Fatalf("scope/outcome = %q/%q, want tunneled/failed", report.Scope, report.Outcome)
 	}
 	if len(report.Results) != 2 {
 		t.Errorf("expected 2 results, got %d", len(report.Results))

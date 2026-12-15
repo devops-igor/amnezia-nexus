@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"time"
+
+	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
 
 // ProbeOptions configures the TLS probe behavior.
@@ -146,11 +149,14 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 		// If the server selected a non-X25519 curve (e.g. CurveP256 due to server curve preference),
 		// verify whether it actually supports X25519 when offered exclusively.
 		if len(opts.CurvePreferences) == 0 {
+			// Release the first stream before the retry so each scan worker
+			// holds at most one channel at a time.
+			_ = rawConn.Close()
 			retryOpts := opts
 			retryOpts.CurvePreferences = []tls.CurveID{tls.X25519}
-			retryRes := ProbeTLSH2(ctx, domain, retryOpts)
+			retryRes := ProbeTLSH2(candCtx, domain, retryOpts)
 			attempts += retryRes.Attempts
-			if retryRes.Error == "" && retryRes.X25519 {
+			if (retryRes.Error == "" && retryRes.X25519) || errors.Is(retryRes.cause, ssh.ErrProviderAbsent) {
 				retryRes.Attempts = attempts
 				return retryRes
 			}

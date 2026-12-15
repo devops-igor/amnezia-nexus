@@ -104,8 +104,17 @@ function vlessSniIsFresh(report, nowMs) {
 // One classification decides the rendered state, the selection gate and the
 // message, so the list and the offered actions cannot disagree about a report.
 function vlessSniClassify(report, nowMs) {
+    if (report && report.outcome === 'failed') return 'error';
+    if (report && report.outcome === 'unavailable') {
+        return report.reason === 'no_authorized_targets' ? 'empty' : 'unavailable';
+    }
     if (!vlessSniOrigin(report).selectable) return 'unavailable';
     if (!vlessSniIsFresh(report, nowMs)) return 'stale';
+    if (report.outcome === 'no-compatible-target') return 'all_rejected';
+    if (report.outcome === 'partial') return 'partial';
+    if (report.outcome === 'measured') return 'complete';
+    if (report.outcome) return 'unavailable';
+    // Older panels omit the outcome field; their scoped evidence still works.
     const counts = vlessSniCompatCounts(report);
     if (counts.total === 0) return 'empty';
     if (counts.compatible === 0) return 'all_rejected';
@@ -118,7 +127,8 @@ function vlessSniMessage(state, report, detail) {
     if (!def.messageKey) return '';
     if (VLESS_SNI_COUNT_STATES.indexOf(state) !== -1) {
         const counts = vlessSniCompatCounts(report);
-        return vlessSniLabel(def.messageKey, { compatible: counts.compatible, rejected: counts.rejected });
+        const summary = vlessSniLabel(def.messageKey, { compatible: counts.compatible, rejected: counts.rejected });
+        return state === 'partial' ? vlessSniLabel('vpn_fwd_warning') + ': ' + summary : summary;
     }
     const message = vlessSniLabel(def.messageKey);
     return (state === 'error' && detail) ? message + ': ' + detail : message;
@@ -226,7 +236,8 @@ function vlessSniRenderMeta(metaEl, report) {
     if (!report) return;
     const results = vlessSniResults(report);
     const origin = vlessSniOrigin(report);
-    if (origin.key === 'ssh_tunnel') {
+    const hasMeasurement = !report.outcome || results.some(result => result && result.negotiation_measured === true);
+    if (origin.key === 'ssh_tunnel' && hasMeasurement) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_tunnel'));
     } else if (origin.key === 'panel') {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_panel'));

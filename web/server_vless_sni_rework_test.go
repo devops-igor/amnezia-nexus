@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -160,13 +161,22 @@ func TestVlessSniScanDialogProbeCountsArePerRow(t *testing.T) {
 `, "VLESS_SNI_PROBE_COUNTS_PASS")
 }
 
+func webScanInventory(t *testing.T) scanner.TargetInventory {
+	t.Helper()
+	inventory, err := scanner.AdmitTargets([]string{"example.com"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inventory
+}
+
+// Return a synthetic public-class answer. The fixture's dial never leaves loopback.
+func webScanLookup(context.Context, string, string) ([]netip.Addr, error) {
+	return []netip.Addr{netip.MustParseAddr("3001::1")}, nil
+}
+
 func vlessSniWebGeoDB() *geodb.GeoDB {
-	return geodb.NewGeoDBFromRanges([]geodb.IPRange{{
-		StartIP: 0x7F000001,
-		EndIP:   0x7F000001,
-		ASN:     13335,
-		Country: [2]byte{'U', 'S'},
-	}})
+	return geodb.NewGeoDBFromRanges(nil)
 }
 
 func startWebPinnedCurveScannerServer(t *testing.T, curves []tls.CurveID) (*httptest.Server, *x509.CertPool) {
@@ -200,10 +210,11 @@ func scannerWireJSON(t *testing.T, report *scanner.ScanReport) string {
 // negotiation checks were not performed and must render as Not measured, never
 // as measured TLS/X25519/ALPN negatives, while the TCP reason stays visible.
 func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
-	report, err := scanner.ScanSNI(context.Background(), "127.0.0.1", scanner.ScannerOptions{
+	report, err := scanner.ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), scanner.ScannerOptions{
 		Concurrency: 1,
 		Timeout:     2 * time.Second,
-		Domains:     []string{"127.0.0.1"},
+		Inventory:   webScanInventory(t),
+		LookupIP:    webScanLookup,
 		GeoDB:       vlessSniWebGeoDB(),
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			return nil, context.DeadlineExceeded
@@ -221,8 +232,8 @@ func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
     pendingImpl = function() { return Promise.resolve(jsonResponse(200, wire)); };
     await w.scanRealitySNI();
 
-    assert.strictEqual(region.dataset.state, 'all_rejected', 'a TCP timeout is a rejected candidate');
-    const row = rowFor('127.0.0.1');
+    assert.strictEqual(region.dataset.state, 'error', 'a TCP timeout leaves the scan without conclusive evidence');
+    const row = rowFor('example.com');
     assert(row, 'the timed-out candidate must be listed');
     assert(row.textContent.indexOf('tcp dial failed') !== -1, 'the TCP reason must stay visible');
     assert(row.textContent.indexOf('Rejected') !== -1, 'the row keeps its rejection badge');
@@ -254,10 +265,11 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
 	// A completed loopback handshake with a server offering only P-256: the
 	// scanner measured TLS 1.3, observed X25519=false and retried once.
 	server, rootCAs := startWebPinnedCurveScannerServer(t, []tls.CurveID{tls.CurveP256})
-	observed, err := scanner.ScanSNI(context.Background(), "127.0.0.1", scanner.ScannerOptions{
+	observed, err := scanner.ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), scanner.ScannerOptions{
 		Concurrency: 1,
 		Timeout:     2 * time.Second,
-		Domains:     []string{"127.0.0.1"},
+		Inventory:   webScanInventory(t),
+		LookupIP:    webScanLookup,
 		GeoDB:       vlessSniWebGeoDB(),
 		RootCAs:     rootCAs,
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -277,7 +289,7 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'all_rejected', 'the P-256-only candidate is rejected');
-    const row = rowFor('127.0.0.1');
+    const row = rowFor('example.com');
     assert(row, 'the completed-handshake candidate must be listed');
     assert(row.textContent.indexOf('TLS 1.3 ✓') !== -1, 'a completed TLS 1.3 handshake is shown as observed true');
     assert(row.textContent.indexOf('X25519 ✗') !== -1, 'a completed handshake that negotiated P-256 is shown as observed X25519 false');

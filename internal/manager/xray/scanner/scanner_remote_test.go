@@ -7,11 +7,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
-
-	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 )
 
 func startScannerTLSServer(t *testing.T, domain string) (*httptest.Server, *x509.CertPool) {
@@ -67,19 +66,15 @@ func TestProbeTLSH2UsesDialContext(t *testing.T) {
 }
 
 func TestScanSNIRemoteDialContextScope(t *testing.T) {
-	server, rootCAs := startScannerTLSServer(t, "127.0.0.1")
-	geoDB := geodb.NewGeoDBFromRanges([]geodb.IPRange{{
-		StartIP: 0x7F000001,
-		EndIP:   0x7F000001,
-		ASN:     13335,
-		Country: [2]byte{'U', 'S'},
-	}})
+	server, rootCAs := startScannerTLSServer(t, scanFixtureDomain)
+
 	dialedAddr := make(chan string, 1)
-	report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+	report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 		Concurrency: 1,
 		Timeout:     2 * time.Second,
-		Domains:     []string{"127.0.0.1"},
-		GeoDB:       geoDB,
+		Inventory:   testInventory(t, scanFixtureDomain),
+		LookupIP:    scanFixtureLookup,
+		GeoDB:       scanFixtureGeoDB(),
 		RootCAs:     rootCAs,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dialedAddr <- addr
@@ -92,16 +87,16 @@ func TestScanSNIRemoteDialContextScope(t *testing.T) {
 	if report.Scope != "ssh_tunneled_proximity" {
 		t.Fatalf("scope = %q, want ssh_tunneled_proximity", report.Scope)
 	}
-	if report.FallbackToPanel || report.Warning != "" {
-		t.Fatalf("tunneled report must not carry fallback markers: %+v", report)
+	if report.Outcome != OutcomeMeasured {
+		t.Fatalf("outcome = %s, want measured", report.Outcome)
 	}
 	if len(report.Results) != 1 || report.Results[0].Status != "ok" {
 		t.Fatalf("results = %+v, want one successful probe", report.Results)
 	}
 	select {
 	case addr := <-dialedAddr:
-		if addr != "127.0.0.1:443" {
-			t.Fatalf("candidate dial address = %q, want 127.0.0.1:443", addr)
+		if want := netip.AddrPortFrom(scanFixtureAddress, 443).String(); addr != want {
+			t.Fatalf("candidate dial address = %q, want %s", addr, want)
 		}
 	default:
 		t.Fatal("remote DialContext was not used")

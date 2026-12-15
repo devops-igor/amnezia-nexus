@@ -51,6 +51,11 @@ type Config struct {
 	VPNEnabled     bool
 	VPNListenPort  int
 	VPNSubnet      string
+	// Comma-separated operator-authorized DNS names. Empty disables SNI scanning.
+	RealityScanDomains string
+	// Comma-separated IP addresses or CIDRs for managed infrastructure not
+	// visible in the panel's interfaces or inventory (e.g. a public NAT address).
+	RealityScanExcluded string
 }
 
 // AppConfig is an alias for Config to match specification naming.
@@ -343,22 +348,24 @@ func LoadConfig() (*AppConfig, error) {
 	}
 
 	return &Config{
-		AppVersion:     AppVersion,
-		AppCodename:    AppCodename,
-		Paths:          paths,
-		Host:           host,
-		Port:           port,
-		DataDir:        paths.DataDir,
-		DBPath:         paths.DBPath,
-		SecretKey:      secretKey,
-		TrustedProxies: trustedProxies,
-		TrustedCIDRs:   trustedCIDRs,
-		TrustedIPs:     trustedIPs,
-		LogLevel:       logLevel,
-		CookieInsecure: cookieInsecure,
-		VPNEnabled:     vpnEnabled,
-		VPNListenPort:  vpnListenPort,
-		VPNSubnet:      vpnSubnet,
+		AppVersion:          AppVersion,
+		AppCodename:         AppCodename,
+		Paths:               paths,
+		Host:                host,
+		Port:                port,
+		DataDir:             paths.DataDir,
+		DBPath:              paths.DBPath,
+		SecretKey:           secretKey,
+		TrustedProxies:      trustedProxies,
+		TrustedCIDRs:        trustedCIDRs,
+		TrustedIPs:          trustedIPs,
+		LogLevel:            logLevel,
+		CookieInsecure:      cookieInsecure,
+		VPNEnabled:          vpnEnabled,
+		VPNListenPort:       vpnListenPort,
+		VPNSubnet:           vpnSubnet,
+		RealityScanDomains:  os.Getenv("REALITY_SCAN_DOMAINS"),
+		RealityScanExcluded: os.Getenv("REALITY_SCAN_EXCLUDED"),
 	}, nil
 }
 

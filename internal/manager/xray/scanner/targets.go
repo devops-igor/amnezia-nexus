@@ -1,0 +1,149 @@
+package scanner
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+const (
+	MaxCandidates  = 32
+	MaxConcurrency = 20
+	MaxTimeoutSec  = 30
+	maxDNSAnswers  = 64
+)
+
+var (
+	ErrInvalidConfiguration = errors.New("invalid authorized scan inventory")
+	ErrInvalidInventory     = errors.New("invalid scan inventory")
+	ErrUnauthorizedTarget   = errors.New("scan target is not authorized")
+	errUnsafeDestination    = errors.New("destination address is not permitted")
+	errCandidateDNS         = errors.New("DNS resolution failed or returned too many addresses")
+	dnsNamePattern          = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	ipv6GlobalUnicast       = netip.MustParsePrefix("2000::/3")
+	// Special-purpose ranges not all covered by netip's address predicates.
+	specialUse = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.31.196.0/24"),
+		netip.MustParsePrefix("192.52.193.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("192.175.48.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+		netip.MustParsePrefix("2001::/23"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("2620:4f:8000::/48"),
+		netip.MustParsePrefix("3fff::/20"),
+	}
+)
+
+// TargetInventory is the intersection of operator configuration and the request.
+// Its zero value authorizes no probes. Request nil means the configured set;
+// an explicit empty slice means no targets.
+type TargetInventory struct{ domains []string }
+
+// AdmitTargets validates the entire inventory before any candidate DNS or TCP.
+func AdmitTargets(authorized, requested []string) (TargetInventory, error) {
+	allowed, err := normalizeTargets(authorized)
+	if err != nil {
+		return TargetInventory{}, ErrInvalidConfiguration
+	}
+	if requested == nil {
+		return TargetInventory{domains: allowed}, nil
+	}
+	domains, err := normalizeTargets(requested)
+	if err != nil {
+		return TargetInventory{}, err
+	}
+	for _, domain := range domains {
+		if !slices.Contains(allowed, domain) {
+			return TargetInventory{}, ErrUnauthorizedTarget
+		}
+	}
+	return TargetInventory{domains: domains}, nil
+}
+
+func normalizeTargets(domains []string) ([]string, error) {
+	if len(domains) > MaxCandidates {
+		return nil, ErrInvalidInventory
+	}
+	out := make([]string, 0, len(domains))
+	for _, domain := range domains {
+		name := strings.TrimSuffix(domain, ".")
+		if len(name) > 253 || !dnsNamePattern.MatchString(name) {
+			return nil, ErrInvalidInventory
+		}
+		name = strings.ToLower(name)
+		if !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
+
+// Empty reports whether the admitted scan has any targets.
+func (i TargetInventory) Empty() bool { return len(i.domains) == 0 }
+
+type dialContextFunc func(context.Context, string, string) (net.Conn, error)
+type lookupIPFunc func(context.Context, string, string) ([]netip.Addr, error)
+
+// DestinationAllowed is independent of GeoDB, DNS names and the request. It
+// applies equally to the resolution snapshot and the literal dial destination.
+func DestinationAllowed(ip netip.Addr, excluded []netip.Prefix) bool {
+	if ip.Zone() != "" {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || (ip.Is6() && !ipv6GlobalUnicast.Contains(ip)) {
+		return false
+	}
+	return !matchesPrefix(ip, specialUse) && !matchesPrefix(ip, excluded)
+}
+
+func matchesPrefix(ip netip.Addr, prefixes []netip.Prefix) bool {
+	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
+func resolveCandidate(ctx context.Context, lookup lookupIPFunc, domain string, excluded []netip.Prefix) (netip.Addr, error) {
+	// An absolute DNS name prevents resolver search suffixes from changing the admitted name.
+	ips, err := lookup(ctx, "ip", domain+".")
+	if err != nil || len(ips) == 0 || len(ips) > maxDNSAnswers {
+		return netip.Addr{}, errCandidateDNS
+	}
+	var firstIPv4 netip.Addr
+	for _, ip := range ips {
+		if !DestinationAllowed(ip, excluded) {
+			return netip.Addr{}, errUnsafeDestination
+		}
+		if !firstIPv4.IsValid() && ip.Unmap().Is4() {
+			firstIPv4 = ip.Unmap()
+		}
+	}
+	if firstIPv4.IsValid() {
+		return firstIPv4, nil // Preserve the IPv4 preference for existing geo evidence.
+	}
+	return ips[0], nil
+}
+
+func guardedDial(dial dialContextFunc, selected netip.Addr, excluded []netip.Prefix) dialContextFunc {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		target, err := netip.ParseAddrPort(address)
+		if err != nil || network != "tcp" || target.Port() != 443 || target.Addr() != selected || !DestinationAllowed(target.Addr(), excluded) {
+			return nil, errUnsafeDestination
+		}
+		return dial(ctx, network, address)
+	}
+}

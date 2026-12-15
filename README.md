@@ -346,6 +346,10 @@ Set these environment variables in your `docker-compose.yaml` when you need to c
 | **`TRUSTED_PROXIES`** | *(empty)* | Trusted proxy IPs or CIDRs, such as `127.0.0.1, 10.0.0.0/8`, allowed to supply the original client IP through `X-Forwarded-For`. |
 | **`DATA_DIR`** | `/app/data` | Directory for the database, secret key, and backups. |
 | **`DB_PATH`** | `<DATA_DIR>/panel.db` | Path to the SQLite database. |
+| **`REALITY_SCAN_DOMAINS`** | *(empty)* | Comma-separated DNS names you own or are explicitly authorized to probe (up to 32). With no list, VLESS SNI scanning does not probe any target. |
+| **`REALITY_SCAN_EXCLUDED`** | *(empty)* | Comma-separated IP addresses or CIDRs for managed infrastructure that is not visible in the panel's inventory or network interfaces, including public NAT and reverse proxy addresses. |
+
+An SNI scan uses the panel's DNS resolver and opens TCP port 443 through the selected server's SSH connection. Its probe checks TLS, not HTTP; it does not follow redirects or fall back to the panel. Register all otherwise undiscoverable managed addresses in `REALITY_SCAN_EXCLUDED` before enabling scans.
 
 ### HTTPS behind a reverse proxy
 
