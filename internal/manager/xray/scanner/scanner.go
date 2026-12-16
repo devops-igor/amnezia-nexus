@@ -693,11 +693,15 @@ func detectHostResolverTool(ctx context.Context, client ssh.SSHClient) (hostReso
 // utility. Both forms print the complete resolver reply — header status, flags
 // and the answer and authority sections — because a terminal negative answer is
 // proven by the SOA record in the authority section, which the short `host`
-// form and an authority-less `dig` invocation hide. LC_ALL=C keeps host(1)
-// messages predictable; dig(1) reports its DNS status word untranslated. dig
-// applies the resolver search list like the system resolver does.
+// form and an authority-less `dig` invocation hide. The query name is always
+// the absolute (root-dot) authorized hostname so the deployment resolver's
+// search list and ndots setting cannot substitute a suffix-expanded name for
+// the authorized one; dig keeps the explicit +search flag to apply the same
+// search list as the system resolver, which the absolute name makes inert.
+// LC_ALL=C keeps host(1) messages predictable; dig(1) reports its DNS status
+// word untranslated.
 func hostFamilyLookupCommand(tool hostResolverTool, host string, family addressFamily) string {
-	target := ssh.EscapeShellArg(host)
+	target := ssh.EscapeShellArg(queriedDNSName(host))
 	if tool == hostResolverToolDig {
 		return fmt.Sprintf("LC_ALL=C dig +noall +comments +answer +authority +search -t %s %s", family, target)
 	}

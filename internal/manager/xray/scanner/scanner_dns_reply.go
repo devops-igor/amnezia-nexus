@@ -217,8 +217,10 @@ func checkDNSResponseQuestion(question []string, host string, family addressFami
 	return nil
 }
 
-// queriedDNSName normalizes a hostname to the lowercase absolute form the
-// resolver utilities print.
+// queriedDNSName normalizes a hostname to the lowercase absolute form used as
+// the resolver query and printed by the resolver utilities. An absolute name
+// keeps the deployment resolver's search list and ndots setting from
+// substituting a suffix-expanded name for the authorized one.
 func queriedDNSName(host string) string {
 	name := strings.ToLower(strings.TrimSpace(host))
 	if name == "" || strings.HasSuffix(name, ".") {

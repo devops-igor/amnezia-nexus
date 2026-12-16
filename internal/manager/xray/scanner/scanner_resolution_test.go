@@ -418,8 +418,8 @@ func TestResolveOnHostReportsEachAddressFamilySeparately(t *testing.T) {
 		}
 		want := []string{
 			"command -v host 2>/dev/null || command -v dig 2>/dev/null || echo none",
-			"LC_ALL=C host -v -t A 'example.com'",
-			"LC_ALL=C host -v -t AAAA 'example.com'",
+			"LC_ALL=C host -v -t A 'example.com.'",
+			"LC_ALL=C host -v -t AAAA 'example.com.'",
 		}
 		if got := strings.Join(stub.issued(), "\n"); got != strings.Join(want, "\n") {
 			t.Fatalf("commands =\n%s\nwant\n%s", got, strings.Join(want, "\n"))

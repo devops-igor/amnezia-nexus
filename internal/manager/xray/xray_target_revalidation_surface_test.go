@@ -224,10 +224,11 @@ func (m *dnsAnsweringSSH) issuedDNSCommands() []string {
 }
 
 func deploymentDNSReplies(target, aAnswer string, aCode int, aaaaAnswer string, aaaaCode int) map[string]dnsReply {
+	absoluteTarget := strings.TrimSuffix(target, ".") + "."
 	return map[string]dnsReply{
 		"command -v host 2>/dev/null || command -v dig 2>/dev/null || echo none": {out: "/usr/bin/host\n"},
-		"LC_ALL=C host -v -t A '" + target + "'":                                 {out: aAnswer, code: aCode},
-		"LC_ALL=C host -v -t AAAA '" + target + "'":                              {out: aaaaAnswer, code: aaaaCode},
+		"LC_ALL=C host -v -t A '" + absoluteTarget + "'":                         {out: aAnswer, code: aCode},
+		"LC_ALL=C host -v -t AAAA '" + absoluteTarget + "'":                      {out: aaaaAnswer, code: aaaaCode},
 	}
 }
 
