@@ -162,7 +162,7 @@ func TestServiceCheck_Success(t *testing.T) {
 			Count: 2,
 			Results: []dockerHubTag{
 				{Name: "latest", LastUpdated: time.Now()},
-				{Name: "v3.1.20261116-1", LastUpdated: time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)},
+				{Name: "v3.1.20261116-2", LastUpdated: time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)},
 			},
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -216,7 +216,7 @@ func TestServiceCheck_Success(t *testing.T) {
 	}
 
 	dockerComp := status.Components[2]
-	if dockerComp.Name != "docker-base-image" || dockerComp.LatestVersion != "v3.1.20261116-1" || dockerComp.UpdateAvailable {
+	if dockerComp.Name != "docker-base-image" || dockerComp.LatestVersion != "v3.1.20261116-2" || dockerComp.UpdateAvailable {
 		t.Errorf("unexpected docker-base-image status: %+v", dockerComp)
 	}
 	if dockerComp.PublishedAt.IsZero() {
@@ -358,13 +358,13 @@ func TestServiceCheck_UpdateAvailable(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(tags)
 	})
 
-	// Docker Hub has a newer tag: v3.1.20261116-2
+	// Docker Hub has a newer tag: v3.1.20261116-3
 	dhMux.HandleFunc("/repositories/devopsigor/amneziawg/tags", func(w http.ResponseWriter, r *http.Request) {
 		resp := dockerHubResponse{
 			Count: 2,
 			Results: []dockerHubTag{
 				{Name: "latest", LastUpdated: time.Now()},
-				{Name: "v3.1.20261116-2", LastUpdated: time.Now()},
+				{Name: "v3.1.20261116-3", LastUpdated: time.Now()},
 			},
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -405,8 +405,8 @@ func TestServiceCheck_UpdateAvailable(t *testing.T) {
 	if !status.Components[2].UpdateAvailable {
 		t.Errorf("expected docker-base-image UpdateAvailable=true")
 	}
-	if status.Components[2].LatestVersion != "v3.1.20261116-2" {
-		t.Errorf("expected latest version v3.1.20261116-2, got %s", status.Components[2].LatestVersion)
+	if status.Components[2].LatestVersion != "v3.1.20261116-3" {
+		t.Errorf("expected latest version v3.1.20261116-3, got %s", status.Components[2].LatestVersion)
 	}
 }
 
@@ -434,7 +434,7 @@ func TestServiceCheck_DegradedAndNoCachePoisoning(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(dockerHubResponse{
 			Count: 1,
 			Results: []dockerHubTag{
-				{Name: "v3.1.20261116-1", LastUpdated: time.Now()},
+				{Name: "v3.1.20261116-2", LastUpdated: time.Now()},
 			},
 		})
 	})
@@ -538,7 +538,7 @@ func TestServiceCheck_LastKnownGoodFallback(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(dockerHubResponse{
 			Count: 1,
 			Results: []dockerHubTag{
-				{Name: "v3.1.20261116-1", LastUpdated: time.Now()},
+				{Name: "v3.1.20261116-2", LastUpdated: time.Now()},
 			},
 		})
 	})
@@ -609,7 +609,7 @@ func TestServiceCheck_DegradedWhenAnyFailsEvenWithUpdate(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(dockerHubResponse{
 			Count: 1,
 			Results: []dockerHubTag{
-				{Name: "v3.1.20261116-1", LastUpdated: time.Now()},
+				{Name: "v3.1.20261116-2", LastUpdated: time.Now()},
 			},
 		})
 	})
@@ -658,7 +658,7 @@ func TestServiceCheck_Caching(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(dockerHubResponse{
 			Count: 1,
 			Results: []dockerHubTag{
-				{Name: "v3.1.20261116-1", LastUpdated: time.Now()},
+				{Name: "v3.1.20261116-2", LastUpdated: time.Now()},
 			},
 		})
 	})
@@ -721,7 +721,7 @@ func TestServiceCheck_ConcurrencyAndRace(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(dockerHubResponse{
 			Count: 1,
 			Results: []dockerHubTag{
-				{Name: "v3.1.20261116-1", LastUpdated: time.Now()},
+				{Name: "v3.1.20261116-2", LastUpdated: time.Now()},
 			},
 		})
 	})
