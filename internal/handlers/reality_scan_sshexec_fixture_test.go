@@ -45,6 +45,11 @@ type scanSSHExecFixture struct {
 	refuseNextSessions int
 	connSeq            int
 	connections        map[int]*scanFixtureConnection
+	// loseOpenResponse, when set, selects session OPENs whose reply the peer
+	// withholds before dropping the TCP transport instead of accepting or
+	// rejecting the channel. It is keyed by connection id and the 1-based
+	// session OPEN count on that connection.
+	loseOpenResponse func(connID, open int) (time.Duration, bool)
 }
 
 type scanFixtureConnection struct {
@@ -128,11 +133,22 @@ func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerCon
 	}()
 	go gossh.DiscardRequests(requests)
 	var wg sync.WaitGroup
+	openIndex := 0
 	for next := range channels {
 		if next.ChannelType() != "session" {
 			f.otherChannels.Add(1)
 			_ = next.Reject(gossh.UnknownChannelType, "only exec sessions are supported")
 			continue
+		}
+		openIndex++
+		if delay, drop := f.takeOpenDrop(state.id, openIndex); drop {
+			// Neither Accept nor Reject is sent: the transport is closed with
+			// the OPEN still unanswered.
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			_ = conn.Close()
+			break
 		}
 		if !f.admitSession(state) {
 			_ = next.Reject(gossh.Prohibited, "session capacity reached")
@@ -228,6 +244,22 @@ func (f *scanSSHExecFixture) setSessionCap(limit int) {
 	f.mu.Lock()
 	f.sessionCap = limit
 	f.mu.Unlock()
+}
+
+func (f *scanSSHExecFixture) loseOpenReply(match func(connID, open int) (time.Duration, bool)) {
+	f.mu.Lock()
+	f.loseOpenResponse = match
+	f.mu.Unlock()
+}
+
+func (f *scanSSHExecFixture) takeOpenDrop(connID, open int) (time.Duration, bool) {
+	f.mu.Lock()
+	match := f.loseOpenResponse
+	f.mu.Unlock()
+	if match == nil {
+		return 0, false
+	}
+	return match(connID, open)
 }
 
 func (f *scanSSHExecFixture) refuseNextSession() {

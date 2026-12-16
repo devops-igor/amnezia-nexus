@@ -406,6 +406,17 @@ var failureStatusRules = []failureStatusRule{
 }
 
 func classifyMeasurements(measurements []AddressMeasurement, unsupported []string, resolved []netip.Addr) measurementClassification {
+	_, fastest, hasOK := summarizeOKMeasurements(measurements)
+	if hasOK {
+		// A positive observation is only overridden by a proved
+		// incompatibility. An unmeasured or timed-out address is missing
+		// coverage, not a rejection, so the candidate keeps its positive
+		// representative as partial evidence.
+		if classification, ok := classifyConclusiveIncompatibility(measurements); ok {
+			return classification
+		}
+		return classifyPositiveSamples(measurements, resolved, unsupported, fastest)
+	}
 	if classification, ok := classifyFailedMeasurements(measurements); ok {
 		return classification
 	}
@@ -420,11 +431,21 @@ func classifyMeasurements(measurements []AddressMeasurement, unsupported []strin
 			hasRepresentative: true,
 		}
 	}
-	_, fastest, hasOK := summarizeOKMeasurements(measurements)
-	if hasOK {
-		return classifyPositiveSamples(measurements, resolved, unsupported, fastest)
-	}
 	return selectedMeasurement("measurement_unavailable", measurements[0])
+}
+
+// classifyConclusiveIncompatibility reports a completed TLS negotiation that
+// proved the endpoint does not offer the compatible profile. Dial failures,
+// handshake timeouts and inconclusive retries measured no incompatibility and
+// do not qualify.
+func classifyConclusiveIncompatibility(measurements []AddressMeasurement) (measurementClassification, bool) {
+	for _, measurement := range measurements {
+		if measurement.Status != "tls_failed" || !measurement.NegotiationMeasured || measurement.CurveInconclusive {
+			continue
+		}
+		return selectedMeasurement("tls_failed", measurement), true
+	}
+	return measurementClassification{}, false
 }
 
 func classifyPositiveSamples(measurements []AddressMeasurement, resolved []netip.Addr, unsupported []string, fastest AddressMeasurement) measurementClassification {

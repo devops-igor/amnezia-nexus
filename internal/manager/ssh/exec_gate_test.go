@@ -3,6 +3,7 @@ package ssh
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -127,6 +128,93 @@ func TestSessionGateLateOpenUnsettledRetiresAtBound(t *testing.T) {
 	}
 	waitGateRetired(t, gate, true)
 	closeOpen()
+}
+
+// A canceled OPEN whose reply is lost with the transport must not return the
+// generation to reusable capacity. The peer here never answers OPEN with
+// ACCEPT or REJECT: it drops the TCP transport, which also unblocks the queued
+// OpenChannel with EOF rather than a channel-open refusal.
+func TestSessionGateCanceledOpenLostWithTransportRetiresGeneration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	signer := newExecPeerSigner(t)
+	serverCfg := &gossh.ServerConfig{NoClientAuth: true}
+	serverCfg.AddHostKey(signer)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	openSeen := make(chan struct{})
+	drop := make(chan struct{})
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		peer, channels, requests, err := gossh.NewServerConn(conn, serverCfg)
+		if err != nil {
+			return
+		}
+		defer peer.Close()
+		go gossh.DiscardRequests(requests)
+		select {
+		case next, ok := <-channels:
+			if !ok || next.ChannelType() != "session" {
+				return
+			}
+			close(openSeen)
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-drop:
+		case <-ctx.Done():
+		}
+	}()
+	client, err := gossh.Dial("tcp4", listener.Addr().String(), &gossh.ClientConfig{
+		User:            "fixture",
+		HostKeyCallback: gossh.FixedHostKey(signer.PublicKey()),
+		Timeout:         2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+	gate := NewSessionGate(1)
+	candidateCtx, cancelCandidate := context.WithCancel(ctx)
+	defer cancelCandidate()
+	result := make(chan error, 1)
+	go func() {
+		_, openErr := gate.Open(candidateCtx, client)
+		result <- openErr
+	}()
+	select {
+	case <-openSeen:
+	case <-ctx.Done():
+		t.Fatal("peer never saw the session OPEN")
+	}
+	cancelCandidate()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("pending OPEN error=%v, want context.Canceled", err)
+	}
+	close(drop)
+	select {
+	case <-peerDone:
+	case <-ctx.Done():
+		t.Fatal("peer did not drop its transport")
+	}
+	waitGateRetired(t, gate, true)
+	if free := len(gate.tokens); free != 0 {
+		t.Fatalf("canceled OPEN whose reply was lost returned %d reusable token(s), want 0", free)
+	}
+	if _, err := gate.Open(ctx, client); !errors.Is(err, ErrSessionGateRetired) {
+		t.Fatalf("next admission after lost OPEN reply error=%v, want ErrSessionGateRetired", err)
+	}
 }
 
 func TestSessionGateCloseUnusedRetiresGeneration(t *testing.T) {

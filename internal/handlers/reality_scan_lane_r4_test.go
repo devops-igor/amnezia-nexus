@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -349,5 +350,67 @@ func TestScanRealitySNILaneRetirementAndAdmission(t *testing.T) {
 		if _, _, refused := fixture.sessionStats(); refused != deploymentSessionAttempts {
 			t.Fatalf("session refusals = %d, want the bounded admission attempts only", refused)
 		}
+	})
+
+	t.Run("canceled OPEN whose reply is lost closes the generation and measures the next candidate once", func(t *testing.T) {
+		h, db, _ := setupTestHandlers(t)
+		fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
+			switch scanExecMode(command) {
+			case "resolve":
+				if scanExecArg(command, 3) == "a.example.test" {
+					return scanExecReply{stdout: scanResolveJSON(t, "11.0.0.4")}
+				}
+				return scanExecReply{stdout: scanResolveJSON(t, "11.0.0.5")}
+			case "measure":
+				return scanExecReply{stdout: scanMeasureJSON(t, scanAddressFromMeasureCommand(command), scanOKFields(2, 3, 1))}
+			}
+			return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
+		})
+		fixture.setSessionCap(1)
+		// Connection 1's second session OPEN is A's measurement: leave it
+		// unanswered past A's candidate budget, then drop the transport.
+		fixture.loseOpenReply(func(connID, open int) (time.Duration, bool) {
+			return 900 * time.Millisecond, connID == 1 && open == 2
+		})
+		server := registerScanSSHServer(t, db, sshAddr, signer)
+		inventory, err := scanner.AdmitTargets([]string{"a.example.test", "b.example.test"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+		defer cancel()
+		report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+			Inventory: inventory, Concurrency: 1, Timeout: 550 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
+		})
+		if scanErr != nil || report == nil || len(report.Results) != 2 || ctx.Err() != nil {
+			t.Fatalf("lost OPEN reply report=%+v err=%v overall=%v connections=%d commands=%v; want healthy B on one replacement",
+				report, scanErr, ctx.Err(), fixture.connectionCount(), fixture.commandsSnapshot())
+		}
+		stalled := scanResultForDomain(t, report, "a.example.test")
+		if stalled.Status != "measurement_unavailable" || stalled.SampleCount != 1 || len(stalled.Addresses) != 1 ||
+			stalled.Addresses[0].Address != "11.0.0.4" || stalled.Addresses[0].Status != "unavailable" {
+			t.Fatalf("stalled candidate = %+v, want the timed-out observation with no replay", stalled)
+		}
+		healthy := scanResultForDomain(t, report, "b.example.test")
+		if healthy.Status != "ok" || healthy.RTTMS == nil || *healthy.RTTMS != 5 || healthy.SampleCount != 1 ||
+			len(healthy.ResolvedIPs) != 1 || healthy.ResolvedIPs[0] != "11.0.0.5" {
+			t.Fatalf("healthy candidate on replacement = %+v, want one compatible sample with fresh budget", healthy)
+		}
+		if fixture.connectionCount() != 2 {
+			t.Fatalf("connections = %d, want the initial connection and one guarded replacement", fixture.connectionCount())
+		}
+		first := fixture.commandsForConnection(1)
+		if len(first) != 1 || scanExecMode(first[0]) != "resolve" || scanExecArg(first[0], 3) != "a.example.test" {
+			t.Fatalf("retired generation commands = %v, want only A's resolve and never a replay or B", fixture.commandsSnapshot())
+		}
+		second := fixture.commandsForConnection(2)
+		if len(second) != 2 || scanExecMode(second[0]) != "resolve" || scanExecArg(second[0], 3) != "b.example.test" ||
+			scanExecMode(second[1]) != "measure" || scanAddressFromMeasureCommand(second[1]) != "11.0.0.5" {
+			t.Fatalf("replacement generation commands = %v, want only B resolve and measure", fixture.commandsSnapshot())
+		}
+		if budget, err := strconv.Atoi(scanExecArg(second[1], 6)); err != nil || budget < 500 || budget > 550 {
+			t.Fatalf("healthy B measure budget = %q ms (%v), want a fresh candidate budget near 550 ms", scanExecArg(second[1], 6), err)
+		}
+		fixture.waitConnectionClosed(t, 1)
 	})
 }

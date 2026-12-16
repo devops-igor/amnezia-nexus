@@ -74,6 +74,7 @@ func (g *SessionGate) beginWatch(client *gossh.Client) {
 	g.watchOnce.Do(func() {
 		go func() {
 			_ = client.Wait()
+			g.markRetired()
 			close(g.connClosed)
 		}()
 	})
@@ -185,6 +186,13 @@ func (g *SessionGate) openPreparedSession(ctx context.Context, client *gossh.Cli
 
 func (g *SessionGate) finishOpen(client *gossh.Client, result sessionOpenResult) (*PreparedSession, error) {
 	if result.err != nil {
+		if !affirmativeChannelOpenRefusal(result.err) {
+			// The peer never proved no channel was allocated: the transport
+			// may have died with the OPEN in flight. Retire this generation so
+			// the owner replaces it instead of reusing unverified capacity.
+			g.markRetired()
+			return nil, fmt.Errorf("%w: failed to open SSH session: %w", ErrSessionGateRetired, result.err)
+		}
 		g.releaseToken()
 		if isSessionCapacityRefusal(result.err) {
 			return nil, fmt.Errorf("%w: %w", ErrSessionUnavailable, result.err)
@@ -198,14 +206,21 @@ func (g *SessionGate) finishOpen(client *gossh.Client, result sessionOpenResult)
 // explicit refusal proves no channel was allocated and returns the token. A
 // late accepted session is closed, but because gossh exposes no peer-close
 // acknowledgement for an unstarted session its teardown cannot be verified:
-// the generation is retired rather than returning an unconfirmed slot.
+// the generation is retired rather than returning an unconfirmed slot. An
+// open error that is not an explicit refusal (for example the transport loss
+// that unblocks a queued OPEN) also leaves the allocation unknown, so that
+// generation is retired without returning capacity.
 func (g *SessionGate) retireLateOpen(opened <-chan sessionOpenResult) {
 	timer := time.NewTimer(abandonedSessionRetireGrace + abandonedSessionCloseGrace)
 	defer timer.Stop()
 	select {
 	case result := <-opened:
 		if result.err != nil {
-			g.releaseToken()
+			if affirmativeChannelOpenRefusal(result.err) {
+				g.releaseToken()
+				return
+			}
+			g.markRetired()
 			return
 		}
 		if result.session != nil {

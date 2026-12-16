@@ -44,6 +44,16 @@ func isSessionCapacityRefusal(err error) bool {
 		openErr.Reason == gossh.ConnectionFailed
 }
 
+// affirmativeChannelOpenRefusal reports whether the peer explicitly answered a
+// session OPEN with CHANNEL_OPEN_FAILURE. That answer proves the peer allocated
+// no channel for the attempt, so the connection generation keeps its capacity.
+// Any other open error (a dead transport, a closed mux, an unreadable reply)
+// leaves the channel allocation unknown and must not return the slot.
+func affirmativeChannelOpenRefusal(err error) bool {
+	var openErr *gossh.OpenChannelError
+	return errors.As(err, &openErr)
+}
+
 // CommandOutcomeUnknown reports whether a failed remote command left its
 // terminal result unread. Three shapes produce that: the dispatch phase failed
 // after the exec request may have been written, the session ended without the
