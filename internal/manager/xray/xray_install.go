@@ -750,14 +750,17 @@ func (m *XrayManager) launchContainer(ctx context.Context, client ssh.SSHClient,
 				return fmt.Errorf("%w: %w (rollback failed to restore previous container, code %d: %s: %v)",
 					ErrXrayRollback, triggerErr, rCode, strings.TrimSpace(rErrOut), rErr)
 			}
+			// docker rename fails while the failed container still holds the
+			// panel name, so a successful rename also establishes its removal.
 			return fmt.Errorf("%w (rolled back to previous container)", triggerErr)
 		}
 		if len(opts.existingCfgBytes) > 0 {
 			if rUpErr := client.UploadSudoFile(recoveryCtx, XrayConfigPath, opts.existingCfgBytes, 0600); rUpErr != nil {
 				return fmt.Errorf("%w: %w (rollback failed to restore previous config: %v)", ErrXrayRollback, triggerErr, rUpErr)
 			}
+			return fmt.Errorf("%w: %w", ErrXrayConfigRestoredCleanupUnconfirmed, triggerErr)
 		}
-		return triggerErr
+		return fmt.Errorf("%w: %w", ErrXrayFreshInstallLeftover, triggerErr)
 	}
 
 	runCmd := fmt.Sprintf(`docker run -d \

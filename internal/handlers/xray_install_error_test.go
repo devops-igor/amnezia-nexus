@@ -28,7 +28,8 @@ func TestInstallProtocolHandler_ReportsXrayTargetAndReadinessFailuresSafely(t *t
 		installErr  error
 		wantStatus  int
 		wantCode    string
-		wantDetail  string
+		wantDetails []string
+		wantAbsent  []string
 		forbidInMsg string
 	}{
 		{
@@ -37,43 +38,102 @@ func TestInstallProtocolHandler_ReportsXrayTargetAndReadinessFailuresSafely(t *t
 				xray.ErrTargetRevalidation, "target.example.net"),
 			wantStatus: http.StatusConflict,
 			wantCode:   "target_revalidation_failed",
-			wantDetail: "resolved address set changed since the scan",
+			wantDetails: []string{
+				"resolved address set changed since the scan",
+			},
 			// The sanitizer scrubs raw IPv4 values from API details.
 			forbidInMsg: "192.0.2.9",
 		},
 		{
-			name: "failed readiness keeps remote logs out of the response",
+			name: "failed replacement reports the established rollback",
 			installErr: fmt.Errorf("%w: xray container failed REALITY handshake readiness probe: dial refused (logs: SYNTHETIC_REMOTE_MARKER_1043)",
 				xray.ErrXrayReadiness),
-			wantStatus:  http.StatusConflict,
-			wantCode:    "install_readiness_failed",
-			wantDetail:  "failed its readiness check",
+			wantStatus: http.StatusConflict,
+			wantCode:   "install_readiness_failed",
+			wantDetails: []string{
+				"failed its readiness check",
+				"rolled back and the previous configuration left in place",
+			},
 			forbidInMsg: "SYNTHETIC_REMOTE_MARKER_1043",
 		},
 		{
-			name: "failed container start keeps remote output out of the response",
+			name: "failed replacement start reports the established rollback",
 			installErr: fmt.Errorf("%w: failed to run xray container (code 125): SYNTHETIC_REMOTE_MARKER_1043",
 				xray.ErrXrayContainerStart),
-			wantStatus:  http.StatusConflict,
-			wantCode:    "install_apply_failed",
-			wantDetail:  "failed to start",
+			wantStatus: http.StatusConflict,
+			wantCode:   "install_apply_failed",
+			wantDetails: []string{
+				"failed to start",
+				"rolled back and the previous configuration left in place",
+			},
 			forbidInMsg: "SYNTHETIC_REMOTE_MARKER_1043",
 		},
 		{
 			name: "failed rollback is reported as the more severe outcome",
 			installErr: fmt.Errorf("%w: %w (rollback failed to restore previous config: SYNTHETIC_REMOTE_MARKER_1043)",
 				xray.ErrXrayRollback, xray.ErrXrayReadiness),
-			wantStatus:  http.StatusInternalServerError,
-			wantCode:    "install_rollback_failed",
-			wantDetail:  "could not be restored",
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "install_rollback_failed",
+			wantDetails: []string{
+				"could not be restored",
+				"check the server",
+			},
+			wantAbsent:  []string{"rolled back"},
 			forbidInMsg: "SYNTHETIC_REMOTE_MARKER_1043",
+		},
+		{
+			name: "failed fresh install reports the leftover configuration",
+			installErr: fmt.Errorf("%w: %w",
+				xray.ErrXrayFreshInstallLeftover,
+				fmt.Errorf("%w: failed to run xray container (code 125): SYNTHETIC_REMOTE_MARKER_1043", xray.ErrXrayContainerStart)),
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "install_fresh_failed",
+			wantDetails: []string{
+				"fresh Xray installation failed",
+				"the new container could not be started",
+				"no previous configuration to restore",
+				"new configuration remains on disk",
+				"failed container's removal was not confirmed",
+				"Check the server",
+			},
+			wantAbsent:  []string{"rolled back"},
+			forbidInMsg: "SYNTHETIC_REMOTE_MARKER_1043",
+		},
+		{
+			name: "failed fresh install readiness reports the leftover configuration",
+			installErr: fmt.Errorf("%w: %w",
+				xray.ErrXrayFreshInstallLeftover, xray.ErrXrayReadiness),
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "install_fresh_failed",
+			wantDetails: []string{
+				"failed its readiness check",
+				"new configuration remains on disk",
+				"failed container's removal was not confirmed",
+			},
+			wantAbsent: []string{"rolled back"},
+		},
+		{
+			name: "replacement without a previous container reports unconfirmed cleanup",
+			installErr: fmt.Errorf("%w: %w",
+				xray.ErrXrayConfigRestoredCleanupUnconfirmed,
+				fmt.Errorf("%w: failed readiness probe", xray.ErrXrayReadiness)),
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   "install_cleanup_unconfirmed",
+			wantDetails: []string{
+				"failed its readiness check",
+				"previous configuration was restored",
+				"no previous container to restart",
+				"failed container's removal was not confirmed",
+				"Check the server",
+			},
+			wantAbsent: []string{"rolled back"},
 		},
 		{
 			name:        "unrelated failure stays generic",
 			installErr:  fmt.Errorf("unexpected setup failure SYNTHETIC_REMOTE_MARKER_1043"),
 			wantStatus:  http.StatusInternalServerError,
 			wantCode:    "install_failed",
-			wantDetail:  "Failed to install protocol",
+			wantDetails: []string{"Failed to install protocol"},
 			forbidInMsg: "SYNTHETIC_REMOTE_MARKER_1043",
 		},
 	}
@@ -129,10 +189,17 @@ func TestInstallProtocolHandler_ReportsXrayTargetAndReadinessFailuresSafely(t *t
 			if payload.Error != tc.wantCode {
 				t.Fatalf("error code = %q, want %q", payload.Error, tc.wantCode)
 			}
-			if !strings.Contains(payload.Detail, tc.wantDetail) {
-				t.Fatalf("detail = %q, want %q", payload.Detail, tc.wantDetail)
+			for _, want := range tc.wantDetails {
+				if !strings.Contains(payload.Detail, want) {
+					t.Errorf("detail = %q, want %q", payload.Detail, want)
+				}
 			}
-			if strings.Contains(rec.Body.String(), tc.forbidInMsg) {
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(payload.Detail, absent) {
+					t.Errorf("detail = %q, must not contain %q", payload.Detail, absent)
+				}
+			}
+			if tc.forbidInMsg != "" && strings.Contains(rec.Body.String(), tc.forbidInMsg) {
 				t.Fatalf("response leaked %q: %s", tc.forbidInMsg, rec.Body.String())
 			}
 

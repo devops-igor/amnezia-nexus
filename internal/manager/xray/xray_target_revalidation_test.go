@@ -544,6 +544,9 @@ func TestXrayInstall_RollsBackAfterFailedReadiness(t *testing.T) {
 	if errors.Is(err, ErrXrayRollback) {
 		t.Fatalf("error = %v, rollback unexpectedly failed", err)
 	}
+	if errors.Is(err, ErrXrayFreshInstallLeftover) || errors.Is(err, ErrXrayConfigRestoredCleanupUnconfirmed) {
+		t.Fatalf("error = %v, an established rollback must carry no other recovery outcome", err)
+	}
 	if !strings.Contains(err.Error(), "rolled back to previous container") {
 		t.Fatalf("error = %q, want rolled-back outcome", err.Error())
 	}
