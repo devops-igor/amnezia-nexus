@@ -285,11 +285,17 @@ func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
     pendingImpl = function() { return Promise.resolve(jsonResponse(200, wire)); };
     await w.scanRealitySNI();
 
-    assert.strictEqual(region.dataset.state, 'error', 'a TCP timeout leaves the scan without conclusive evidence');
+    assert.strictEqual(region.dataset.state, 'inconclusive', 'a TCP timeout leaves the scan without conclusive evidence');
+    assert(statusEl.textContent.indexOf('0 compatible, 0 rejected, 1 inconclusive') !== -1,
+        'the summary must count the timed-out candidate as inconclusive: ' + statusEl.textContent);
     const row = rowFor('example.com');
     assert(row, 'the timed-out candidate must be listed');
     assert(row.textContent.indexOf('tcp dial failed') !== -1, 'the TCP reason must stay visible');
-    assert(row.textContent.indexOf('Rejected') !== -1, 'the row keeps its rejection badge');
+    assert.strictEqual(row.dataset.resultClass, 'inconclusive', 'a timed-out candidate is inconclusive');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Inconclusive',
+        'a timed-out candidate carries the inconclusive badge, not a rejection badge');
+    assert.strictEqual(row.textContent.indexOf('Rejected'), -1,
+        'a timed-out candidate must not be labelled rejected');
     assert(row.textContent.indexOf('TLS 1.3 Not measured') !== -1, 'an unperformed TLS 1.3 check must say Not measured');
     assert(row.textContent.indexOf('X25519 Not measured') !== -1, 'an unperformed X25519 check must say Not measured');
     assert(row.textContent.indexOf('ALPN Not measured') !== -1, 'an unperformed ALPN check must say Not measured');
@@ -300,7 +306,7 @@ func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
     assert(row.textContent.indexOf('Probe attempts: 1') !== -1, 'the dial attempt that ran is counted');
     assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
         'the report meta must not present a probe-attempt aggregate as a per-candidate count');
-    assert.strictEqual(useButtons().length, 0, 'a rejected candidate offers no selection');
+    assert.strictEqual(useButtons().length, 0, 'an inconclusive candidate offers no selection');
 
     console.log('VLESS_SNI_WIRE_PRESENCE_PASS');
     process.exit(0);
@@ -333,9 +339,17 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     pendingImpl = function() { return Promise.resolve(jsonResponse(200, wire)); };
     await w.scanRealitySNI();
 
-    assert.strictEqual(region.dataset.state, 'error', 'a generic peer alert on the retry is an inconclusive scan failure');
+    assert.strictEqual(region.dataset.state, 'inconclusive', 'a generic peer alert on the retry is an inconclusive scan failure');
+    assert(statusEl.textContent.indexOf('0 compatible, 0 rejected, 1 inconclusive') !== -1,
+        'the summary must count the inconclusive retry as inconclusive: ' + statusEl.textContent);
     const row = rowFor('example.com');
     assert(row, 'the completed-handshake candidate must be listed');
+    assert.strictEqual(row.dataset.resultClass, 'inconclusive',
+        'an inconclusive retry measures no confirmed incompatibility');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Inconclusive',
+        'an inconclusive retry carries the inconclusive badge');
+    assert.strictEqual(row.textContent.indexOf('Rejected'), -1,
+        'an inconclusive retry must not be labelled rejected');
     assert(row.textContent.indexOf('TLS 1.3 ✓') !== -1, 'a completed TLS 1.3 handshake is shown as observed true');
     assert(row.textContent.indexOf('X25519 ✗') !== -1, 'a completed handshake that negotiated P-256 is shown as observed X25519 false');
     assert(row.textContent.indexOf('ALPN h2 ✓') !== -1, 'the observed ALPN stays visible');
@@ -375,8 +389,13 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'all_rejected', 'a measured ALPN rejection is a definitive incompatible scan');
+    assert(statusEl.textContent.indexOf('0 compatible, 1 rejected, 0 inconclusive') !== -1,
+        'the measured rejection must be counted as rejected, not inconclusive: ' + statusEl.textContent);
     const row = rowFor('example.com');
     assert(row, 'the completed-X25519 candidate must be listed');
+    assert.strictEqual(row.dataset.resultClass, 'rejected', 'a measured ALPN rejection is rejected');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Rejected',
+        'a measured ALPN rejection carries the rejected badge');
     assert(row.textContent.indexOf('X25519 ✓') !== -1, 'the completed X25519 retry is shown as observed true');
     assert(row.textContent.indexOf('ALPN http/1.1 ✗') !== -1, 'the measured ALPN rejection stays visible');
     assert(row.textContent.indexOf('negotiated ALPN "http/1.1" instead of h2') !== -1,
@@ -428,8 +447,11 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'complete', 'the zero-duration candidate is compatible');
+    assert(statusEl.textContent.indexOf('1 compatible, 0 rejected, 0 inconclusive') !== -1,
+        'the zero-duration compatible candidate must be counted as compatible');
     const row = rowFor('zero.example.net');
     assert(row, 'the zero-duration candidate must be listed');
+    assert.strictEqual(row.dataset.resultClass, 'compatible', 'the zero-duration candidate is compatible');
     assert(row.textContent.indexOf('Duration: 0 ms') !== -1, 'an observed duration rounded to zero renders as 0 ms');
     assert.strictEqual(row.textContent.indexOf('Duration: Not measured'), -1,
         'an observed zero duration must not be rendered as not measured');
