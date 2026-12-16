@@ -232,6 +232,9 @@ func proveIncumbentLaunchInputs(ctx context.Context, client ssh.SSHClient) error
 // read-only mounts of the managed config path, and either the single explicit
 // config file or the modern confdir pointing at the managed directory.
 func validateIncumbentLaunchInputs(launch incumbentLaunch) error {
+	if err := validateIncumbentEngineImage(launch.Config.Image); err != nil {
+		return err
+	}
 	if err := validateIncumbentLaunchProcess(launch); err != nil {
 		return err
 	}

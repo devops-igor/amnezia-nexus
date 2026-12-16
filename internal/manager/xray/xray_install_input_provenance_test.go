@@ -41,7 +41,7 @@ func (m *mockXraySSHClient) incumbentLaunchInspectReply() (string, string, int, 
 		cmd = []string{"-config", "/etc/xray/config.json"}
 	}
 	image := m.launchImage
-	if image == "" {
+	if image == "" && !m.launchImageSet {
 		image = XrayLegacyImage
 	}
 	mounts := m.launchMounts
@@ -128,15 +128,21 @@ func TestXrayInstall_IncumbentLaunchProvenance(t *testing.T) {
 	extraConfigMount := append(append([]incumbentMount(nil), defaultMounts...),
 		incumbentMount{Type: "bind", Source: "/srv/operator-xray/custom.json", Destination: "/etc/xray/overrides.json"})
 
+	const unknownImage = "ghcr.io/site-maintained/xray-core:1.8.24@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const mutableTagImage = "ghcr.io/xtls/xray-core:1.8.24"
+	const digestOnlyLegacyImage = "ghcr.io/xtls/xray-core@" + XrayLegacyDigest
+
 	cases := []struct {
-		name         string
-		entrypoint   []string
-		cmd          []string
-		env          []string
-		mounts       []incumbentMount
-		wantAccept   bool
-		wantErrParts []string
-		wantImage    string
+		name            string
+		image           string
+		unobservableImg bool
+		entrypoint      []string
+		cmd             []string
+		env             []string
+		mounts          []incumbentMount
+		wantAccept      bool
+		wantErrParts    []string
+		wantImage       string
 	}{
 		{
 			name:       "recognized current managed dir mounts with explicit config positive",
@@ -148,6 +154,7 @@ func TestXrayInstall_IncumbentLaunchProvenance(t *testing.T) {
 		},
 		{
 			name:       "recognized modern confdir managed launch positive",
+			image:      XrayModernPQImage,
 			entrypoint: []string{"/usr/local/bin/xray"},
 			cmd:        []string{"-confdir", "/usr/local/etc/xray/"},
 			mounts:     defaultMounts,
@@ -161,6 +168,39 @@ func TestXrayInstall_IncumbentLaunchProvenance(t *testing.T) {
 			mounts:     legacyFileBinds,
 			wantAccept: true,
 			wantImage:  XrayLegacyImage,
+		},
+		{
+			name:       "pinned digest reference without tag is recognized as immutable identity",
+			image:      digestOnlyLegacyImage,
+			entrypoint: []string{"/usr/local/bin/xray"},
+			cmd:        []string{"-config", "/etc/xray/config.json"},
+			mounts:     defaultMounts,
+			wantAccept: true,
+			wantImage:  XrayLegacyImage,
+		},
+		{
+			name:         "unknown incumbent image with recognized launch descriptor is refused",
+			image:        unknownImage,
+			entrypoint:   []string{"/usr/local/bin/xray"},
+			cmd:          []string{"-config", "/etc/xray/config.json"},
+			mounts:       defaultMounts,
+			wantErrParts: []string{unknownImage, "unknown provenance", "pinned managed engine image"},
+		},
+		{
+			name:         "mutable engine tag without digest is refused",
+			image:        mutableTagImage,
+			entrypoint:   []string{"/usr/local/bin/xray"},
+			cmd:          []string{"-config", "/etc/xray/config.json"},
+			mounts:       defaultMounts,
+			wantErrParts: []string{mutableTagImage, "unknown provenance"},
+		},
+		{
+			name:            "unobservable incumbent image is refused",
+			unobservableImg: true,
+			entrypoint:      []string{"/usr/local/bin/xray"},
+			cmd:             []string{"-config", "/etc/xray/config.json"},
+			mounts:          defaultMounts,
+			wantErrParts:    []string{"unobservable", "unknown provenance"},
 		},
 		{
 			name:         "extra mounted config input is refused",
@@ -206,6 +246,12 @@ func TestXrayInstall_IncumbentLaunchProvenance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mockSSH := newMockXraySSHClient()
 			mockSSH.files[XrayConfigPath] = append([]byte(nil), seed...)
+			observedImage := tc.image
+			if observedImage == "" && !tc.unobservableImg {
+				observedImage = XrayLegacyImage
+			}
+			mockSSH.launchImage = observedImage
+			mockSSH.launchImageSet = true
 			mockSSH.launchEntrypoint = tc.entrypoint
 			mockSSH.launchCmd = tc.cmd
 			mockSSH.launchEnv = tc.env

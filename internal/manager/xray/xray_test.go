@@ -33,6 +33,7 @@ type mockXraySSHClient struct {
 	denyConfigDownload   bool
 	denyConfigStat       bool
 	launchImage          string
+	launchImageSet       bool
 	launchEntrypoint     []string
 	launchCmd            []string
 	launchEnv            []string
