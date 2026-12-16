@@ -51,6 +51,11 @@ type Config struct {
 	VPNEnabled     bool
 	VPNListenPort  int
 	VPNSubnet      string
+	// Comma-separated operator-authorized DNS names. Empty disables SNI scanning.
+	RealityScanDomains string
+	// Comma-separated IP addresses or CIDRs for managed infrastructure not
+	// visible in the panel's interfaces or inventory (e.g. a public NAT address).
+	RealityScanExcluded string
 	// SNICatalogRefreshEnabled turns on the manual CrUX SNI catalog refresh
 	// (SNI_CATALOG_REFRESH_ENABLED). It is off by default because the upstream
 	// cache declares no license; until the owner enables it, an admin refresh
@@ -364,6 +369,8 @@ func LoadConfig() (*AppConfig, error) {
 		VPNEnabled:               vpnEnabled,
 		VPNListenPort:            vpnListenPort,
 		VPNSubnet:                vpnSubnet,
+		RealityScanDomains:       os.Getenv("REALITY_SCAN_DOMAINS"),
+		RealityScanExcluded:      os.Getenv("REALITY_SCAN_EXCLUDED"),
 		SNICatalogRefreshEnabled: sniCatalogRefreshEnabledFromEnv(),
 	}, nil
 }

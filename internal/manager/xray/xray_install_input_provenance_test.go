@@ -107,7 +107,7 @@ func TestXrayInstall_IncumbentLaunchProvenance(t *testing.T) {
 			Port:         "8444",
 			ServerName:   newSNI,
 			Flow:         "xtls-rprx-vision",
-			ScanEvidence: compatibleTargetEvidence(newSNI, []string{"192.0.2.9", "2001:db8::20"}),
+			ScanEvidence: compatibleTargetEvidence(newSNI, []string{"11.0.0.9", "2606:4700::20"}),
 		},
 	}
 
@@ -367,7 +367,7 @@ func TestXrayInstall_RefusesListedUnresolvedConfigPath(t *testing.T) {
 				Port:         "443",
 				ServerName:   target,
 				Flow:         "xtls-rprx-vision",
-				ScanEvidence: compatibleTargetEvidence(target, []string{"192.0.2.9"}),
+				ScanEvidence: compatibleTargetEvidence(target, []string{"11.0.0.9"}),
 			},
 		}
 	}

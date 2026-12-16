@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -101,8 +102,8 @@ func resolverFor(answer []string) func(context.Context, string) ([]net.IP, error
 
 func multiAddressGeoDB() *geodb.GeoDB {
 	return geodb.NewGeoDBFromRanges([]geodb.IPRange{
-		{StartIP: 0x7F000001, EndIP: 0x7F000001, ASN: 13335, Country: [2]byte{'U', 'S'}},
-		{StartIP: 0xC0000209, EndIP: 0xC000020A, ASN: 13335, Country: [2]byte{'U', 'S'}}, // 192.0.2.9-10
+		{StartIP: 0x0B000001, EndIP: 0x0B000001, ASN: 13335, Country: [2]byte{'U', 'S'}}, // 11.0.0.1 server
+		{StartIP: 0x0B000009, EndIP: 0x0B00000A, ASN: 13335, Country: [2]byte{'U', 'S'}}, // 11.0.0.9-10
 	})
 }
 
@@ -115,21 +116,21 @@ func TestScanSNIRecordsDeploymentResolvedAddressSet(t *testing.T) {
 	geoDB := multiAddressGeoDB()
 
 	answers := [][]string{
-		{"192.0.2.10", "192.0.2.9", "192.0.2.10", "2001:db8::20"},
-		{"2001:db8::20", "192.0.2.9", "192.0.2.9", "192.0.2.10"},
+		{"11.0.0.10", "11.0.0.9", "11.0.0.10", "2606:4700::20"},
+		{"2606:4700::20", "11.0.0.9", "11.0.0.9", "11.0.0.10"},
 	}
-	wantDialed := []string{"192.0.2.9:443", "192.0.2.10:443", "[2001:db8::20]:443"}
+	wantDialed := []string{"11.0.0.9:443", "11.0.0.10:443", "[2606:4700::20]:443"}
 	for _, answer := range answers {
 		var resolvedHost string
 		dialer := &recordingDialer{routes: map[string]string{
-			"192.0.2.9":    server.Listener.Addr().String(),
-			"192.0.2.10":   server.Listener.Addr().String(),
-			"2001:db8::20": server.Listener.Addr().String(),
+			"11.0.0.9":      server.Listener.Addr().String(),
+			"11.0.0.10":     server.Listener.Addr().String(),
+			"2606:4700::20": server.Listener.Addr().String(),
 		}}
-		report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("11.0.0.1"), ScannerOptions{
 			Concurrency: 1,
 			Timeout:     2 * time.Second,
-			Domains:     []string{domain},
+			Inventory:   testInventory(t, domain),
 			GeoDB:       geoDB,
 			RootCAs:     rootCAs,
 			ResolveDomain: func(_ context.Context, host string) ([]net.IP, error) {
@@ -151,8 +152,8 @@ func TestScanSNIRecordsDeploymentResolvedAddressSet(t *testing.T) {
 		if result.Status != "ok" {
 			t.Fatalf("result (answer %v) = %+v, want ok", answer, result)
 		}
-		if got := strings.Join(result.ResolvedIPs, ","); got != "192.0.2.9,192.0.2.10,2001:db8::20" {
-			t.Fatalf("ResolvedIPs = %v, want sorted deduplicated [192.0.2.9 192.0.2.10 2001:db8::20]", result.ResolvedIPs)
+		if got := strings.Join(result.ResolvedIPs, ","); got != "11.0.0.9,11.0.0.10,2606:4700::20" {
+			t.Fatalf("ResolvedIPs = %v, want sorted deduplicated [11.0.0.9 11.0.0.10 2606:4700::20]", result.ResolvedIPs)
 		}
 		if got := strings.Join(dialer.snapshot(), ","); got != strings.Join(wantDialed, ",") {
 			t.Fatalf("dialed = %v, want every resolved endpoint %v", dialer.snapshot(), wantDialed)
@@ -164,7 +165,7 @@ func TestScanSNIRecordsDeploymentResolvedAddressSet(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal report: %v", err)
 		}
-		if !strings.Contains(string(raw), `"resolved_ips":["192.0.2.9","192.0.2.10","2001:db8::20"]`) {
+		if !strings.Contains(string(raw), `"resolved_ips":["11.0.0.9","11.0.0.10","2606:4700::20"]`) {
 			t.Fatalf("wire report does not carry the resolved address set: %s", raw)
 		}
 	}
@@ -181,19 +182,19 @@ func TestScanSNIFailsWhenAnyResolvedAddressIsIncompatible(t *testing.T) {
 	geoDB := multiAddressGeoDB()
 
 	answers := [][]string{
-		{"192.0.2.9", "192.0.2.10"},
-		{"192.0.2.10", "192.0.2.9", "192.0.2.10"},
+		{"11.0.0.9", "11.0.0.10"},
+		{"11.0.0.10", "11.0.0.9", "11.0.0.10"},
 	}
 	var firstReason string
 	for i, answer := range answers {
 		dialer := &recordingDialer{routes: map[string]string{
-			"192.0.2.9":  good.Listener.Addr().String(),
-			"192.0.2.10": bad.Listener.Addr().String(),
+			"11.0.0.9":  good.Listener.Addr().String(),
+			"11.0.0.10": bad.Listener.Addr().String(),
 		}}
-		report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("11.0.0.1"), ScannerOptions{
 			Concurrency:   1,
 			Timeout:       2 * time.Second,
-			Domains:       []string{domain},
+			Inventory:     testInventory(t, domain),
 			GeoDB:         geoDB,
 			RootCAs:       rootCAs,
 			ResolveDomain: resolverFor(answer),
@@ -206,7 +207,7 @@ func TestScanSNIFailsWhenAnyResolvedAddressIsIncompatible(t *testing.T) {
 		if result.Status != "tls_failed" {
 			t.Fatalf("result (answer %v) = %+v, want tls_failed for the incompatible endpoint", answer, result)
 		}
-		for _, want := range []string{"192.0.2.10", "ALPN"} {
+		for _, want := range []string{"11.0.0.10", "ALPN"} {
 			if !strings.Contains(result.Reason, want) {
 				t.Fatalf("reason = %q, want it to name %q", result.Reason, want)
 			}
@@ -214,7 +215,7 @@ func TestScanSNIFailsWhenAnyResolvedAddressIsIncompatible(t *testing.T) {
 		if len(result.ResolvedIPs) != 2 {
 			t.Fatalf("ResolvedIPs = %v, want both resolved addresses", result.ResolvedIPs)
 		}
-		if got := strings.Join(dialer.snapshot(), ","); got != "192.0.2.9:443,192.0.2.10:443" {
+		if got := strings.Join(dialer.snapshot(), ","); got != "11.0.0.9:443,11.0.0.10:443" {
 			t.Fatalf("dialed = %q, want both endpoints probed in canonical order", got)
 		}
 		if i == 0 {
@@ -233,16 +234,16 @@ func TestScanSNIGeoFilterStaysDiscoveryOnly(t *testing.T) {
 	const domain = "nonlocal.example.net"
 	server, rootCAs := startScannerTLSServer(t, domain)
 	geoDB := geodb.NewGeoDBFromRanges([]geodb.IPRange{
-		{StartIP: 0xC0000209, EndIP: 0xC0000209, ASN: 64512, Country: [2]byte{'D', 'E'}}, // 192.0.2.9 candidate
+		{StartIP: 0x0B000009, EndIP: 0x0B000009, ASN: 64512, Country: [2]byte{'D', 'E'}}, // 11.0.0.9 candidate
 		{StartIP: 0xC6336405, EndIP: 0xC6336405, ASN: 64513, Country: [2]byte{'U', 'S'}}, // 198.51.100.5 server
 	})
-	answer := []string{"192.0.2.9"}
+	answer := []string{"11.0.0.9"}
 
-	discoveryDialer := &recordingDialer{routes: map[string]string{"192.0.2.9": server.Listener.Addr().String()}}
-	discovery, err := ScanSNI(context.Background(), "198.51.100.5", ScannerOptions{
+	discoveryDialer := &recordingDialer{routes: map[string]string{"11.0.0.9": server.Listener.Addr().String()}}
+	discovery, err := ScanSNI(context.Background(), netip.MustParseAddr("198.51.100.5"), ScannerOptions{
 		Concurrency:   1,
 		Timeout:       2 * time.Second,
-		Domains:       []string{domain},
+		Inventory:     testInventory(t, domain),
 		GeoDB:         geoDB,
 		RootCAs:       rootCAs,
 		ResolveDomain: resolverFor(answer),
@@ -258,11 +259,11 @@ func TestScanSNIGeoFilterStaysDiscoveryOnly(t *testing.T) {
 		t.Fatalf("geo-rejected discovery candidate must not be probed; dialed %v", discoveryDialer.snapshot())
 	}
 
-	revalidationDialer := &recordingDialer{routes: map[string]string{"192.0.2.9": server.Listener.Addr().String()}}
-	revalidation, err := ScanSNI(context.Background(), "198.51.100.5", ScannerOptions{
+	revalidationDialer := &recordingDialer{routes: map[string]string{"11.0.0.9": server.Listener.Addr().String()}}
+	revalidation, err := ScanSNI(context.Background(), netip.MustParseAddr("198.51.100.5"), ScannerOptions{
 		Concurrency:   1,
 		Timeout:       2 * time.Second,
-		Domains:       []string{domain},
+		Inventory:     testInventory(t, domain),
 		GeoDB:         geoDB,
 		RootCAs:       rootCAs,
 		ResolveDomain: resolverFor(answer),
@@ -275,7 +276,7 @@ func TestScanSNIGeoFilterStaysDiscoveryOnly(t *testing.T) {
 	if revalidation.Results[0].Status != "ok" {
 		t.Fatalf("revalidation status = %q (%s), want ok once geography is not a veto", revalidation.Results[0].Status, revalidation.Results[0].Reason)
 	}
-	if got := strings.Join(revalidationDialer.snapshot(), ","); got != "192.0.2.9:443" {
+	if got := strings.Join(revalidationDialer.snapshot(), ","); got != "11.0.0.9:443" {
 		t.Fatalf("revalidation dialed = %q, want the resolved endpoint", got)
 	}
 }
@@ -327,12 +328,15 @@ func TestProbeFailureReasonNamesEachIncompatibility(t *testing.T) {
 // TestScanSNIDNSFailureCarriesNoResolvedIPs is the negative control: a
 // deployment-host resolution failure is a dns_failed result with no address set.
 func TestScanSNIDNSFailureCarriesNoResolvedIPs(t *testing.T) {
-	report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+	report, err := ScanSNI(context.Background(), netip.MustParseAddr("11.0.0.1"), ScannerOptions{
 		Concurrency: 1,
 		Timeout:     time.Second,
-		Domains:     []string{"missing.example.net"},
+		Inventory:   testInventory(t, "missing.example.net"),
 		ResolveDomain: func(context.Context, string) ([]net.IP, error) {
 			return nil, errors.New("resolve missing.example.net on deployment host: resolver exited 2")
+		},
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("resolution failure must not dial")
 		},
 	})
 	if err != nil {
@@ -701,17 +705,17 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 	server, rootCAs := startScannerTLSServer(t, domain)
 	geoDB := multiAddressGeoDB()
 	routes := map[string]string{
-		"192.0.2.9":    server.Listener.Addr().String(),
-		"192.0.2.10":   server.Listener.Addr().String(),
-		"2001:db8::20": server.Listener.Addr().String(),
+		"11.0.0.9":      server.Listener.Addr().String(),
+		"11.0.0.10":     server.Listener.Addr().String(),
+		"2606:4700::20": server.Listener.Addr().String(),
 	}
 	scan := func(t *testing.T, stub *dnsCommandSSHStub) (ScanResult, *recordingDialer) {
 		t.Helper()
 		dialer := &recordingDialer{routes: routes}
-		report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("11.0.0.1"), ScannerOptions{
 			Concurrency:   1,
 			Timeout:       2 * time.Second,
-			Domains:       []string{domain},
+			Inventory:     testInventory(t, domain),
 			GeoDB:         geoDB,
 			RootCAs:       rootCAs,
 			ResolveDomain: ResolveOnHost(stub),
@@ -728,7 +732,7 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 
 	t.Run("A answer with failed AAAA lookup is dns_failed with no dial", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "11.0.0.9")}, nil), 0,
 			"Host "+domain+" not found: 2(SERVFAIL)\n", 1)}
 		result, dialer := scan(t, stub)
 		if result.Status != "dns_failed" {
@@ -747,7 +751,7 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 
 	t.Run("AAAA delegation is dns_failed with no dial", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "11.0.0.9")}, nil), 0,
 			hostVerboseReply(domain, addressFamilyV6, "NOERROR", nil, []string{dnsNS("example.net")}), 0)}
 		result, dialer := scan(t, stub)
 		if result.Status != "dns_failed" {
@@ -768,16 +772,16 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 
 	t.Run("legitimate A-only host passes and probes its A endpoint", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
-			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "192.0.2.9")}, nil), 0,
+			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{dnsRecord(domain, "A", "11.0.0.9")}, nil), 0,
 			hostVerboseReply(domain, addressFamilyV6, "NOERROR", nil, []string{dnsSOA(domain)}), 0)}
 		result, dialer := scan(t, stub)
 		if result.Status != "ok" {
 			t.Fatalf("status = %q (%s), want ok for an authoritative A-only host", result.Status, result.Reason)
 		}
-		if got := strings.Join(dialer.snapshot(), ","); got != "192.0.2.9:443" {
+		if got := strings.Join(dialer.snapshot(), ","); got != "11.0.0.9:443" {
 			t.Fatalf("dialed = %q, want the A endpoint", got)
 		}
-		if got := strings.Join(result.ResolvedIPs, ","); got != "192.0.2.9" {
+		if got := strings.Join(result.ResolvedIPs, ","); got != "11.0.0.9" {
 			t.Fatalf("ResolvedIPs = %q, want the A answer", got)
 		}
 	})
@@ -786,7 +790,7 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
 			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{
 				dnsRecord(domain, "CNAME", "origin.example.net."),
-				dnsRecord("origin.example.net", "A", "192.0.2.9"),
+				dnsRecord("origin.example.net", "A", "11.0.0.9"),
 			}, nil), 0,
 			hostVerboseReply(domain, addressFamilyV6, "NOERROR",
 				[]string{dnsRecord(domain, "CNAME", "origin.example.net.")}, []string{dnsSOA("example.net")}), 0)}
@@ -794,7 +798,7 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 		if result.Status != "ok" {
 			t.Fatalf("status = %q (%s), want ok for a CNAME-backed A-only host", result.Status, result.Reason)
 		}
-		if got := strings.Join(dialer.snapshot(), ","); got != "192.0.2.9:443" {
+		if got := strings.Join(dialer.snapshot(), ","); got != "11.0.0.9:443" {
 			t.Fatalf("dialed = %q, want the A endpoint", got)
 		}
 	})
@@ -802,16 +806,16 @@ func TestScanSNIWithHostResolverRequiresBothAddressFamilies(t *testing.T) {
 	t.Run("compatible dual-stack host probes both endpoints", func(t *testing.T) {
 		stub := &dnsCommandSSHStub{replies: hostLookupReplies(domain,
 			hostVerboseReply(domain, addressFamilyV4, "NOERROR", []string{
-				dnsRecord(domain, "A", "192.0.2.9"),
-				dnsRecord(domain, "A", "192.0.2.10"),
+				dnsRecord(domain, "A", "11.0.0.9"),
+				dnsRecord(domain, "A", "11.0.0.10"),
 			}, nil), 0,
 			hostVerboseReply(domain, addressFamilyV6, "NOERROR",
-				[]string{dnsRecord(domain, "AAAA", "2001:db8::20")}, nil), 0)}
+				[]string{dnsRecord(domain, "AAAA", "2606:4700::20")}, nil), 0)}
 		result, dialer := scan(t, stub)
 		if result.Status != "ok" {
 			t.Fatalf("status = %q (%s), want ok", result.Status, result.Reason)
 		}
-		if got := strings.Join(dialer.snapshot(), ","); got != "192.0.2.9:443,192.0.2.10:443,[2001:db8::20]:443" {
+		if got := strings.Join(dialer.snapshot(), ","); got != "11.0.0.9:443,11.0.0.10:443,[2606:4700::20]:443" {
 			t.Fatalf("dialed = %q, want every resolved endpoint", got)
 		}
 	})

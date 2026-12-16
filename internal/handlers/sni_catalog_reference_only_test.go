@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"testing"
 
@@ -35,14 +36,20 @@ func TestSNICatalogImportedEntriesAreReferenceOnly(t *testing.T) {
 	if len(servers) != 0 {
 		t.Fatalf("import created server rows: %+v", servers)
 	}
-	// The existing manual scan catalog is unchanged: the imported host is not
-	// part of the built-in candidate defaults, and the defaults are still there.
-	if len(scanner.DefaultCandidateDomains) == 0 {
-		t.Fatal("built-in scan candidates are empty; the non-membership check would be vacuous")
+	// The import grants no scan eligibility: scan targets come only from the
+	// operator-configured REALITY_SCAN_DOMAINS list, which the import neither
+	// populated nor bypassed. Requesting the imported host as a target is
+	// refused by the same authorization seam the scan endpoint uses.
+	authorized := scanConfigList(h.cfg.RealityScanDomains)
+	if len(authorized) != 0 {
+		t.Fatalf("import changed operator-authorized scan domains: %v", authorized)
 	}
-	for _, domain := range scanner.DefaultCandidateDomains {
-		if domain == "catalog-only.invalid" {
-			t.Fatalf("imported origin leaked into built-in scan candidates")
-		}
+	if _, err := scanner.AdmitTargets(authorized, []string{"catalog-only.invalid"}); !errors.Is(err, scanner.ErrUnauthorizedTarget) {
+		t.Fatalf("imported origin admission error = %v, want %v", err, scanner.ErrUnauthorizedTarget)
+	}
+	// Control: the seam admits the same host when the operator authorizes it,
+	// so the refusal above is authorization, not an invalid hostname.
+	if _, err := scanner.AdmitTargets([]string{"catalog-only.invalid"}, []string{"catalog-only.invalid"}); err != nil {
+		t.Fatalf("authorized control was refused: %v", err)
 	}
 }

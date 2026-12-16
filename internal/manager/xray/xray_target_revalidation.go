@@ -117,10 +117,18 @@ func revalidateSelectedTarget(
 // probeTargetFromDeployment runs the existing scan path for the one selected
 // target and returns the fresh deployment-environment observation.
 func probeTargetFromDeployment(ctx context.Context, serverHost, target string, env targetRevalidationEnv) (*scanner.ScanResult, error) {
-	report, err := scanner.ScanSNI(ctx, serverHost, scanner.ScannerOptions{
+	inventory, err := scanner.AdmitTargets([]string{target}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: target %q is not a valid scan target: %v", ErrTargetRevalidation, target, err)
+	}
+	serverIP, err := resolveRevalidationServerIP(ctx, serverHost)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not resolve server host %q: %v", ErrTargetRevalidation, serverHost, err)
+	}
+	report, err := scanner.ScanSNI(ctx, serverIP, scanner.ScannerOptions{
 		Concurrency:   1,
 		Timeout:       targetRevalidationTimeout,
-		Domains:       []string{target},
+		Inventory:     inventory,
 		GeoDB:         env.geoDB,
 		RootCAs:       env.rootCAs,
 		DialContext:   env.dialContext,
@@ -132,7 +140,7 @@ func probeTargetFromDeployment(ctx context.Context, serverHost, target string, e
 	if err != nil {
 		return nil, fmt.Errorf("%w: could not revalidate target %q from the deployment host: %v", ErrTargetRevalidation, target, err)
 	}
-	if report.Scope != "ssh_tunneled_proximity" || report.FallbackToPanel {
+	if report.Scope != "ssh_tunneled_proximity" {
 		return nil, fmt.Errorf("%w: target %q was not measured from the deployment host", ErrTargetRevalidation, target)
 	}
 	result := findScanResult(report, target)
@@ -146,10 +154,39 @@ func probeTargetFromDeployment(ctx context.Context, serverHost, target string, e
 		}
 		return nil, fmt.Errorf("%w: target %q could not be resolved from the deployment host: %s", ErrTargetRevalidation, target, reason)
 	}
+	if result.Status == "rejected_destination" {
+		reason := strings.TrimSpace(result.Reason)
+		if reason == "" {
+			reason = "destination address is not permitted"
+		}
+		return nil, fmt.Errorf("%w: target %q resolved to a destination that is not permitted: %s", ErrTargetRevalidation, target, reason)
+	}
 	if len(canonicalTargetIPs(result.ResolvedIPs)) == 0 {
 		return nil, fmt.Errorf("%w: target %q returned no resolved addresses from the deployment host", ErrTargetRevalidation, target)
 	}
 	return result, nil
+}
+
+// resolveRevalidationServerIP preserves the server-address acquisition the
+// scanner used for a revalidation report: a literal address is used directly,
+// otherwise the configured hostname is resolved. Target compatibility is
+// measured on the candidate's deployment-resolved addresses, never this value.
+func resolveRevalidationServerIP(ctx context.Context, serverHost string) (netip.Addr, error) {
+	clean := strings.TrimSpace(serverHost)
+	if h, _, err := net.SplitHostPort(clean); err == nil {
+		clean = h
+	}
+	if addr, err := netip.ParseAddr(clean); err == nil {
+		return addr.Unmap(), nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", clean)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("resolve server host %q: %w", clean, err)
+	}
+	if len(ips) == 0 {
+		return netip.Addr{}, fmt.Errorf("resolve server host %q: no address", clean)
+	}
+	return ips[0], nil
 }
 
 // compareTargetEvidence checks the fresh deployment-environment observation for

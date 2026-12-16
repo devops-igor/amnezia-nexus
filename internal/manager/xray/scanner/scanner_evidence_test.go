@@ -4,11 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 )
 
 // TestScanSNIReportCarriesMeasurementEvidence pins the two fields the deployment
@@ -16,20 +15,15 @@ import (
 // taken, and how many probes back each candidate. Both travel on the wire, so
 // the test reads the marshalled report rather than only the Go struct.
 func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
-	server, rootCAs := startScannerTLSServer(t, "127.0.0.1")
-	geoDB := geodb.NewGeoDBFromRanges([]geodb.IPRange{{
-		StartIP: 0x7F000001,
-		EndIP:   0x7F000001,
-		ASN:     13335,
-		Country: [2]byte{'U', 'S'},
-	}})
+	server, rootCAs := startScannerTLSServer(t, scanFixtureDomain)
 
 	before := time.Now().UTC().Add(-time.Second)
-	report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+	report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 		Concurrency: 1,
 		Timeout:     2 * time.Second,
-		Domains:     []string{"127.0.0.1", "127.0.0.2"},
-		GeoDB:       geoDB,
+		Inventory:   testInventory(t, scanFixtureDomain, scanFixtureRejected),
+		LookupIP:    scanFixtureLookup,
+		GeoDB:       scanFixtureGeoDB(),
 		RootCAs:     rootCAs,
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
@@ -55,9 +49,9 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 		byDomain[res.Domain] = res
 	}
 
-	okRes, okFound := byDomain["127.0.0.1"]
-	if !okFound || okRes.Status != "ok" {
-		t.Fatalf("probed candidate = %+v, want an ok result", okRes)
+	okRes, okFound := byDomain[scanFixtureDomain]
+	if !okFound || okRes.Status != "ok" || report.Outcome != OutcomePartial {
+		t.Fatalf("probed candidate = %+v, outcome = %q, want an ok result in a partial scan", okRes, report.Outcome)
 	}
 	if okRes.SampleCount != 1 {
 		t.Fatalf("ok result SampleCount = %d, want 1", okRes.SampleCount)
@@ -69,7 +63,7 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 		t.Fatal("ok result must carry the observed handshake duration")
 	}
 
-	rejected, rejectedFound := byDomain["127.0.0.2"]
+	rejected, rejectedFound := byDomain[scanFixtureRejected]
 	if !rejectedFound || rejected.Status != "rejected_geo_mismatch" {
 		t.Fatalf("rejected candidate = %+v, want a geo rejection", rejected)
 	}
@@ -110,7 +104,7 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 	}
 	for _, res := range decoded.Results {
 		switch res.Domain {
-		case "127.0.0.1":
+		case scanFixtureDomain:
 			if res.SampleCount == nil || *res.SampleCount != 1 {
 				t.Fatalf("json sample_count for %s = %v, want 1", res.Domain, res.SampleCount)
 			}
@@ -120,7 +114,7 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 			if res.RTTMS == nil {
 				t.Fatalf("json rtt_ms for %s must be present for a completed handshake", res.Domain)
 			}
-		case "127.0.0.2":
+		case scanFixtureRejected:
 			if res.SampleCount != nil {
 				t.Fatalf("json sample_count for %s = %d, want omitted for a never-probed candidate", res.Domain, *res.SampleCount)
 			}

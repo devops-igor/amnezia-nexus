@@ -93,14 +93,14 @@ func TestXrayInstall_TerminalFamilyProofAttribution(t *testing.T) {
 	}{
 		{
 			name:          "terminal-zone SOA after alias installs",
-			aAnswers:      []string{surfaceDNSRecord(target, "A", "192.0.2.9")},
+			aAnswers:      []string{surfaceDNSRecord(target, "A", "11.0.0.9")},
 			aaaaAnswers:   []string{surfaceDNSRecord(target, "CNAME", origin)},
 			aaaaAuthority: []string{surfaceDNSSOA("example.org")},
 			wantDials:     1,
 		},
 		{
 			name:          "wrong source-zone SOA after alias refuses",
-			aAnswers:      []string{surfaceDNSRecord(target, "A", "192.0.2.9")},
+			aAnswers:      []string{surfaceDNSRecord(target, "A", "11.0.0.9")},
 			aaaaAnswers:   []string{surfaceDNSRecord(target, "CNAME", origin)},
 			aaaaAuthority: []string{surfaceDNSSOA("example.net")},
 			reject:        true,
@@ -108,14 +108,14 @@ func TestXrayInstall_TerminalFamilyProofAttribution(t *testing.T) {
 		},
 		{
 			name:          "valid Type 1 NODATA with same-zone NS installs",
-			aAnswers:      []string{surfaceDNSRecord(target, "A", "192.0.2.9")},
+			aAnswers:      []string{surfaceDNSRecord(target, "A", "11.0.0.9")},
 			aaaaAnswers:   []string{surfaceDNSRecord(target, "CNAME", origin)},
 			aaaaAuthority: []string{surfaceDNSSOA("example.org"), surfaceDNSNS("example.org")},
 			wantDials:     1,
 		},
 		{
 			name:          "NS-only referral refuses",
-			aAnswers:      []string{surfaceDNSRecord(target, "A", "192.0.2.9")},
+			aAnswers:      []string{surfaceDNSRecord(target, "A", "11.0.0.9")},
 			aaaaAnswers:   []string{surfaceDNSRecord(target, "CNAME", origin)},
 			aaaaAuthority: []string{surfaceDNSNS("example.org")},
 			reject:        true,
@@ -123,17 +123,17 @@ func TestXrayInstall_TerminalFamilyProofAttribution(t *testing.T) {
 		},
 		{
 			name:       "explicit failure refuses",
-			aAnswers:   []string{surfaceDNSRecord(target, "A", "192.0.2.9")},
+			aAnswers:   []string{surfaceDNSRecord(target, "A", "11.0.0.9")},
 			aaaaStatus: "SERVFAIL",
 			reject:     true,
 			wantErr:    []string{"SERVFAIL"},
 		},
 		{
 			name:     "both families install and dial every endpoint",
-			aAnswers: []string{surfaceDNSRecord(target, "A", "192.0.2.9")},
+			aAnswers: []string{surfaceDNSRecord(target, "A", "11.0.0.9")},
 			aaaaAnswers: []string{
 				surfaceDNSRecord(target, "CNAME", origin),
-				surfaceDNSRecord("origin.example.org", "AAAA", "2001:db8::20"),
+				surfaceDNSRecord("origin.example.org", "AAAA", "2606:4700::20"),
 			},
 			wantDials: 2,
 		},
@@ -142,7 +142,7 @@ func TestXrayInstall_TerminalFamilyProofAttribution(t *testing.T) {
 		t.Run(tool, func(t *testing.T) {
 			cert, rootCAs := revalidationTestCertificate(t, target)
 			good := startRevalidationTLSServer(t, cert, nil)
-			routes := map[string]string{"192.0.2.9": good, "2001:db8::20": good}
+			routes := map[string]string{"11.0.0.9": good, "2606:4700::20": good}
 			for i, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					status := tc.aaaaStatus
@@ -206,7 +206,7 @@ func TestXrayInstall_RefusesNonTerminalFamilyAnswerBeforeUpload(t *testing.T) {
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(target,
-				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "192.0.2.9")}, nil), 0,
+				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "11.0.0.9")}, nil), 0,
 				surfaceHostVerboseReply(target, "AAAA", "NOERROR", nil, []string{surfaceDNSNS("example.net")}), 0),
 		}
 		oldCfg := setupInitialXrayConfig(t, "d5555555-2222-4333-8444-555555555555")
@@ -240,7 +240,7 @@ func TestXrayInstall_RefusesNonTerminalFamilyAnswerBeforeUpload(t *testing.T) {
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(target,
 				surfaceHostVerboseReply(target, "A", "NOERROR", nil, []string{surfaceDNSNS("example.net")}), 0,
-				surfaceHostVerboseReply(target, "AAAA", "NOERROR", []string{surfaceDNSRecord(target, "AAAA", "2001:db8::20")}, nil), 0),
+				surfaceHostVerboseReply(target, "AAAA", "NOERROR", []string{surfaceDNSRecord(target, "AAAA", "2606:4700::20")}, nil), 0),
 		}
 		oldCfg := setupInitialXrayConfig(t, "d6666666-2222-4333-8444-555555555555")
 		server, dialed, err := installWithDeploymentDNS(t, 974, oldCfg, map[string]any{
@@ -269,7 +269,7 @@ func TestXrayInstall_RefusesNonTerminalFamilyAnswerBeforeUpload(t *testing.T) {
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(target,
-				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "192.0.2.9")}, nil), 0,
+				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "11.0.0.9")}, nil), 0,
 				surfaceHostVerboseReply(target, "AAAA", "NOERROR",
 					[]string{surfaceDNSRecord(target, "CNAME", "origin.example.net.")}, nil), 0),
 		}
@@ -302,7 +302,7 @@ func TestXrayInstall_RefusesNonTerminalFamilyAnswerBeforeUpload(t *testing.T) {
 			replies: deploymentDNSReplies(target,
 				surfaceHostVerboseReply(target, "A", "NOERROR", []string{
 					surfaceDNSRecord(target, "CNAME", "origin.example.net."),
-					surfaceDNSRecord("origin.example.net", "A", "192.0.2.9"),
+					surfaceDNSRecord("origin.example.net", "A", "11.0.0.9"),
 				}, nil), 0,
 				surfaceHostVerboseReply(target, "AAAA", "NOERROR",
 					[]string{surfaceDNSRecord(target, "CNAME", "origin.example.net.")}, []string{surfaceDNSSOA("example.net")}), 0),
@@ -317,11 +317,11 @@ func TestXrayInstall_RefusesNonTerminalFamilyAnswerBeforeUpload(t *testing.T) {
 				ServerName: target,
 				Flow:       "xtls-rprx-vision",
 			},
-		}, mockSSH, map[string]string{"192.0.2.9": good}, rootCAs)
+		}, mockSSH, map[string]string{"11.0.0.9": good}, rootCAs)
 		if err != nil {
 			t.Fatalf("Install (CNAME-backed A-only target): %v", err)
 		}
-		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
+		if got := strings.Join(dialed(), ","); got != "11.0.0.9:443" {
 			t.Fatalf("dialed = %q, want the aliased A endpoint", got)
 		}
 		if n := mockSSH.uploadCount(); n != 1 {

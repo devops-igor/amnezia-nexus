@@ -48,18 +48,28 @@ func TestProbeTLSH2_P256OnlyRejection(t *testing.T) {
 		Port:     port,
 	}
 
+	// A P-256-only peer answers the X25519-only retry with a generic
+	// handshake_failure alert. That alert does not attribute the rejection to
+	// curve support, so the candidate is still not accepted, but the error
+	// stays inconclusive and records the observed first handshake.
 	res := ProbeTLSH2(context.Background(), domain, opts)
 	if res.Error == "" {
 		t.Fatalf("expected P-256-only candidate to be rejected, but got no error")
 	}
-	if !strings.Contains(res.Error, "negotiated NIST CurveP256 without X25519 support") {
-		t.Errorf("error = %q, want mention of NIST CurveP256 without X25519 support", res.Error)
+	if !strings.Contains(res.Error, "X25519 retry inconclusive") {
+		t.Errorf("error = %q, want the inconclusive retry reason", res.Error)
+	}
+	if strings.Contains(res.Error, "without X25519 support") {
+		t.Errorf("error = %q must not claim definitive lack of X25519 support from a generic peer alert", res.Error)
 	}
 	if res.X25519 {
 		t.Errorf("expected X25519 = false, got true")
 	}
 	if res.Curve != "CurveP256" {
 		t.Errorf("expected Curve = CurveP256, got %q", res.Curve)
+	}
+	if !res.Negotiated || !res.CurveInconclusive || res.CurveIncompatible {
+		t.Errorf("result = %+v, want observed first handshake with an inconclusive retry", res)
 	}
 }
 

@@ -8,29 +8,19 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
-
-	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 )
 
 func int64Ptr(v int64) *int64 { return &v }
-
-func loopbackGeoDB() *geodb.GeoDB {
-	return geodb.NewGeoDBFromRanges([]geodb.IPRange{{
-		StartIP: 0x7F000001,
-		EndIP:   0x7F000001,
-		ASN:     13335,
-		Country: [2]byte{'U', 'S'},
-	}})
-}
 
 // startPinnedCurveServer starts a TLS 1.3/h2 loopback server with an explicit
 // curve preference order. A server preferring P-256 but also supporting X25519
 // makes the prober negotiate P-256 first and then retry with X25519 only.
 func startPinnedCurveServer(t *testing.T, curves []tls.CurveID) (*httptest.Server, *x509.CertPool) {
 	t.Helper()
-	certificate, rootCAs := generateTestCertificate(t, "127.0.0.1")
+	certificate, rootCAs := generateTestCertificate(t, scanFixtureDomain)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -65,13 +55,14 @@ func rawFirstResult(t *testing.T, report *ScanReport) map[string]json.RawMessage
 
 func TestScanSNIReportsActualProbeAttempts(t *testing.T) {
 	t.Run("single attempt", func(t *testing.T) {
-		server, rootCAs := startScannerTLSServer(t, "127.0.0.1")
+		server, rootCAs := startScannerTLSServer(t, scanFixtureDomain)
 		var dials int
-		report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 			Concurrency: 1,
 			Timeout:     2 * time.Second,
-			Domains:     []string{"127.0.0.1"},
-			GeoDB:       loopbackGeoDB(),
+			Inventory:   testInventory(t, scanFixtureDomain),
+			LookupIP:    scanFixtureLookup,
+			GeoDB:       scanFixtureGeoDB(),
 			RootCAs:     rootCAs,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				dials++
@@ -105,11 +96,12 @@ func TestScanSNIReportsActualProbeAttempts(t *testing.T) {
 		// Both attempts were performed, even though the retry is rejected.
 		server, rootCAs := startPinnedCurveServer(t, []tls.CurveID{tls.CurveP256})
 		var dials int
-		report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 			Concurrency: 1,
 			Timeout:     2 * time.Second,
-			Domains:     []string{"127.0.0.1"},
-			GeoDB:       loopbackGeoDB(),
+			Inventory:   testInventory(t, scanFixtureDomain),
+			LookupIP:    scanFixtureLookup,
+			GeoDB:       scanFixtureGeoDB(),
 			RootCAs:     rootCAs,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				dials++
@@ -135,12 +127,13 @@ func TestScanSNIReportsActualProbeAttempts(t *testing.T) {
 	})
 
 	t.Run("never probed candidate omits count", func(t *testing.T) {
-		server, rootCAs := startScannerTLSServer(t, "127.0.0.1")
-		report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+		server, rootCAs := startScannerTLSServer(t, scanFixtureDomain)
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 			Concurrency: 1,
 			Timeout:     2 * time.Second,
-			Domains:     []string{"127.0.0.1", "127.0.0.2"},
-			GeoDB:       loopbackGeoDB(),
+			Inventory:   testInventory(t, scanFixtureDomain, scanFixtureRejected),
+			LookupIP:    scanFixtureLookup,
+			GeoDB:       scanFixtureGeoDB(),
 			RootCAs:     rootCAs,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
@@ -163,7 +156,7 @@ func TestScanSNIReportsActualProbeAttempts(t *testing.T) {
 			t.Fatalf("unmarshal report: %v", err)
 		}
 		for _, res := range decoded.Results {
-			if res.Domain == "127.0.0.2" && res.SampleCount != nil {
+			if res.Domain == scanFixtureRejected && res.SampleCount != nil {
 				t.Fatalf("never-probed candidate sample_count = %d, want omitted", *res.SampleCount)
 			}
 		}
@@ -172,11 +165,12 @@ func TestScanSNIReportsActualProbeAttempts(t *testing.T) {
 
 func TestScanSNIWireNegotiationPresence(t *testing.T) {
 	t.Run("tcp timeout reports no negotiation measurement", func(t *testing.T) {
-		report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 			Concurrency: 1,
 			Timeout:     2 * time.Second,
-			Domains:     []string{"127.0.0.1"},
-			GeoDB:       loopbackGeoDB(),
+			Inventory:   testInventory(t, scanFixtureDomain),
+			LookupIP:    scanFixtureLookup,
+			GeoDB:       scanFixtureGeoDB(),
 			DialContext: func(context.Context, string, string) (net.Conn, error) {
 				return nil, context.DeadlineExceeded
 			},
@@ -217,11 +211,12 @@ func TestScanSNIWireNegotiationPresence(t *testing.T) {
 
 	t.Run("completed incompatible handshake records observed false", func(t *testing.T) {
 		server, rootCAs := startPinnedCurveServer(t, []tls.CurveID{tls.CurveP256})
-		report, err := ScanSNI(context.Background(), "127.0.0.1", ScannerOptions{
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 			Concurrency: 1,
 			Timeout:     2 * time.Second,
-			Domains:     []string{"127.0.0.1"},
-			GeoDB:       loopbackGeoDB(),
+			Inventory:   testInventory(t, scanFixtureDomain),
+			LookupIP:    scanFixtureLookup,
+			GeoDB:       scanFixtureGeoDB(),
 			RootCAs:     rootCAs,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())

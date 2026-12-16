@@ -61,10 +61,10 @@ func routedRevalidationEnv(resolved []net.IP, routes map[string]string, rootCAs 
 func nonLocalGeoDB(t *testing.T) *geodb.GeoDB {
 	t.Helper()
 	db := geodb.NewGeoDBFromRanges([]geodb.IPRange{
-		{StartIP: 0xC0000209, EndIP: 0xC0000209, ASN: 64512, Country: [2]byte{'D', 'E'}}, // 192.0.2.9 candidate
+		{StartIP: 0x0B000009, EndIP: 0x0B000009, ASN: 64512, Country: [2]byte{'D', 'E'}}, // 11.0.0.9 candidate
 		{StartIP: 0xC6336405, EndIP: 0xC6336405, ASN: 64513, Country: [2]byte{'U', 'S'}}, // 198.51.100.5 server
 	})
-	passed, _, _, _, _, reason := db.ValidateGeoProximity(net.ParseIP("198.51.100.5"), net.ParseIP("192.0.2.9"))
+	passed, _, _, _, _, reason := db.ValidateGeoProximity(net.ParseIP("198.51.100.5"), net.ParseIP("11.0.0.9"))
 	if passed || !strings.Contains(reason, "non-CDN ASN") {
 		t.Fatalf("fixture must be a genuine geo mismatch, got passed=%v reason=%q", passed, reason)
 	}
@@ -140,15 +140,15 @@ func TestXrayInstall_RefusesChangedAAAAAndIncompatibleNonFirstAddress(t *testing
 	t.Run("changed AAAA is refused before config upload", func(t *testing.T) {
 		cert, rootCAs := revalidationTestCertificate(t, target)
 		good := startRevalidationTLSServer(t, cert, nil)
-		env, _ := routedRevalidationEnv(parseResolvedIPs("192.0.2.9", "2001:db8::20"), map[string]string{
-			"192.0.2.9": good, "2001:db8::20": good,
+		env, _ := routedRevalidationEnv(parseResolvedIPs("11.0.0.9", "2606:4700::20"), map[string]string{
+			"11.0.0.9": good, "2606:4700::20": good,
 		}, rootCAs)
-		evidence := compatibleTargetEvidence(target, []string{"192.0.2.9", "2001:db8::19"})
+		evidence := compatibleTargetEvidence(target, []string{"11.0.0.9", "2606:4700::19"})
 		mockSSH, oldCfg, server, err := installTargetWithRevalidation(t, 960, serverHost, target, evidence, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation for a changed AAAA", err)
 		}
-		for _, want := range []string{"resolved address set changed since the scan", "2001:db8::19", "2001:db8::20"} {
+		for _, want := range []string{"resolved address set changed since the scan", "2606:4700::19", "2606:4700::20"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("error = %q, want %q", err.Error(), want)
 			}
@@ -160,20 +160,20 @@ func TestXrayInstall_RefusesChangedAAAAAndIncompatibleNonFirstAddress(t *testing
 		cert, rootCAs := revalidationTestCertificate(t, target)
 		good := startRevalidationTLSServer(t, cert, nil)
 		bad := startRevalidationTLSServer(t, cert, []string{"http/1.1"})
-		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.10", "192.0.2.9"), map[string]string{
-			"192.0.2.9": good, "192.0.2.10": bad,
+		env, dialed := routedRevalidationEnv(parseResolvedIPs("11.0.0.10", "11.0.0.9"), map[string]string{
+			"11.0.0.9": good, "11.0.0.10": bad,
 		}, rootCAs)
-		evidence := compatibleTargetEvidence(target, []string{"192.0.2.9", "192.0.2.10"})
+		evidence := compatibleTargetEvidence(target, []string{"11.0.0.9", "11.0.0.10"})
 		mockSSH, oldCfg, server, err := installTargetWithRevalidation(t, 961, serverHost, target, evidence, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation for an incompatible endpoint", err)
 		}
-		for _, want := range []string{"TLS profile changed since the scan", "192.0.2.10"} {
+		for _, want := range []string{"TLS profile changed since the scan", "11.0.0.10"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("error = %q, want %q", err.Error(), want)
 			}
 		}
-		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443,192.0.2.10:443" {
+		if got := strings.Join(dialed(), ","); got != "11.0.0.9:443,11.0.0.10:443" {
 			t.Fatalf("dialed = %q, want every resolved endpoint probed", got)
 		}
 		assertInstallUnmutated(t, mockSSH, oldCfg, server)
@@ -306,7 +306,7 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(target,
-				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "192.0.2.9")}, nil), 0,
+				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "11.0.0.9")}, nil), 0,
 				"Host "+target+" not found: 2(SERVFAIL)\n", 1),
 		}
 		cert, rootCAs := revalidationTestCertificate(t, target)
@@ -319,7 +319,7 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 				ServerName: target,
 				Flow:       "xtls-rprx-vision",
 			},
-		}, mockSSH, map[string]string{"192.0.2.9": good}, rootCAs)
+		}, mockSSH, map[string]string{"11.0.0.9": good}, rootCAs)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation for an unavailable address family", err)
 		}
@@ -344,7 +344,7 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(target,
-				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "192.0.2.9")}, nil), 0,
+				surfaceHostVerboseReply(target, "A", "NOERROR", []string{surfaceDNSRecord(target, "A", "11.0.0.9")}, nil), 0,
 				surfaceHostVerboseReply(target, "AAAA", "NOERROR", nil, []string{surfaceDNSSOA(target)}), 0),
 		}
 		cert, rootCAs := revalidationTestCertificate(t, target)
@@ -357,11 +357,11 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 				ServerName: target,
 				Flow:       "xtls-rprx-vision",
 			},
-		}, mockSSH, map[string]string{"192.0.2.9": good}, rootCAs)
+		}, mockSSH, map[string]string{"11.0.0.9": good}, rootCAs)
 		if err != nil {
 			t.Fatalf("Install (authoritative A-only host): %v", err)
 		}
-		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
+		if got := strings.Join(dialed(), ","); got != "11.0.0.9:443" {
 			t.Fatalf("dialed = %q, want the A endpoint", got)
 		}
 		uploaded, ok := mockSSH.files[XrayConfigPath]
@@ -386,15 +386,15 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(target,
 				surfaceHostVerboseReply(target, "A", "NOERROR", []string{
-					surfaceDNSRecord(target, "A", "192.0.2.9"),
-					surfaceDNSRecord(target, "A", "192.0.2.10"),
+					surfaceDNSRecord(target, "A", "11.0.0.9"),
+					surfaceDNSRecord(target, "A", "11.0.0.10"),
 				}, nil), 0,
-				surfaceHostVerboseReply(target, "AAAA", "NOERROR", []string{surfaceDNSRecord(target, "AAAA", "2001:db8::20")}, nil), 0),
+				surfaceHostVerboseReply(target, "AAAA", "NOERROR", []string{surfaceDNSRecord(target, "AAAA", "2606:4700::20")}, nil), 0),
 		}
 		cert, rootCAs := revalidationTestCertificate(t, target)
 		good := startRevalidationTLSServer(t, cert, nil)
 		oldCfg := setupInitialXrayConfig(t, "d4444444-2222-4333-8444-555555555555")
-		evidence := compatibleTargetEvidence(target, []string{"192.0.2.9", "192.0.2.10", "2001:db8::20"})
+		evidence := compatibleTargetEvidence(target, []string{"11.0.0.9", "11.0.0.10", "2606:4700::20"})
 		_, dialed, err := installWithDeploymentDNS(t, 972, oldCfg, map[string]any{
 			"port": 8443,
 			"vless_options": &models.VLESSInstallOptions{
@@ -404,12 +404,12 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 				ScanEvidence: evidence,
 			},
 		}, mockSSH, map[string]string{
-			"192.0.2.9": good, "192.0.2.10": good, "2001:db8::20": good,
+			"11.0.0.9": good, "11.0.0.10": good, "2606:4700::20": good,
 		}, rootCAs)
 		if err != nil {
 			t.Fatalf("Install (dual-stack host): %v", err)
 		}
-		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443,192.0.2.10:443,[2001:db8::20]:443" {
+		if got := strings.Join(dialed(), ","); got != "11.0.0.9:443,11.0.0.10:443,[2606:4700::20]:443" {
 			t.Fatalf("dialed = %q, want every resolved endpoint", got)
 		}
 	})
@@ -486,12 +486,12 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 	})
 
 	t.Run("IP literal destination refuses", func(t *testing.T) {
-		retained := managedWithDest(t, "192.0.2.9:443")
+		retained := managedWithDest(t, "11.0.0.9:443")
 		mockSSH, server, calls, err := installWithRetainedConfig(t, 983, retained, repair)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation for a pinned destination IP", err)
 		}
-		if !strings.Contains(err.Error(), "192.0.2.9:443") {
+		if !strings.Contains(err.Error(), "11.0.0.9:443") {
 			t.Fatalf("error = %q, want the refused destination named", err.Error())
 		}
 		if *calls != 0 {
@@ -539,16 +539,16 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(sni,
-				surfaceHostVerboseReply(sni, "A", "NOERROR", []string{surfaceDNSRecord(sni, "A", "192.0.2.9")}, nil), 0,
+				surfaceHostVerboseReply(sni, "A", "NOERROR", []string{surfaceDNSRecord(sni, "A", "11.0.0.9")}, nil), 0,
 				surfaceHostVerboseReply(sni, "AAAA", "NOERROR", nil, []string{surfaceDNSSOA(sni)}), 0),
 		}
 		cert, rootCAs := revalidationTestCertificate(t, sni)
 		good := startRevalidationTLSServer(t, cert, nil)
-		_, dialed, err := installWithDeploymentDNS(t, 986, retained, repair, mockSSH, map[string]string{"192.0.2.9": good}, rootCAs)
+		_, dialed, err := installWithDeploymentDNS(t, 986, retained, repair, mockSSH, map[string]string{"11.0.0.9": good}, rootCAs)
 		if err != nil {
 			t.Fatalf("Install (compatible managed destination): %v", err)
 		}
-		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
+		if got := strings.Join(dialed(), ","); got != "11.0.0.9:443" {
 			t.Fatalf("dialed = %q, want the resolved destination endpoint", got)
 		}
 		uploaded, ok := mockSSH.files[XrayConfigPath]
@@ -560,7 +560,7 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 			t.Fatalf("ParseXrayConfig: %v", err)
 		}
 		reality := parsed.Inbounds[0].StreamSettings.RealitySettings
-		if reality.Dest != sni+":443" || strings.Contains(reality.Dest, "192.0.2.9") {
+		if reality.Dest != sni+":443" || strings.Contains(reality.Dest, "11.0.0.9") {
 			t.Fatalf("dest = %q, want the retained hostname %q (never an IP)", reality.Dest, sni+":443")
 		}
 		if len(reality.ServerNames) != 1 || reality.ServerNames[0] != sni {
@@ -581,19 +581,19 @@ func TestRevalidateSelectedTarget_CompatibleMultiAnswerIsOrderAndDuplicateIndepe
 	const serverHost = "198.51.100.5"
 	cert, rootCAs := revalidationTestCertificate(t, domain)
 	good := startRevalidationTLSServer(t, cert, nil)
-	evidence := compatibleTargetEvidence(domain, []string{"2001:db8::20", "192.0.2.10", "192.0.2.9", "192.0.2.9"})
+	evidence := compatibleTargetEvidence(domain, []string{"2606:4700::20", "11.0.0.10", "11.0.0.9", "11.0.0.9"})
 	answers := [][]string{
-		{"192.0.2.10", "192.0.2.9", "192.0.2.10", "2001:db8::20"},
-		{"2001:db8::20", "192.0.2.9", "192.0.2.10", "192.0.2.9"},
+		{"11.0.0.10", "11.0.0.9", "11.0.0.10", "2606:4700::20"},
+		{"2606:4700::20", "11.0.0.9", "11.0.0.10", "11.0.0.9"},
 	}
 	for _, answer := range answers {
 		env, dialed := routedRevalidationEnv(parseResolvedIPs(answer...), map[string]string{
-			"192.0.2.9": good, "192.0.2.10": good, "2001:db8::20": good,
+			"11.0.0.9": good, "11.0.0.10": good, "2606:4700::20": good,
 		}, rootCAs)
 		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), evidence, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget (answer %v): %v", answer, err)
 		}
-		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443,192.0.2.10:443,[2001:db8::20]:443" {
+		if got := strings.Join(dialed(), ","); got != "11.0.0.9:443,11.0.0.10:443,[2606:4700::20]:443" {
 			t.Fatalf("dialed = %q, want the canonical endpoint set probed once each", got)
 		}
 	}
@@ -611,30 +611,30 @@ func TestRevalidateSelectedTarget_GeographyDoesNotVetoCompatibleTarget(t *testin
 	bad := startRevalidationTLSServer(t, cert, []string{"http/1.1"})
 
 	t.Run("compatible manual target passes", func(t *testing.T) {
-		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": good}, rootCAs)
+		env, dialed := routedRevalidationEnv(parseResolvedIPs("11.0.0.9"), map[string]string{"11.0.0.9": good}, rootCAs)
 		env.geoDB = geoDB
 		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), nil, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
-		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
+		if got := strings.Join(dialed(), ","); got != "11.0.0.9:443" {
 			t.Fatalf("dialed = %q, want the resolved endpoint probed", got)
 		}
 	})
 
 	t.Run("compatible scanned target passes", func(t *testing.T) {
-		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": good}, rootCAs)
+		env, dialed := routedRevalidationEnv(parseResolvedIPs("11.0.0.9"), map[string]string{"11.0.0.9": good}, rootCAs)
 		env.geoDB = geoDB
-		evidence := compatibleTargetEvidence(domain, []string{"192.0.2.9"})
+		evidence := compatibleTargetEvidence(domain, []string{"11.0.0.9"})
 		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), evidence, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
-		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
+		if got := strings.Join(dialed(), ","); got != "11.0.0.9:443" {
 			t.Fatalf("dialed = %q, want the resolved endpoint probed", got)
 		}
 	})
 
 	t.Run("real TLS incompatibility is still refused after probing", func(t *testing.T) {
-		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": bad}, rootCAs)
+		env, dialed := routedRevalidationEnv(parseResolvedIPs("11.0.0.9"), map[string]string{"11.0.0.9": bad}, rootCAs)
 		env.geoDB = geoDB
 		err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), nil, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
@@ -657,7 +657,7 @@ func TestXrayInstall_RetainsCompatibleNonLocalTarget(t *testing.T) {
 	const serverHost = "198.51.100.5"
 	geoDB := nonLocalGeoDB(t)
 	good, rootCAs := revalidationTLSServer(t, target, nil)
-	env, _ := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": good}, rootCAs)
+	env, _ := routedRevalidationEnv(parseResolvedIPs("11.0.0.9"), map[string]string{"11.0.0.9": good}, rootCAs)
 	env.geoDB = geoDB
 
 	mockSSH := newMockXraySSHClient()

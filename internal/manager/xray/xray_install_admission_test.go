@@ -102,7 +102,7 @@ func TestXrayInstall_ManagedTemplateAdmission(t *testing.T) {
 				Port:         "8444",
 				ServerName:   target,
 				Flow:         "xtls-rprx-vision",
-				ScanEvidence: compatibleTargetEvidence(target, []string{"192.0.2.9", "2001:db8::20"}),
+				ScanEvidence: compatibleTargetEvidence(target, []string{"11.0.0.9", "2606:4700::20"}),
 			},
 		}
 	}
@@ -156,7 +156,7 @@ func TestXrayInstall_ManagedTemplateAdmission(t *testing.T) {
 		wantDialed   []string
 		wantErrParts []string
 	}
-	resolved := []string{"192.0.2.9", "2001:db8::20"}
+	resolved := []string{"11.0.0.9", "2606:4700::20"}
 	freshParams := retargetParams(freshTarget)
 	freshParams["engine_profile"] = "modern_pq"
 	cases := []admissionCase{
@@ -167,7 +167,7 @@ func TestXrayInstall_ManagedTemplateAdmission(t *testing.T) {
 			wantAccept: true, fresh: true,
 			wantImage:    XrayModernPQImage,
 			wantUploaded: nil, // exact bytes carry a generated identity; checked structurally
-			wantDialed:   []string{"192.0.2.9:443", "[2001:db8::20]:443"},
+			wantDialed:   []string{"11.0.0.9:443", "[2606:4700::20]:443"},
 		},
 		{
 			name:   "managed two-listener retarget probes every address and uploads the exact checked bytes",
@@ -177,7 +177,7 @@ func TestXrayInstall_ManagedTemplateAdmission(t *testing.T) {
 			wantAccept:   true,
 			wantImage:    XrayLegacyImage,
 			wantUploaded: wantRetarget,
-			wantDialed:   []string{"192.0.2.9:443", "[2001:db8::20]:443"},
+			wantDialed:   []string{"11.0.0.9:443", "[2606:4700::20]:443"},
 		},
 		{
 			name: "retained custom config with an extra alias is refused",
