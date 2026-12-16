@@ -171,6 +171,15 @@ func newExchangeRouteFindings(rel string, fn *ast.FuncDecl) []string {
 		"internal/vpn/tunnel/health_canary_proxy.go:probeVLESSViaEgress:ProbeVLESSTrafficViaDialerTo": {},
 		"internal/vpn/tunnel/health_canary_proxy.go:probeVLESSViaEgress:ProbeVLESSTrafficViaDialer":   {},
 		"internal/manager/xray/xray.go:NewXrayManager:ProbeVLESSTraffic":                              {},
+		// openSession is the bounded open phase shared by RunSession and
+		// SessionGate.Run. It issues the new session on the reviewed
+		// transport parameter "client" (the guard's binding check still
+		// requires that exact parameter), and it is the helper from which the
+		// caller gets a session whose channel closure returns the gate slot,
+		// including the late-arriving session after cancellation. Reviewed
+		// with the exec path because the open phase moved out of RunSession
+		// to keep that cleanup ownership in one place.
+		"internal/manager/ssh/exec.go:openSession:NewSession": {binding: "client"},
 	}
 	watched := map[string]bool{"OpenChannel": true, "SendRequest": true, "SendGatedRequest": true, "NewSession": true, "ProbeVLESSTraffic": true, "ProbeVLESSTrafficWithTarget": true, "ProbeVLESSTrafficViaDialer": true, "ProbeVLESSTrafficViaDialerTo": true, "ProbeNaiveProxyTunnel": true, "EnsureReady": true, "qualifyProxyTraffic": true, "qualifyVLESS": true}
 
