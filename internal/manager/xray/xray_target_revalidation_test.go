@@ -144,7 +144,7 @@ func TestRevalidateSelectedTarget_CompatibleEvidenceAndChangedAddressSet(t *test
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, nil)
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs)
 		evidence := compatibleTargetEvidence(domain, []string{"127.0.0.1"})
-		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), evidence, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
 	})
@@ -153,7 +153,7 @@ func TestRevalidateSelectedTarget_CompatibleEvidenceAndChangedAddressSet(t *test
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, nil)
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.2")}, dialAddr, rootCAs)
 		evidence := compatibleTargetEvidence(domain, []string{"127.0.0.1"})
-		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), evidence, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}
@@ -168,7 +168,7 @@ func TestRevalidateSelectedTarget_CompatibleEvidenceAndChangedAddressSet(t *test
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, []string{"http/1.1"})
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs)
 		evidence := compatibleTargetEvidence(domain, []string{"127.0.0.1"})
-		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), evidence, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}
@@ -254,7 +254,7 @@ func TestRevalidateSelectedTarget_InvalidEvidenceFailsBeforeProbing(t *testing.T
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			env, calls := newEnv()
-			err := revalidateSelectedTarget(context.Background(), "192.0.2.200", tcpEndpointScope(domain), tt.evidence, env)
+			err := revalidateSelectedTarget(context.Background(), "192.0.2.200", targetScope(domain), tt.evidence, env)
 			if !errors.Is(err, ErrTargetRevalidation) {
 				t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 			}
@@ -278,7 +278,7 @@ func TestRevalidateSelectedTarget_ManualTargetUsesFreshCheck(t *testing.T) {
 	t.Run("compatible manual target passes", func(t *testing.T) {
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, nil)
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs)
-		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), nil, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
 	})
@@ -286,7 +286,7 @@ func TestRevalidateSelectedTarget_ManualTargetUsesFreshCheck(t *testing.T) {
 	t.Run("incompatible manual target is refused", func(t *testing.T) {
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, []string{"http/1.1"})
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("127.0.0.1")}, dialAddr, rootCAs)
-		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), nil, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}
@@ -304,7 +304,7 @@ func TestRevalidateSelectedTarget_ManualTargetUsesFreshCheck(t *testing.T) {
 				return nil, errors.New("must not dial")
 			},
 		}
-		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), nil, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -131,6 +132,29 @@ func (m *mockXraySSHClient) RunSudoCommand(ctx context.Context, cmd string) (str
 	if strings.Contains(cmd, "docker restart") {
 		m.dockerAlive = true
 		return "amnezia-xray", "", 0, nil
+	}
+	if strings.HasPrefix(cmd, "if [ -d '") && strings.Contains(cmd, "ls -A") {
+		dir := strings.TrimPrefix(cmd, "if [ -d '")
+		if i := strings.Index(dir, "'"); i >= 0 {
+			dir = dir[:i]
+		}
+		prefix := dir + "/"
+		var names []string
+		for path := range m.files {
+			if !strings.HasPrefix(path, prefix) {
+				continue
+			}
+			rest := strings.TrimPrefix(path, prefix)
+			if strings.Contains(rest, "/") {
+				continue
+			}
+			names = append(names, rest)
+		}
+		sort.Strings(names)
+		if len(names) == 0 {
+			return "", "", 0, nil
+		}
+		return strings.Join(names, "\n") + "\n", "", 0, nil
 	}
 	if strings.HasPrefix(cmd, "test -f ") {
 		path := strings.Trim(strings.TrimPrefix(cmd, "test -f "), "'")
@@ -961,8 +985,8 @@ func TestXrayManager_InstallFailsClosedOnMalformedOrUncertainConfig(t *testing.T
 		if err == nil {
 			t.Fatalf("expected Install to fail closed on malformed config, got nil error")
 		}
-		if !strings.Contains(err.Error(), "parse") {
-			t.Errorf("expected error to mention parsing failure, got: %v", err)
+		if !strings.Contains(err.Error(), "unsupported retained Xray configuration") || !strings.Contains(err.Error(), "not valid JSON") {
+			t.Errorf("expected the admission refusal to name the malformed configuration, got: %v", err)
 		}
 		// Verify file was NOT overwritten with fresh credentials
 		if string(mockSSH.files[XrayConfigPath]) != string(malformed) {
@@ -972,7 +996,11 @@ func TestXrayManager_InstallFailsClosedOnMalformedOrUncertainConfig(t *testing.T
 
 	t.Run("Missing reality private key fails closed", func(t *testing.T) {
 		mockSSH := newMockXraySSHClient()
-		noKey := []byte(`{"inbounds": [{"protocol": "vless", "streamSettings": {"realitySettings": {}}}]}`)
+		noKey := mutateConfigJSON(t, managedTemplateConfig(t, "example.com", nil), func(doc map[string]any) {
+			for _, reality := range inboundRealityMaps(t, doc) {
+				delete(reality, "privateKey")
+			}
+		})
 		mockSSH.files[XrayConfigPath] = noKey
 
 		mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
@@ -982,8 +1010,11 @@ func TestXrayManager_InstallFailsClosedOnMalformedOrUncertainConfig(t *testing.T
 		if err == nil {
 			t.Fatalf("expected Install to fail closed on missing private key, got nil error")
 		}
-		if !strings.Contains(err.Error(), "private key") {
-			t.Errorf("expected error to mention missing private key, got: %v", err)
+		if !strings.Contains(err.Error(), "privateKey") {
+			t.Errorf("expected error to mention the missing private key field, got: %v", err)
+		}
+		if string(mockSSH.files[XrayConfigPath]) != string(noKey) {
+			t.Errorf("config missing private key was overwritten despite failure")
 		}
 	})
 }

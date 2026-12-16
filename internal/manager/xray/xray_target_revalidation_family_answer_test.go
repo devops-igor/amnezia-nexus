@@ -155,7 +155,7 @@ func TestXrayInstall_TerminalFamilyProofAttribution(t *testing.T) {
 							surfaceHostVerboseReply(target, "A", "NOERROR", tc.aAnswers, nil), 0,
 							surfaceHostVerboseReply(target, "AAAA", status, tc.aaaaAnswers, tc.aaaaAuthority), 0),
 					}
-					retained := retainedRealityConfig(t, []string{target}, target+":443")
+					retained := managedTemplateConfig(t, target, nil)
 					server, dialed, err := installWithDeploymentDNS(t, int64(2000+i), retained,
 						map[string]any{"port": 8444, "engine_profile": "legacy"},
 						mockSSH, routes, rootCAs)

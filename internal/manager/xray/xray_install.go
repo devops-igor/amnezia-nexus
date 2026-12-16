@@ -2,7 +2,6 @@ package xray
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -17,6 +16,13 @@ import (
 	"github.com/google/uuid"
 )
 
+// containerXrayConfigPath is the explicit single config file passed to the
+// selected pinned engine. Both pinned images default their entrypoint arguments
+// (legacy -config, modern -confdir); passing -config explicitly replaces those
+// defaults so the engine reads only this file and no implicit config directory
+// or environment-selected config.
+const containerXrayConfigPath = "/etc/xray/config.json"
+
 var (
 	// ErrXrayContainerStart reports that the replacement container could not be
 	// started after the new configuration was written.
@@ -29,10 +35,10 @@ var (
 	ErrXrayRollback = errors.New("xray rollback failed")
 )
 
-func (m *XrayManager) resolveRealityCredentials(
-	ctx context.Context,
-	client ssh.SSHClient,
-) (string, string, string, []string, []XrayClient, []byte, *XrayConfig, error) {
+// readExistingInstallState observes the config file and the mounted config
+// directory before any rewrite. It reads the exact retained bytes when the file
+// exists and refuses an unreadable or ambiguous state.
+func readExistingInstallState(ctx context.Context, client ssh.SSHClient) (existingInstallState, error) {
 	exists, err := client.FileExists(ctx, XrayConfigPath)
 	if errors.Is(err, os.ErrPermission) {
 		testCmd := fmt.Sprintf("test -f %s", ssh.EscapeShellArg(XrayConfigPath))
@@ -47,80 +53,60 @@ func (m *XrayManager) resolveRealityCredentials(
 		}
 	}
 	if err != nil {
-		return "", "", "", nil, nil, nil, nil, fmt.Errorf("failed to check existence of xray config %s: %w", XrayConfigPath, err)
-	}
-	if !exists {
-		privB64, pubB64, genErr := GenerateRealityKeypair()
-		if genErr != nil {
-			return "", "", "", nil, nil, nil, nil, fmt.Errorf("generate reality keypair: %w", genErr)
-		}
-		shortID, genErr := GenerateShortID()
-		if genErr != nil {
-			return "", "", "", nil, nil, nil, nil, fmt.Errorf("generate short ID: %w", genErr)
-		}
-		return privB64, pubB64, shortID, []string{shortID}, []XrayClient{}, nil, nil, nil
+		return existingInstallState{}, unsupportedConfigRefusal(fmt.Sprintf("the existing xray configuration could not be inspected: %v", err))
 	}
 
+	entries, listErr := listConfigDirEntries(ctx, client)
+	if listErr != nil {
+		return existingInstallState{}, unsupportedConfigRefusal(fmt.Sprintf("the xray config directory could not be inspected: %v", listErr))
+	}
+	state := existingInstallState{exists: exists, dirEntries: entries}
+	if !exists {
+		return state, nil
+	}
+	raw, readErr := readXrayConfigBytes(ctx, client)
+	if readErr != nil {
+		return existingInstallState{}, unsupportedConfigRefusal(fmt.Sprintf("the existing xray configuration could not be read: %v", readErr))
+	}
+	state.raw = raw
+	return state, nil
+}
+
+// listConfigDirEntries lists every entry in the host config directory mounted
+// into both the legacy and the modern engine. A listing failure is an
+// unreadable state, not an empty directory.
+func listConfigDirEntries(ctx context.Context, client ssh.SSHClient) ([]string, error) {
+	dir := ssh.EscapeShellArg(XrayConfigDir)
+	cmd := fmt.Sprintf("if [ -d %s ]; then ls -A %s; fi", dir, dir)
+	out, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("inspect xray config directory %s: %w", XrayConfigDir, err)
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("inspect xray config directory %s exited %d: %s", XrayConfigDir, code, strings.TrimSpace(errOut))
+	}
+	var entries []string
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			entries = append(entries, name)
+		}
+	}
+	return entries, nil
+}
+
+// readXrayConfigBytes reads the retained config exactly once so admission and
+// rollback use the same bytes.
+func readXrayConfigBytes(ctx context.Context, client ssh.SSHClient) ([]byte, error) {
 	catCmd := fmt.Sprintf("cat %s 2>/dev/null", ssh.EscapeShellArg(XrayConfigPath))
 	catOut, catErrOut, catCode, catErr := client.RunSudoCommand(ctx, catCmd)
-	var existingCfgBytes []byte
 	if catErr == nil && catCode == 0 && strings.TrimSpace(catOut) != "" && strings.TrimSpace(catOut) != "OK" {
-		existingCfgBytes = []byte(catOut)
-	} else {
-		data, dlErr := client.DownloadFile(ctx, XrayConfigPath)
-		if dlErr != nil {
-			return "", "", "", nil, nil, nil, nil, fmt.Errorf("failed to read existing xray config %s (cat code %d: %s, download err: %w)", XrayConfigPath, catCode, strings.TrimSpace(catErrOut), dlErr)
-		}
-		existingCfgBytes = data
+		return []byte(catOut), nil
 	}
-
-	trimmed := strings.TrimSpace(string(existingCfgBytes))
-	if len(trimmed) == 0 {
-		return "", "", "", nil, nil, nil, nil, fmt.Errorf("existing xray config %s is empty or truncated", XrayConfigPath)
+	data, dlErr := client.DownloadFile(ctx, XrayConfigPath)
+	if dlErr != nil {
+		return nil, fmt.Errorf("failed to read existing xray config %s (cat code %d: %s, download err: %w)", XrayConfigPath, catCode, strings.TrimSpace(catErrOut), dlErr)
 	}
-
-	parsed, parseErr := ParseXrayConfig(existingCfgBytes)
-	if parseErr != nil {
-		return "", "", "", nil, nil, nil, nil, fmt.Errorf("failed to parse existing xray config %s: %w", XrayConfigPath, parseErr)
-	}
-
-	if len(parsed.Inbounds) == 0 {
-		return "", "", "", nil, nil, nil, nil, fmt.Errorf("existing xray config %s contains no inbounds", XrayConfigPath)
-	}
-
-	inbound := parsed.Inbounds[0]
-	reality := inbound.StreamSettings.RealitySettings
-	if reality.PrivateKey == "" {
-		return "", "", "", nil, nil, nil, nil, fmt.Errorf("existing xray config %s missing reality private key", XrayConfigPath)
-	}
-
-	derivedPub, pubErr := DerivePublicKey(reality.PrivateKey)
-	if pubErr != nil {
-		return "", "", "", nil, nil, nil, nil, fmt.Errorf("failed to derive public key from existing reality private key: %w", pubErr)
-	}
-
-	privB64 := reality.PrivateKey
-	pubB64 := derivedPub
-	shortIDs := reality.ShortIDs
-	var shortID string
-	// A non-empty list is an existing identity, even when its first entry is "" (valid REALITY "no short ID").
-	if len(shortIDs) > 0 {
-		shortID = shortIDs[0]
-	} else {
-		var genErr error
-		shortID, genErr = GenerateShortID()
-		if genErr != nil {
-			return "", "", "", nil, nil, nil, nil, fmt.Errorf("generate short ID: %w", genErr)
-		}
-		shortIDs = []string{shortID}
-	}
-
-	clients := inbound.Settings.Clients
-	if clients == nil {
-		clients = []XrayClient{}
-	}
-
-	return privB64, pubB64, shortID, shortIDs, clients, existingCfgBytes, parsed, nil
+	return data, nil
 }
 
 type containerLaunchOptions struct {
@@ -535,12 +521,13 @@ func (m *XrayManager) launchContainer(ctx context.Context, client ssh.SSHClient,
 --tmpfs /run:rw,noexec,nosuid,size=16m \
 -v %s:/etc/xray:ro \
 -v %s:/usr/local/etc/xray:ro \
-%s`,
+%s -config %s`,
 		ssh.EscapeShellArg(XrayContainerName),
 		containerlog.RunArgs(opts.disableContainerLog),
 		ssh.EscapeShellArg(XrayConfigDir),
 		ssh.EscapeShellArg(XrayConfigDir),
 		ssh.EscapeShellArg(opts.image),
+		ssh.EscapeShellArg(containerXrayConfigPath),
 	)
 
 	if _, errOut, code, err := client.RunSudoCommand(ctx, runCmd); err != nil || code != 0 {
@@ -557,154 +544,6 @@ func (m *XrayManager) launchContainer(ctx context.Context, client ssh.SSHClient,
 	}
 
 	return nil
-}
-
-func resolveExistingPort(inbound XrayInbound, server *models.Server, fallbackPort int) int {
-	if inbound.Port > 0 {
-		return inbound.Port
-	}
-	if server != nil && server.Protocols != nil {
-		if vMeta, ok := server.Protocols[models.ProtocolVLESS].(map[string]any); ok {
-			if p, ok := vMeta["port"].(int); ok && p > 0 {
-				return p
-			}
-			if pStr, ok := vMeta["port"].(string); ok {
-				if pInt, err := strconv.Atoi(pStr); err == nil && pInt > 0 {
-					return pInt
-				}
-			}
-		}
-	}
-	return fallbackPort
-}
-
-func resolveExistingServerName(reality XrayRealitySettings, server *models.Server, fallback string) string {
-	if len(reality.ServerNames) > 0 && reality.ServerNames[0] != "" {
-		return reality.ServerNames[0]
-	}
-	if server != nil && server.Protocols != nil {
-		if vMeta, ok := server.Protocols[models.ProtocolVLESS].(map[string]any); ok {
-			if sn, ok := vMeta["server_name"].(string); ok && sn != "" {
-				return sn
-			}
-		}
-	}
-	return fallback
-}
-
-func resolveExistingFlow(inbound XrayInbound, server *models.Server, fallback string) string {
-	if server != nil && server.Protocols != nil {
-		if vMeta, ok := server.Protocols[models.ProtocolVLESS].(map[string]any); ok {
-			if fl, ok := vMeta["flow"].(string); ok {
-				return fl
-			}
-		}
-	}
-	if len(inbound.Settings.Clients) > 0 {
-		return inbound.Settings.Clients[0].Flow
-	}
-	return fallback
-}
-
-func (m *XrayManager) prepareConfigBytes(
-	existingCfgBytes []byte,
-	existingParsed *XrayConfig,
-	portPrimary int,
-	serverName, flow string,
-	hasPort, hasServerName, hasFlow bool,
-	privB64 string,
-	shortIDs []string,
-	clients []XrayClient,
-	server *models.Server,
-) ([]byte, int, string, string, []XrayClient, error) {
-	if existingCfgBytes == nil || existingParsed == nil || len(existingParsed.Inbounds) == 0 {
-		portHigh := 54321
-		rendered, err := RenderXrayConfig(portPrimary, portHigh, serverName, netJoinHostPort(serverName, "443"), privB64, shortIDs, clients)
-		if err != nil {
-			return nil, 0, "", "", nil, fmt.Errorf("render xray config: %w", err)
-		}
-		return rendered, portPrimary, serverName, flow, clients, nil
-	}
-
-	existingInbound := existingParsed.Inbounds[0]
-	existingReality := existingInbound.StreamSettings.RealitySettings
-
-	if !hasServerName {
-		serverName = resolveExistingServerName(existingReality, server, serverName)
-	}
-	if !hasPort {
-		portPrimary = resolveExistingPort(existingInbound, server, portPrimary)
-	}
-	if !hasFlow {
-		flow = resolveExistingFlow(existingInbound, server, flow)
-	}
-
-	portChanged := hasPort && (portPrimary != existingInbound.Port)
-	sniChanged := hasServerName && (len(existingReality.ServerNames) == 0 || existingReality.ServerNames[0] != serverName)
-	flowChanged := hasFlow
-
-	if flowChanged && len(clients) > 0 {
-		updatedClients := make([]XrayClient, len(clients))
-		copy(updatedClients, clients)
-		for i := range updatedClients {
-			updatedClients[i].Flow = flow
-		}
-		clients = updatedClients
-	}
-
-	if !portChanged && !sniChanged && !flowChanged {
-		return existingCfgBytes, portPrimary, serverName, flow, clients, nil
-	}
-
-	// An SNI change writes the legacy dest field to the new target; a
-	// retained modern target, if any, stays exactly as written.
-	updatedDest := netJoinHostPort(serverName, "443")
-	updated, err := updateExistingConfig(existingCfgBytes, portPrimary, serverName, updatedDest, flow, portChanged, sniChanged, flowChanged)
-	if err != nil {
-		return nil, 0, "", "", nil, err
-	}
-	return updated, portPrimary, serverName, flow, clients, nil
-}
-
-func updateExistingConfig(existingCfgBytes []byte, portPrimary int, serverName, dest, flow string, portChanged, sniChanged, flowChanged bool) ([]byte, error) {
-	var doc map[string]any
-	if err := json.Unmarshal(existingCfgBytes, &doc); err != nil {
-		return nil, fmt.Errorf("unmarshal existing xray config: %w", err)
-	}
-	if inbounds, ok := doc["inbounds"].([]any); ok && len(inbounds) > 0 {
-		if in0, ok := inbounds[0].(map[string]any); ok {
-			if portChanged {
-				in0["port"] = portPrimary
-			}
-			if sniChanged {
-				if ss, ok := in0["streamSettings"].(map[string]any); ok {
-					if rs, ok := ss["realitySettings"].(map[string]any); ok {
-						oldName, oldDest := retainedRealityIdentity(rs)
-						accepted, _ := retainedRealityServerNames(rs)
-						rs["serverNames"] = followRealityServerNames(accepted, oldName, serverName)
-						rs["dest"] = dest
-						syncMirroredRealityInbounds(inbounds, oldName, oldDest, serverName, dest)
-					}
-				}
-			}
-			if flowChanged {
-				if settings, ok := in0["settings"].(map[string]any); ok {
-					if cls, ok := settings["clients"].([]any); ok {
-						for _, c := range cls {
-							if cm, ok := c.(map[string]any); ok {
-								cm["flow"] = flow
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	updated, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal updated xray config: %w", err)
-	}
-	return updated, nil
 }
 
 func determineRunningEngineVersion(ctx context.Context, client ssh.SSHClient) string {
@@ -734,33 +573,39 @@ func (m *XrayManager) ensureConfigRecoverableBeforeUpload(ctx context.Context, c
 	return nil
 }
 
-// revalidateInstallTarget derives the REALITY listeners the selected engine
-// serves from the exact configuration bytes install is about to upload, and
-// revalidates the target from the deployment-equivalent environment before any
-// configuration change. Every listener the engine serves must present the
-// revalidated SNI and dial the destination the deployment host measured; a
-// configuration whose effective endpoint cannot be proved is refused here.
-func (m *XrayManager) revalidateInstallTarget(
+// admitInstallTarget performs the under-lock admission and target proof for one
+// install request before any rewrite: it observes the retained state, admits a
+// fresh install or the complete managed template, derives the upload bytes and
+// probe tuple from the same managed inputs, and proves the selected target from
+// the deployment-equivalent environment. Any failure leaves the host untouched
+// and lets the operator re-select.
+func (m *XrayManager) admitInstallTarget(
 	ctx context.Context,
 	client ssh.SSHClient,
 	server *models.Server,
 	params map[string]any,
-	appliedCfgBytes []byte,
-	profile EngineProfile,
-) error {
-	appliedParsed, err := ParseXrayConfig(appliedCfgBytes)
+	req installRequest,
+) (installPlan, error) {
+	state, err := readExistingInstallState(ctx, client)
 	if err != nil {
-		return fmt.Errorf("%w: the applied configuration cannot be decoded: %v", ErrTargetRevalidation, err)
+		return installPlan{}, err
 	}
-	listeners, err := appliedRealityListeners(appliedParsed, profile)
+	if !state.exists {
+		// Safety check before mutating configuration on disk: if an existing
+		// container is detected but its original configuration could not be
+		// recovered, abort before writing XrayConfigPath.
+		if err := m.ensureConfigRecoverableBeforeUpload(ctx, client, nil); err != nil {
+			return installPlan{}, err
+		}
+	}
+	plan, err := buildInstallPlan(state, req, server)
 	if err != nil {
-		return err
+		return installPlan{}, err
 	}
-	scope, err := validateAppliedRealityEndpoints(listeners)
-	if err != nil {
-		return err
+	if err := m.revalidateTarget(ctx, client, server.Host, plan.scope, extractVLESSTargetEvidence(params["vless_options"])); err != nil {
+		return installPlan{}, err
 	}
-	return m.revalidateTarget(ctx, client, server.Host, scope, extractVLESSTargetEvidence(params["vless_options"]))
+	return plan, nil
 }
 
 // Install prepares the host, renders VLESS+REALITY configuration, and launches amnezia-xray.
@@ -790,34 +635,19 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 		return err
 	}
 
-	// 3. Generate or preserve REALITY cryptographic credentials and existing clients
-	privB64, pubB64, shortID, shortIDs, clients, existingCfgBytes, existingParsed, err := m.resolveRealityCredentials(ctx, client)
+	// 3. Admit the retained state under the existing lock before any rewrite
+	// and prove the selected target from the deployment-equivalent environment.
+	// Only a fresh install or the complete known managed template is accepted;
+	// the upload bytes and the probe tuple come from the same managed inputs.
+	plan, err := m.admitInstallTarget(ctx, client, server, params, installRequest{
+		port:          portPrimary,
+		hasPort:       hasPort,
+		serverName:    serverName,
+		hasServerName: hasServerName,
+		flow:          flow,
+		hasFlow:       hasFlow,
+	})
 	if err != nil {
-		return err
-	}
-
-	// Safety check before mutating configuration on disk:
-	// If an existing container is detected but its original configuration could not be recovered,
-	// abort immediately before writing XrayConfigPath to prevent corrupting credentials.
-	if err := m.ensureConfigRecoverableBeforeUpload(ctx, client, existingCfgBytes); err != nil {
-		return err
-	}
-
-	// 4. Render or preserve the exact configuration bytes this install applies.
-	// Preparing in memory before any host mutation lets the preflight below
-	// derive the effective endpoint from the bytes that will be written rather
-	// than from a parallel reading of the retained config.
-	cfgBytes, portPrimary, serverName, flow, clients, err := m.prepareConfigBytes(
-		existingCfgBytes, existingParsed, portPrimary, serverName, flow,
-		hasPort, hasServerName, hasFlow, privB64, shortIDs, clients, server,
-	)
-	if err != nil {
-		return err
-	}
-
-	// Revalidate every REALITY listener of the applied configuration from the
-	// deployment-equivalent environment before any configuration change.
-	if err := m.revalidateInstallTarget(ctx, client, server, params, cfgBytes, profile.Name); err != nil {
 		return err
 	}
 
@@ -832,12 +662,12 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 		return err
 	}
 
-	// 7. Upload the exact prepared config.json
-	if err := client.UploadSudoFile(ctx, XrayConfigPath, cfgBytes, 0600); err != nil {
-		if len(existingCfgBytes) > 0 {
+	// 7. Upload the exact admitted config.json
+	if err := client.UploadSudoFile(ctx, XrayConfigPath, plan.cfgBytes, 0600); err != nil {
+		if len(plan.existingBytes) > 0 {
 			recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer recCancel()
-			if rUpErr := client.UploadSudoFile(recCtx, XrayConfigPath, existingCfgBytes, 0600); rUpErr != nil {
+			if rUpErr := client.UploadSudoFile(recCtx, XrayConfigPath, plan.existingBytes, 0600); rUpErr != nil {
 				return fmt.Errorf("upload xray config: %w (recovery failures: failed to restore config: %v)", err, rUpErr)
 			}
 		}
@@ -850,14 +680,14 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 	launchOpts := containerLaunchOptions{
 		image:               profile.Image,
 		engineProfile:       string(profile.Name),
-		existingCfgBytes:    existingCfgBytes,
+		existingCfgBytes:    plan.existingBytes,
 		server:              server,
-		portPrimary:         portPrimary,
-		serverName:          serverName,
-		pubB64:              pubB64,
-		shortID:             shortID,
-		flow:                flow,
-		clients:             clients,
+		portPrimary:         plan.portPrimary,
+		serverName:          plan.serverName,
+		pubB64:              plan.pubB64,
+		shortID:             plan.shortID,
+		flow:                plan.flow,
+		clients:             plan.clients,
 		skipProbe:           skipProbe,
 		disableContainerLog: disableContainerLog,
 	}
@@ -877,11 +707,11 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 		protoMeta = make(map[string]any)
 	}
 	protoMeta["installed"] = true
-	protoMeta["port"] = portPrimary
-	protoMeta["server_name"] = serverName
-	protoMeta["public_key"] = pubB64
-	protoMeta["short_id"] = shortID
-	protoMeta["flow"] = flow
+	protoMeta["port"] = plan.portPrimary
+	protoMeta["server_name"] = plan.serverName
+	protoMeta["public_key"] = plan.pubB64
+	protoMeta["short_id"] = plan.shortID
+	protoMeta["flow"] = plan.flow
 	protoMeta["engine_profile"] = string(profile.Name)
 	protoMeta["engine_version"] = profile.Version
 	protoMeta["engine_image"] = profile.Image
@@ -962,11 +792,4 @@ func (m *XrayManager) Uninstall(ctx context.Context, server *models.Server) erro
 		delete(server.Protocols, models.ProtocolVLESS)
 	}
 	return nil
-}
-
-func netJoinHostPort(host, port string) string {
-	if strings.Contains(host, ":") {
-		return host
-	}
-	return fmt.Sprintf("%s:%s", host, port)
 }

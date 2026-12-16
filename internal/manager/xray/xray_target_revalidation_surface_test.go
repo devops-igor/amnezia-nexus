@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -232,59 +231,6 @@ func deploymentDNSReplies(target, aAnswer string, aCode int, aaaaAnswer string, 
 	}
 }
 
-// retainedRealityConfig renders a retained config whose REALITY inbound names
-// an explicit destination, so a repair fixture can keep an SNI and a
-// destination that differ (or a destination that is not dialable).
-func retainedRealityConfig(t *testing.T, serverNames []string, dest string) []byte {
-	t.Helper()
-	return retainedRealityConfigWith(t, serverNames, dest, nil)
-}
-
-// retainedRealityConfigWith renders a retained REALITY config carrying extra
-// realitySettings fields exactly as written, such as a modern target override.
-func retainedRealityConfigWith(t *testing.T, serverNames []string, dest string, extra map[string]any) []byte {
-	t.Helper()
-	key, _, err := GenerateRealityKeypair()
-	if err != nil {
-		t.Fatalf("GenerateRealityKeypair: %v", err)
-	}
-	realitySettings := map[string]any{
-		"show":        false,
-		"dest":        dest,
-		"xver":        0,
-		"serverNames": serverNames,
-		"privateKey":  key,
-		"shortIds":    []any{"0123456789abcdef"},
-	}
-	for name, value := range extra {
-		realitySettings[name] = value
-	}
-	doc := map[string]any{
-		"log": map[string]any{"loglevel": "none"},
-		"inbounds": []any{
-			map[string]any{
-				"port":     8443,
-				"protocol": "vless",
-				"settings": map[string]any{
-					"clients":    []any{map[string]any{"id": "e1111111-2222-4333-8444-555555555555", "flow": "xtls-rprx-vision", "email": "retained"}},
-					"decryption": "none",
-				},
-				"streamSettings": map[string]any{
-					"network":         "tcp",
-					"security":        "reality",
-					"realitySettings": realitySettings,
-				},
-			},
-		},
-		"outbounds": []any{map[string]any{"protocol": "freedom", "tag": "direct"}},
-	}
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		t.Fatalf("marshal retained config: %v", err)
-	}
-	return raw
-}
-
 // installWithDeploymentDNS drives the real Install preflight through the real
 // deployment-host resolver (scanner.ResolveOnHost over the SSH command
 // boundary) and a controlled tunnel dial. Only DNS answers, tunnel routes and
@@ -470,17 +416,26 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 }
 
 // TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget
-// proves the preflight checks the endpoint the applied configuration actually
-// dials: a retained REALITY destination that differs from the revalidated SNI
-// (host, port, IP literal or unparseable) is refused before any target lookup
-// or config upload, and a compatible retained destination still installs with
-// its hostname intact.
+// proves the managed template contract checks the destination derived from the
+// same managed inputs: a retained destination that differs from the selected
+// SNI (host, port, IP literal or unparseable) is refused before any lookup or
+// upload, and a compatible managed destination still installs with its
+// hostname intact.
 func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *testing.T) {
 	const sni = "example.com"
 	repair := map[string]any{"port": 8444}
+	managedWithDest := func(t *testing.T, dest string) []byte {
+		t.Helper()
+		raw := managedTemplateConfig(t, sni, nil)
+		return mutateConfigJSON(t, raw, func(doc map[string]any) {
+			for _, reality := range inboundRealityMaps(t, doc) {
+				reality["dest"] = dest
+			}
+		})
+	}
 
 	t.Run("split SNI and destination refuses before any lookup or upload", func(t *testing.T) {
-		retained := retainedRealityConfig(t, []string{sni}, "tls-origin.example.net:443")
+		retained := managedWithDest(t, "tls-origin.example.net:443")
 		mockSSH, server, calls, err := installWithRetainedConfig(t, 980, retained, repair)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation for a retained destination that is not the checked target", err)
@@ -500,7 +455,7 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 	})
 
 	t.Run("re-requesting the retained SNI still refuses a split destination", func(t *testing.T) {
-		retained := retainedRealityConfig(t, []string{sni}, "tls-origin.example.net:443")
+		retained := managedWithDest(t, "tls-origin.example.net:443")
 		params := map[string]any{
 			"port":          8444,
 			"vless_options": &models.VLESSInstallOptions{Port: "8444", ServerName: sni},
@@ -516,7 +471,7 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 	})
 
 	t.Run("destination on another port refuses", func(t *testing.T) {
-		retained := retainedRealityConfig(t, []string{sni}, sni+":8443")
+		retained := managedWithDest(t, sni+":8443")
 		mockSSH, server, calls, err := installWithRetainedConfig(t, 982, retained, repair)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation for an unmeasured destination port", err)
@@ -531,7 +486,7 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 	})
 
 	t.Run("IP literal destination refuses", func(t *testing.T) {
-		retained := retainedRealityConfig(t, []string{sni}, "192.0.2.9:443")
+		retained := managedWithDest(t, "192.0.2.9:443")
 		mockSSH, server, calls, err := installWithRetainedConfig(t, 983, retained, repair)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation for a pinned destination IP", err)
@@ -546,12 +501,12 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 	})
 
 	t.Run("destination without a port refuses", func(t *testing.T) {
-		retained := retainedRealityConfig(t, []string{sni}, sni)
+		retained := managedWithDest(t, sni)
 		mockSSH, server, calls, err := installWithRetainedConfig(t, 984, retained, repair)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation for an unparseable destination", err)
 		}
-		if !strings.Contains(err.Error(), "not a dialable host:port") {
+		if !strings.Contains(err.Error(), "is not the managed destination") {
 			t.Fatalf("error = %q, want an unparseable-destination refusal", err.Error())
 		}
 		if *calls != 0 {
@@ -561,13 +516,17 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 	})
 
 	t.Run("retained config without serverNames refuses", func(t *testing.T) {
-		retained := retainedRealityConfig(t, []string{}, sni+":443")
+		retained := mutateConfigJSON(t, managedTemplateConfig(t, sni, nil), func(doc map[string]any) {
+			for _, reality := range inboundRealityMaps(t, doc) {
+				reality["serverNames"] = []any{}
+			}
+		})
 		mockSSH, server, calls, err := installWithRetainedConfig(t, 985, retained, repair)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation when the presented SNI cannot be established", err)
 		}
-		if !strings.Contains(err.Error(), "no server_name") {
-			t.Fatalf("error = %q, want the missing retained server_name named", err.Error())
+		if !strings.Contains(err.Error(), "serverNames") {
+			t.Fatalf("error = %q, want the missing server_name field named", err.Error())
 		}
 		if *calls != 0 {
 			t.Fatalf("revalidation called %d times, want refusal before lookup", *calls)
@@ -576,7 +535,7 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 	})
 
 	t.Run("compatible retained destination installs with its hostname intact", func(t *testing.T) {
-		retained := retainedRealityConfig(t, []string{sni}, sni+":443")
+		retained := managedTemplateConfig(t, sni, nil)
 		mockSSH := &dnsAnsweringSSH{
 			mockXraySSHClient: newMockXraySSHClient(),
 			replies: deploymentDNSReplies(sni,
@@ -587,7 +546,7 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 		good := startRevalidationTLSServer(t, cert, nil)
 		_, dialed, err := installWithDeploymentDNS(t, 986, retained, repair, mockSSH, map[string]string{"192.0.2.9": good}, rootCAs)
 		if err != nil {
-			t.Fatalf("Install (compatible retained destination): %v", err)
+			t.Fatalf("Install (compatible managed destination): %v", err)
 		}
 		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
 			t.Fatalf("dialed = %q, want the resolved destination endpoint", got)
@@ -631,7 +590,7 @@ func TestRevalidateSelectedTarget_CompatibleMultiAnswerIsOrderAndDuplicateIndepe
 		env, dialed := routedRevalidationEnv(parseResolvedIPs(answer...), map[string]string{
 			"192.0.2.9": good, "192.0.2.10": good, "2001:db8::20": good,
 		}, rootCAs)
-		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), evidence, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget (answer %v): %v", answer, err)
 		}
 		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443,192.0.2.10:443,[2001:db8::20]:443" {
@@ -654,7 +613,7 @@ func TestRevalidateSelectedTarget_GeographyDoesNotVetoCompatibleTarget(t *testin
 	t.Run("compatible manual target passes", func(t *testing.T) {
 		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": good}, rootCAs)
 		env.geoDB = geoDB
-		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), nil, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
 		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
@@ -666,7 +625,7 @@ func TestRevalidateSelectedTarget_GeographyDoesNotVetoCompatibleTarget(t *testin
 		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": good}, rootCAs)
 		env.geoDB = geoDB
 		evidence := compatibleTargetEvidence(domain, []string{"192.0.2.9"})
-		if err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), evidence, env); err != nil {
+		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), evidence, env); err != nil {
 			t.Fatalf("revalidateSelectedTarget: %v", err)
 		}
 		if got := strings.Join(dialed(), ","); got != "192.0.2.9:443" {
@@ -677,7 +636,7 @@ func TestRevalidateSelectedTarget_GeographyDoesNotVetoCompatibleTarget(t *testin
 	t.Run("real TLS incompatibility is still refused after probing", func(t *testing.T) {
 		env, dialed := routedRevalidationEnv(parseResolvedIPs("192.0.2.9"), map[string]string{"192.0.2.9": bad}, rootCAs)
 		env.geoDB = geoDB
-		err := revalidateSelectedTarget(context.Background(), serverHost, tcpEndpointScope(domain), nil, env)
+		err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), nil, env)
 		if !errors.Is(err, ErrTargetRevalidation) {
 			t.Fatalf("error = %v, want ErrTargetRevalidation", err)
 		}
