@@ -32,6 +32,11 @@ type mockXraySSHClient struct {
 	sshUser              string
 	denyConfigDownload   bool
 	denyConfigStat       bool
+	launchImage          string
+	launchEntrypoint     []string
+	launchCmd            []string
+	launchEnv            []string
+	launchMounts         []incumbentMount
 }
 
 func newMockXraySSHClient() *mockXraySSHClient {
@@ -65,6 +70,9 @@ func (m *mockXraySSHClient) RunSudoCommand(ctx context.Context, cmd string) (str
 	m.commands = append(m.commands, "sudo: "+cmd)
 
 	if strings.Contains(cmd, "docker inspect") {
+		if strings.Contains(cmd, "json .Config") {
+			return m.incumbentLaunchInspectReply()
+		}
 		if strings.Contains(cmd, "amnezia-xray-backup") {
 			if m.backupContainerAlive {
 				if strings.Contains(cmd, "{{.State.Running}}") && !strings.Contains(cmd, "{{.State.Restarting}}") {

@@ -17,7 +17,7 @@ import (
 type alwaysRunningMockSSHClient struct{ *mockXraySSHClient }
 
 func (m *alwaysRunningMockSSHClient) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
-	if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, XrayContainerName) {
+	if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, XrayContainerName) && !strings.Contains(cmd, "json .Config") {
 		return "true false\n", "", 0, nil
 	}
 	return m.mockXraySSHClient.RunSudoCommand(ctx, cmd)

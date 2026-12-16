@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -107,6 +108,254 @@ func readXrayConfigBytes(ctx context.Context, client ssh.SSHClient) ([]byte, err
 		return nil, fmt.Errorf("failed to read existing xray config %s (cat code %d: %s, download err: %w)", XrayConfigPath, catCode, strings.TrimSpace(catErrOut), dlErr)
 	}
 	return data, nil
+}
+
+// managedIncumbentConfigDir and managedModernConfigDir are the container paths
+// the panel has mounted the host config directory into. The legacy file bind
+// form targets the config.json path inside them.
+const (
+	managedIncumbentConfigDir    = "/etc/xray"
+	managedModernConfigDir       = "/usr/local/etc/xray"
+	managedIncumbentConfigPath   = "/etc/xray/config.json"
+	managedModernConfigFilePath  = "/usr/local/etc/xray/config.json"
+	managedIncumbentConfdirArg   = "-confdir"
+	managedIncumbentConfigArg    = "-config"
+	managedIncumbentLaunchFormat = `{{json .Config}}{{"\n"}}{{json .Mounts}}`
+	incumbentSelectorConfigFile  = "file"
+	incumbentSelectorConfdir     = "dir"
+)
+
+// incumbentLaunchConfig is the subset of `docker inspect` Config fields that
+// decides which configuration files an incumbent engine reads.
+type incumbentLaunchConfig struct {
+	Image      string   `json:"Image"`
+	Entrypoint []string `json:"Entrypoint"`
+	Cmd        []string `json:"Cmd"`
+	Env        []string `json:"Env"`
+}
+
+// incumbentMount is one resolved container mount. The panel's managed launch
+// mounts only its config directory (or the single file) read-only, plus tmpfs
+// runtime paths; Docker adds the runtime hosts/resolver files.
+type incumbentMount struct {
+	Type        string `json:"Type"`
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
+	RW          bool   `json:"RW"`
+}
+
+// incumbentLaunch is the effective launch descriptor of the retained container.
+type incumbentLaunch struct {
+	Config incumbentLaunchConfig
+	Mounts []incumbentMount
+}
+
+// inspectIncumbentLaunch reads the retained container's effective launch
+// descriptor without touching the host. present=false means no container under
+// the panel name exists; an unreadable descriptor is a refusal, not absence.
+func inspectIncumbentLaunch(ctx context.Context, client ssh.SSHClient) (incumbentLaunch, bool, error) {
+	cmd := fmt.Sprintf("docker inspect -f %s %s",
+		ssh.EscapeShellArg(managedIncumbentLaunchFormat),
+		ssh.EscapeShellArg(XrayContainerName))
+	out, errOut, code, err := client.RunSudoCommand(ctx, cmd)
+	if err != nil {
+		return incumbentLaunch{}, false, unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch inputs could not be inspected: %v", err))
+	}
+	if code != 0 {
+		combined := strings.ToLower(strings.TrimSpace(out + " " + errOut))
+		if code == 1 && (strings.Contains(combined, "no such") || strings.Contains(combined, "not found")) {
+			return incumbentLaunch{}, false, nil
+		}
+		return incumbentLaunch{}, false, unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch inputs could not be inspected (code %d): %s", code, strings.TrimSpace(errOut)))
+	}
+	launch, parseErr := parseIncumbentLaunchOutput(out)
+	if parseErr != nil {
+		return incumbentLaunch{}, false, unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch inputs could not be read: %v", parseErr))
+	}
+	return launch, true, nil
+}
+
+// parseIncumbentLaunchOutput decodes the two-line Config/Mounts JSON produced
+// by the inspect template.
+func parseIncumbentLaunchOutput(out string) (incumbentLaunch, error) {
+	lines := strings.SplitN(strings.TrimRight(out, "\n"), "\n", 2)
+	if len(lines) != 2 {
+		return incumbentLaunch{}, errors.New("unexpected inspect output")
+	}
+	var launch incumbentLaunch
+	if err := json.Unmarshal([]byte(lines[0]), &launch.Config); err != nil {
+		return incumbentLaunch{}, err
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &launch.Mounts); err != nil {
+		return incumbentLaunch{}, fmt.Errorf("mounts: %w", err)
+	}
+	return launch, nil
+}
+
+// provenIncumbentEntrypoints are the pinned engine entrypoints used by the
+// legacy and modern managed launches; anything else is an unknown engine.
+var provenIncumbentEntrypoints = map[string]struct{}{
+	"/usr/bin/xray":       {},
+	"/usr/local/bin/xray": {},
+}
+
+// managedIncumbentArgSelectors maps the exact recognized config-selection
+// arguments to what they require: the single config file or the managed
+// confdir. Anything else is an unsupported launch input.
+var managedIncumbentArgSelectors = map[string]string{
+	managedIncumbentConfigArg + " " + managedIncumbentConfigPath:    incumbentSelectorConfigFile,
+	managedIncumbentConfigArg + "=" + managedIncumbentConfigPath:    incumbentSelectorConfigFile,
+	managedIncumbentConfdirArg + " " + managedModernConfigDir:       incumbentSelectorConfdir,
+	managedIncumbentConfdirArg + " " + managedModernConfigDir + "/": incumbentSelectorConfdir,
+	managedIncumbentConfdirArg + "=" + managedModernConfigDir:       incumbentSelectorConfdir,
+	managedIncumbentConfdirArg + "=" + managedModernConfigDir + "/": incumbentSelectorConfdir,
+}
+
+// proveIncumbentLaunchInputs refuses a retained container whose effective
+// launch inputs are not limited to the known managed config file. Both pinned
+// images accept more than one config source, so the canonical file on disk
+// proves nothing about what the incumbent reads; verify the container's own
+// launch descriptor before any proof or upload.
+func proveIncumbentLaunchInputs(ctx context.Context, client ssh.SSHClient) error {
+	launch, present, err := inspectIncumbentLaunch(ctx, client)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return nil
+	}
+	return validateIncumbentLaunchInputs(launch)
+}
+
+// validateIncumbentLaunchInputs accepts only the recognized legacy/current
+// managed launch forms: the pinned xray binary, no config-selecting environment,
+// read-only mounts of the managed config path, and either the single explicit
+// config file or the modern confdir pointing at the managed directory.
+func validateIncumbentLaunchInputs(launch incumbentLaunch) error {
+	if err := validateIncumbentLaunchProcess(launch); err != nil {
+		return err
+	}
+	dirMounts, fileMounts, err := classifyIncumbentMounts(launch.Mounts)
+	if err != nil {
+		return err
+	}
+	return validateIncumbentConfigArgs(launch.Config.Cmd, dirMounts, fileMounts)
+}
+
+// validateIncumbentLaunchProcess checks the engine binary and environment.
+func validateIncumbentLaunchProcess(launch incumbentLaunch) error {
+	entrypoint := launch.Config.Entrypoint
+	if len(entrypoint) != 1 {
+		return unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch uses unsupported entrypoint %q; the managed launch starts the pinned xray binary", entrypoint))
+	}
+	if _, ok := provenIncumbentEntrypoints[entrypoint[0]]; !ok {
+		return unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch uses unsupported entrypoint %q; the managed launch starts the pinned xray binary", entrypoint[0]))
+	}
+	for _, entry := range launch.Config.Env {
+		name, _, _ := strings.Cut(entry, "=")
+		if selectsIncumbentConfigEnv(name) {
+			return unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch sets unsupported environment input %q; the managed launch selects only %s", name, XrayConfigPath))
+		}
+	}
+	return nil
+}
+
+// selectsIncumbentConfigEnv reports whether an environment variable could
+// select a configuration file or directory for the engine.
+func selectsIncumbentConfigEnv(name string) bool {
+	upper := strings.ToUpper(name)
+	return strings.HasPrefix(upper, "XRAY_") ||
+		strings.Contains(upper, "CONFDIR") ||
+		strings.Contains(upper, "CONFIG") ||
+		strings.Contains(upper, "LOCATION")
+}
+
+// classifyIncumbentMounts validates every container mount and records which
+// managed config destinations are present.
+func classifyIncumbentMounts(mounts []incumbentMount) (map[string]bool, map[string]bool, error) {
+	dirMounts := make(map[string]bool)
+	fileMounts := make(map[string]bool)
+	for _, mount := range mounts {
+		switch mount.Type {
+		case "tmpfs":
+			if !isManagedTmpfsPath(mount.Destination) {
+				return nil, nil, unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch mounts unsupported tmpfs at %q", mount.Destination))
+			}
+		case "bind":
+			if err := applyIncumbentBindMount(mount, dirMounts, fileMounts); err != nil {
+				return nil, nil, err
+			}
+		default:
+			return nil, nil, unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch uses unsupported %s mount at %q", mount.Type, mount.Destination))
+		}
+	}
+	return dirMounts, fileMounts, nil
+}
+
+// isManagedTmpfsPath reports whether a tmpfs mount is one of the panel's two
+// runtime temp paths.
+func isManagedTmpfsPath(destination string) bool {
+	return destination == "/tmp" || destination == "/run"
+}
+
+// applyIncumbentBindMount validates one bind mount and records accepted managed
+// config destinations.
+func applyIncumbentBindMount(mount incumbentMount, dirMounts, fileMounts map[string]bool) error {
+	kind, accepted, err := classifyIncumbentBindMount(mount)
+	if err != nil {
+		return err
+	}
+	if !accepted {
+		return nil
+	}
+	if kind == incumbentSelectorConfigFile {
+		fileMounts[mount.Destination] = true
+	} else {
+		dirMounts[mount.Destination] = true
+	}
+	return nil
+}
+
+// classifyIncumbentBindMount recognizes only mounts sourced from the managed
+// config directory or file at the engine's known container paths.
+func classifyIncumbentBindMount(mount incumbentMount) (string, bool, error) {
+	switch mount.Destination {
+	case managedIncumbentConfigDir, managedModernConfigDir:
+		if mount.Source != XrayConfigDir || mount.RW {
+			return "", false, unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch mounts %q at %q instead of the read-only managed config directory %s", mount.Source, mount.Destination, XrayConfigDir))
+		}
+		return incumbentSelectorConfdir, true, nil
+	case managedIncumbentConfigPath, managedModernConfigFilePath:
+		if mount.Source != XrayConfigPath || mount.RW {
+			return "", false, unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch mounts %q at %q instead of the read-only managed config file %s", mount.Source, mount.Destination, XrayConfigPath))
+		}
+		return incumbentSelectorConfigFile, true, nil
+	case "/etc/resolv.conf", "/etc/hostname", "/etc/hosts":
+		// Docker runtime files; not engine configuration inputs.
+		return "", false, nil
+	default:
+		return "", false, unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch mounts unsupported input %q from %q", mount.Destination, mount.Source))
+	}
+}
+
+// validateIncumbentConfigArgs accepts only the recognized managed launch
+// arguments and requires the managed config source they select to be mounted.
+func validateIncumbentConfigArgs(args []string, dirMounts, fileMounts map[string]bool) error {
+	selector, ok := managedIncumbentArgSelectors[strings.Join(args, " ")]
+	if !ok {
+		return unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch uses unsupported config arguments %q; the managed launch reads only %s", args, XrayConfigPath))
+	}
+	switch selector {
+	case incumbentSelectorConfigFile:
+		if !dirMounts[managedIncumbentConfigDir] && !fileMounts[managedIncumbentConfigPath] {
+			return unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch does not mount %s from the managed config %s", managedIncumbentConfigPath, XrayConfigPath))
+		}
+	case incumbentSelectorConfdir:
+		if !dirMounts[managedModernConfigDir] {
+			return unsupportedConfigRefusal(fmt.Sprintf("the existing xray container launch selects confdir %s without mounting the managed config directory %s read-only there", managedModernConfigDir, XrayConfigDir))
+		}
+	}
+	return nil
 }
 
 type containerLaunchOptions struct {
@@ -588,6 +837,9 @@ func (m *XrayManager) admitInstallTarget(
 ) (installPlan, error) {
 	state, err := readExistingInstallState(ctx, client)
 	if err != nil {
+		return installPlan{}, err
+	}
+	if err := proveIncumbentLaunchInputs(ctx, client); err != nil {
 		return installPlan{}, err
 	}
 	if !state.exists {

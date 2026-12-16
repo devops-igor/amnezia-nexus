@@ -234,6 +234,12 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 			}
 			return "true false 123\n", "", 0, nil
 		}
+		if isXrayLaunchInspect(cmd) && err == nil && code == 0 && !strings.HasPrefix(strings.TrimSpace(out), "{") {
+			// Existing fixtures answer the generic docker inspect question with
+			// a state string; the launch-input probe confirms the managed
+			// launch unless the fixture models absence or returns a descriptor.
+			return xrayLaunchInspectJSON(), "", 0, nil
+		}
 		if strings.Contains(cmd, "docker run") {
 			if m.startedContainers == nil {
 				m.startedContainers = make(map[string]bool)
@@ -260,6 +266,9 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 		// the installed configuration names, so this fixture answers for
 		// whatever port the install under test requested.
 		return awgPublishedPortMap(m.uploadedFiles["/opt/amnezia/awg/awg0.conf"]), "", 0, nil
+	}
+	if isXrayLaunchInspect(cmd) {
+		return xrayLaunchInspectJSON(), "", 0, nil
 	}
 	if strings.Contains(cmd, "docker inspect") {
 		return "true false 123\n", "", 0, nil
@@ -291,6 +300,23 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 		return out, errOut, code, err
 	}
 	return "ok", "", 0, nil
+}
+
+// isXrayLaunchInspect reports whether cmd is the manager's incumbent container
+// launch-input probe. Fixtures that answer generic docker inspect questions with
+// a placeholder must answer this probe with a real launch descriptor.
+func isXrayLaunchInspect(cmd string) bool {
+	return strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, "json .Config")
+}
+
+// xrayLaunchInspectJSON renders the recognized managed launch descriptor: the
+// pinned binary, one explicit config file and read-only mounts of the managed
+// config directory at both engine paths.
+func xrayLaunchInspectJSON() string {
+	config := fmt.Sprintf(`{"Image":%q,"Entrypoint":["/usr/bin/xray"],"Cmd":["-config","/etc/xray/config.json"],"Env":[]}`, xray.XrayLegacyImage)
+	mounts := fmt.Sprintf(`[{"Type":"tmpfs","Source":"","Destination":"/tmp","RW":true},{"Type":"tmpfs","Source":"","Destination":"/run","RW":true},{"Type":"bind","Source":%q,"Destination":"/etc/xray","RW":false},{"Type":"bind","Source":%q,"Destination":"/usr/local/etc/xray","RW":false}]`,
+		xray.XrayConfigDir, xray.XrayConfigDir)
+	return config + "\n" + mounts
 }
 
 // isXrayConfigDirListing reports whether cmd is the manager's config-directory

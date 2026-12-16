@@ -374,7 +374,7 @@ type delayedCrashMockSSHClient struct {
 }
 
 func (m *delayedCrashMockSSHClient) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
-	if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, XrayContainerName) && !strings.Contains(cmd, "amnezia-xray-backup") {
+	if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, XrayContainerName) && !strings.Contains(cmd, "amnezia-xray-backup") && !strings.Contains(cmd, "json .Config") {
 		m.inspectCount++
 		// Initial check before launch: existing container was running (inspectCount 1)
 		// Check 1 during readiness: new container is running (inspectCount 2)

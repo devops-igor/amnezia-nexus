@@ -70,6 +70,9 @@ type installPlan struct {
 // known managed template are accepted; anything else is refused before any
 // rewrite.
 func buildInstallPlan(state existingInstallState, req installRequest, server *models.Server) (installPlan, error) {
+	if err := requireConfigPathAgreement(state); err != nil {
+		return installPlan{}, err
+	}
 	if err := refuseConfigDirInputs(state.dirEntries); err != nil {
 		return installPlan{}, err
 	}
@@ -84,6 +87,32 @@ func buildInstallPlan(state existingInstallState, req installRequest, server *mo
 		return installPlan{}, unsupportedConfigRefusal(err.Error())
 	}
 	return buildManagedInstallPlan(template, state.raw, req, server)
+}
+
+// requireConfigPathAgreement refuses a retained state whose directory listing
+// and file observation disagree. A config.json entry that cannot be resolved
+// (a dangling link during a restore or volume move) is not a fresh install: its
+// bytes cannot be read and a replacement would overwrite the recoverable path.
+// A config file observed without its directory entry is equally ambiguous.
+func requireConfigPathAgreement(state existingInstallState) error {
+	listed := containsDirEntry(state.dirEntries, "config.json")
+	if listed == state.exists {
+		return nil
+	}
+	if listed {
+		return unsupportedConfigRefusal(fmt.Sprintf("the config path %s is listed in %s but no usable file could be observed", XrayConfigPath, XrayConfigDir))
+	}
+	return unsupportedConfigRefusal(fmt.Sprintf("the config path %s could be observed but is not listed in %s", XrayConfigPath, XrayConfigDir))
+}
+
+// containsDirEntry reports whether a config-directory listing names name.
+func containsDirEntry(entries []string, name string) bool {
+	for _, entry := range entries {
+		if entry == name {
+			return true
+		}
+	}
+	return false
 }
 
 // refuseConfigDirInputs rejects any file in the mounted config directory other
