@@ -189,6 +189,8 @@ func buildAddressMeasurement(reply deploymentMeasureReply, address netip.Addr, a
 		return measurement, validConnectFailedMeasurement(reply)
 	case "family_unsupported":
 		return measurement, validFamilyUnsupportedMeasurement(reply)
+	case "unavailable":
+		return measurement, validUnavailableMeasurement(reply)
 	default:
 		return AddressMeasurement{}, false
 	}
@@ -226,7 +228,13 @@ func validDurations(attempts int, reply deploymentMeasureReply) bool {
 }
 
 func validFailedDurations(reply deploymentMeasureReply) bool {
-	return reply.Attempts >= 1 && reply.ConnectMS != nil && validDuration(reply.ConnectMS) && validDuration(reply.TLSMS)
+	if reply.Attempts < 1 || !validDuration(reply.ConnectMS) || !validDuration(reply.TLSMS) {
+		return false
+	}
+	if reply.Failure == "retry_connect_timeout" || reply.Failure == "retry_connect_failed" {
+		return reply.ConnectMS == nil && reply.TLSMS == nil
+	}
+	return reply.ConnectMS != nil
 }
 
 func validTLSFailureShape(reply deploymentMeasureReply) bool {
@@ -265,6 +273,7 @@ var tlsFailureTokens = []string{
 	"alpn_mismatch",
 	"x25519_retry_inconclusive",
 	"retry_connect_timeout",
+	"retry_connect_failed",
 	"retry_tls_timeout",
 }
 
@@ -276,8 +285,16 @@ func validConnectFailedMeasurement(reply deploymentMeasureReply) bool {
 }
 
 func validFamilyUnsupportedMeasurement(reply deploymentMeasureReply) bool {
-	return reply.Attempts == 0 && reply.ConnectMS == nil && reply.TLSMS == nil &&
+	// Attempts 0 means the family socket could not be created; attempts 1
+	// means one connect attempt observed a family-level unreachability error
+	// such as ENETUNREACH. Larger counts or durations are not this outcome.
+	return (reply.Attempts == 0 || reply.Attempts == 1) && reply.ConnectMS == nil && reply.TLSMS == nil &&
 		!reply.NegotiationMeasured && (reply.Failure == "" || reply.Failure == "family_unsupported")
+}
+
+func validUnavailableMeasurement(reply deploymentMeasureReply) bool {
+	return reply.Attempts >= 1 && reply.ConnectMS == nil && reply.TLSMS == nil &&
+		!reply.NegotiationMeasured && (reply.Failure == "" || reply.Failure == "timeout")
 }
 
 func measureFailureReason(reply deploymentMeasureReply, alpn string) string {
@@ -286,6 +303,8 @@ func measureFailureReason(reply deploymentMeasureReply, alpn string) string {
 		return ""
 	case "family_unsupported":
 		return familyUnsupportedReason(reply.Family)
+	case "unavailable":
+		return "deployment-host measurement timed out"
 	case "connect_failed", "tls_failed":
 		return failureTokenReason(reply.Failure, alpn, reply.Family)
 	default:
@@ -303,6 +322,7 @@ var fixedFailureReasons = map[string]string{
 	"tls_version":               "unsupported TLS version (requires TLS 1.3)",
 	"x25519_retry_inconclusive": "X25519 retry inconclusive: tls handshake failed",
 	"retry_connect_timeout":     "X25519 retry inconclusive: tcp dial timed out",
+	"retry_connect_failed":      "X25519 retry inconclusive: tcp dial failed",
 	"retry_tls_timeout":         "X25519 retry inconclusive: tls handshake timed out",
 }
 

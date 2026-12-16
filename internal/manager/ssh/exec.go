@@ -24,7 +24,24 @@ var (
 	// license to retry or to compensate: the command may still be running, and
 	// only the caller that knows the remote effect can decide what to do.
 	ErrCommandOutcomeUnknown = errors.New("remote command outcome unknown")
+	// ErrSessionUnavailable reports that the peer refused a new session channel
+	// because its per-connection session capacity is currently exhausted. It is
+	// a transient capacity refusal, not a lost helper: the connection may still
+	// serve later sessions once an earlier one has closed.
+	ErrSessionUnavailable = errors.New("ssh session capacity temporarily unavailable")
 )
+
+// isSessionCapacityRefusal reports whether the peer explicitly rejected a
+// session channel for a capacity or transient channel reason.
+func isSessionCapacityRefusal(err error) bool {
+	var openErr *gossh.OpenChannelError
+	if !errors.As(err, &openErr) {
+		return false
+	}
+	return openErr.Reason == gossh.Prohibited ||
+		openErr.Reason == gossh.ResourceShortage ||
+		openErr.Reason == gossh.ConnectionFailed
+}
 
 // CommandOutcomeUnknown reports whether a failed remote command left its
 // terminal result unread. Three shapes produce that: the dispatch phase failed
@@ -213,7 +230,7 @@ func closeAbandonedSession(session *gossh.Session) {
 // tells the operator the opposite of what is known and invites a retry beside a
 // command that may still be running, so those attempts carry
 // ErrCommandOutcomeUnknown.
-func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (int, error, bool) {
+func executeOnSession(ctx context.Context, session *gossh.Session, cmd string, release func()) (int, error, bool) {
 	startCh := make(chan error, 1)
 	go func() {
 		startCh <- session.Start(cmd)
@@ -221,7 +238,10 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (
 
 	startErr, dispatched := awaitResult(ctx, startCh)
 	if !dispatched {
-		go closeAbandonedSession(session)
+		go func() {
+			closeAbandonedSession(session)
+			release()
+		}()
 		return -1, abandonedCommandResult(ctx.Err()), true
 	}
 	if startErr != nil {
@@ -238,12 +258,61 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (
 
 	runErr, settled := awaitResult(ctx, runCh)
 	if !settled {
-		go closeAbandonedSession(session)
+		go func() {
+			closeAbandonedSession(session)
+			release()
+		}()
 		return -1, abandonedCommandResult(ctx.Err()), true
 	}
 
 	code, err := classifyRunFailure(runErr)
 	return code, err, false
+}
+
+// SessionGate bounds how many session channels one SSH connection may hold at
+// once, counting a session until its channel has actually been closed. A
+// transient peer capacity refusal is surfaced as ErrSessionUnavailable.
+type SessionGate struct {
+	tokens chan struct{}
+}
+
+// NewSessionGate creates a gate that admits at most limit simultaneous
+// sessions. The limit is clamped to at least one.
+func NewSessionGate(limit int) *SessionGate {
+	if limit < 1 {
+		limit = 1
+	}
+	gate := &SessionGate{tokens: make(chan struct{}, limit)}
+	for range limit {
+		gate.tokens <- struct{}{}
+	}
+	return gate
+}
+
+// Run executes one command while holding a gate token. The token is returned
+// only after the session channel, including an abandoned session's cleanup,
+// has been closed, so consecutive sessions never overlap on the transport's
+// capacity accounting.
+func (g *SessionGate) Run(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader) (stdout string, stderr string, exitCode int, err error) {
+	if g == nil {
+		return RunSession(ctx, client, cmd, stdin)
+	}
+	if client == nil {
+		return "", "", -1, ErrNotConnected
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", -1, err
+	}
+	select {
+	case <-g.tokens:
+	case <-ctx.Done():
+		return "", "", -1, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		g.tokens <- struct{}{}
+		return "", "", -1, err
+	}
+	return runSession(ctx, client, cmd, stdin, func() { g.tokens <- struct{}{} })
 }
 
 // RunSession executes a command on an SSH client with context cancellation, stdin support, and exit code capture.
@@ -257,18 +326,42 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (
 // caller must not report it as a definite failure or treat it as a safe automatic
 // retry or compensation signal.
 func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader) (stdout string, stderr string, exitCode int, err error) {
+	return runSession(ctx, client, cmd, stdin, nil)
+}
+
+func releaseSlotFunc(release func()) func() {
+	if release == nil {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(release)
+	}
+}
+
+func runSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader, release func()) (stdout string, stderr string, exitCode int, err error) {
+	releaseSlot := releaseSlotFunc(release)
 	if client == nil {
+		releaseSlot()
 		return "", "", -1, ErrNotConnected
 	}
-
 	if err := ctx.Err(); err != nil {
+		releaseSlot()
 		return "", "", -1, err
 	}
+	session, err := openSession(ctx, client, releaseSlot)
+	if err != nil {
+		return "", "", -1, err
+	}
+	return runOpenedSession(ctx, session, cmd, stdin, releaseSlot)
+}
 
+func openSession(ctx context.Context, client *gossh.Client, release func()) (*gossh.Session, error) {
 	// The open phase is tracked apart too: NewSession writes to the SSH transport,
 	// which blocks while the connection stops draining, so it runs in its own
 	// goroutine. When the caller stops waiting first, the late session is handed
-	// to an owner that closes it instead of being dropped.
+	// to an owner that closes it instead of being dropped. The gate token is
+	// returned by that owner only after the session has been closed.
 	type sessionResult struct {
 		session *gossh.Session
 		err     error
@@ -279,30 +372,37 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		sessCh <- sessionResult{session: s, err: err}
 	}()
 
-	var session *gossh.Session
 	select {
 	case <-ctx.Done():
 		go func() {
+			defer release()
 			res := <-sessCh
 			if res.session != nil {
 				_ = res.session.Close()
 			}
 		}()
-		return "", "", -1, ctx.Err()
+		return nil, ctx.Err()
 	case res := <-sessCh:
 		if res.err != nil {
-			return "", "", -1, fmt.Errorf("failed to open SSH session: %w", res.err)
+			release()
+			if isSessionCapacityRefusal(res.err) {
+				return nil, fmt.Errorf("%w: %w", ErrSessionUnavailable, res.err)
+			}
+			return nil, fmt.Errorf("failed to open SSH session: %w", res.err)
 		}
-		session = res.session
+		return res.session, nil
 	}
+}
 
+func runOpenedSession(ctx context.Context, session *gossh.Session, cmd string, stdin io.Reader, release func()) (stdout string, stderr string, exitCode int, err error) {
 	// The session is closed here instead of from a deferred call so the
 	// cancellation path can hand it to a background owner without closing it
-	// twice.
+	// twice. The gate token is released after that close in either path.
 	abandoned := false
 	defer func() {
 		if !abandoned {
 			_ = session.Close()
+			release()
 		}
 	}()
 
@@ -319,6 +419,6 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		}
 	}
 
-	exitCode, err, abandoned = executeOnSession(ctx, session, cmd)
+	exitCode, err, abandoned = executeOnSession(ctx, session, cmd, release)
 	return strings.TrimSpace(stdoutBuf.String()), strings.TrimSpace(stderrBuf.String()), exitCode, err
 }

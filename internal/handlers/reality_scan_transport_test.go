@@ -317,7 +317,7 @@ func TestScanRealitySNIMixedFamiliesAndIPv6Only(t *testing.T) {
 	}
 	v6Only := scanResultForDomain(t, report, "v6only.example.test")
 	if v6Only.Status != "family_unsupported" || !strings.Contains(v6Only.Reason, "IPv6 is not available") ||
-		v6Only.RTTMS != nil || v6Only.SampleCount != 0 || len(v6Only.Addresses) != 1 {
+		v6Only.RTTMS != nil || v6Only.SampleCount != 1 || len(v6Only.Addresses) != 1 {
 		t.Fatalf("IPv6-only row = %+v", v6Only)
 	}
 	if v6Only.Addresses[0].Status != "family_unsupported" || v6Only.Addresses[0].ConnectMS != nil || v6Only.Addresses[0].TLSMS != nil {

@@ -35,6 +35,13 @@ type scanSSHExecFixture struct {
 	exited          <-chan struct{}
 	sessionChannels atomic.Int32
 	otherChannels   atomic.Int32
+	// Session capacity controls. Values are zero unless a test configures
+	// them, so existing fixtures keep accepting every session.
+	sessionCap         int
+	activeSessions     int
+	maxActiveSessions  int
+	refusedSessions    int
+	refuseNextSessions int
 }
 
 func startScanSSHExecFixture(t *testing.T, stall func(string) bool, handle func(command, stdin string) scanExecReply) (*scanSSHExecFixture, netip.AddrPort, gossh.Signer) {
@@ -101,10 +108,15 @@ func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerCon
 			_ = next.Reject(gossh.UnknownChannelType, "only exec sessions are supported")
 			continue
 		}
+		if !f.admitSession() {
+			_ = next.Reject(gossh.Prohibited, "session capacity reached")
+			continue
+		}
 		f.sessionChannels.Add(1)
 		wg.Add(1)
 		go func(next gossh.NewChannel) {
 			defer wg.Done()
+			defer f.releaseSession()
 			f.serveSession(next, stall, handle)
 		}(next)
 	}
@@ -148,6 +160,49 @@ func (f *scanSSHExecFixture) serveSession(next gossh.NewChannel, stall func(stri
 		_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{uint32(reply.exitCode)}))
 		return
 	}
+}
+
+func (f *scanSSHExecFixture) admitSession() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refuseNextSessions > 0 {
+		f.refuseNextSessions--
+		f.refusedSessions++
+		return false
+	}
+	if f.sessionCap > 0 && f.activeSessions >= f.sessionCap {
+		f.refusedSessions++
+		return false
+	}
+	f.activeSessions++
+	if f.activeSessions > f.maxActiveSessions {
+		f.maxActiveSessions = f.activeSessions
+	}
+	return true
+}
+
+func (f *scanSSHExecFixture) releaseSession() {
+	f.mu.Lock()
+	f.activeSessions--
+	f.mu.Unlock()
+}
+
+func (f *scanSSHExecFixture) setSessionCap(limit int) {
+	f.mu.Lock()
+	f.sessionCap = limit
+	f.mu.Unlock()
+}
+
+func (f *scanSSHExecFixture) refuseNextSession() {
+	f.mu.Lock()
+	f.refuseNextSessions++
+	f.mu.Unlock()
+}
+
+func (f *scanSSHExecFixture) sessionStats() (active, maxActive, refused int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.activeSessions, f.maxActiveSessions, f.refusedSessions
 }
 
 func (f *scanSSHExecFixture) recordCommand(command string) {
@@ -283,7 +338,7 @@ func scanOKFields(connectMS, tlsMS int64, attempts int) map[string]any {
 }
 
 func scanFamilyUnsupportedFields() map[string]any {
-	return map[string]any{"status": "family_unsupported", "failure": "family_unsupported"}
+	return map[string]any{"status": "family_unsupported", "attempts": 1, "failure": "family_unsupported"}
 }
 
 func scanAddressFromMeasureCommand(command string) string {

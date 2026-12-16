@@ -44,9 +44,12 @@ func TestDeploymentMeasureReplyFailureVariants(t *testing.T) {
 		{"tls version", map[string]any{"status": "tls_failed", "attempts": 1, "connect_ms": 3, "tls_ms": 2, "failure": "tls_version", "negotiation_measured": true, "tls13": false, "alpn": "h2", "alpn_h2": true, "x25519": true, "curve": "X25519", "cert_valid": true}, "tls_failed", "unsupported TLS version (requires TLS 1.3)"},
 		{"alpn mismatch", map[string]any{"status": "tls_failed", "attempts": 1, "connect_ms": 3, "tls_ms": 2, "failure": "alpn_mismatch", "negotiation_measured": true, "tls13": true, "alpn": "http/1.1", "alpn_h2": false, "x25519": true, "curve": "X25519", "cert_valid": true}, "tls_failed", `negotiated ALPN "http/1.1" instead of h2`},
 		{"x25519 retry inconclusive", map[string]any{"status": "tls_failed", "attempts": 2, "connect_ms": 3, "tls_ms": 2, "failure": "x25519_retry_inconclusive", "negotiation_measured": true, "tls13": true, "alpn": "h2", "alpn_h2": true, "x25519": false, "cert_valid": true, "curve_inconclusive": true}, "tls_failed", "X25519 retry inconclusive: tls handshake failed"},
-		{"retry connect timeout", map[string]any{"status": "tls_failed", "attempts": 2, "connect_ms": 3, "failure": "retry_connect_timeout"}, "tls_failed", "X25519 retry inconclusive: tcp dial timed out"},
+		{"retry connect timeout", map[string]any{"status": "tls_failed", "attempts": 2, "failure": "retry_connect_timeout"}, "tls_failed", "X25519 retry inconclusive: tcp dial timed out"},
+		{"retry connect failed", map[string]any{"status": "tls_failed", "attempts": 2, "failure": "retry_connect_failed"}, "tls_failed", "X25519 retry inconclusive: tcp dial failed"},
 		{"retry tls timeout", map[string]any{"status": "tls_failed", "attempts": 2, "connect_ms": 3, "failure": "retry_tls_timeout"}, "tls_failed", "X25519 retry inconclusive: tls handshake timed out"},
 		{"unsupported family", map[string]any{"status": "family_unsupported", "failure": "family_unsupported"}, "family_unsupported", "IPv4 is not available on the deployment host"},
+		{"unsupported family after connect attempt", map[string]any{"status": "family_unsupported", "attempts": 1, "failure": "family_unsupported"}, "family_unsupported", "IPv4 is not available on the deployment host"},
+		{"helper lifespan timeout", map[string]any{"status": "unavailable", "attempts": 1}, "unavailable", "deployment-host measurement timed out"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			measurement, err := parseMeasureReply(rawMeasureReply(t, address.String(), tc.fields), address)
@@ -63,17 +66,19 @@ func TestDeploymentMeasureReplyFailureVariants(t *testing.T) {
 func TestDeploymentMeasureReplyRejectsInconsistentFields(t *testing.T) {
 	address := netip.MustParseAddr("11.0.0.1")
 	for name, fields := range map[string]map[string]any{
-		"connect failed with duration":     {"status": "connect_failed", "attempts": 1, "connect_ms": 2, "failure": "connect_failed"},
-		"connect failed unknown token":     {"status": "connect_failed", "attempts": 1, "failure": "tls_timeout"},
-		"tls failed unknown token":         {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "failure": "mystery"},
-		"tls failed negotiation mismatch":  {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "tls_timeout"},
-		"x25519 inconclusive without flag": {"status": "tls_failed", "attempts": 2, "connect_ms": 2, "tls_ms": 3, "failure": "x25519_retry_inconclusive", "negotiation_measured": true, "x25519": false},
-		"alpn mismatch with h2":            {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "alpn_mismatch", "negotiation_measured": true, "alpn": "h2", "alpn_h2": true},
-		"known curve contradiction":        {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "tls_timeout", "negotiation_measured": true, "x25519": true, "curve": "CurveP256"},
-		"ok with wrong alpn":               {"status": "ok", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true, "alpn": "http/1.1", "alpn_h2": false, "cert_valid": true},
-		"ok with failure":                  {"status": "ok", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true, "alpn": "h2", "alpn_h2": true, "cert_valid": true, "failure": "tls_timeout"},
-		"invalid alpn":                     {"status": "ok", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true, "alpn": "h2\x01", "alpn_h2": true, "cert_valid": true},
-		"family unsupported with attempts": {"status": "family_unsupported", "attempts": 1, "failure": "family_unsupported"},
+		"connect failed with duration":                {"status": "connect_failed", "attempts": 1, "connect_ms": 2, "failure": "connect_failed"},
+		"connect failed unknown token":                {"status": "connect_failed", "attempts": 1, "failure": "tls_timeout"},
+		"tls failed unknown token":                    {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "failure": "mystery"},
+		"tls failed negotiation mismatch":             {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "tls_timeout"},
+		"x25519 inconclusive without flag":            {"status": "tls_failed", "attempts": 2, "connect_ms": 2, "tls_ms": 3, "failure": "x25519_retry_inconclusive", "negotiation_measured": true, "x25519": false},
+		"alpn mismatch with h2":                       {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "alpn_mismatch", "negotiation_measured": true, "alpn": "h2", "alpn_h2": true},
+		"known curve contradiction":                   {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "tls_timeout", "negotiation_measured": true, "x25519": true, "curve": "CurveP256"},
+		"ok with wrong alpn":                          {"status": "ok", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true, "alpn": "http/1.1", "alpn_h2": false, "cert_valid": true},
+		"ok with failure":                             {"status": "ok", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true, "alpn": "h2", "alpn_h2": true, "cert_valid": true, "failure": "tls_timeout"},
+		"invalid alpn":                                {"status": "ok", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true, "alpn": "h2\x01", "alpn_h2": true, "cert_valid": true},
+		"family unsupported with two attempts":        {"status": "family_unsupported", "attempts": 2, "failure": "family_unsupported"},
+		"retry connect timeout with connect duration": {"status": "tls_failed", "attempts": 2, "connect_ms": 3, "failure": "retry_connect_timeout"},
+		"unavailable with duration":                   {"status": "unavailable", "attempts": 1, "connect_ms": 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := parseMeasureReply(rawMeasureReply(t, address.String(), fields), address); !errors.Is(err, ErrDeploymentProbeUnavailable) {

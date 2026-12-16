@@ -15,11 +15,19 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
+	gossh "golang.org/x/crypto/ssh"
 )
 
 const (
 	maxScanBody  = 12 * 1024 // Enough for MaxCandidates full-length DNS names.
 	scanDeadline = 60 * time.Second
+	// One SSH connection is guaranteed to support at least one session, so the
+	// scan serializes helper sessions and counts a session until its channel
+	// is closed. A peer's transient capacity refusal is retried briefly and,
+	// if it persists, reported for that candidate instead of aborting the scan.
+	maxDeploymentSessionsPerConnection = 1
+	deploymentSessionAttempts          = 3
+	deploymentSessionRetryDelay        = 50 * time.Millisecond
 )
 
 // No queue: bound concurrent scan requests across all servers in the panel.
@@ -190,14 +198,31 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 	if err != nil {
 		return nil, err
 	}
-	opts.Excluded, err = h.scanExclusions(ctx, endpoint.Addr())
+	gate := ssh.NewSessionGate(maxDeploymentSessionsPerConnection)
+	opts.Deployment = scanner.NewSSHDeploymentProbe(func(execCtx context.Context, command, script string) (string, string, int, error) {
+		return runDeploymentExec(execCtx, gate, raw, command, script)
+	})
+	opts.Excluded, err = h.scanExclusions(ctx, endpoint.Addr(), opts.Deployment)
 	if err != nil {
 		return scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
 	}
-	opts.Deployment = scanner.NewSSHDeploymentProbe(func(execCtx context.Context, command, script string) (string, string, int, error) {
-		return ssh.RunSession(execCtx, raw, command, strings.NewReader(script))
-	})
 	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
+}
+
+func runDeploymentExec(ctx context.Context, gate *ssh.SessionGate, client *gossh.Client, command, script string) (string, string, int, error) {
+	for attempt := 1; ; attempt++ {
+		stdout, stderr, code, err := gate.Run(ctx, client, command, strings.NewReader(script))
+		if err == nil || !errors.Is(err, ssh.ErrSessionUnavailable) || attempt >= deploymentSessionAttempts || ctx.Err() != nil {
+			return stdout, stderr, code, err
+		}
+		timer := time.NewTimer(time.Duration(attempt) * deploymentSessionRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", "", -1, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func scanConfigList(setting string) []string {

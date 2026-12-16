@@ -24,8 +24,13 @@ import (
 // listener; no external host is resolved or contacted.
 func runDeploymentScript(t *testing.T, args []string, env []string, dir string) (string, int) {
 	t.Helper()
+	return runDeploymentScriptSource(t, deploymentProbeSource, args, env, dir)
+}
+
+func runDeploymentScriptSource(t *testing.T, source string, args []string, env []string, dir string) (string, int) {
+	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "python3", append([]string{"-"}, args...)...)
-	cmd.Stdin = strings.NewReader(deploymentProbeSource)
+	cmd.Stdin = strings.NewReader(source)
 	cmd.Env = append(os.Environ(), env...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -257,7 +262,7 @@ func TestDeploymentProbeScriptHandshakeTimeout(t *testing.T) {
 
 func TestDeploymentProbeResolveLocalhostAndCleanDirectory(t *testing.T) {
 	work := t.TempDir()
-	stdout, code := runDeploymentScript(t, []string{"resolve", "localhost"}, []string{"TMPDIR=" + work}, work)
+	stdout, code := runDeploymentScript(t, []string{"resolve", "localhost", "5000"}, []string{"TMPDIR=" + work}, work)
 	if code != 0 {
 		t.Fatalf("resolve localhost exit = %d stdout=%s", code, stdout)
 	}
@@ -387,7 +392,7 @@ func TestDeploymentProbeExecutionFailuresAreUnavailable(t *testing.T) {
 		if _, err := probe.Resolve(context.Background(), scanFixtureDomain); err != nil {
 			t.Fatalf("Resolve: %v", err)
 		}
-		if gotCommand != "python3 - resolve 'measured.example.test'" {
+		if gotCommand != "python3 - resolve 'measured.example.test' '5000'" {
 			t.Fatalf("command = %q", gotCommand)
 		}
 		if gotScript != deploymentProbeSource || !strings.Contains(gotScript, "def measure(") {

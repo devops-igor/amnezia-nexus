@@ -97,7 +97,8 @@ func classifyDeploymentExecFailure(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ssh.ErrProviderAbsent) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ssh.ErrSessionUnavailable) {
 		return err
 	}
 	return fmt.Errorf("%w: deployment host execution failed", ErrDeploymentProbeUnavailable)
@@ -129,11 +130,27 @@ func (p *SSHDeploymentProbe) run(ctx context.Context, mode string, args ...strin
 
 // Resolve asks the deployment host's resolver for the candidate's addresses.
 func (p *SSHDeploymentProbe) Resolve(ctx context.Context, domain string) (ResolveObservation, error) {
-	raw, err := p.run(ctx, "resolve", domain)
+	raw, err := p.run(ctx, "resolve", domain, strconv.FormatInt(resolveTimeoutMS(ctx), 10))
 	if err != nil {
 		return ResolveObservation{}, err
 	}
 	return parseResolveReply(raw)
+}
+
+func resolveTimeoutMS(ctx context.Context) int64 {
+	timeoutMS := int64(defaultMeasureTimeoutMS)
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline).Milliseconds(); remaining < timeoutMS {
+			timeoutMS = remaining
+		}
+	}
+	if timeoutMS > MaxTimeoutSec*1000 {
+		timeoutMS = MaxTimeoutSec * 1000
+	}
+	if timeoutMS < 1 {
+		timeoutMS = 1
+	}
+	return timeoutMS
 }
 
 // Measure asks the deployment host to connect and handshake with one already

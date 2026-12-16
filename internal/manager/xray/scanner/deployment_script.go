@@ -8,6 +8,8 @@ package scanner
 const deploymentProbeSource = `import errno
 import ipaddress
 import json
+import os
+import signal
 import socket
 import ssl
 import sys
@@ -18,6 +20,7 @@ MAX_ANSWERS = 64
 DEFAULT_PORT = 443
 DEFAULT_TIMEOUT_MS = 5000
 MAX_TIMEOUT_MS = 30000
+HELPER_LIFESPAN_GRACE_MS = 200
 FAMILY_UNSUPPORTED_ERRNOS = {
     errno.EAFNOSUPPORT,
     errno.EPROTONOSUPPORT,
@@ -292,14 +295,18 @@ def measure(host, address_text, port_text, timeout_text):
 
     second = connect_and_handshake(host, str(ip), family, port, deadline, None)
     reply["attempts"] = 2
+    if "connect_ms" in second:
+        reply["connect_ms"] = second["connect_ms"]
+    else:
+        reply.pop("connect_ms", None)
     if not second.get("connected") or "tls_ms" not in second:
         failure = second.get("failure")
         if failure == "connect_timeout":
             reply.update({"status": "tls_failed", "failure": "retry_connect_timeout"})
         elif failure == "tls_timeout":
             reply.update({"status": "tls_failed", "failure": "retry_tls_timeout"})
-        elif failure == "family_unsupported":
-            reply.update({"status": "tls_failed", "failure": "tls_handshake_failed"})
+        elif failure in ("connect_failed", "family_unsupported"):
+            reply.update({"status": "tls_failed", "failure": "retry_connect_failed"})
         elif failure == "cert_verification_failed":
             reply.update({"status": "tls_failed", "failure": "cert_verification_failed"})
         else:
@@ -336,17 +343,144 @@ def measure(host, address_text, port_text, timeout_text):
     return 0
 
 
-def main(argv):
+def parse_timeout(text):
+    try:
+        timeout_ms = int(text)
+    except (TypeError, ValueError):
+        return None
+    if timeout_ms < 1 or timeout_ms > MAX_TIMEOUT_MS:
+        return None
+    return timeout_ms
+
+
+def work(argv):
     if len(argv) < 2:
         emit({"status": "invalid_request"})
         return 2
     mode = argv[1]
-    if mode == "resolve" and len(argv) == 3:
+    if mode == "resolve" and len(argv) == 4:
+        if parse_timeout(argv[3]) is None:
+            emit({"status": "invalid_request"})
+            return 2
         return resolve(argv[2])
     if mode == "measure" and len(argv) == 6:
         return measure(argv[2], argv[3], argv[4], argv[5])
     emit({"status": "invalid_request"})
     return 2
+
+
+def timeout_reply(mode, argv):
+    if mode == "resolve":
+        return {"status": "dns_failed"}
+    try:
+        ip = ipaddress.ip_address(argv[3])
+        family = "ipv6" if ip.version == 6 else "ipv4"
+    except (ValueError, IndexError):
+        return {"status": "invalid_request"}
+    return {
+        "status": "unavailable",
+        "family": family,
+        "measured_at": now_iso(),
+        "attempts": 1,
+    }
+
+
+def child_guard(parent_pid):
+    # Tie the worker's life to this process: if SSH termination kills the
+    # supervisor, the worker must not outlive it with a blocked resolver.
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)
+    except Exception:
+        pass
+    if os.getppid() != parent_pid:
+        os._exit(1)
+
+
+def hard_budget_seconds(mode, timeout_ms):
+    # The measure phase emits precise phase failures at its own socket
+    # deadlines, so the supervisor allows a short grace before killing it.
+    # Resolve mode has no per-call deadline: the supervisor's own budget is
+    # what ends a blocked resolver lookup.
+    grace_ms = HELPER_LIFESPAN_GRACE_MS if mode == "measure" else 0
+    return (timeout_ms + grace_ms) / 1000.0
+
+
+def run_bounded(argv, mode, timeout_ms):
+    parent_pid = os.getpid()
+    deadline = time.monotonic() + hard_budget_seconds(mode, timeout_ms)
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        os.dup2(write_fd, 1)
+        os.close(write_fd)
+        child_guard(parent_pid)
+        try:
+            code = work(argv)
+        except Exception:
+            emit({"status": "error"})
+            code = 2
+        sys.stdout.flush()
+        os._exit(code)
+    os.close(write_fd)
+    status = None
+    while True:
+        done, raw_status = os.waitpid(pid, os.WNOHANG)
+        if done == pid:
+            status = raw_status
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.005)
+    timed_out = status is None
+    if timed_out:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+    chunks = []
+    while True:
+        chunk = os.read(read_fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(read_fd)
+    output = b"".join(chunks)
+    if output:
+        sys.stdout.write(output.decode("utf-8", "replace"))
+        sys.stdout.flush()
+        if timed_out:
+            return 0 if output.endswith(b"\n") else 1
+    if timed_out:
+        emit(timeout_reply(mode, argv))
+        return 0
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return 1
+
+
+def main(argv):
+    if len(argv) < 2:
+        emit({"status": "invalid_request"})
+        return 2
+    mode = argv[1]
+    if mode == "resolve" and len(argv) == 4:
+        timeout_ms = parse_timeout(argv[3])
+    elif mode == "measure" and len(argv) == 6:
+        timeout_ms = parse_timeout(argv[5])
+    else:
+        emit({"status": "invalid_request"})
+        return 2
+    if timeout_ms is None:
+        emit({"status": "invalid_request"})
+        return 2
+    return run_bounded(argv, mode, timeout_ms)
 
 
 if __name__ == "__main__":

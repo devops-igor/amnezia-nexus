@@ -7,11 +7,28 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+
+	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 )
 
-const maxManagedScanHosts = 512
+const (
+	maxManagedScanHosts   = 512
+	maxManagedScanAnswers = 64
+)
 
-func (h *Handlers) scanExclusions(ctx context.Context, serverIP netip.Addr) ([]netip.Prefix, error) {
+func (h *Handlers) scanExclusions(ctx context.Context, serverIP netip.Addr, deployment scanner.DeploymentProbe) ([]netip.Prefix, error) {
+	hosts, err := h.managedScanHosts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	excluded, err := h.fixedScanExclusions(serverIP)
+	if err != nil {
+		return nil, err
+	}
+	return h.resolveManagedScanHosts(ctx, hosts, excluded, deployment)
+}
+
+func (h *Handlers) managedScanHosts(ctx context.Context) ([]string, error) {
 	hosts, err := h.db.ReadScanInfrastructure(ctx, maxManagedScanHosts+1)
 	if err != nil {
 		return nil, err
@@ -19,6 +36,14 @@ func (h *Handlers) scanExclusions(ctx context.Context, serverIP netip.Addr) ([]n
 	if len(hosts) > maxManagedScanHosts {
 		return nil, errors.New("scan infrastructure exceeds host limit")
 	}
+	panelHosts, err := h.scanPanelHosts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append(hosts, panelHosts...), nil
+}
+
+func (h *Handlers) fixedScanExclusions(serverIP netip.Addr) ([]netip.Prefix, error) {
 	interfaces, err := net.InterfaceAddrs()
 	if err != nil {
 		return nil, err
@@ -35,15 +60,19 @@ func (h *Handlers) scanExclusions(ctx context.Context, serverIP netip.Addr) ([]n
 		addresses = append(addresses, prefix.Addr().String())
 	}
 	addresses = append(addresses, serverIP.String())
-	excluded, err := parseScanExclusions(addresses)
+	return parseScanExclusions(addresses)
+}
+
+func (h *Handlers) resolveManagedScanHosts(ctx context.Context, managed []string, excluded []netip.Prefix, deployment scanner.DeploymentProbe) ([]netip.Prefix, error) {
+	lookup := net.DefaultResolver.LookupNetIP
+	if h.scanPanelLookup != nil {
+		lookup = h.scanPanelLookup
+	}
+	excluded, err := resolveScanInfrastructure(ctx, managed, excluded, lookup)
 	if err != nil {
 		return nil, err
 	}
-	panelHosts, err := h.scanPanelHosts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return resolveScanInfrastructure(ctx, append(hosts, panelHosts...), excluded, net.DefaultResolver.LookupNetIP)
+	return resolveDeploymentScanInfrastructure(ctx, managed, excluded, deployment)
 }
 
 func (h *Handlers) scanPanelHosts(ctx context.Context) ([]string, error) {
@@ -95,10 +124,34 @@ func resolveScanInfrastructure(ctx context.Context, hosts []string, excluded []n
 			continue
 		}
 		ips, err := lookup(ctx, "ip", host)
-		if err != nil || len(ips) == 0 || len(ips) > 64 {
+		if err != nil || len(ips) == 0 || len(ips) > maxManagedScanAnswers {
 			return nil, errors.New("could not resolve managed scan infrastructure")
 		}
 		for _, ip := range ips {
+			excluded = append(excluded, scanHostPrefix(ip))
+		}
+	}
+	return excluded, nil
+}
+
+// resolveDeploymentScanInfrastructure adds the addresses managed hostnames
+// resolve to in the deployment resolver view, which is the view candidate
+// admission uses. Missing or incomplete information fails closed.
+func resolveDeploymentScanInfrastructure(ctx context.Context, hosts []string, excluded []netip.Prefix, deployment scanner.DeploymentProbe) ([]netip.Prefix, error) {
+	if deployment == nil {
+		return nil, errors.New("deployment resolver unavailable for managed scan infrastructure")
+	}
+	for _, endpoint := range hosts {
+		host := scanEndpointHost(endpoint)
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		observation, err := deployment.Resolve(ctx, host)
+		if err != nil || len(observation.Addresses) == 0 || len(observation.Addresses) > maxManagedScanAnswers ||
+			len(observation.UnsupportedFamilies) > 0 {
+			return nil, errors.New("could not resolve managed scan infrastructure in deployment view")
+		}
+		for _, ip := range observation.Addresses {
 			excluded = append(excluded, scanHostPrefix(ip))
 		}
 	}

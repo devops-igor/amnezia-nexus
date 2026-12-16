@@ -11,6 +11,11 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
 
+// deploymentSessionUnavailableReason names a transient SSH session-capacity
+// refusal, which is reported for the affected candidate instead of aborting
+// the scan as helper loss.
+const deploymentSessionUnavailableReason = "deployment host session capacity unavailable"
+
 type candidateGeo struct {
 	serverCountry string
 	candCountry   string
@@ -90,10 +95,7 @@ func geoCheckedCandidate(domain string, serverIP netip.Addr, addresses []netip.A
 }
 
 func measuredCandidate(ctx, parent context.Context, domain string, addresses []netip.Addr, geo candidateGeo, unsupported []string, opts ScannerOptions) ScanResult {
-	tested := addresses
-	if len(tested) > maxMeasuredAddresses {
-		tested = tested[:maxMeasuredAddresses]
-	}
+	tested := testedCandidateAddresses(addresses)
 	measurements, cause, rejected, canceled := measureDeploymentAddresses(ctx, parent, domain, tested, opts)
 	if cause != nil {
 		return ScanResult{Domain: domain, cause: cause}
@@ -105,6 +107,43 @@ func measuredCandidate(ctx, parent context.Context, domain string, addresses []n
 		return canceledCandidateResult(domain, measurements, unsupported)
 	}
 	return aggregateCandidate(domain, geo.serverCountry, geo.candCountry, geo.serverASN, geo.candASN, geo.reason, measurements, unsupported)
+}
+
+// testedCandidateAddresses bounds how many admitted addresses one candidate
+// measures. When the resolver returned both families, one address from each is
+// reserved before the remaining budget is filled in resolver order, so four
+// IPv4 answers cannot eliminate the IPv6 observation. Single-family lists and
+// lists within the cap keep their resolver order.
+func testedCandidateAddresses(addresses []netip.Addr) []netip.Addr {
+	if len(addresses) <= maxMeasuredAddresses {
+		return addresses
+	}
+	v4 := firstAddressOfFamily(addresses, netip.Addr.Is4)
+	v6 := firstAddressOfFamily(addresses, netip.Addr.Is6)
+	if !v4.IsValid() || !v6.IsValid() {
+		return addresses[:maxMeasuredAddresses]
+	}
+	selected := make([]netip.Addr, 0, maxMeasuredAddresses)
+	selected = append(selected, v4, v6)
+	for _, address := range addresses {
+		if len(selected) == maxMeasuredAddresses {
+			break
+		}
+		if address == v4 || address == v6 {
+			continue
+		}
+		selected = append(selected, address)
+	}
+	return selected
+}
+
+func firstAddressOfFamily(addresses []netip.Addr, matches func(netip.Addr) bool) netip.Addr {
+	for _, address := range addresses {
+		if matches(address) {
+			return address
+		}
+	}
+	return netip.Addr{}
 }
 
 func canceledCandidateResult(domain string, measurements []AddressMeasurement, unsupported []string) ScanResult {
@@ -122,6 +161,9 @@ func canceledCandidateResult(domain string, measurements []AddressMeasurement, u
 func classifyResolutionFailure(ctx, parent context.Context, domain string, err error) ScanResult {
 	if errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ErrDeploymentProbeUnavailable) {
 		return ScanResult{Domain: domain, cause: err}
+	}
+	if errors.Is(err, ssh.ErrSessionUnavailable) {
+		return ScanResult{Domain: domain, Status: "measurement_unavailable", Reason: deploymentSessionUnavailableReason}
 	}
 	if errors.Is(err, errCandidateDNS) {
 		return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}
@@ -224,6 +266,9 @@ func interruptedMeasurements(measurements []AddressMeasurement, address netip.Ad
 func handleMeasurementError(measurements []AddressMeasurement, ctx, parent context.Context, address netip.Addr, err error) ([]AddressMeasurement, error, bool, bool) {
 	if errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ErrDeploymentProbeUnavailable) {
 		return measurements, err, false, false
+	}
+	if errors.Is(err, ssh.ErrSessionUnavailable) {
+		return interruptedMeasurements(measurements, address, "unavailable", deploymentSessionUnavailableReason, false)
 	}
 	if parent.Err() != nil {
 		return interruptedMeasurements(measurements, address, "canceled", "measurement canceled", true)
