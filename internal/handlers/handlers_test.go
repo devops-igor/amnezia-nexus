@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn"
 	"github.com/go-chi/chi/v5"
@@ -285,7 +287,54 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 		// Preflight: publish filter finds no existing binding.
 		return "", "", 0, nil
 	}
+	if out, errOut, code, err, handled := m.answerXrayConfigDirListing(cmd); handled {
+		return out, errOut, code, err
+	}
 	return "ok", "", 0, nil
+}
+
+// isXrayConfigDirListing reports whether cmd is the manager's config-directory
+// listing. A real host answers it with the directory's entry names, one per
+// line; an SSH double that lets the command fall through to its generic reply
+// makes the fixture look like a host holding a config input named "ok", which
+// admission refuses.
+func isXrayConfigDirListing(cmd string) bool {
+	return strings.Contains(cmd, "ls -A ") && strings.Contains(cmd, xray.XrayConfigDir)
+}
+
+// xrayConfigDirListingAnswer renders `ls -A` output for a host directory
+// holding the given entries.
+func xrayConfigDirListingAnswer(entries ...string) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	return strings.Join(entries, "\n") + "\n"
+}
+
+// xrayConfigDirNames returns the direct entry names the xray config directory
+// holds in a fixture's host file map.
+func xrayConfigDirNames(files map[string][]byte) []string {
+	prefix := xray.XrayConfigDir + "/"
+	var names []string
+	for path := range files {
+		rest, ok := strings.CutPrefix(path, prefix)
+		if !ok || rest == "" || strings.Contains(rest, "/") {
+			continue
+		}
+		names = append(names, rest)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// answerXrayConfigDirListing answers the config-directory listing from the
+// fixture's uploaded host contents: the files it uploaded under the xray
+// config directory are the directory's entries.
+func (m *testMockSSHClient) answerXrayConfigDirListing(cmd string) (string, string, int, error, bool) {
+	if !isXrayConfigDirListing(cmd) {
+		return "", "", 0, nil, false
+	}
+	return xrayConfigDirListingAnswer(xrayConfigDirNames(m.uploadedFiles)...), "", 0, nil, true
 }
 
 // remoteFileRead reports whether cmd is one of the two remote file reads the

@@ -599,6 +599,10 @@ func TestRuntimeVersionDetection_FailedDetectionLeavesVersionEmpty(t *testing.T)
 					// Pre-flight check: container does not exist
 					return "", "Error: No such container: amnezia-xray", 1, nil
 				}
+				if isXrayConfigDirListing(cmd) {
+					// Fresh install: the config directory holds no entries.
+					return xrayConfigDirListingAnswer(), "", 0, nil
+				}
 				return "ok", "", 0, nil
 			},
 		}
@@ -809,7 +813,7 @@ func TestXrayManager_Reinstall_FailedDetection_InvalidatesRunningVersion(t *test
 	if err != nil {
 		t.Fatalf("GenerateRealityKeypair failed: %v", err)
 	}
-	renderedCfg, err := xray.RenderXrayConfig(443, 54321, "example.com", "example.com:443", priv, []string{"0123456789abcdef"}, nil)
+	renderedCfg, err := xray.RenderXrayConfig(443, 54321, "example.com", "example.com:443", priv, []string{"0123456789abcdef"}, []xray.XrayClient{})
 	if err != nil {
 		t.Fatalf("RenderXrayConfig failed: %v", err)
 	}
@@ -830,6 +834,9 @@ func TestXrayManager_Reinstall_FailedDetection_InvalidatesRunningVersion(t *test
 			case strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, "{{.State.Running}}"):
 				// Container exists and is running
 				return "true\n", "", 0, nil
+			case isXrayConfigDirListing(cmd):
+				// The fixture holds only the retained config.json.
+				return xrayConfigDirListingAnswer("config.json"), "", 0, nil
 			default:
 				return "ok", "", 0, nil
 			}
