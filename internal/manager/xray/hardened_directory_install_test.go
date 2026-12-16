@@ -15,7 +15,7 @@ func TestXrayManagerInstallWithHardenedConfigDirectory(t *testing.T) {
 	mockSSH.sshUser = "ubuntu"
 	mockSSH.denyConfigStat = true
 	mockSSH.denyConfigDownload = true
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{ID: 42, Host: "192.0.2.42", SSHUser: "ubuntu"}
 	ctx := context.Background()
 

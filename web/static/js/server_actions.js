@@ -314,6 +314,12 @@ async function installProtocol() {
                 server_name: vlessSniEl ? vlessSniEl.value.trim() : 'gateway.icloud.com',
                 flow: vlessFlowEl ? vlessFlowEl.value : 'xtls-rprx-vision'
             };
+            if (typeof vlessSniSelectedEvidence === 'function') {
+                const scanEvidence = vlessSniSelectedEvidence();
+                if (scanEvidence) {
+                    params.vless_options.scan_evidence = scanEvidence;
+                }
+            }
         }
         if (currentInstallProto === 'naive') {
             const naiveDomainEl = document.getElementById('installNaiveDomain');

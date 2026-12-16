@@ -44,7 +44,7 @@ func setupVLESSPipelineTestRouter(t *testing.T) (*chi.Mux, *Handlers, map[string
 	if err != nil {
 		t.Fatalf("GenerateRealityKeypair: %v", err)
 	}
-	doc, err := xray.RenderXrayConfig(443, 54321, "example.com", "example.com:443", priv, []string{"0123456789abcdef"}, nil)
+	doc, err := xray.RenderXrayConfig(443, 54321, "example.com", "example.com:443", priv, []string{"0123456789abcdef"}, []xray.XrayClient{})
 	if err != nil {
 		t.Fatalf("RenderXrayConfig: %v", err)
 	}
@@ -61,6 +61,8 @@ func setupVLESSPipelineTestRouter(t *testing.T) (*chi.Mux, *Handlers, map[string
 				return "true false 123", "", 0, nil
 			case strings.Contains(cmd, "xray version"):
 				return "Xray 26.10.31", "", 0, nil
+			case isXrayConfigDirListing(cmd):
+				return xrayConfigDirListingAnswer(xrayConfigDirNames(files)...), "", 0, nil
 			default:
 				return "OK", "", 0, nil
 			}
@@ -74,7 +76,7 @@ func setupVLESSPipelineTestRouter(t *testing.T) (*chi.Mux, *Handlers, map[string
 		},
 	}
 
-	mgr := xray.NewXrayManagerWithServerLocks(&testMockSSHPool{client: remote}, awg.NewServerLockRegistry())
+	mgr := allowXrayTargetRevalidation(xray.NewXrayManagerWithServerLocks(&testMockSSHPool{client: remote}, awg.NewServerLockRegistry()))
 	h.registry.Register(mgr)
 
 	router := chi.NewRouter()

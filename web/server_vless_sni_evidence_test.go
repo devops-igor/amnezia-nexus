@@ -160,6 +160,7 @@ function sshReport(results) {
 function okResult(domain, extra) {
     return Object.assign({
         domain: domain,
+        resolved_ips: ['198.51.100.10'],
         status: 'ok',
         rtt_ms: 14,
         country: 'US',

@@ -155,25 +155,20 @@ func matchesPrefix(ip netip.Addr, prefixes []netip.Prefix) bool {
 	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
-func resolveCandidate(ctx context.Context, lookup lookupIPFunc, domain string, excluded []netip.Prefix) (netip.Addr, error) {
+func resolveCandidate(ctx context.Context, lookup lookupIPFunc, domain string, excluded []netip.Prefix) ([]netip.Addr, error) {
 	// An absolute DNS name prevents resolver search suffixes from changing the admitted name.
 	ips, err := lookup(ctx, "ip", domain+".")
 	if err != nil || len(ips) == 0 || len(ips) > maxDNSAnswers {
-		return netip.Addr{}, errCandidateDNS
+		return nil, errCandidateDNS
 	}
-	var firstIPv4 netip.Addr
 	for _, ip := range ips {
 		if !DestinationAllowed(ip, excluded) {
-			return netip.Addr{}, errUnsafeDestination
-		}
-		if !firstIPv4.IsValid() && ip.Unmap().Is4() {
-			firstIPv4 = ip.Unmap()
+			return nil, errUnsafeDestination
 		}
 	}
-	if firstIPv4.IsValid() {
-		return firstIPv4, nil // Preserve the IPv4 preference for existing geo evidence.
-	}
-	return ips[0], nil
+	// Return the canonical set (IPv4 before IPv6, sorted, deduplicated) so every
+	// resolved address is probed in an order independent of the resolver reply.
+	return canonicalAddrSet(ips), nil
 }
 
 func guardedDial(dial dialContextFunc, selected netip.Addr, excluded []netip.Prefix) dialContextFunc {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn"
 	"github.com/go-chi/chi/v5"
@@ -232,6 +234,12 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 			}
 			return "true false 123\n", "", 0, nil
 		}
+		if isXrayLaunchInspect(cmd) && err == nil && code == 0 && !strings.HasPrefix(strings.TrimSpace(out), "{") {
+			// Existing fixtures answer the generic docker inspect question with
+			// a state string; the launch-input probe confirms the managed
+			// launch unless the fixture models absence or returns a descriptor.
+			return xrayLaunchInspectJSON(), "", 0, nil
+		}
 		if strings.Contains(cmd, "docker run") {
 			if m.startedContainers == nil {
 				m.startedContainers = make(map[string]bool)
@@ -259,6 +267,9 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 		// whatever port the install under test requested.
 		return awgPublishedPortMap(m.uploadedFiles["/opt/amnezia/awg/awg0.conf"]), "", 0, nil
 	}
+	if isXrayLaunchInspect(cmd) {
+		return xrayLaunchInspectJSON(), "", 0, nil
+	}
 	if strings.Contains(cmd, "docker inspect") {
 		return "true false 123\n", "", 0, nil
 	}
@@ -285,7 +296,71 @@ func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string,
 		// Preflight: publish filter finds no existing binding.
 		return "", "", 0, nil
 	}
+	if out, errOut, code, err, handled := m.answerXrayConfigDirListing(cmd); handled {
+		return out, errOut, code, err
+	}
 	return "ok", "", 0, nil
+}
+
+// isXrayLaunchInspect reports whether cmd is the manager's incumbent container
+// launch-input probe. Fixtures that answer generic docker inspect questions with
+// a placeholder must answer this probe with a real launch descriptor.
+func isXrayLaunchInspect(cmd string) bool {
+	return strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, "json .Config")
+}
+
+// xrayLaunchInspectJSON renders the recognized managed launch descriptor: the
+// pinned binary, one explicit config file and read-only mounts of the managed
+// config directory at both engine paths.
+func xrayLaunchInspectJSON() string {
+	config := fmt.Sprintf(`{"Image":%q,"Entrypoint":["/usr/bin/xray"],"Cmd":["-config","/etc/xray/config.json"],"Env":[]}`, xray.XrayLegacyImage)
+	mounts := fmt.Sprintf(`[{"Type":"tmpfs","Source":"","Destination":"/tmp","RW":true},{"Type":"tmpfs","Source":"","Destination":"/run","RW":true},{"Type":"bind","Source":%q,"Destination":"/etc/xray","RW":false},{"Type":"bind","Source":%q,"Destination":"/usr/local/etc/xray","RW":false}]`,
+		xray.XrayConfigDir, xray.XrayConfigDir)
+	return config + "\n" + mounts
+}
+
+// isXrayConfigDirListing reports whether cmd is the manager's config-directory
+// listing. A real host answers it with the directory's entry names, one per
+// line; an SSH double that lets the command fall through to its generic reply
+// makes the fixture look like a host holding a config input named "ok", which
+// admission refuses.
+func isXrayConfigDirListing(cmd string) bool {
+	return strings.Contains(cmd, "ls -A ") && strings.Contains(cmd, xray.XrayConfigDir)
+}
+
+// xrayConfigDirListingAnswer renders `ls -A` output for a host directory
+// holding the given entries.
+func xrayConfigDirListingAnswer(entries ...string) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	return strings.Join(entries, "\n") + "\n"
+}
+
+// xrayConfigDirNames returns the direct entry names the xray config directory
+// holds in a fixture's host file map.
+func xrayConfigDirNames(files map[string][]byte) []string {
+	prefix := xray.XrayConfigDir + "/"
+	var names []string
+	for path := range files {
+		rest, ok := strings.CutPrefix(path, prefix)
+		if !ok || rest == "" || strings.Contains(rest, "/") {
+			continue
+		}
+		names = append(names, rest)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// answerXrayConfigDirListing answers the config-directory listing from the
+// fixture's uploaded host contents: the files it uploaded under the xray
+// config directory are the directory's entries.
+func (m *testMockSSHClient) answerXrayConfigDirListing(cmd string) (string, string, int, error, bool) {
+	if !isXrayConfigDirListing(cmd) {
+		return "", "", 0, nil, false
+	}
+	return xrayConfigDirListingAnswer(xrayConfigDirNames(m.uploadedFiles)...), "", 0, nil, true
 }
 
 // remoteFileRead reports whether cmd is one of the two remote file reads the
