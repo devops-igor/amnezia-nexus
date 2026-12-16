@@ -402,6 +402,74 @@ func TestExecPreCanceledRecordsNoExecRequest(t *testing.T) {
 	}
 }
 
+// TestExecCanceledBeforeAckRetiresStartedCommand cancels the caller while the
+// exec request is still being written, but the peer then accepts the request:
+// the command started, so the handoff must retire it (signal plus terminal
+// result) before returning the session slot instead of only closing a session
+// it believed never ran.
+func TestExecCanceledBeforeAckRetiresStartedCommand(t *testing.T) {
+	accept := make(chan struct{})
+	killed := make(chan struct{})
+	peer := startExecPeer(t, func(p *execPeer, ch gossh.Channel, reqs <-chan *gossh.Request) {
+		request := p.awaitExec(reqs)
+		if request == nil {
+			return
+		}
+		<-accept
+		if request.Reply(true, nil) != nil {
+			return
+		}
+		for next := range reqs {
+			if next.Type == "signal" {
+				close(killed)
+				break
+			}
+		}
+		_, _ = ch.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{137}))
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		code int
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, _, code, err := RunSession(ctx, peer.client, "probe", nil)
+		done <- result{code: code, err: err}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for peer.execSeen.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the peer never received the exec request")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	// The peer accepts the request only after the caller stopped waiting, so
+	// the cleanup learns from the in-flight Start call that a command runs.
+	time.Sleep(50 * time.Millisecond)
+	close(accept)
+
+	select {
+	case got := <-done:
+		if got.code != -1 {
+			t.Fatalf("exit code = %d, want -1 for a canceled command", got.code)
+		}
+		if !errors.Is(got.err, context.Canceled) || !errors.Is(got.err, ErrCommandOutcomeUnknown) {
+			t.Fatalf("canceled command error = %v, want the caller's cancellation and the unknown marker", got.err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("RunSession did not return after the canceled command was retired")
+	}
+	select {
+	case <-killed:
+	default:
+		t.Fatal("the started command was never asked to stop before the session slot returned")
+	}
+}
+
 // TestExecTerminalResultIsNeverReportedAsUnknown cancels the caller while the
 // command's exit status is already on its way. Which of the two facts arrives
 // first is not controllable from a test, so this asserts the invariant that must

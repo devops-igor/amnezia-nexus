@@ -119,6 +119,21 @@ func TestResolveDeploymentScanInfrastructureFailsClosed(t *testing.T) {
 		scanner.DestinationAllowed(netip.MustParseAddr("11.0.0.2"), excluded) {
 		t.Fatalf("deployment-view exclusion=%v err=%v, want 11.0.0.2 excluded only", excluded, err)
 	}
+	// The helper reports a family it cannot open as unsupported alongside the
+	// complete answers of the families it can use. Such a family is not
+	// eligible for measurement on that host, so the complete IPv4 answer is
+	// enough and the managed IPv4 address stays excluded.
+	ipv4Only := &scanDeploymentStub{resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
+		return scanner.ResolveObservation{
+			Addresses:           []netip.Addr{netip.MustParseAddr("11.0.0.2")},
+			UnsupportedFamilies: []string{"ipv6"},
+		}, nil
+	}}
+	excluded, err = resolveDeploymentScanInfrastructure(ctx, []string{"managed.example.test"}, nil, ipv4Only)
+	if err != nil || len(excluded) != 1 || scanner.DestinationAllowed(netip.MustParseAddr("11.0.0.2"), excluded) ||
+		!scanner.DestinationAllowed(netip.MustParseAddr("11.0.0.3"), excluded) {
+		t.Fatalf("IPv4-only host exclusion=%v err=%v, want the complete IPv4 answer excluded", excluded, err)
+	}
 	tooMany := make([]netip.Addr, maxManagedScanAnswers+1)
 	for i := range tooMany {
 		tooMany[i] = netip.MustParseAddr("2601:2::1")
@@ -130,14 +145,17 @@ func TestResolveDeploymentScanInfrastructureFailsClosed(t *testing.T) {
 		"no addresses": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
 			return scanner.ResolveObservation{}, nil
 		}},
-		"too many answers": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
-			return scanner.ResolveObservation{Addresses: tooMany}, nil
+		"unsupported family only": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
+			return scanner.ResolveObservation{UnsupportedFamilies: []string{"ipv6"}}, nil
 		}},
-		"unsupported family": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
+		"contradictory unsupported family": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
 			return scanner.ResolveObservation{
-				Addresses:           []netip.Addr{netip.MustParseAddr("11.0.0.2")},
+				Addresses:           []netip.Addr{netip.MustParseAddr("2601:2::1")},
 				UnsupportedFamilies: []string{"ipv6"},
 			}, nil
+		}},
+		"too many answers": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
+			return scanner.ResolveObservation{Addresses: tooMany}, nil
 		}},
 	}
 	for name, deployment := range refusals {

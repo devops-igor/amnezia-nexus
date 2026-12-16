@@ -206,6 +206,13 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 	if err != nil {
 		return scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
 	}
+	// The connection admits maxDeploymentSessionsPerConnection helper session
+	// at a time, so candidates are serialized to that lane: extra workers would
+	// only queue behind the session gate and spend their own per-candidate
+	// budgets waiting instead of measuring. With one candidate at a time each
+	// candidate starts its budget once the lane reaches it, after any canceled
+	// predecessor's session has been retired.
+	opts.Concurrency = maxDeploymentSessionsPerConnection
 	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
 }
 

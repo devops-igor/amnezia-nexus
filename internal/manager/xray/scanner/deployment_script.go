@@ -46,8 +46,12 @@ def family_label(family):
 def family_available(family):
     try:
         probe = socket.socket(family, socket.SOCK_STREAM)
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+            return False
+        # Any other socket error is not a statement about the family: let it
+        # fail the helper reply instead of reporting the family unavailable.
+        raise
     probe.close()
     return True
 

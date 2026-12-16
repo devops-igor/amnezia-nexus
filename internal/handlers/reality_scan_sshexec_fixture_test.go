@@ -116,7 +116,6 @@ func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerCon
 		wg.Add(1)
 		go func(next gossh.NewChannel) {
 			defer wg.Done()
-			defer f.releaseSession()
 			f.serveSession(next, stall, handle)
 		}(next)
 	}
@@ -124,6 +123,8 @@ func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerCon
 }
 
 func (f *scanSSHExecFixture) serveSession(next gossh.NewChannel, stall func(string) bool, handle func(string, string) scanExecReply) {
+	release := sync.OnceFunc(f.releaseSession)
+	defer release()
 	channel, requests, err := next.Accept()
 	if err != nil {
 		return
@@ -158,6 +159,10 @@ func (f *scanSSHExecFixture) serveSession(next gossh.NewChannel, stall func(stri
 			_, _ = io.WriteString(channel.Stderr(), reply.stderr)
 		}
 		_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{uint32(reply.exitCode)}))
+		// A conforming peer frees its session slot before it reports the
+		// terminal channel close, so a client that observes the close also
+		// observes the freed capacity.
+		release()
 		return
 	}
 }

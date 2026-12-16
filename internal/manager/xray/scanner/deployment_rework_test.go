@@ -264,6 +264,50 @@ func TestDeploymentHelperBlocksResolverIsBounded(t *testing.T) {
 	}
 }
 
+// uncertainSocketPrefix makes AF_INET socket creation fail with a resource
+// error that says nothing about the family. Only EAFNOSUPPORT and
+// EPROTONOSUPPORT affirmatively make a family unavailable on the host.
+const uncertainSocketPrefix = `import errno as _errno
+import socket as _socket
+import ssl as _ssl
+
+
+class _FixtureSocket:
+    def close(self):
+        pass
+
+
+def _fixture_socket(family, kind):
+    if family == _socket.AF_INET6:
+        raise OSError(_errno.EMFILE, "fixture file table exhausted")
+    return _FixtureSocket()
+
+
+def _fixture_lookup(host, port, family, kind):
+    return [(family, kind, 0, "", ("11.0.0.2", port))]
+
+
+_socket.socket = _fixture_socket
+_socket.getaddrinfo = _fixture_lookup
+`
+
+func TestDeploymentHelperIndeterminateSocketErrorIsNotFamilyUnavailable(t *testing.T) {
+	raw, code := runDeploymentScriptSource(t, uncertainSocketPrefix+deploymentProbeSource,
+		[]string{"resolve", "example.test", "500"}, nil, "")
+	if code == 0 {
+		t.Fatalf("helper resolve exit=%d stdout=%q, want a failed reply", code, raw)
+	}
+	if strings.Contains(raw, "family_unsupported") || strings.Contains(raw, "unsupported_families") {
+		t.Fatalf("an indeterminate socket error was reported as an unavailable family: %q", raw)
+	}
+	if !strings.Contains(raw, `"status":"error"`) {
+		t.Fatalf("helper reply = %q, want the failed helper status", raw)
+	}
+	if _, err := parseResolveReply([]byte(strings.TrimSpace(raw))); !errors.Is(err, ErrDeploymentProbeUnavailable) {
+		t.Fatalf("parse indeterminate reply err=%v, want ErrDeploymentProbeUnavailable", err)
+	}
+}
+
 func TestScanSNISessionCapacityRefusalStaysCandidateLocal(t *testing.T) {
 	t.Run("resolve capacity refusal", func(t *testing.T) {
 		deployment := &stubDeployment{

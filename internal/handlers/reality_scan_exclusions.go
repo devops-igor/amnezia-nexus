@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
@@ -136,7 +137,12 @@ func resolveScanInfrastructure(ctx context.Context, hosts []string, excluded []n
 
 // resolveDeploymentScanInfrastructure adds the addresses managed hostnames
 // resolve to in the deployment resolver view, which is the view candidate
-// admission uses. Missing or incomplete information fails closed.
+// admission uses. Every family the deployment host can measure must be
+// resolved completely here. A family the host reports it cannot use is not
+// eligible for measurement on that host either, so no measurement can reach
+// an address of that family and no exclusion is owed for it. An answer of a
+// family the host also reports unavailable, uncertain DNS, an error, an empty
+// answer and an over-cap answer all still fail closed.
 func resolveDeploymentScanInfrastructure(ctx context.Context, hosts []string, excluded []netip.Prefix, deployment scanner.DeploymentProbe) ([]netip.Prefix, error) {
 	if deployment == nil {
 		return nil, errors.New("deployment resolver unavailable for managed scan infrastructure")
@@ -148,7 +154,7 @@ func resolveDeploymentScanInfrastructure(ctx context.Context, hosts []string, ex
 		}
 		observation, err := deployment.Resolve(ctx, host)
 		if err != nil || len(observation.Addresses) == 0 || len(observation.Addresses) > maxManagedScanAnswers ||
-			len(observation.UnsupportedFamilies) > 0 {
+			contradictsUnavailableFamilies(observation) {
 			return nil, errors.New("could not resolve managed scan infrastructure in deployment view")
 		}
 		for _, ip := range observation.Addresses {
@@ -156,6 +162,23 @@ func resolveDeploymentScanInfrastructure(ctx context.Context, hosts []string, ex
 		}
 	}
 	return excluded, nil
+}
+
+// contradictsUnavailableFamilies reports a deployment-view answer that carries
+// an address of a family the host also reports it cannot use. Such a reply
+// cannot describe a complete exclusion set, so it is refused rather than
+// trusted.
+func contradictsUnavailableFamilies(observation scanner.ResolveObservation) bool {
+	for _, ip := range observation.Addresses {
+		family := "ipv6"
+		if ip.Unmap().Is4() {
+			family = "ipv4"
+		}
+		if slices.Contains(observation.UnsupportedFamilies, family) {
+			return true
+		}
+	}
+	return false
 }
 
 func scanEndpointHost(endpoint string) string {
