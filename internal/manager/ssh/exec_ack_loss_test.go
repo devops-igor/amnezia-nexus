@@ -405,8 +405,9 @@ func TestExecPreCanceledRecordsNoExecRequest(t *testing.T) {
 // TestExecCanceledBeforeAckRetiresStartedCommand cancels the caller while the
 // exec request is still being written, but the peer then accepts the request:
 // the command started, so the handoff must retire it (signal plus terminal
-// result) before returning the session slot instead of only closing a session
-// it believed never ran.
+// result) instead of only closing a session it believed never ran. The canceled
+// caller returns without waiting for that retirement, so the test observes the
+// signal from the handoff afterwards.
 func TestExecCanceledBeforeAckRetiresStartedCommand(t *testing.T) {
 	accept := make(chan struct{})
 	killed := make(chan struct{})
@@ -461,12 +462,12 @@ func TestExecCanceledBeforeAckRetiresStartedCommand(t *testing.T) {
 			t.Fatalf("canceled command error = %v, want the caller's cancellation and the unknown marker", got.err)
 		}
 	case <-time.After(4 * time.Second):
-		t.Fatal("RunSession did not return after the canceled command was retired")
+		t.Fatal("RunSession did not return after the caller was canceled")
 	}
 	select {
 	case <-killed:
-	default:
-		t.Fatal("the started command was never asked to stop before the session slot returned")
+	case <-time.After(3 * time.Second):
+		t.Fatal("the started command was never asked to stop by the cancelled session handoff")
 	}
 }
 

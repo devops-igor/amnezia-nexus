@@ -294,24 +294,19 @@ func retireStartedWhenAccepted(session *gossh.Session, startErr error) {
 	retireAbandonedCommand(session, wait)
 }
 
-// handOffSession runs the terminal cleanup for a canceled session off the
-// caller's path: the cleanup writes to the SSH transport, and a write to a
-// connection that stopped draining blocks. The caller waits for the cleanup
-// to finish, bounded, before returning, so its session slot is not reused
-// while the peer is still retiring the session. A cleanup that outlives the
-// bound keeps ownership of the slot until it ends.
+// handOffSession starts the terminal cleanup for a canceled session on its
+// own goroutine and returns without waiting for it: the cleanup writes to the
+// SSH transport, and a write to a connection that stopped draining blocks. A
+// canceled caller must not add the retirement grace to its own latency, so a
+// caller already at its deadline (for example a remote-lock release) returns
+// as soon as its context is done.
+//
+// The cleanup still owns the session until the peer has retired it, and the
+// release callback it carries returns the session-gate slot only after that
+// retirement, so capacity is never handed back while the peer still counts the
+// session.
 func handOffSession(retire func()) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		retire()
-	}()
-	timer := time.NewTimer(abandonedSessionRetireGrace + abandonedSessionCloseGrace)
-	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
-	}
+	go retire()
 }
 
 // executeOnSession writes the command to a started session and reads its terminal
