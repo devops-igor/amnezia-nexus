@@ -408,8 +408,8 @@ func TestXrayInstall_RevalidatesTargetAndAppliesCompatibleTarget(t *testing.T) {
 	if got := inbound.StreamSettings.RealitySettings.ServerNames; len(got) != 1 || got[0] != target {
 		t.Fatalf("serverNames = %v, want [%s] (hostname-based configuration)", got, target)
 	}
-	if got := inbound.StreamSettings.RealitySettings.Dest; got != target+":443" {
-		t.Fatalf("dest = %q, want %q (hostname, not a resolved IP)", got, target+":443")
+	if got := inbound.StreamSettings.RealitySettings.Dest; got != target+".:443" {
+		t.Fatalf("dest = %q, want %q (absolute hostname, not a resolved IP)", got, target+".:443")
 	}
 	if strings.Contains(uploadedTargetText(inbound), "11.0.0.1") {
 		t.Fatal("revalidation must not record the resolved IP as the configured target")

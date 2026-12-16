@@ -90,7 +90,7 @@ func TestXrayInstall_ManagedTemplateAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderXrayConfig(seed): %v", err)
 	}
-	wantRetarget, err := RenderXrayConfig(8444, managedCompanionPort, newSNI, newSNI+":443", seedKey, seedShortIDs, seedClients)
+	wantRetarget, err := RenderXrayConfig(8444, managedCompanionPort, newSNI, newSNI+".:443", seedKey, seedShortIDs, seedClients)
 	if err != nil {
 		t.Fatalf("RenderXrayConfig(want retarget): %v", err)
 	}
@@ -385,8 +385,8 @@ func TestXrayInstall_ManagedTemplateAdmission(t *testing.T) {
 				if len(reality.ServerNames) != 1 || reality.ServerNames[0] != target {
 					t.Fatalf("uploaded inbound %d serverNames = %v, want [%s]", inboundIdx, reality.ServerNames, target)
 				}
-				if reality.Dest != target+":443" {
-					t.Fatalf("uploaded inbound %d dest = %q, want %q", inboundIdx, reality.Dest, target+":443")
+				if reality.Dest != target+".:443" {
+					t.Fatalf("uploaded inbound %d dest = %q, want absolute identity %q", inboundIdx, reality.Dest, target+".:443")
 				}
 				if reality.Xver != 0 {
 					t.Fatalf("uploaded inbound %d xver = %d, want unframed origin 0", inboundIdx, reality.Xver)

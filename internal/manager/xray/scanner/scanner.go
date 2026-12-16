@@ -701,7 +701,7 @@ func detectHostResolverTool(ctx context.Context, client ssh.SSHClient) (hostReso
 // LC_ALL=C keeps host(1) messages predictable; dig(1) reports its DNS status
 // word untranslated.
 func hostFamilyLookupCommand(tool hostResolverTool, host string, family addressFamily) string {
-	target := ssh.EscapeShellArg(queriedDNSName(host))
+	target := ssh.EscapeShellArg(AbsoluteQueriedDNSName(host))
 	if tool == hostResolverToolDig {
 		return fmt.Sprintf("LC_ALL=C dig +noall +comments +answer +authority +search -t %s %s", family, target)
 	}

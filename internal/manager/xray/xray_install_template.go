@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
@@ -161,7 +162,7 @@ func buildFreshInstallPlan(req installRequest) (installPlan, error) {
 	if portPrimary == managedCompanionPort {
 		return installPlan{}, unsupportedConfigRefusal(fmt.Sprintf("port %d is the managed high-port companion port, so the managed listener and its companion would collide", portPrimary))
 	}
-	rendered, err := RenderXrayConfig(portPrimary, managedCompanionPort, serverName, net.JoinHostPort(serverName, "443"), privB64, []string{shortID}, []XrayClient{})
+	rendered, err := RenderXrayConfig(portPrimary, managedCompanionPort, serverName, managedRealityDestination(serverName), privB64, []string{shortID}, []XrayClient{})
 	if err != nil {
 		return installPlan{}, fmt.Errorf("render xray config: %w", err)
 	}
@@ -186,9 +187,10 @@ func buildManagedInstallPlan(template XrayConfig, retained []byte, req installRe
 	if err != nil {
 		return installPlan{}, err
 	}
+	destChanged := applyManagedDestination(&template)
 	flowChanged := applyManagedFlow(&template, req.flow, req.hasFlow)
 	cfgBytes := retained
-	if portChanged || sniChanged || flowChanged {
+	if portChanged || sniChanged || destChanged || flowChanged {
 		marshaled, err := json.MarshalIndent(template, "", "  ")
 		if err != nil {
 			return installPlan{}, fmt.Errorf("render managed xray config: %w", err)
@@ -216,8 +218,9 @@ func applyManagedPort(template *XrayConfig, req installRequest) (bool, error) {
 }
 
 // applyManagedServerName applies an explicitly selected SNI to both managed
-// listeners: every accepted name becomes the new single SNI and both
-// destinations follow the selected host on port 443.
+// listeners: every accepted name becomes the new single SNI. The managed
+// destination is rewritten from that same selected identity by
+// applyManagedDestination.
 func applyManagedServerName(template *XrayConfig, req installRequest) (bool, error) {
 	realities := []*XrayRealitySettings{
 		&template.Inbounds[0].StreamSettings.RealitySettings,
@@ -229,12 +232,36 @@ func applyManagedServerName(template *XrayConfig, req installRequest) (bool, err
 	if strings.TrimSpace(req.serverName) == "" {
 		return false, unsupportedConfigRefusal("the selected hostname is empty")
 	}
-	dest := net.JoinHostPort(req.serverName, "443")
 	for _, reality := range realities {
 		reality.ServerNames = []string{req.serverName}
-		reality.Dest = dest
 	}
 	return true, nil
+}
+
+// managedRealityDestination returns the managed REALITY destination for one
+// selected SNI: port 443 on the absolute (root-dot) DNS identity the deployment
+// preflight proves. The SNI/serverNames stay as selected; only the dialed host
+// carries the root label, so a runtime resolver with a search suffix and ndots
+// cannot substitute a suffix-expanded name for the proved one.
+func managedRealityDestination(serverName string) string {
+	return net.JoinHostPort(scanner.AbsoluteQueriedDNSName(serverName), "443")
+}
+
+// applyManagedDestination rewrites both managed listeners' destination from
+// their single selected SNI to the absolute (root-dot) identity preflight
+// proves. A changed result includes migrating a retained relative destination;
+// unchanged bytes are kept only when both destinations already carry it.
+func applyManagedDestination(template *XrayConfig) bool {
+	dest := managedRealityDestination(template.Inbounds[0].StreamSettings.RealitySettings.ServerNames[0])
+	changed := false
+	for i := range template.Inbounds {
+		reality := &template.Inbounds[i].StreamSettings.RealitySettings
+		if reality.Dest != dest {
+			reality.Dest = dest
+			changed = true
+		}
+	}
+	return changed
 }
 
 // applyManagedFlow applies an explicitly requested flow to the managed
@@ -268,6 +295,14 @@ func planFromManagedBytes(cfgBytes, existingBytes []byte, flow string) (installP
 	inbound := parsed.Inbounds[0]
 	reality := inbound.StreamSettings.RealitySettings
 	serverName := reality.ServerNames[0]
+	wantDest := net.JoinHostPort(scanner.AbsoluteQueriedDNSName(serverName), "443")
+	for i := range parsed.Inbounds {
+		gotDest := parsed.Inbounds[i].StreamSettings.RealitySettings.Dest
+		if gotDest != wantDest {
+			return installPlan{}, fmt.Errorf("%w: managed listener %d destination %q is not the absolute identity %q proved for the selected SNI %q",
+				ErrTargetRevalidation, i, gotDest, wantDest, serverName)
+		}
+	}
 	pubB64, err := DerivePublicKey(reality.PrivateKey)
 	if err != nil {
 		return installPlan{}, fmt.Errorf("%w: derive public key from the managed configuration: %v", ErrTargetRevalidation, err)
@@ -596,14 +631,19 @@ func parseRealityServerName(raw json.RawMessage, path string) (string, error) {
 	return serverName, nil
 }
 
+// parseRealityDestination accepts the managed destination only for the selected
+// SNI: the absolute (root-dot) identity this build writes, or the bare relative
+// destination earlier builds retained, which the install plan upgrades before
+// any write so a runtime resolver cannot search-expand it.
 func parseRealityDestination(raw json.RawMessage, path, serverName string) (string, error) {
 	dest, err := decodeJSONString(raw, path)
 	if err != nil {
 		return "", err
 	}
-	wantDest := net.JoinHostPort(serverName, "443")
-	if dest != wantDest {
-		return "", fmt.Errorf("%s %q is not the managed destination %q for the selected SNI %q", path, dest, wantDest, serverName)
+	absolute := managedRealityDestination(serverName)
+	legacyRelative := net.JoinHostPort(serverName, "443")
+	if dest != absolute && dest != legacyRelative {
+		return "", fmt.Errorf("%s %q is not the managed destination %q for the selected SNI %q", path, dest, absolute, serverName)
 	}
 	return dest, nil
 }
@@ -675,6 +715,10 @@ func validateMirroredReality(primary, companion XrayRealitySettings) error {
 	if primary.ServerNames[0] != companion.ServerNames[0] {
 		return fmt.Errorf("inbounds[1].streamSettings.realitySettings.serverNames %q does not mirror the managed listener's %q",
 			companion.ServerNames[0], primary.ServerNames[0])
+	}
+	if primary.Dest != companion.Dest {
+		return fmt.Errorf("inbounds[1].streamSettings.realitySettings.dest %q does not mirror the managed listener's %q",
+			companion.Dest, primary.Dest)
 	}
 	if primary.PrivateKey != companion.PrivateKey {
 		return errors.New("inbounds[1].streamSettings.realitySettings.privateKey does not mirror the managed listener's key")

@@ -247,7 +247,9 @@ func installWithDeploymentDNS(
 	rootCAs *x509.CertPool,
 ) (*models.Server, func() []string, error) {
 	t.Helper()
-	mockSSH.files[XrayConfigPath] = append([]byte(nil), retained...)
+	if retained != nil {
+		mockSSH.files[XrayConfigPath] = append([]byte(nil), retained...)
+	}
 	env, dialed := routedRevalidationEnv(nil, routes, rootCAs)
 	env.resolveHost = scanner.ResolveOnHost(mockSSH)
 	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
@@ -374,8 +376,8 @@ func TestXrayInstall_RefusesUnavailableAddressFamilyLookupBeforeUpload(t *testin
 			t.Fatalf("ParseXrayConfig: %v", err)
 		}
 		reality := parsed.Inbounds[0].StreamSettings.RealitySettings
-		if reality.Dest != target+":443" {
-			t.Fatalf("dest = %q, want the hostname %q", reality.Dest, target+":443")
+		if reality.Dest != target+".:443" {
+			t.Fatalf("dest = %q, want the absolute hostname %q", reality.Dest, target+".:443")
 		}
 		if len(reality.ServerNames) != 1 || reality.ServerNames[0] != target {
 			t.Fatalf("serverNames = %v, want [%s]", reality.ServerNames, target)
@@ -561,8 +563,8 @@ func TestXrayInstall_RefusesRetainedDestinationThatIsNotTheRevalidatedTarget(t *
 			t.Fatalf("ParseXrayConfig: %v", err)
 		}
 		reality := parsed.Inbounds[0].StreamSettings.RealitySettings
-		if reality.Dest != sni+":443" || strings.Contains(reality.Dest, "11.0.0.9") {
-			t.Fatalf("dest = %q, want the retained hostname %q (never an IP)", reality.Dest, sni+":443")
+		if reality.Dest != sni+".:443" || strings.Contains(reality.Dest, "11.0.0.9") {
+			t.Fatalf("dest = %q, want the retained absolute hostname %q (never an IP)", reality.Dest, sni+".:443")
 		}
 		if len(reality.ServerNames) != 1 || reality.ServerNames[0] != sni {
 			t.Fatalf("serverNames = %v, want [%s]", reality.ServerNames, sni)
@@ -704,7 +706,7 @@ func TestXrayInstall_RetainsCompatibleNonLocalTarget(t *testing.T) {
 	if len(reality.ServerNames) != 1 || reality.ServerNames[0] != target {
 		t.Fatalf("retained serverNames = %v, want [%s]", reality.ServerNames, target)
 	}
-	if reality.Dest != target+":443" {
-		t.Fatalf("retained dest = %q, want %q", reality.Dest, target+":443")
+	if reality.Dest != target+".:443" {
+		t.Fatalf("retained dest = %q, want %q", reality.Dest, target+".:443")
 	}
 }

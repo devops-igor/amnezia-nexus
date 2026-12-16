@@ -106,6 +106,7 @@ func TestParseManagedTemplateRefusals(t *testing.T) {
 		{name: "serverNames empty", mutate: func(doc map[string]any) { reality(doc, 0)["serverNames"] = []any{" "} }, want: "realitySettings.serverNames[0] is empty"},
 		{name: "dest not string", mutate: func(doc map[string]any) { reality(doc, 0)["dest"] = 443 }, want: "realitySettings.dest is not a string"},
 		{name: "dest mismatch", mutate: func(doc map[string]any) { reality(doc, 0)["dest"] = "other.example.net:443" }, want: "is not the managed destination"},
+		{name: "companion dest differs", mutate: func(doc map[string]any) { reality(doc, 1)["dest"] = "example.com.:443" }, want: "dest \"example.com.:443\" does not mirror the managed listener"},
 		{name: "privateKey empty", mutate: func(doc map[string]any) { reality(doc, 0)["privateKey"] = " " }, want: "realitySettings.privateKey is empty"},
 		{name: "privateKey not string", mutate: func(doc map[string]any) { reality(doc, 0)["privateKey"] = 1 }, want: "realitySettings.privateKey is not a string"},
 		{name: "privateKey invalid", mutate: func(doc map[string]any) { reality(doc, 0)["privateKey"] = "not-a-key" }, want: "not a valid REALITY private key"},

@@ -208,7 +208,7 @@ func checkDNSResponseQuestion(question []string, host string, family addressFami
 	if !ok {
 		return fmt.Errorf("question name %q is not an absolute name", fields[0])
 	}
-	if name != queriedDNSName(host) {
+	if name != AbsoluteQueriedDNSName(host) {
 		return fmt.Errorf("resolver reply is for %q, not the queried name %q", fields[0], host)
 	}
 	if !strings.EqualFold(fields[2], string(family)) {
@@ -217,11 +217,13 @@ func checkDNSResponseQuestion(question []string, host string, family addressFami
 	return nil
 }
 
-// queriedDNSName normalizes a hostname to the lowercase absolute form used as
-// the resolver query and printed by the resolver utilities. An absolute name
-// keeps the deployment resolver's search list and ndots setting from
-// substituting a suffix-expanded name for the authorized one.
-func queriedDNSName(host string) string {
+// AbsoluteQueriedDNSName normalizes a hostname to the lowercase absolute
+// (root-dot) form used as the deployment-host resolver query, as the name the
+// resolver utilities print for it, and as the managed runtime destination
+// host. An absolute name keeps the deployment resolver's search list and ndots
+// setting from substituting a suffix-expanded name for the authorized one, so
+// the proved identity and the dialed identity are the same name.
+func AbsoluteQueriedDNSName(host string) string {
 	name := strings.ToLower(strings.TrimSpace(host))
 	if name == "" || strings.HasSuffix(name, ".") {
 		return name
@@ -264,7 +266,7 @@ func parseFamilyAnswer(family addressFamily, host string, lines []string) ([]net
 	if err != nil {
 		return nil, "", false, err
 	}
-	queryName := queriedDNSName(host)
+	queryName := AbsoluteQueriedDNSName(host)
 	terminal, aliased, chain, err := followAliasChain(queryName, cnames)
 	if err != nil {
 		return nil, "", false, err

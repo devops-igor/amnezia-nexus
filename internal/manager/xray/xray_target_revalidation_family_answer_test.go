@@ -185,8 +185,8 @@ func TestXrayInstall_TerminalFamilyProofAttribution(t *testing.T) {
 					}
 					parsed := mustParseXrayConfig(t, mockSSH.files[XrayConfigPath])
 					reality := parsed.Inbounds[0].StreamSettings.RealitySettings
-					if reality.Dest != target+":443" {
-						t.Fatalf("dest = %q, want the hostname %q", reality.Dest, target+":443")
+					if reality.Dest != target+".:443" {
+						t.Fatalf("dest = %q, want the absolute hostname %q", reality.Dest, target+".:443")
 					}
 				})
 			}
@@ -333,8 +333,8 @@ func TestXrayInstall_RefusesNonTerminalFamilyAnswerBeforeUpload(t *testing.T) {
 		}
 		parsed := mustParseXrayConfig(t, uploaded)
 		reality := parsed.Inbounds[0].StreamSettings.RealitySettings
-		if reality.Dest != target+":443" {
-			t.Fatalf("dest = %q, want the hostname %q (never an IP)", reality.Dest, target+":443")
+		if reality.Dest != target+".:443" {
+			t.Fatalf("dest = %q, want the absolute hostname %q (never an IP)", reality.Dest, target+".:443")
 		}
 		if len(reality.ServerNames) != 1 || reality.ServerNames[0] != target {
 			t.Fatalf("serverNames = %v, want [%s]", reality.ServerNames, target)
