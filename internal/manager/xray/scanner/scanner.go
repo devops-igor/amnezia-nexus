@@ -40,11 +40,9 @@ const (
 type ScanResult struct {
 	cause  error
 	Domain string `json:"domain"`
-	// ResolvedIPs is the sorted IPv4 and IPv6 address set the candidate
-	// resolved to in the environment that resolved it (the deployment host when
-	// the caller resolves there). Every address in this set is probed; it is
-	// the destination surface the deployed hostname can use, and is absent when
-	// resolution failed.
+	// ResolvedIPs is the sorted set returned by the resolving environment. The
+	// native scan samples at most four addresses from this set; the tunneled
+	// proof tests every admitted address. It is absent when resolution failed.
 	ResolvedIPs         []string `json:"resolved_ips,omitempty"`
 	Country             string   `json:"country,omitempty"`
 	ASN                 uint32   `json:"asn,omitempty"`

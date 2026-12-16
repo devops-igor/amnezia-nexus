@@ -62,7 +62,7 @@ func deploymentReplyMalformed(kind string) error {
 }
 
 func parseResolveReply(raw []byte) (ResolveObservation, error) {
-	if err := rejectDuplicateJSONKeys(raw); err != nil {
+	if err := validateResolveJSON(raw); err != nil {
 		return ResolveObservation{}, deploymentReplyMalformed("resolve")
 	}
 	var reply deploymentResolveReply
@@ -129,11 +129,11 @@ func parseResolveAnswers(rawAnswers *[]deploymentResolveAnswer) ([]netip.Addr, e
 	return parsed, nil
 }
 
-// rejectDuplicateJSONKeys refuses any object that repeats a member name, at
-// any depth. Go's decoder otherwise keeps the last value, which would let a
-// conflicting status or family silently replace the earlier one.
-func rejectDuplicateJSONKeys(raw []byte) error {
-	scanner := &duplicateKeyScanner{decoder: json.NewDecoder(bytes.NewReader(raw))}
+// validateResolveJSON rejects nulls and repeated or non-exact member names.
+// Go's struct decoder alone accepts case aliases and last-value-wins updates.
+// The struct decoder still checks that members occur in the proper object.
+func validateResolveJSON(raw []byte) error {
+	scanner := &resolveJSONScanner{decoder: json.NewDecoder(bytes.NewReader(raw))}
 	scanner.decoder.UseNumber()
 	if err := scanner.walk(); err != nil {
 		return err
@@ -144,14 +144,17 @@ func rejectDuplicateJSONKeys(raw []byte) error {
 	return nil
 }
 
-type duplicateKeyScanner struct {
+type resolveJSONScanner struct {
 	decoder *json.Decoder
 }
 
-func (s *duplicateKeyScanner) walk() error {
+func (s *resolveJSONScanner) walk() error {
 	token, err := s.decoder.Token()
 	if err != nil {
 		return err
+	}
+	if token == nil {
+		return errors.New("unexpected null in resolve reply")
 	}
 	delim, ok := token.(json.Delim)
 	if !ok {
@@ -167,7 +170,7 @@ func (s *duplicateKeyScanner) walk() error {
 	}
 }
 
-func (s *duplicateKeyScanner) walkObject() error {
+func (s *resolveJSONScanner) walkObject() error {
 	seen := map[string]bool{}
 	for s.decoder.More() {
 		key, err := s.objectKey()
@@ -185,19 +188,20 @@ func (s *duplicateKeyScanner) walkObject() error {
 	return s.expectDelimiter('}')
 }
 
-func (s *duplicateKeyScanner) objectKey() (string, error) {
+func (s *resolveJSONScanner) objectKey() (string, error) {
 	keyToken, err := s.decoder.Token()
 	if err != nil {
 		return "", err
 	}
-	key, ok := keyToken.(string)
-	if !ok {
-		return "", errors.New("object member name is not a string")
+	switch key, _ := keyToken.(string); key {
+	case "status", "answers", "families", "ipv4", "ipv6", "address", "family":
+		return key, nil
+	default:
+		return "", errors.New("unexpected resolve reply member name")
 	}
-	return key, nil
 }
 
-func (s *duplicateKeyScanner) walkArray() error {
+func (s *resolveJSONScanner) walkArray() error {
 	for s.decoder.More() {
 		if err := s.walk(); err != nil {
 			return err
@@ -206,7 +210,7 @@ func (s *duplicateKeyScanner) walkArray() error {
 	return s.expectDelimiter(']')
 }
 
-func (s *duplicateKeyScanner) expectDelimiter(expected rune) error {
+func (s *resolveJSONScanner) expectDelimiter(expected rune) error {
 	closing, err := s.decoder.Token()
 	if err != nil || closing != json.Delim(expected) {
 		return errors.New("unterminated JSON container")
