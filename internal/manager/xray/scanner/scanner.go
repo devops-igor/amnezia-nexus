@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -15,19 +15,16 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
 
-// DefaultCandidateDomains contains well-known high-reputation TLS 1.3 / H2 endpoints.
-var DefaultCandidateDomains = []string{
-	"gateway.icloud.com",
-	"www.microsoft.com",
-	"www.apple.com",
-	"aws.amazon.com",
-	"www.cloudflare.com",
-	"fonts.googleapis.com",
-	"www.cisco.com",
-	"www.oracle.com",
-	"www.samsung.com",
-	"cdn.apple-mapkit.com",
-}
+// Outcome describes the scan as a whole, separately from individual candidates.
+type Outcome string
+
+const (
+	OutcomeMeasured           Outcome = "measured"
+	OutcomeUnavailable        Outcome = "unavailable"
+	OutcomePartial            Outcome = "partial"
+	OutcomeNoCompatibleTarget Outcome = "no-compatible-target"
+	OutcomeFailed             Outcome = "failed"
+)
 
 // ScanResult contains diagnostic and compatibility information for a candidate domain.
 //
@@ -50,29 +47,32 @@ type ScanResult struct {
 	ALPN                string `json:"alpn,omitempty"`
 	ALPNH2              bool   `json:"alpn_h2"`
 	NegotiationMeasured bool   `json:"negotiation_measured"`
-	PassedGeoFilter     bool   `json:"passed_geo_filter"`
-	ProximityScore      int    `json:"proximity_score,omitempty"`
-	SampleCount         int    `json:"sample_count,omitempty"`
-	Status              string `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "canceled"
-	Reason              string `json:"reason,omitempty"`
+	// CurveIncompatible is a conclusive X25519 rejection measured by a
+	// completed negotiation; CurveInconclusive records that the first
+	// handshake was measured but the retry did not complete one. Generic peer
+	// alerts never set CurveIncompatible.
+	CurveIncompatible bool   `json:"curve_incompatible,omitempty"`
+	CurveInconclusive bool   `json:"curve_inconclusive,omitempty"`
+	PassedGeoFilter   bool   `json:"passed_geo_filter"`
+	ProximityScore    int    `json:"proximity_score,omitempty"`
+	SampleCount       int    `json:"sample_count,omitempty"`
+	Status            string `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "rejected_destination", "canceled"
+	Reason            string `json:"reason,omitempty"`
 }
 
 // ScanReport encapsulates scan results against a target server.
 //
-// Scope is "panel_side_proximity" when probes dial directly from the panel host, or
-// "ssh_tunneled_proximity" when TCP is tunneled over SSH direct-tcpip while the TLS
-// handshake still runs on the panel: RTTMS then includes panel<->SSH transport overhead
-// and is not an isolated remote-server RTT. FallbackToPanel/Warning are set by callers
-// that wanted the SSH tunnel but had to probe from the panel.
+// The SSH tunnel originates TCP on the managed host; TLS runs on the panel, so
+// observed durations include SSH transport overhead and are not native VPS RTTs.
 type ScanReport struct {
-	Scope           string       `json:"scope,omitempty"`
-	ScannedAt       time.Time    `json:"scanned_at"`
-	FallbackToPanel bool         `json:"fallback_to_panel,omitempty"`
-	Warning         string       `json:"warning,omitempty"`
-	ServerIP        string       `json:"server_ip"`
-	ServerCountry   string       `json:"server_country,omitempty"`
-	ServerASN       uint32       `json:"server_asn,omitempty"`
-	Results         []ScanResult `json:"results"`
+	Outcome       Outcome      `json:"outcome"`
+	Reason        string       `json:"reason,omitempty"`
+	Scope         string       `json:"scope,omitempty"`
+	ScannedAt     time.Time    `json:"scanned_at,omitzero"`
+	ServerIP      string       `json:"server_ip,omitempty"`
+	ServerCountry string       `json:"server_country,omitempty"`
+	ServerASN     uint32       `json:"server_asn,omitempty"`
+	Results       []ScanResult `json:"results"`
 }
 
 // ScannerOptions configures the worker pool and candidate selection.
@@ -81,10 +81,13 @@ type ScanReport struct {
 type ScannerOptions struct {
 	Concurrency int
 	Timeout     time.Duration
-	Domains     []string
+	Inventory   TargetInventory
+	Excluded    []netip.Prefix
 	GeoDB       *geodb.GeoDB
 	RootCAs     *x509.CertPool
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// LookupIP defaults to the panel resolver; only TCP is tunneled in this scan.
+	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
 }
 
 // calculateProximityScore ranks candidate domains by locality, treating Anycast CDNs as graceful fallback.
@@ -109,106 +112,117 @@ func calculateProximityScore(serverCountry string, serverASN uint32, candCountry
 	}
 }
 
-// ScanSNI executes concurrent probing, compatibility filtering (TLS 1.3, X25519, H2),
-// and geo/ASN-aligned ranking for candidate domains.
-func ScanSNI(ctx context.Context, serverHost string, opts ScannerOptions) (*ScanReport, error) {
-	concurrency := opts.Concurrency
-	if concurrency <= 0 {
-		concurrency = 5
+// ScanSNI measures admitted candidates through the supplied SSH transport. No
+// transport means unavailable, never an implicit dial from the panel.
+func ScanSNI(ctx context.Context, serverIP netip.Addr, opts ScannerOptions) (*ScanReport, error) {
+	if opts.Inventory.Empty() || opts.DialContext == nil {
+		return &ScanReport{Outcome: OutcomeUnavailable, Results: []ScanResult{}}, nil
 	}
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if !serverIP.IsValid() {
+		return nil, errors.New("missing measurement server address")
 	}
-	domains := opts.Domains
-	if len(domains) == 0 {
-		domains = DefaultCandidateDomains
+	if err := prepareScannerOptions(&opts); err != nil {
+		return nil, err
 	}
-
-	geoDB := opts.GeoDB
-	if geoDB == nil {
-		var err error
-		geoDB, err = geodb.DefaultGeoDB()
-		if err != nil {
-			return nil, fmt.Errorf("load default geodb: %w", err)
-		}
+	results, err := probeCandidates(ctx, serverIP.Unmap(), opts)
+	if err != nil {
+		return nil, err
 	}
-
-	// Resolve server IP
-	var serverIP net.IP
-	cleanHost := strings.TrimSpace(serverHost)
-	if h, _, err := net.SplitHostPort(cleanHost); err == nil {
-		cleanHost = h
-	}
-	serverIP = net.ParseIP(cleanHost)
-	if serverIP == nil {
-		ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", cleanHost)
-		if err != nil || len(ips) == 0 {
-			// Fallback: dummy IP or report error
-			return nil, fmt.Errorf("failed to resolve target server host %q: %w", cleanHost, err)
-		}
-		serverIP = ips[0]
-	}
-
-	serverASN, serverCountry, _ := geoDB.Lookup(serverIP)
-
-	resultsChan := make(chan ScanResult, len(domains))
-	jobsChan := make(chan string, len(domains))
-
-	for _, d := range domains {
-		jobsChan <- d
-	}
-	close(jobsChan)
-
-	var wg sync.WaitGroup
-	for w := 0; w < concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for domain := range jobsChan {
-				select {
-				case <-ctx.Done():
-					resultsChan <- ScanResult{
-						Domain: domain,
-						Status: "canceled",
-						Reason: ctx.Err().Error(),
-					}
-					continue
-				default:
-				}
-
-				res := scanCandidateDomain(ctx, domain, serverIP, serverCountry, serverASN, geoDB, timeout, opts.RootCAs, opts.DialContext)
-				resultsChan <- res
-			}
-		}()
-	}
-
-	wg.Wait()
-	close(resultsChan)
-
-	results := make([]ScanResult, 0, len(domains))
-	for res := range resultsChan {
-		if errors.Is(res.cause, ssh.ErrProviderAbsent) {
-			return nil, ssh.ErrProviderAbsent
-		}
-		results = append(results, res)
-	}
-
-	// Rank results: "ok" first by proximity score descending, then latency ascending
+	serverASN, serverCountry, _ := opts.GeoDB.Lookup(serverIP.AsSlice())
 	RankScanResults(results)
-
-	scope := "panel_side_proximity"
-	if opts.DialContext != nil {
-		scope = "ssh_tunneled_proximity"
-	}
 	return &ScanReport{
-		Scope:         scope,
+		Outcome:       scanOutcome(results),
+		Scope:         "ssh_tunneled_proximity",
 		ScannedAt:     time.Now().UTC(),
 		ServerIP:      serverIP.String(),
 		ServerCountry: serverCountry,
 		ServerASN:     serverASN,
 		Results:       results,
 	}, nil
+}
+
+func prepareScannerOptions(opts *ScannerOptions) error {
+	if opts.Concurrency == 0 {
+		opts.Concurrency = 5
+	}
+	if opts.Timeout == 0 {
+		opts.Timeout = 5 * time.Second
+	}
+	if opts.Concurrency < 1 || opts.Concurrency > MaxConcurrency || opts.Timeout < 0 || opts.Timeout > MaxTimeoutSec*time.Second {
+		return errors.New("scan settings exceed resource limits")
+	}
+	if opts.LookupIP == nil {
+		opts.LookupIP = net.DefaultResolver.LookupNetIP
+	}
+	if opts.GeoDB == nil {
+		var err error
+		opts.GeoDB, err = geodb.DefaultGeoDB()
+		if err != nil {
+			return fmt.Errorf("load default geodb: %w", err)
+		}
+	}
+	return nil
+}
+
+func probeCandidates(ctx context.Context, serverIP netip.Addr, opts ScannerOptions) ([]ScanResult, error) {
+	domains := opts.Inventory.domains
+	jobs := make(chan string, len(domains))
+	results := make(chan ScanResult, len(domains))
+	for _, domain := range domains {
+		jobs <- domain
+	}
+	close(jobs)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range min(opts.Concurrency, len(domains)) {
+		wg.Go(func() {
+			for domain := range jobs {
+				res := scanCandidateDomain(ctx, domain, serverIP, opts)
+				results <- res
+				if errors.Is(res.cause, ssh.ErrProviderAbsent) {
+					cancel()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(results)
+
+	out := make([]ScanResult, 0, len(domains))
+	for res := range results {
+		if errors.Is(res.cause, ssh.ErrProviderAbsent) {
+			return nil, ssh.ErrProviderAbsent
+		}
+		out = append(out, res)
+	}
+	return out, nil
+}
+
+func scanOutcome(results []ScanResult) Outcome {
+	var compatible, conclusive int
+	for _, r := range results {
+		switch {
+		case r.Status == "ok":
+			compatible++
+			conclusive++
+		case r.NegotiationMeasured && !r.CurveInconclusive, r.Status == "rejected_geo_mismatch", r.Status == "rejected_destination":
+			conclusive++
+		}
+	}
+	switch {
+	case conclusive == 0:
+		return OutcomeFailed
+	case compatible == len(results):
+		return OutcomeMeasured
+	case compatible == 0 && conclusive == len(results):
+		return OutcomeNoCompatibleTarget
+	default:
+		return OutcomePartial
+	}
 }
 
 // scanResultRTTMS reads the observed duration for ranking; an absent duration
@@ -253,107 +267,70 @@ func probeDuration(p ProbeResult) *int64 {
 	return &ms
 }
 
-func scanCandidateDomain(
-	ctx context.Context,
-	domain string,
-	serverIP net.IP,
-	serverCountry string,
-	serverASN uint32,
-	geoDB *geodb.GeoDB,
-	timeout time.Duration,
-	rootCAs *x509.CertPool,
-	dialContext func(ctx context.Context, network, addr string) (net.Conn, error),
-) ScanResult {
-	// 1. Resolve domain A record
-	resolveCtx, cancel := context.WithTimeout(ctx, timeout)
+func scanCandidateDomain(ctx context.Context, domain string, serverIP netip.Addr, opts ScannerOptions) ScanResult {
+	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
-
-	ips, err := net.DefaultResolver.LookupIP(resolveCtx, "ip4", domain)
-	if err != nil || len(ips) == 0 {
-		return ScanResult{
-			Domain: domain,
-			Status: "dns_failed",
-			Reason: fmt.Sprintf("DNS resolution failed: %v", err),
-		}
+	if err := ctx.Err(); err != nil {
+		return ScanResult{Domain: domain, Status: "canceled", Reason: err.Error()}
 	}
-	candIP := ips[0]
 
-	// 2. Validate Geo / ASN proximity
-	passed, _, candCountry, _, candASN, geoReason := geoDB.ValidateGeoProximity(serverIP, candIP)
+	candIP, err := resolveCandidate(ctx, opts.LookupIP, domain, opts.Excluded)
+	if errors.Is(err, errUnsafeDestination) {
+		return ScanResult{Domain: domain, Status: "rejected_destination", Reason: errUnsafeDestination.Error()}
+	}
+	if err != nil {
+		return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}
+	}
+
+	// GeoDB is a ranking/compatibility input, not an address safety check.
+	passed, serverCountry, candCountry, serverASN, candASN, geoReason := opts.GeoDB.ValidateGeoProximity(serverIP.AsSlice(), candIP.AsSlice())
 	if !passed {
-		return ScanResult{
-			Domain:          domain,
-			Country:         candCountry,
-			ASN:             candASN,
-			PassedGeoFilter: false,
-			Status:          "rejected_geo_mismatch",
-			Reason:          geoReason,
-		}
+		return ScanResult{Domain: domain, Country: candCountry, ASN: candASN, Status: "rejected_geo_mismatch", Reason: geoReason}
 	}
 
-	// 3. TLS 1.3 / X25519 / H2 Probe
-	probeOpts := ProbeOptions{
-		Timeout:     timeout,
-		RootCAs:     rootCAs,
-		TargetIP:    candIP,
-		DialContext: dialContext,
-	}
-	probeRes := ProbeTLSH2(ctx, domain, probeOpts)
+	// This is a TLS handshake only; there is no HTTP request or redirect path.
+	probeRes := ProbeTLSH2(ctx, domain, ProbeOptions{
+		Timeout:     opts.Timeout,
+		RootCAs:     opts.RootCAs,
+		TargetIP:    candIP.AsSlice(),
+		DialContext: guardedDial(opts.DialContext, candIP, opts.Excluded),
+	})
+	return candidateResult(domain, serverCountry, candCountry, serverASN, candASN, geoReason, probeRes)
+}
+
+func candidateResult(domain, serverCountry, candCountry string, serverASN, candASN uint32, geoReason string, probeRes ProbeResult) ScanResult {
 	if errors.Is(probeRes.cause, ssh.ErrProviderAbsent) {
 		return ScanResult{Domain: domain, cause: probeRes.cause}
 	}
-	// Only a completed handshake produced negotiation and timing observations;
-	// a dial or handshake failure did not measure any of them.
-	rttMS := probeDuration(probeRes)
-	if probeRes.Error != "" || !probeRes.TLS13 || !probeRes.X25519 || probeRes.ALPN != "h2" {
-		failReason := probeRes.Error
-		if failReason == "" {
-			switch {
-			case !probeRes.TLS13:
-				failReason = "requires TLS 1.3"
-			case !probeRes.X25519:
-				failReason = "requires X25519 key exchange"
-			case probeRes.ALPN != "h2":
-				failReason = "requires ALPN h2 negotiation"
-			default:
-				failReason = "incompatible TLS configuration"
-			}
-		}
-		return ScanResult{
-			Domain:              domain,
-			Country:             candCountry,
-			ASN:                 candASN,
-			RTTMS:               rttMS,
-			TLS13:               probeRes.TLS13,
-			Curve:               probeRes.Curve,
-			X25519:              probeRes.X25519,
-			ALPN:                probeRes.ALPN,
-			ALPNH2:              probeRes.ALPN == "h2",
-			NegotiationMeasured: probeRes.Negotiated,
-			PassedGeoFilter:     true,
-			SampleCount:         probeRes.Attempts,
-			Status:              "tls_failed",
-			Reason:              failReason,
-		}
-	}
-
-	score := calculateProximityScore(serverCountry, serverASN, candCountry, candASN)
-
-	return ScanResult{
+	result := ScanResult{
 		Domain:              domain,
 		Country:             candCountry,
 		ASN:                 candASN,
-		RTTMS:               rttMS,
-		TLS13:               true,
+		RTTMS:               probeDuration(probeRes),
+		TLS13:               probeRes.TLS13,
 		Curve:               probeRes.Curve,
-		X25519:              true,
+		X25519:              probeRes.X25519,
 		ALPN:                probeRes.ALPN,
-		ALPNH2:              true,
+		ALPNH2:              probeRes.ALPN == "h2",
 		NegotiationMeasured: probeRes.Negotiated,
+		CurveIncompatible:   probeRes.CurveIncompatible,
+		CurveInconclusive:   probeRes.CurveInconclusive,
 		PassedGeoFilter:     true,
-		ProximityScore:      score,
 		SampleCount:         probeRes.Attempts,
-		Status:              "ok",
-		Reason:              geoReason,
+		Status:              "tls_failed",
+		Reason:              probeRes.Error,
 	}
+	// Keep the reason category without returning a peer-controlled SSH error or
+	// the numeric destination address contained in a raw transport error.
+	if probeRes.cause != nil {
+		result.Reason = "tcp dial failed"
+	} else if !probeRes.Negotiated {
+		result.Reason = "tls handshake failed"
+	}
+	if probeRes.Error == "" && result.TLS13 && result.X25519 && result.ALPNH2 {
+		result.Status = "ok"
+		result.Reason = geoReason
+		result.ProximityScore = calculateProximityScore(serverCountry, serverASN, candCountry, candASN)
+	}
+	return result
 }

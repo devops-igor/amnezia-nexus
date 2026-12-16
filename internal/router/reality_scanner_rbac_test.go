@@ -120,16 +120,16 @@ func TestScanRealitySNI_RBAC(t *testing.T) {
 
 	// Case 4: Admin role -> 200 OK
 	t.Run("Admin role gets 200", func(t *testing.T) {
-		body := `{"domains":["127.0.0.1.nip.io"],"concurrency":1,"timeout_sec":1}`
-		req := newReq(models.RoleAdmin, body)
+		req := newReq(models.RoleAdmin, `{}`)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 
 		if w.Code != http.StatusOK {
 			t.Errorf("expected 200 OK for admin on scan-sni, got %d (body: %s)", w.Code, w.Body.String())
 		}
-		if !strings.Contains(w.Body.String(), "server_ip") {
-			t.Errorf("expected response to contain server_ip, got: %s", w.Body.String())
+		if !strings.Contains(w.Body.String(), `"outcome":"unavailable"`) ||
+			!strings.Contains(w.Body.String(), `"reason":"no_authorized_targets"`) {
+			t.Errorf("admin should reach the scan handler and see the empty inventory, got: %s", w.Body.String())
 		}
 	})
 }

@@ -1,116 +1,238 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
-	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
+	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
-// ScanRealitySNIRequest defines optional parameters for scanning camouflage domains.
+const (
+	maxScanBody  = 12 * 1024 // Enough for MaxCandidates full-length DNS names.
+	scanDeadline = 60 * time.Second
+)
+
+// No queue: bound concurrent scan requests across all servers in the panel.
+var scanSlots = make(chan struct{}, 2)
+
+// ScanRealitySNIRequest optionally narrows the configured inventory and sets
+// per-candidate resource limits. The request cannot authorize a new domain.
 type ScanRealitySNIRequest struct {
-	Domains     []string `json:"domains,omitempty"`
-	Concurrency int      `json:"concurrency,omitempty"`
-	TimeoutSec  int      `json:"timeout_sec,omitempty"`
+	Domains     json.RawMessage `json:"domains,omitempty"`
+	Concurrency int             `json:"concurrency,omitempty"`
+	TimeoutSec  int             `json:"timeout_sec,omitempty"`
 }
 
-// ScanRealitySNIHandler executes offline ASN/geo proximity filtering and TLS 1.3 / H2 probing
-// for candidate REALITY camouflage domains against the target server host.
-// Probes are tunneled over SSH direct-tcpip when available (scope ssh_tunneled_proximity);
-// otherwise they run panel-side and the report carries fallback_to_panel and a warning.
+// ScanRealitySNIHandler measures configured candidates using SSH direct-tcpip.
 func (h *Handlers) ScanRealitySNIHandler(w http.ResponseWriter, r *http.Request) {
 	serverID, err := parseServerID(r)
 	if err != nil {
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), scanDeadline)
 	defer cancel()
-
 	server, err := h.db.GetServer(ctx, serverID)
 	if err != nil || server == nil {
 		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
 		return
 	}
-
-	// A server the provider's inventory no longer lists is not scanned. Refusing
-	// here matters twice over: there is nothing to scan, and the code below would
-	// otherwise fall back to probing from the panel host when the SSH acquisition
-	// is refused, which is a direct connection to the address in question.
 	if server.ProviderAbsent() {
-		h.JSON(w, http.StatusOK, map[string]any{
-			"status":          models.ProviderAbsentStatus,
-			"not_measured":    true,
-			"provider_absent": true,
-		})
+		h.scanProviderAbsent(w, r, serverID)
+		return
+	}
+	h.runRealityScan(ctx, w, r, server)
+}
+
+func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r *http.Request, server *models.Server) {
+	opts, ok := h.scanOptions(w, r, server.ID)
+	if !ok {
+		return
+	}
+	if opts.Inventory.Empty() {
+		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeUnavailable, "no_authorized_targets"))
+		return
+	}
+	select {
+	case scanSlots <- struct{}{}:
+		defer func() { <-scanSlots }()
+	default:
+		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeUnavailable, "scan_busy"))
 		return
 	}
 
-	var req ScanRealitySNIRequest
-	if r.Body != nil && r.ContentLength > 0 {
-		_ = h.DecodeJSON(r, &req)
+	report, err := h.measureRealityScan(ctx, server, opts)
+	// A scan deadline may already have elapsed. Give the final authoritative
+	// observation its own short budget without detaching from the HTTP request.
+	readCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	absent, readErr := h.db.IsServerProviderAbsent(readCtx, server.ID)
+	switch {
+	case absent || errors.Is(err, ssh.ErrProviderAbsent):
+		h.scanProviderAbsent(w, r, server.ID)
+	case readErr != nil:
+		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeFailed, "provider_observation_unavailable"))
+	case err != nil:
+		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeFailed, "scan_failed"))
+	default:
+		h.writeScanReport(w, r, server.ID, report)
 	}
+}
 
-	timeout := 5 * time.Second
-	if req.TimeoutSec > 0 && req.TimeoutSec <= 30 {
-		timeout = time.Duration(req.TimeoutSec) * time.Second
+func (h *Handlers) scanOptions(w http.ResponseWriter, r *http.Request, serverID int64) (scanner.ScannerOptions, bool) {
+	req, domains, err := readScanRequest(w, r)
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		h.JSONError(w, http.StatusRequestEntityTooLarge, "scan_body_too_large", "Scan request is too large")
+	case err != nil:
+		h.JSONError(w, http.StatusBadRequest, "invalid_scan_request", "Invalid scan request")
+	default:
+		return h.admitScanOptions(w, r, serverID, req, domains)
 	}
+	return scanner.ScannerOptions{}, false
+}
 
-	concurrency := 5
-	if req.Concurrency > 0 && req.Concurrency <= 20 {
-		concurrency = req.Concurrency
+func (h *Handlers) admitScanOptions(w http.ResponseWriter, r *http.Request, serverID int64, req ScanRealitySNIRequest, domains []string) (scanner.ScannerOptions, bool) {
+	var authorized []string
+	if h.cfg != nil {
+		authorized = scanConfigList(h.cfg.RealityScanDomains)
 	}
+	inventory, err := scanner.AdmitTargets(authorized, domains)
+	switch {
+	case errors.Is(err, scanner.ErrInvalidConfiguration):
+		h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeFailed, "invalid_authorized_inventory"))
+	case errors.Is(err, scanner.ErrUnauthorizedTarget):
+		h.JSONError(w, http.StatusForbidden, "unauthorized_scan_target", "Scan target is not authorized")
+	case err != nil:
+		h.JSONError(w, http.StatusBadRequest, "invalid_scan_inventory", "Invalid scan inventory")
+	default:
+		return scanner.ScannerOptions{Inventory: inventory, Concurrency: req.Concurrency, Timeout: time.Duration(req.TimeoutSec) * time.Second}, true
+	}
+	return scanner.ScannerOptions{}, false
+}
 
-	opts := scanner.ScannerOptions{
-		Concurrency: concurrency,
-		Timeout:     timeout,
-		Domains:     req.Domains,
+func readScanRequest(w http.ResponseWriter, r *http.Request) (ScanRealitySNIRequest, []string, error) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return ScanRealitySNIRequest{}, nil, nil
 	}
-	sshClient, err := h.GetSSHClient(ctx, server)
-	if errors.Is(err, ssh.ErrProviderAbsent) {
-		h.serverNotMeasured(w)
-		return
+	var req *ScanRealitySNIRequest
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxScanBody))
+	if err != nil {
+		return ScanRealitySNIRequest{}, nil, err
 	}
-	if err == nil && sshClient != nil {
-		if underlying := sshClient.GetUnderlyingClient(); underlying != nil {
-			opts.DialContext = underlying.DialContext
+	if len(body) == 0 {
+		return ScanRealitySNIRequest{}, nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil || req == nil {
+		return ScanRealitySNIRequest{}, nil, errors.New("expected a JSON scan object")
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return ScanRealitySNIRequest{}, nil, errors.New("unexpected trailing scan data")
+	}
+	return scanRequestOptions(*req)
+}
+
+func scanRequestOptions(req ScanRealitySNIRequest) (ScanRealitySNIRequest, []string, error) {
+	if req.Concurrency < 0 || req.Concurrency > scanner.MaxConcurrency || req.TimeoutSec < 0 || req.TimeoutSec > scanner.MaxTimeoutSec {
+		return req, nil, errors.New("invalid scan resource limit")
+	}
+	var domains []string
+	if req.Domains != nil {
+		if err := json.Unmarshal(req.Domains, &domains); err != nil || domains == nil {
+			return req, nil, errors.New("domains must be an array of hostnames")
 		}
 	}
-	fellBack := opts.DialContext == nil
+	return req, domains, nil
+}
 
-	report, err := scanner.ScanSNI(ctx, server.Host, opts)
-	absent, readErr := h.db.IsServerProviderAbsent(ctx, serverID)
-	if absent {
-		h.serverNotMeasured(w)
-		return
-	}
-	if readErr != nil {
-		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read server observation")
-		return
-	}
+func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server, opts scanner.ScannerOptions) (*scanner.ScanReport, error) {
+	// This scan owns the connection. Whole-scan cancellation closes the
+	// transport, while one candidate's timeout only cancels its own attempt so
+	// the remaining candidates keep measuring on the same connection.
+	sshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	client, err := ssh.DialFromServer(sshCtx, server, h.db)
+	cancel()
 	if errors.Is(err, ssh.ErrProviderAbsent) {
-		h.serverNotMeasured(w)
-		return
+		return nil, err
 	}
 	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "scan_failed", err.Error())
-		return
+		return scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), nil
 	}
-	if fellBack {
-		report.FallbackToPanel = true
-		report.Warning = "SSH tunnel unavailable; probe conducted from panel host"
+	var closeOnce sync.Once
+	closeTransport := func() { closeOnce.Do(func() { _ = client.Close() }) }
+	stop := context.AfterFunc(ctx, closeTransport)
+	var opener *scanChannelOpener
+	defer func() {
+		stop()
+		closeTransport()
+		if opener != nil {
+			opener.wait()
+		}
+	}()
+	raw := client.GetUnderlyingClient()
+	if raw == nil {
+		return scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), nil
 	}
-
-	h.audit(r, "server.reality_scan_sni", map[string]any{
-		"server_id":   serverID,
-		"server_host": server.Host,
-		"results":     len(report.Results),
+	opener = newScanChannelOpener(func(network, address string) (net.Conn, error) {
+		return raw.Dial(network, address)
 	})
+	endpoint, err := netip.ParseAddrPort(raw.RemoteAddr().String())
+	if err != nil {
+		return nil, err
+	}
+	opts.Excluded, err = h.scanExclusions(ctx, endpoint.Addr())
+	if err != nil {
+		return scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
+	}
+	opts.DialContext = opener.dial
+	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
+}
 
+func scanConfigList(setting string) []string {
+	if strings.TrimSpace(setting) == "" {
+		return nil
+	}
+	values := strings.Split(setting, ",")
+	for i := range values {
+		values[i] = strings.TrimSpace(values[i])
+	}
+	return values
+}
+
+func scanReport(outcome scanner.Outcome, reason string) *scanner.ScanReport {
+	return &scanner.ScanReport{Outcome: outcome, Reason: reason, Results: []scanner.ScanResult{}}
+}
+
+func (h *Handlers) writeScanReport(w http.ResponseWriter, r *http.Request, serverID int64, report *scanner.ScanReport) {
+	h.audit(r, "server.reality_scan_sni", map[string]any{
+		"server_id": serverID,
+		"outcome":   report.Outcome,
+		"results":   len(report.Results),
+	})
 	h.JSON(w, http.StatusOK, report)
+}
+
+func (h *Handlers) scanProviderAbsent(w http.ResponseWriter, r *http.Request, serverID int64) {
+	h.audit(r, "server.reality_scan_sni", map[string]any{"server_id": serverID, "outcome": scanner.OutcomeUnavailable})
+	h.JSON(w, http.StatusOK, map[string]any{
+		"outcome":         scanner.OutcomeUnavailable,
+		"status":          models.ProviderAbsentStatus,
+		"not_measured":    true,
+		"provider_absent": true,
+		"results":         []scanner.ScanResult{},
+	})
 }

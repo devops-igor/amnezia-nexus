@@ -10,16 +10,35 @@
 // window tolerates ordinary clock skew between the panel and the browser.
 const VLESS_SNI_FRESHNESS_MS = 10 * 60 * 1000;
 
-// Result status vocabulary as data. An unknown status falls through to the
-// rejected entry, so a status this build does not know is never offered.
-const VLESS_SNI_RESULT_STATUS = {
-    ok: { labelKey: 'sni_scan_status_compatible', badge: 'badge-success' },
-    tls_failed: { labelKey: 'sni_scan_status_rejected', badge: 'badge-danger' },
-    rejected_geo_mismatch: { labelKey: 'sni_scan_status_rejected', badge: 'badge-warn' },
-    dns_failed: { labelKey: 'sni_scan_status_rejected', badge: 'badge-warn' },
-    canceled: { labelKey: 'gigahost_status_stage_cancelled', badge: 'badge-warn' },
+// Candidate compatibility classes as data. One classification decides each
+// row's badge label, the summary counts and whether the candidate can be
+// selected; it mirrors the scanner's outcome rule so a failure that measured
+// no negotiation is inconclusive rather than a confirmed rejection.
+const VLESS_SNI_RESULT_CLASSES = {
+    compatible: { labelKey: 'sni_scan_status_compatible', badge: 'badge-success' },
+    rejected: { labelKey: 'sni_scan_status_rejected', badge: 'badge-danger' },
+    inconclusive: { labelKey: 'sni_scan_status_inconclusive', badge: 'badge-warn' },
 };
-const VLESS_SNI_UNKNOWN_RESULT_STATUS = { labelKey: 'sni_scan_status_rejected', badge: 'badge-warn' };
+// Statuses whose rejection is established without a measured TLS negotiation.
+const VLESS_SNI_REJECTED_STATUSES = ['rejected_geo_mismatch', 'rejected_destination'];
+// Rejections confirmed before probing keep their existing lighter severity.
+const VLESS_SNI_REJECTED_STATUS_BADGES = {
+    rejected_geo_mismatch: 'badge-warn',
+    rejected_destination: 'badge-warn',
+};
+
+function vlessSniResultClass(result) {
+    const status = (result && typeof result.status === 'string') ? result.status : '';
+    if (status === 'ok') return 'compatible';
+    if (VLESS_SNI_REJECTED_STATUSES.indexOf(status) !== -1) return 'rejected';
+    // A completed negotiation is conclusive evidence unless the X25519 retry
+    // was inconclusive; a dial, DNS, cancelled or unknown failure measured no
+    // incompatibility and stays inconclusive.
+    if (result && result.negotiation_measured === true && result.curve_inconclusive !== true) {
+        return 'rejected';
+    }
+    return 'inconclusive';
+}
 
 // Dialog states as data: each names the label that says what it means, and
 // only the states a compatible candidate can be chosen from offer selection.
@@ -33,12 +52,13 @@ const VLESS_SNI_STATES = {
     unavailable: { messageKey: 'sni_scan_state_unavailable', selectable: false },
     empty: { messageKey: 'sni_scan_state_empty', selectable: false },
     all_rejected: { messageKey: 'sni_scan_state_results', selectable: false },
+    inconclusive: { messageKey: 'sni_scan_state_inconclusive', selectable: false },
     stale: { messageKey: 'sni_scan_state_stale', selectable: false },
     partial: { messageKey: 'sni_scan_state_results', selectable: true },
     complete: { messageKey: 'sni_scan_state_results', selectable: true },
 };
-// States whose message states the compatible and rejected counts.
-const VLESS_SNI_COUNT_STATES = ['partial', 'complete', 'all_rejected'];
+// States whose message states the compatible, rejected and inconclusive counts.
+const VLESS_SNI_COUNT_STATES = ['partial', 'complete', 'all_rejected', 'inconclusive'];
 
 let vlessSniState = 'idle';
 let vlessSniReport = null;
@@ -72,10 +92,13 @@ function vlessSniResults(report) {
     return (report && Array.isArray(report.results)) ? report.results : [];
 }
 
-function vlessSniCompatCounts(report) {
-    const results = vlessSniResults(report);
-    const compatible = results.filter(function(r) { return r && r.status === 'ok'; }).length;
-    return { total: results.length, compatible: compatible, rejected: results.length - compatible };
+function vlessSniResultCounts(report) {
+    const counts = { total: 0, compatible: 0, rejected: 0, inconclusive: 0 };
+    vlessSniResults(report).forEach(function(result) {
+        counts.total++;
+        counts[vlessSniResultClass(result)]++;
+    });
+    return counts;
 }
 
 // Only a measurement taken from the deployment environment (through the SSH
@@ -104,21 +127,41 @@ function vlessSniIsFresh(report, nowMs) {
 // One classification decides the rendered state, the selection gate and the
 // message, so the list and the offered actions cannot disagree about a report.
 function vlessSniClassify(report, nowMs) {
+    if (report && report.outcome === 'failed') {
+        // A failed scan that still lists candidates measured no conclusive
+        // evidence; without candidates it failed before probing anything.
+        return vlessSniResults(report).length > 0 ? 'inconclusive' : 'error';
+    }
+    if (report && report.outcome === 'unavailable') {
+        return report.reason === 'no_authorized_targets' ? 'empty' : 'unavailable';
+    }
     if (!vlessSniOrigin(report).selectable) return 'unavailable';
     if (!vlessSniIsFresh(report, nowMs)) return 'stale';
-    const counts = vlessSniCompatCounts(report);
+    if (report.outcome === 'no-compatible-target') return 'all_rejected';
+    if (report.outcome === 'partial') return 'partial';
+    if (report.outcome === 'measured') return 'complete';
+    if (report.outcome) return 'unavailable';
+    // Older panels omit the outcome field; derive the state from the same
+    // candidate classes the scanner counts.
+    const counts = vlessSniResultCounts(report);
     if (counts.total === 0) return 'empty';
-    if (counts.compatible === 0) return 'all_rejected';
-    if (counts.compatible < counts.total) return 'partial';
-    return 'complete';
+    if (counts.compatible === counts.total) return 'complete';
+    if (counts.compatible === 0 && counts.rejected === counts.total) return 'all_rejected';
+    if (counts.compatible === 0 && counts.inconclusive === counts.total) return 'inconclusive';
+    return 'partial';
 }
 
 function vlessSniMessage(state, report, detail) {
     const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
     if (!def.messageKey) return '';
     if (VLESS_SNI_COUNT_STATES.indexOf(state) !== -1) {
-        const counts = vlessSniCompatCounts(report);
-        return vlessSniLabel(def.messageKey, { compatible: counts.compatible, rejected: counts.rejected });
+        const counts = vlessSniResultCounts(report);
+        const summary = vlessSniLabel(def.messageKey, {
+            compatible: counts.compatible,
+            rejected: counts.rejected,
+            inconclusive: counts.inconclusive,
+        });
+        return state === 'partial' ? vlessSniLabel('vpn_fwd_warning') + ': ' + summary : summary;
     }
     const message = vlessSniLabel(def.messageKey);
     return (state === 'error' && detail) ? message + ': ' + detail : message;
@@ -157,15 +200,19 @@ function vlessSniAppendText(parent, className, text) {
 function vlessSniResultRow(result, selectable) {
     const domain = String((result && result.domain) || '');
     const status = String((result && result.status) || '');
-    const statusMeta = Object.prototype.hasOwnProperty.call(VLESS_SNI_RESULT_STATUS, status)
-        ? VLESS_SNI_RESULT_STATUS[status]
-        : VLESS_SNI_UNKNOWN_RESULT_STATUS;
-    const compatible = status === 'ok';
+    const resultClass = vlessSniResultClass(result);
+    const classMeta = VLESS_SNI_RESULT_CLASSES[resultClass];
+    const compatible = resultClass === 'compatible';
+    const badgeClass = (resultClass === 'rejected'
+        && Object.prototype.hasOwnProperty.call(VLESS_SNI_REJECTED_STATUS_BADGES, status))
+        ? VLESS_SNI_REJECTED_STATUS_BADGES[status]
+        : classMeta.badge;
 
     const li = document.createElement('li');
     li.className = 'sni-scan-item';
     li.dataset.domain = domain;
     li.dataset.status = status;
+    li.dataset.resultClass = resultClass;
     li.dataset.selected = (vlessSniSelected && vlessSniSelected === domain) ? 'true' : 'false';
 
     const head = document.createElement('div');
@@ -175,8 +222,8 @@ function vlessSniResultRow(result, selectable) {
     head.appendChild(name);
 
     const badge = document.createElement('span');
-    badge.className = 'badge ' + statusMeta.badge;
-    badge.textContent = vlessSniLabel(statusMeta.labelKey);
+    badge.className = 'badge ' + badgeClass;
+    badge.textContent = vlessSniLabel(classMeta.labelKey);
     head.appendChild(badge);
 
     if (selectable && compatible) {
@@ -213,7 +260,8 @@ function vlessSniResultRow(result, selectable) {
         vlessSniAppendText(li, 'sni-scan-item-meta', compat);
     }
     // The server's reason: the rejection reason for a rejected candidate, the
-    // geo filter's note for an accepted one.
+    // measurement failure for an inconclusive one, the geo filter's note for
+    // an accepted one.
     const reason = (typeof result.reason === 'string') ? result.reason : '';
     if (reason) {
         vlessSniAppendText(li, 'sni-scan-item-reason', reason);
@@ -226,7 +274,8 @@ function vlessSniRenderMeta(metaEl, report) {
     if (!report) return;
     const results = vlessSniResults(report);
     const origin = vlessSniOrigin(report);
-    if (origin.key === 'ssh_tunnel') {
+    const hasMeasurement = !report.outcome || results.some(result => result && result.negotiation_measured === true);
+    if (origin.key === 'ssh_tunnel' && hasMeasurement) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_tunnel'));
     } else if (origin.key === 'panel') {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_panel'));
@@ -339,7 +388,7 @@ function selectVlessSniCandidate(domain) {
         return false;
     }
     const target = vlessSniResults(vlessSniReport).find(function(r) {
-        return r && r.domain === domain && r.status === 'ok';
+        return r && r.domain === domain && vlessSniResultClass(r) === 'compatible';
     });
     if (!target) return false;
     const input = vlessSniEl('installVlessSni');

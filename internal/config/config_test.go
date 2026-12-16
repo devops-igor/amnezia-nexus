@@ -49,6 +49,8 @@ func TestConfigDefaults(t *testing.T) {
 }
 
 func TestConfigEnvOverrides(t *testing.T) {
+	t.Setenv("REALITY_SCAN_DOMAINS", "one.example.test,two.example.test")
+	t.Setenv("REALITY_SCAN_EXCLUDED", "192.0.2.0/24,2001:db8::/32")
 	tmpDir := t.TempDir()
 	os.Setenv("DATA_DIR", tmpDir)
 	os.Setenv("SECRET_KEY", "env-secret-key-1234567890abcdef1234567890abcdef")
@@ -106,6 +108,9 @@ func TestConfigEnvOverrides(t *testing.T) {
 	}
 	if len(cfg.TrustedIPs) != 1 {
 		t.Errorf("expected 1 parsed IP, got %d", len(cfg.TrustedIPs))
+	}
+	if cfg.RealityScanDomains != "one.example.test,two.example.test" || cfg.RealityScanExcluded != "192.0.2.0/24,2001:db8::/32" {
+		t.Error("operator scan configuration was not loaded")
 	}
 }
 

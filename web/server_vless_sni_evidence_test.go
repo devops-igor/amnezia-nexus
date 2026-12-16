@@ -387,7 +387,7 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
 
     assert.strictEqual(region.dataset.state, 'partial', 'some compatible and some rejected candidates is the partial state');
     assert.strictEqual(input.value, 'gateway.icloud.com', 'a completed scan must not overwrite the prefilled target');
-    assert(statusEl.textContent.indexOf('2 compatible, 2 rejected') !== -1, 'partial must say how many candidates were compatible and rejected');
+    assert(statusEl.textContent.indexOf('2 compatible, 2 rejected, 0 inconclusive') !== -1, 'partial must say how many candidates were compatible, rejected and inconclusive');
     assert(statusEl.textContent.indexOf('nothing is applied automatically') !== -1, 'partial must say the target is not changed without a choice');
     assert(statusEl.textContent.indexOf('MISSING:') === -1, 'every partial message key must resolve');
 
@@ -452,7 +452,7 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
     assert.strictEqual(input.value, 'manual.example.com', 'a new scan must not replace a manually typed target');
     assert.strictEqual(rowFor('ok-two.example.net').dataset.selected, 'false', 'a previously chosen target must not be re-applied silently');
     assert.strictEqual(region.dataset.state, 'complete', 'both compatible candidates is the complete state');
-    assert(statusEl.textContent.indexOf('2 compatible, 0 rejected') !== -1, 'complete must say every candidate is compatible');
+    assert(statusEl.textContent.indexOf('2 compatible, 0 rejected, 0 inconclusive') !== -1, 'complete must say every candidate is compatible');
     assert(statusEl.textContent.indexOf('MISSING:') === -1, 'every complete message key must resolve');
 
     // Selecting another candidate from the new scan is still explicit.
@@ -490,9 +490,9 @@ func TestVlessSniScanDialogEmptyAndAllRejectedStates(t *testing.T) {
     input.value = 'typed.example.com';
     const rejected = [
         {
-            domain: 'dns-failed.example.net',
-            status: 'dns_failed',
-            reason: 'DNS resolution failed: lookup dns-failed.example.net: no such host',
+            domain: 'geo-rejected.example.net',
+            status: 'rejected_geo_mismatch',
+            reason: 'candidate IP not found in GeoDB',
         },
         {
             domain: 'tls-failed.example.net',
@@ -510,13 +510,14 @@ func TestVlessSniScanDialogEmptyAndAllRejectedStates(t *testing.T) {
     pendingImpl = function() { return Promise.resolve(jsonResponse(200, sshReport(rejected))); };
     await w.scanRealitySNI();
     assert.strictEqual(region.dataset.state, 'all_rejected', 'no compatible candidate is the all rejected state');
-    assert(statusEl.textContent.indexOf('0 compatible, 2 rejected') !== -1, 'all rejected must say nothing is compatible');
+    assert(statusEl.textContent.indexOf('0 compatible, 2 rejected, 0 inconclusive') !== -1, 'all rejected must say nothing is compatible, rejected or inconclusive');
     assert(statusEl.textContent.indexOf('nothing is applied automatically') !== -1, 'all rejected must say the target is unchanged without a choice');
     assert(statusEl.textContent.indexOf('MISSING:') === -1, 'every all-rejected message key must resolve');
     assert.strictEqual(rows().length, 2, 'all rejected must still list every tested candidate');
-    assert(rowFor('dns-failed.example.net').textContent.indexOf('DNS resolution failed') !== -1, 'a DNS rejection must carry its reason');
+    assert(rowFor('geo-rejected.example.net').textContent.indexOf('candidate IP not found in GeoDB') !== -1, 'a geo rejection must carry its reason');
+    assert.strictEqual(rowFor('geo-rejected.example.net').querySelector('.badge').textContent, 'Rejected', 'a geo rejection must be labelled rejected');
     assert(rowFor('tls-failed.example.net').textContent.indexOf('requires X25519 key exchange') !== -1, 'a TLS rejection must carry its reason');
-    assert(rowFor('tls-failed.example.net').textContent.indexOf('Rejected') !== -1, 'a rejected candidate must be labelled');
+    assert.strictEqual(rowFor('tls-failed.example.net').querySelector('.badge').textContent, 'Rejected', 'a measured TLS rejection must be labelled rejected');
     assert.strictEqual(useButtons().length, 0, 'all rejected must offer no selectable candidate');
     assert(d.getElementById('vlessScanRetryBtn'), 'all rejected must offer a retry');
     assert.strictEqual(input.value, 'typed.example.com', 'all rejected must preserve the SNI input');
@@ -702,12 +703,14 @@ var vlessSniLocaleKeys = []string{
 	"sni_scan_use_button",
 	"sni_scan_status_compatible",
 	"sni_scan_status_rejected",
+	"sni_scan_status_inconclusive",
 	"sni_scan_origin_tunnel",
 	"sni_scan_origin_panel",
 	"sni_scan_origin_unknown",
 	"sni_scan_probes_row",
 	"sni_scan_geo_note",
 	"sni_scan_state_empty",
+	"sni_scan_state_inconclusive",
 	"sni_scan_state_results",
 	"sni_scan_state_stale",
 	"sni_scan_state_unavailable",
@@ -787,12 +790,14 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 		"error",
 		"sni_scan_state_unavailable",
 		"sni_scan_state_empty",
+		"sni_scan_state_inconclusive",
 		"sni_scan_state_results",
 		"sni_scan_state_stale",
 	}
 	statusKeys := []string{
 		"sni_scan_status_compatible",
 		"sni_scan_status_rejected",
+		"sni_scan_status_inconclusive",
 		"gigahost_status_stage_cancelled",
 	}
 
@@ -849,7 +854,8 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 	// Placeholder parity with the English text: a translation that drops or
 	// renames a placeholder renders a sentence with an unfilled token.
 	placeholders := map[string][]string{
-		"sni_scan_state_results":         {"{compatible}", "{rejected}"},
+		"sni_scan_state_results":         {"{compatible}", "{rejected}", "{inconclusive}"},
+		"sni_scan_state_inconclusive":    {"{compatible}", "{rejected}", "{inconclusive}"},
 		"sni_scan_selected_announcement": {"{domain}"},
 		"sni_scan_probes_row":            {"{count}"},
 	}

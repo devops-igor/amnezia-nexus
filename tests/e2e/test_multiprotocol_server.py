@@ -416,6 +416,7 @@ def test_reality_sni_scanner_ui_flow(
     scanned_at = _utc_now_iso()
     mock_candidates = {
         "scope": "ssh_tunneled_proximity",
+        "outcome": "partial",
         "scanned_at": scanned_at,
         "server_ip": "198.51.100.1",
         "server_country": "US",
@@ -443,6 +444,12 @@ def test_reality_sni_scanner_ui_flow(
                 "country": "NL",
                 "asn": 12345,
                 "reason": "candidate IP not found in GeoDB",
+            },
+            {
+                "domain": "timeout.example.net",
+                "status": "tls_failed",
+                "sample_count": 1,
+                "reason": "tcp dial failed",
             },
         ],
     }
@@ -507,14 +514,18 @@ def test_reality_sni_scanner_ui_flow(
         expect(region).to_contain_text("Probe attempts: Not measured")
         expect(region.locator("#vlessScanMeta")).not_to_contain_text("Probe attempts")
         expect(region).to_contain_text("Address: 198.51.100.1")
-        expect(region).to_contain_text("2 compatible, 2 rejected")
+        expect(region).to_contain_text("2 compatible, 2 rejected, 1 inconclusive")
         expect(region.locator("time")).to_have_attribute("datetime", scanned_at)
         expect(region).to_contain_text("requires ALPN h2 negotiation")
         expect(region).to_contain_text("candidate IP not found in GeoDB")
+        expect(region).to_contain_text("tcp dial failed")
         expect(region).to_contain_text("Duration: Not measured")
 
-        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(4)
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(5)
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(2)
+        inconclusive_row = modal.locator('#vlessScanResults li[data-domain="timeout.example.net"]')
+        expect(inconclusive_row.locator(".badge")).to_have_text("Inconclusive")
+        expect(inconclusive_row.locator("button[data-sni-select]")).to_have_count(0)
 
         # Selecting a candidate is an explicit click.
         modal.locator('button[data-sni-select="ok-two.example.net"]').click()
@@ -603,24 +614,27 @@ def test_reality_sni_scan_evidence_states(
         expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
         expect(sni_input).to_have_value("typed.example.com")
 
-        # All tested candidates rejected.
+        # All tested candidates definitively rejected.
         state["body"] = {
             "scope": "ssh_tunneled_proximity",
+            "outcome": "no-compatible-target",
             "scanned_at": _utc_now_iso(),
             "server_ip": "198.51.100.1",
             "results": [
                 {
-                    "domain": "dns-failed.example.net",
-                    "status": "dns_failed",
-                    "reason": "DNS resolution failed: no such host",
+                    "domain": "geo-rejected.example.net",
+                    "status": "rejected_geo_mismatch",
+                    "reason": "candidate IP not found in GeoDB",
                 },
                 {
                     "domain": "tls-failed.example.net",
                     "status": "tls_failed",
                     "rtt_ms": 31,
+                    "negotiation_measured": True,
                     "tls13": True,
                     "x25519": False,
                     "alpn": "h2",
+                    "alpn_h2": True,
                     "sample_count": 1,
                     "reason": "requires X25519 key exchange",
                 },
@@ -628,9 +642,45 @@ def test_reality_sni_scan_evidence_states(
         }
         scan_btn.click()
         expect(region).to_have_attribute("data-state", "all_rejected")
-        expect(region).to_contain_text("0 compatible, 2 rejected")
-        expect(region).to_contain_text("DNS resolution failed")
+        expect(region).to_contain_text("0 compatible, 2 rejected, 0 inconclusive")
+        expect(region).to_contain_text("candidate IP not found in GeoDB")
         expect(region).to_contain_text("requires X25519 key exchange")
+        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
+        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
+        expect(sni_input).to_have_value("typed.example.com")
+
+        # Every candidate inconclusive: temporary failures are never rejected.
+        state["body"] = {
+            "scope": "ssh_tunneled_proximity",
+            "outcome": "failed",
+            "scanned_at": _utc_now_iso(),
+            "server_ip": "198.51.100.1",
+            "results": [
+                {
+                    "domain": "timeout.example.net",
+                    "status": "tls_failed",
+                    "sample_count": 1,
+                    "reason": "tcp dial failed",
+                },
+                {
+                    "domain": "dns-failed.example.net",
+                    "status": "dns_failed",
+                    "reason": "DNS resolution failed: no such host",
+                },
+            ],
+        }
+        scan_btn.click()
+        expect(region).to_have_attribute("data-state", "inconclusive")
+        expect(region).to_contain_text("0 compatible, 0 rejected, 2 inconclusive")
+        expect(region).to_contain_text("No candidate was conclusively measured")
+        expect(region).to_contain_text("tcp dial failed")
+        expect(
+            modal.locator('#vlessScanResults li[data-domain="timeout.example.net"] .badge')
+        ).to_have_text("Inconclusive")
+        expect(
+            modal.locator('#vlessScanResults li[data-domain="dns-failed.example.net"] .badge')
+        ).to_have_text("Inconclusive")
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(2)
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
         expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
         expect(sni_input).to_have_value("typed.example.com")

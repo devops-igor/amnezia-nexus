@@ -17,6 +17,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -160,13 +162,23 @@ func TestVlessSniScanDialogProbeCountsArePerRow(t *testing.T) {
 `, "VLESS_SNI_PROBE_COUNTS_PASS")
 }
 
+func webScanInventory(t *testing.T) scanner.TargetInventory {
+	t.Helper()
+	inventory, err := scanner.AdmitTargets([]string{"example.com"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inventory
+}
+
+// Return a synthetic allocated public-class answer. The fixture's dial never
+// leaves loopback.
+func webScanLookup(context.Context, string, string) ([]netip.Addr, error) {
+	return []netip.Addr{netip.MustParseAddr("2600::1")}, nil
+}
+
 func vlessSniWebGeoDB() *geodb.GeoDB {
-	return geodb.NewGeoDBFromRanges([]geodb.IPRange{{
-		StartIP: 0x7F000001,
-		EndIP:   0x7F000001,
-		ASN:     13335,
-		Country: [2]byte{'U', 'S'},
-	}})
+	return geodb.NewGeoDBFromRanges(nil)
 }
 
 func startWebPinnedCurveScannerServer(t *testing.T, curves []tls.CurveID) (*httptest.Server, *x509.CertPool) {
@@ -186,6 +198,57 @@ func startWebPinnedCurveScannerServer(t *testing.T, curves []tls.CurveID) (*http
 	return server, pool
 }
 
+// A peer that prefers P-256 on the broad offer and completes X25519 with only
+// http/1.1 on the retry must publish a measured ALPN rejection, not a curve
+// rejection.
+func startWebWrongALPNCurveScannerServer(t *testing.T) (*httptest.Server, *x509.CertPool) {
+	t.Helper()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.TLS = &tls.Config{
+		NextProtos: []string{"h2", "http/1.1"},
+		MinVersion: tls.VersionTLS13,
+	}
+	server.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		chosen := server.TLS.Clone()
+		chosen.GetConfigForClient = nil
+		if slices.Contains(hello.SupportedCurves, tls.CurveP256) {
+			chosen.CurvePreferences = []tls.CurveID{tls.CurveP256}
+			return chosen, nil
+		}
+		if slices.Equal(hello.SupportedCurves, []tls.CurveID{tls.X25519}) {
+			chosen.CurvePreferences = []tls.CurveID{tls.X25519}
+			chosen.NextProtos = []string{"http/1.1"}
+		}
+		return chosen, nil
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	return server, pool
+}
+
+func scanWebCurvePeer(t *testing.T, server *httptest.Server, roots *x509.CertPool) *scanner.ScanReport {
+	t.Helper()
+	report, err := scanner.ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), scanner.ScannerOptions{
+		Concurrency: 1,
+		Timeout:     2 * time.Second,
+		Inventory:   webScanInventory(t),
+		LookupIP:    webScanLookup,
+		GeoDB:       vlessSniWebGeoDB(),
+		RootCAs:     roots,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+		},
+	})
+	if err != nil {
+		t.Fatalf("ScanSNI: %v", err)
+	}
+	return report
+}
+
 func scannerWireJSON(t *testing.T, report *scanner.ScanReport) string {
 	t.Helper()
 	raw, err := json.Marshal(report)
@@ -200,10 +263,11 @@ func scannerWireJSON(t *testing.T, report *scanner.ScanReport) string {
 // negotiation checks were not performed and must render as Not measured, never
 // as measured TLS/X25519/ALPN negatives, while the TCP reason stays visible.
 func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
-	report, err := scanner.ScanSNI(context.Background(), "127.0.0.1", scanner.ScannerOptions{
+	report, err := scanner.ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), scanner.ScannerOptions{
 		Concurrency: 1,
 		Timeout:     2 * time.Second,
-		Domains:     []string{"127.0.0.1"},
+		Inventory:   webScanInventory(t),
+		LookupIP:    webScanLookup,
 		GeoDB:       vlessSniWebGeoDB(),
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
 			return nil, context.DeadlineExceeded
@@ -221,11 +285,17 @@ func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
     pendingImpl = function() { return Promise.resolve(jsonResponse(200, wire)); };
     await w.scanRealitySNI();
 
-    assert.strictEqual(region.dataset.state, 'all_rejected', 'a TCP timeout is a rejected candidate');
-    const row = rowFor('127.0.0.1');
+    assert.strictEqual(region.dataset.state, 'inconclusive', 'a TCP timeout leaves the scan without conclusive evidence');
+    assert(statusEl.textContent.indexOf('0 compatible, 0 rejected, 1 inconclusive') !== -1,
+        'the summary must count the timed-out candidate as inconclusive: ' + statusEl.textContent);
+    const row = rowFor('example.com');
     assert(row, 'the timed-out candidate must be listed');
     assert(row.textContent.indexOf('tcp dial failed') !== -1, 'the TCP reason must stay visible');
-    assert(row.textContent.indexOf('Rejected') !== -1, 'the row keeps its rejection badge');
+    assert.strictEqual(row.dataset.resultClass, 'inconclusive', 'a timed-out candidate is inconclusive');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Inconclusive',
+        'a timed-out candidate carries the inconclusive badge, not a rejection badge');
+    assert.strictEqual(row.textContent.indexOf('Rejected'), -1,
+        'a timed-out candidate must not be labelled rejected');
     assert(row.textContent.indexOf('TLS 1.3 Not measured') !== -1, 'an unperformed TLS 1.3 check must say Not measured');
     assert(row.textContent.indexOf('X25519 Not measured') !== -1, 'an unperformed X25519 check must say Not measured');
     assert(row.textContent.indexOf('ALPN Not measured') !== -1, 'an unperformed ALPN check must say Not measured');
@@ -236,7 +306,7 @@ func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
     assert(row.textContent.indexOf('Probe attempts: 1') !== -1, 'the dial attempt that ran is counted');
     assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
         'the report meta must not present a probe-attempt aggregate as a per-candidate count');
-    assert.strictEqual(useButtons().length, 0, 'a rejected candidate offers no selection');
+    assert.strictEqual(useButtons().length, 0, 'an inconclusive candidate offers no selection');
 
     console.log('VLESS_SNI_WIRE_PRESENCE_PASS');
     process.exit(0);
@@ -249,24 +319,17 @@ func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
 
 // TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer distinguishes
 // a completed handshake's observed false (X25519 ✗) and observed 0 ms duration
-// from an unmeasured check and an absent duration.
+// from an unmeasured check and an absent duration, and renders both new retry
+// outcomes truthfully: a generic peer alert leaves the scan failed with its
+// inconclusive reason, while a completed X25519 retry rejected for ALPN is a
+// measured rejection carrying the ALPN reason.
 func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T) {
 	// A completed loopback handshake with a server offering only P-256: the
-	// scanner measured TLS 1.3, observed X25519=false and retried once.
+	// scanner measured TLS 1.3, observed X25519=false and retried once; the
+	// peer's generic handshake_failure alert leaves the retry inconclusive, so
+	// the scan is failed rather than a definitive rejection.
 	server, rootCAs := startWebPinnedCurveScannerServer(t, []tls.CurveID{tls.CurveP256})
-	observed, err := scanner.ScanSNI(context.Background(), "127.0.0.1", scanner.ScannerOptions{
-		Concurrency: 1,
-		Timeout:     2 * time.Second,
-		Domains:     []string{"127.0.0.1"},
-		GeoDB:       vlessSniWebGeoDB(),
-		RootCAs:     rootCAs,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
-		},
-	})
-	if err != nil {
-		t.Fatalf("ScanSNI (completed handshake): %v", err)
-	}
+	observed := scanWebCurvePeer(t, server, rootCAs)
 	observedWire := scannerWireJSON(t, observed)
 	runVlessSniScript(t, fmt.Sprintf(`
 (async () => {
@@ -276,9 +339,17 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     pendingImpl = function() { return Promise.resolve(jsonResponse(200, wire)); };
     await w.scanRealitySNI();
 
-    assert.strictEqual(region.dataset.state, 'all_rejected', 'the P-256-only candidate is rejected');
-    const row = rowFor('127.0.0.1');
+    assert.strictEqual(region.dataset.state, 'inconclusive', 'a generic peer alert on the retry is an inconclusive scan failure');
+    assert(statusEl.textContent.indexOf('0 compatible, 0 rejected, 1 inconclusive') !== -1,
+        'the summary must count the inconclusive retry as inconclusive: ' + statusEl.textContent);
+    const row = rowFor('example.com');
     assert(row, 'the completed-handshake candidate must be listed');
+    assert.strictEqual(row.dataset.resultClass, 'inconclusive',
+        'an inconclusive retry measures no confirmed incompatibility');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Inconclusive',
+        'an inconclusive retry carries the inconclusive badge');
+    assert.strictEqual(row.textContent.indexOf('Rejected'), -1,
+        'an inconclusive retry must not be labelled rejected');
     assert(row.textContent.indexOf('TLS 1.3 ✓') !== -1, 'a completed TLS 1.3 handshake is shown as observed true');
     assert(row.textContent.indexOf('X25519 ✗') !== -1, 'a completed handshake that negotiated P-256 is shown as observed X25519 false');
     assert(row.textContent.indexOf('ALPN h2 ✓') !== -1, 'the observed ALPN stays visible');
@@ -290,6 +361,11 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
         'observed ALPN must not be rendered as Not measured');
     assert(/Duration: \d+ ms/.test(row.textContent), 'a completed handshake carries a numeric duration, including 0 ms');
     assert(row.textContent.indexOf('Probe attempts: 2') !== -1, 'the curve retry is counted truthfully');
+    assert(row.textContent.indexOf('X25519 retry inconclusive') !== -1,
+        'the row keeps the safe inconclusive retry reason');
+    assert.strictEqual(row.textContent.indexOf('without X25519 support'), -1,
+        'a generic peer alert must not be shown as missing X25519 support');
+    assert.strictEqual(useButtons().length, 0, 'an inconclusive scan row offers no selection');
 
     console.log('VLESS_SNI_OBSERVED_FALSE_PASS');
     process.exit(0);
@@ -298,6 +374,44 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     process.exit(1);
 });
 `, observedWire), "VLESS_SNI_OBSERVED_FALSE_PASS")
+
+	// A peer that completes X25519 only with http/1.1 on the retry: the
+	// measured ALPN rejection is its own result and the row shows X25519 and
+	// the ALPN reason, never a missing-X25519 claim.
+	wrongALPNServer, wrongALPNRoots := startWebWrongALPNCurveScannerServer(t)
+	wrongALPNWire := scannerWireJSON(t, scanWebCurvePeer(t, wrongALPNServer, wrongALPNRoots))
+	runVlessSniScript(t, fmt.Sprintf(`
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    const wire = %s;
+    pendingImpl = function() { return Promise.resolve(jsonResponse(200, wire)); };
+    await w.scanRealitySNI();
+
+    assert.strictEqual(region.dataset.state, 'all_rejected', 'a measured ALPN rejection is a definitive incompatible scan');
+    assert(statusEl.textContent.indexOf('0 compatible, 1 rejected, 0 inconclusive') !== -1,
+        'the measured rejection must be counted as rejected, not inconclusive: ' + statusEl.textContent);
+    const row = rowFor('example.com');
+    assert(row, 'the completed-X25519 candidate must be listed');
+    assert.strictEqual(row.dataset.resultClass, 'rejected', 'a measured ALPN rejection is rejected');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Rejected',
+        'a measured ALPN rejection carries the rejected badge');
+    assert(row.textContent.indexOf('X25519 ✓') !== -1, 'the completed X25519 retry is shown as observed true');
+    assert(row.textContent.indexOf('ALPN http/1.1 ✗') !== -1, 'the measured ALPN rejection stays visible');
+    assert(row.textContent.indexOf('negotiated ALPN "http/1.1" instead of h2') !== -1,
+        'the row reason is the measured ALPN rejection');
+    assert.strictEqual(row.textContent.indexOf('without X25519 support'), -1,
+        'a measured ALPN rejection must not be shown as missing X25519 support');
+    assert(row.textContent.indexOf('Probe attempts: 2') !== -1, 'the curve retry is counted truthfully');
+    assert.strictEqual(useButtons().length, 0, 'a measured rejection row offers no selection');
+
+    console.log('VLESS_SNI_ALPN_RETRY_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, wrongALPNWire), "VLESS_SNI_ALPN_RETRY_PASS")
 
 	// A scanner-shaped report whose completed handshake rounded to 0 ms: the
 	// observed zero stays distinct from an absent duration.
@@ -333,8 +447,11 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'complete', 'the zero-duration candidate is compatible');
+    assert(statusEl.textContent.indexOf('1 compatible, 0 rejected, 0 inconclusive') !== -1,
+        'the zero-duration compatible candidate must be counted as compatible');
     const row = rowFor('zero.example.net');
     assert(row, 'the zero-duration candidate must be listed');
+    assert.strictEqual(row.dataset.resultClass, 'compatible', 'the zero-duration candidate is compatible');
     assert(row.textContent.indexOf('Duration: 0 ms') !== -1, 'an observed duration rounded to zero renders as 0 ms');
     assert.strictEqual(row.textContent.indexOf('Duration: Not measured'), -1,
         'an observed zero duration must not be rendered as not measured');
