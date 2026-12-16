@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -88,31 +89,69 @@ func TestDeploymentMeasureReplyRejectsInconsistentFields(t *testing.T) {
 	}
 }
 
-func TestDeploymentResolveReplyVariants(t *testing.T) {
-	for name, tc := range map[string]struct {
-		raw       string
-		wantAddrs int
-		wantFam   int
-	}{
-		"deduplicated answers with unsupported family": {`{"status":"ok","answers":[{"address":"11.0.0.1","family":"ipv4"},{"address":"11.0.0.1","family":"ipv4"},{"address":"2600::9","family":"ipv6"}],"unsupported_families":["ipv4","ipv4"]}`, 2, 1},
-	} {
-		t.Run(name, func(t *testing.T) {
-			observation, err := parseResolveReply([]byte(tc.raw))
-			if err != nil || len(observation.Addresses) != tc.wantAddrs || len(observation.UnsupportedFamilies) != tc.wantFam {
-				t.Fatalf("observation=%+v err=%v", observation, err)
-			}
-		})
+func encodeResolveReply(t *testing.T, answers []map[string]string, families map[string]string) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"status": "ok", "answers": answers, "families": families})
+	if err != nil {
+		t.Fatalf("marshal resolve reply: %v", err)
 	}
-	for name, raw := range map[string]string{
+	return string(raw)
+}
+
+func TestDeploymentResolveReplyVariants(t *testing.T) {
+	valid := encodeResolveReply(t,
+		[]map[string]string{{"address": "11.0.0.1", "family": "ipv4"}, {"address": "2600::9", "family": "ipv6"}},
+		map[string]string{"ipv4": "answers", "ipv6": "answers"})
+	observation, err := parseResolveReply([]byte(valid))
+	if err != nil || len(observation.Addresses) != 2 ||
+		observation.IPv4Status != FamilyStatusAnswers || observation.IPv6Status != FamilyStatusAnswers {
+		t.Fatalf("observation=%+v err=%v", observation, err)
+	}
+	empty := encodeResolveReply(t, []map[string]string{}, map[string]string{"ipv4": "no_data", "ipv6": "unsupported"})
+	observation, err = parseResolveReply([]byte(empty))
+	if err != nil || len(observation.Addresses) != 0 ||
+		observation.IPv4Status != FamilyStatusNoData || observation.IPv6Status != FamilyStatusUnsupported ||
+		len(observation.UnsupportedFamilies()) != 1 || observation.UnsupportedFamilies()[0] != "ipv6" {
+		t.Fatalf("empty observation=%+v err=%v", observation, err)
+	}
+	answered := encodeResolveReply(t,
+		[]map[string]string{{"address": "11.0.0.1", "family": "ipv4"}},
+		map[string]string{"ipv4": "answers", "ipv6": "unsupported"})
+	observation, err = parseResolveReply([]byte(answered))
+	if err != nil || len(observation.Addresses) != 1 || len(observation.UnsupportedFamilies()) != 1 {
+		t.Fatalf("answers+unsupported observation=%+v err=%v", observation, err)
+	}
+	overCap := make([]map[string]string, 0, maxDNSAnswers+1)
+	for i := 0; i <= maxDNSAnswers; i++ {
+		overCap = append(overCap, map[string]string{"address": fmt.Sprintf("11.0.1.%d", i), "family": "ipv4"})
+	}
+	malformed := map[string]string{
+		"family unsupported envelope":     `{"status":"family_unsupported","unsupported_families":["ipv6"]}`,
 		"family unsupported with answers": `{"status":"family_unsupported","answers":[{"address":"11.0.0.1","family":"ipv4"}],"unsupported_families":["ipv6"]}`,
-		"family unsupported bad name":     `{"status":"family_unsupported","unsupported_families":["ipv9"]}`,
-		"empty answers":                   `{"status":"ok","answers":[]}`,
-		"bad answer address":              `{"status":"ok","answers":[{"address":"not-an-ip","family":"ipv4"}]}`,
-		"mismatched answer family":        `{"status":"ok","answers":[{"address":"11.0.0.1","family":"ipv6"}]}`,
-		"noncanonical answer":             `{"status":"ok","answers":[{"address":"2606:4700:4700:0:0:0:0:1111","family":"ipv6"}]}`,
-		"unknown status":                  `{"status":"error"}`,
-		"too many answers":                `{"status":"ok","answers":[` + strings.Repeat(`{"address":"11.0.0.1","family":"ipv4"},`, maxDNSAnswers) + `{"address":"11.0.0.1","family":"ipv4"}]}`,
-	} {
+		"missing families":                `{"status":"ok","answers":[]}`,
+		"missing answers":                 `{"status":"ok","families":{"ipv4":"no_data","ipv6":"no_data"}}`,
+		"null answers":                    `{"status":"ok","answers":null,"families":{"ipv4":"no_data","ipv6":"no_data"}}`,
+		"null families":                   `{"status":"ok","answers":[],"families":null}`,
+		"missing ipv4 status":             `{"status":"ok","answers":[],"families":{"ipv6":"no_data"}}`,
+		"missing ipv6 status":             `{"status":"ok","answers":[],"families":{"ipv4":"no_data"}}`,
+		"null ipv4 status":                `{"status":"ok","answers":[],"families":{"ipv4":null,"ipv6":"no_data"}}`,
+		"unexpected family status":        `{"status":"ok","answers":[],"families":{"ipv4":"no_data","ipv6":"no_data","ipv4x":"no_data"}}`,
+		"unexpected top-level field":      `{"status":"ok","answers":[],"families":{"ipv4":"no_data","ipv6":"no_data"},"unsupported_families":["ipv6"]}`,
+		"duplicate top-level field":       `{"status":"ok","status":"ok","answers":[],"families":{"ipv4":"no_data","ipv6":"no_data"}}`,
+		"duplicate families field":        `{"status":"ok","answers":[],"families":{"ipv4":"no_data","ipv6":"no_data"},"families":{"ipv4":"no_data","ipv6":"no_data"}}`,
+		"duplicate family status field":   `{"status":"ok","answers":[],"families":{"ipv4":"no_data","ipv4":"answers","ipv6":"no_data"}}`,
+		"unknown status value":            `{"status":"ok","answers":[],"families":{"ipv4":"maybe","ipv6":"no_data"}}`,
+		"answers family without address":  `{"status":"ok","answers":[],"families":{"ipv4":"answers","ipv6":"no_data"}}`,
+		"no_data family with address":     `{"status":"ok","answers":[{"address":"11.0.0.1","family":"ipv4"}],"families":{"ipv4":"no_data","ipv6":"no_data"}}`,
+		"unsupported family with address": `{"status":"ok","answers":[{"address":"2600::9","family":"ipv6"}],"families":{"ipv4":"answers","ipv6":"unsupported"}}`,
+		"bad answer address":              `{"status":"ok","answers":[{"address":"not-an-ip","family":"ipv4"}],"families":{"ipv4":"answers","ipv6":"no_data"}}`,
+		"mismatched answer family":        `{"status":"ok","answers":[{"address":"11.0.0.1","family":"ipv6"}],"families":{"ipv4":"answers","ipv6":"no_data"}}`,
+		"noncanonical answer":             `{"status":"ok","answers":[{"address":"2606:4700:4700:0:0:0:0:1111","family":"ipv6"}],"families":{"ipv4":"no_data","ipv6":"answers"}}`,
+		"duplicate answer address":        `{"status":"ok","answers":[{"address":"11.0.0.1","family":"ipv4"},{"address":"11.0.0.1","family":"ipv4"}],"families":{"ipv4":"answers","ipv6":"no_data"}}`,
+		"unknown envelope status":         `{"status":"error"}`,
+		"too many answers":                encodeResolveReply(t, overCap, map[string]string{"ipv4": "answers", "ipv6": "no_data"}),
+	}
+	for name, raw := range malformed {
 		t.Run(name, func(t *testing.T) {
 			if _, err := parseResolveReply([]byte(raw)); !errors.Is(err, ErrDeploymentProbeUnavailable) {
 				t.Fatalf("malformed resolve reply accepted: %v", err)

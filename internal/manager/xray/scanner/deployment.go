@@ -31,11 +31,141 @@ const (
 // explicitly instead of substituting a panel-side measurement.
 var ErrDeploymentProbeUnavailable = errors.New("deployment-host measurement unavailable")
 
+// FamilyStatus is the deployment resolver's classification for one address
+// family of a completed resolve observation.
+type FamilyStatus string
+
+const (
+	// FamilyStatusAnswers is a complete, valid, nonempty address set for the
+	// family. Every address of that family is present in Addresses.
+	FamilyStatusAnswers FamilyStatus = "answers"
+	// FamilyStatusNoData is a terminal negative answer for this exact absolute
+	// hostname and family in the deployment resolver view.
+	FamilyStatusNoData FamilyStatus = "no_data"
+	// FamilyStatusUnsupported names an explicit socket-family incapability.
+	// It makes no DNS claim and admits no candidate dial of that family.
+	FamilyStatusUnsupported FamilyStatus = "unsupported"
+	// FamilyStatusUnknown is an empty or ambiguous resolver result with no
+	// terminal proof. It is never accepted as absence.
+	FamilyStatusUnknown FamilyStatus = "unknown"
+	// FamilyStatusError is a failed query or unrelated socket error. It is
+	// never accepted as absence or incapability.
+	FamilyStatusError FamilyStatus = "error"
+)
+
+// Valid reports whether status is one of the five defined family statuses.
+func (s FamilyStatus) Valid() bool {
+	switch s {
+	case FamilyStatusAnswers, FamilyStatusNoData, FamilyStatusUnsupported, FamilyStatusUnknown, FamilyStatusError:
+		return true
+	default:
+		return false
+	}
+}
+
 // ResolveObservation is the deployment host's resolver answer for one
-// candidate, including families the host reports it cannot handle.
+// candidate. Both family statuses are mandatory in a wire observation; only
+// answers carries addresses, and each family's addresses belong to a family
+// whose status is answers.
 type ResolveObservation struct {
-	Addresses           []netip.Addr
-	UnsupportedFamilies []string
+	Addresses  []netip.Addr
+	IPv4Status FamilyStatus
+	IPv6Status FamilyStatus
+}
+
+// StatusFor returns the status recorded for one address family.
+func (o ResolveObservation) StatusFor(family string) FamilyStatus {
+	if family == "ipv4" {
+		return o.IPv4Status
+	}
+	if family == "ipv6" {
+		return o.IPv6Status
+	}
+	return ""
+}
+
+// UnsupportedFamilies derives the presentation list from the per-family
+// statuses; it is never a second wire claim.
+func (o ResolveObservation) UnsupportedFamilies() []string {
+	var families []string
+	if o.IPv4Status == FamilyStatusUnsupported {
+		families = append(families, "ipv4")
+	}
+	if o.IPv6Status == FamilyStatusUnsupported {
+		families = append(families, "ipv6")
+	}
+	return families
+}
+
+// UnresolvedFamilies names families whose lookup produced no terminal answer
+// and therefore could widen the resolved destination.
+func (o ResolveObservation) UnresolvedFamilies() []string {
+	var families []string
+	for _, entry := range []struct {
+		name   string
+		status FamilyStatus
+	}{{"ipv4", o.IPv4Status}, {"ipv6", o.IPv6Status}} {
+		if entry.status == FamilyStatusUnknown || entry.status == FamilyStatusError || !entry.status.Valid() {
+			families = append(families, entry.name)
+		}
+	}
+	return families
+}
+
+// Validate enforces the observation invariants shared by the wire decoder and
+// programmatic callers: both statuses are defined, addresses are canonical,
+// unique and capped, and only a family whose status is answers carries any.
+func (o ResolveObservation) Validate() error {
+	if err := o.validateStatuses(); err != nil {
+		return err
+	}
+	counts, err := o.addressCounts()
+	if err != nil {
+		return err
+	}
+	return o.validateAnswerPresence(counts)
+}
+
+func (o ResolveObservation) validateStatuses() error {
+	if !o.IPv4Status.Valid() || !o.IPv6Status.Valid() {
+		return errors.New("deployment resolve observation has missing or unknown family status")
+	}
+	return nil
+}
+
+func (o ResolveObservation) addressCounts() (map[string]int, error) {
+	if len(o.Addresses) > maxDNSAnswers {
+		return nil, errors.New("deployment resolve observation exceeds answer cap")
+	}
+	seen := make(map[netip.Addr]struct{}, len(o.Addresses))
+	counts := map[string]int{}
+	for _, address := range o.Addresses {
+		if !address.IsValid() || address.Is4In6() || address.Zone() != "" {
+			return nil, errors.New("deployment resolve observation has invalid address")
+		}
+		if _, duplicate := seen[address]; duplicate {
+			return nil, errors.New("deployment resolve observation repeats an address")
+		}
+		seen[address] = struct{}{}
+		family := addressFamilyLabel(address)
+		if o.StatusFor(family) != FamilyStatusAnswers {
+			return nil, errors.New("deployment resolve observation carries addresses for a non-answers family")
+		}
+		counts[family]++
+	}
+	return counts, nil
+}
+
+func (o ResolveObservation) validateAnswerPresence(counts map[string]int) error {
+	for _, entry := range []struct {
+		name   string
+		status FamilyStatus
+	}{{"ipv4", o.IPv4Status}, {"ipv6", o.IPv6Status}} {
+		if entry.status == FamilyStatusAnswers && counts[entry.name] == 0 {
+			return errors.New("deployment resolve observation answers family carries no address")
+		}
+	}
+	return nil
 }
 
 // AddressMeasurement is one native server-side observation for an address.
@@ -72,14 +202,37 @@ type DeploymentProbe interface {
 // with the helper source delivered on standard input.
 type DeploymentExecFunc func(ctx context.Context, command, script string) (stdout, stderr string, exitCode int, err error)
 
+// DeploymentCommandFunc runs one bounded shell command on the deployment host
+// over the same scan-owned transport. It is used only to confirm a terminal
+// per-family negative answer with the deployment host's own DNS utility.
+type DeploymentCommandFunc func(ctx context.Context, command string) (stdout, stderr string, exitCode int, err error)
+
 // SSHDeploymentProbe runs the bounded deployment-host helper through SSH exec.
 type SSHDeploymentProbe struct {
-	exec DeploymentExecFunc
+	exec    DeploymentExecFunc
+	runHost DeploymentCommandFunc
 }
 
 // NewSSHDeploymentProbe builds the one bounded server-side measurement path.
 func NewSSHDeploymentProbe(exec DeploymentExecFunc) *SSHDeploymentProbe {
 	return &SSHDeploymentProbe{exec: exec}
+}
+
+// WithHostCommandRunner supplies the bounded command runner used to confirm a
+// per-family terminal negative answer with the deployment resolver view.
+func (p *SSHDeploymentProbe) WithHostCommandRunner(run DeploymentCommandFunc) *SSHDeploymentProbe {
+	if p != nil {
+		p.runHost = run
+	}
+	return p
+}
+
+type deploymentHostRunner struct {
+	run DeploymentCommandFunc
+}
+
+func (r deploymentHostRunner) RunCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	return r.run(ctx, cmd)
 }
 
 // deploymentCommand builds the fixed helper invocation. Every argument is
@@ -134,7 +287,62 @@ func (p *SSHDeploymentProbe) Resolve(ctx context.Context, domain string) (Resolv
 	if err != nil {
 		return ResolveObservation{}, err
 	}
-	return parseResolveReply(raw)
+	observation, err := parseResolveReply(raw)
+	if err != nil {
+		return ResolveObservation{}, err
+	}
+	if err := p.confirmUnknownFamilies(ctx, domain, &observation); err != nil {
+		return ResolveObservation{}, err
+	}
+	return observation, nil
+}
+
+// confirmUnknownFamilies proves a terminal negative answer for a family the
+// helper could not classify by querying the same deployment host resolver
+// view with the existing per-family parser. A family that stays unproven
+// remains unknown so callers refuse it rather than treating it as empty.
+func (p *SSHDeploymentProbe) confirmUnknownFamilies(ctx context.Context, domain string, observation *ResolveObservation) error {
+	if p.runHost == nil {
+		return nil
+	}
+	runner := deploymentHostRunner{run: p.runHost}
+	for _, entry := range []struct {
+		label  addressFamily
+		status *FamilyStatus
+	}{{addressFamilyV4, &observation.IPv4Status}, {addressFamilyV6, &observation.IPv6Status}} {
+		if *entry.status != FamilyStatusUnknown {
+			continue
+		}
+		if err := p.confirmFamilyTerminalNegative(ctx, runner, domain, entry.label, entry.status); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *SSHDeploymentProbe) confirmFamilyTerminalNegative(ctx context.Context, runner hostCommandRunner, domain string, label addressFamily, status *FamilyStatus) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tool, err := detectHostResolverTool(ctx, runner)
+	if err != nil {
+		return confirmationContextError(ctx)
+	}
+	ips, err := lookupAddressFamilyOnHost(ctx, runner, tool, domain, label)
+	if err != nil {
+		return confirmationContextError(ctx)
+	}
+	if len(ips) == 0 {
+		*status = FamilyStatusNoData
+	}
+	return nil
+}
+
+func confirmationContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func resolveTimeoutMS(ctx context.Context) int64 {

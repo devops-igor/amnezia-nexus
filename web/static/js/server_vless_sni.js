@@ -30,6 +30,11 @@ const VLESS_SNI_REJECTED_STATUS_BADGES = {
 function vlessSniResultClass(result) {
     const status = (result && typeof result.status === 'string') ? result.status : '';
     if (status === 'ok') return 'compatible';
+    // A partial observation retained good per-IP samples but did not establish
+    // the full resolved destination. It is visible diagnostic evidence only:
+    // never a compatible choice and never a conclusive rejection, even when
+    // its representative sample completed a negotiation.
+    if (status === 'partial_evidence') return 'inconclusive';
     if (VLESS_SNI_REJECTED_STATUSES.indexOf(status) !== -1) return 'rejected';
     // A completed negotiation is conclusive evidence unless the X25519 retry
     // was inconclusive; a dial, DNS, cancelled or unknown failure measured no
@@ -481,7 +486,7 @@ function vlessSniSelectedEvidence() {
     const input = vlessSniEl('installVlessSni');
     if (!input || String(input.value || '').trim() !== vlessSniSelected) return null;
     const result = vlessSniResults(vlessSniReport).find(function(r) {
-        return r && r.domain === vlessSniSelected && r.status === 'ok';
+        return r && r.domain === vlessSniSelected && vlessSniResultClass(r) === 'compatible';
     });
     if (!result) return null;
     return {

@@ -12,9 +12,14 @@ import (
 )
 
 type deploymentResolveReply struct {
-	Status              string                    `json:"status"`
-	Answers             []deploymentResolveAnswer `json:"answers,omitempty"`
-	UnsupportedFamilies []string                  `json:"unsupported_families,omitempty"`
+	Status   string                     `json:"status"`
+	Answers  *[]deploymentResolveAnswer `json:"answers"`
+	Families *deploymentResolveFamilies `json:"families"`
+}
+
+type deploymentResolveFamilies struct {
+	IPv4 *string `json:"ipv4"`
+	IPv6 *string `json:"ipv6"`
 }
 
 type deploymentResolveAnswer struct {
@@ -57,48 +62,156 @@ func deploymentReplyMalformed(kind string) error {
 }
 
 func parseResolveReply(raw []byte) (ResolveObservation, error) {
+	if err := rejectDuplicateJSONKeys(raw); err != nil {
+		return ResolveObservation{}, deploymentReplyMalformed("resolve")
+	}
 	var reply deploymentResolveReply
 	if err := decodeDeploymentReply(raw, &reply); err != nil {
 		return ResolveObservation{}, deploymentReplyMalformed("resolve")
 	}
 	switch reply.Status {
 	case "ok":
-		return parseResolvedAnswers(reply)
+		return parseResolvedObservation(reply)
 	case "dns_failed":
-		return ResolveObservation{}, errCandidateDNS
-	case "family_unsupported":
-		families, ok := validateFamilies(reply.UnsupportedFamilies)
-		if !ok || len(families) == 0 || len(reply.Answers) != 0 {
+		if reply.Answers != nil || reply.Families != nil {
 			return ResolveObservation{}, deploymentReplyMalformed("resolve")
 		}
-		return ResolveObservation{UnsupportedFamilies: families}, nil
+		return ResolveObservation{}, errCandidateDNS
 	default:
 		return ResolveObservation{}, deploymentReplyMalformed("resolve")
 	}
 }
 
-func parseResolvedAnswers(reply deploymentResolveReply) (ResolveObservation, error) {
-	if len(reply.Answers) == 0 || len(reply.Answers) > maxDNSAnswers {
+func parseResolvedObservation(reply deploymentResolveReply) (ResolveObservation, error) {
+	ipv4, ipv6, err := parseResolveFamilies(reply.Families)
+	if err != nil {
+		return ResolveObservation{}, err
+	}
+	answers, err := parseResolveAnswers(reply.Answers)
+	if err != nil {
+		return ResolveObservation{}, err
+	}
+	observation := ResolveObservation{Addresses: answers, IPv4Status: ipv4, IPv6Status: ipv6}
+	if err := observation.Validate(); err != nil {
 		return ResolveObservation{}, deploymentReplyMalformed("resolve")
 	}
-	answers := make([]netip.Addr, 0, len(reply.Answers))
-	seen := make(map[netip.Addr]bool, len(reply.Answers))
-	for _, answer := range reply.Answers {
+	return observation, nil
+}
+
+func parseResolveFamilies(families *deploymentResolveFamilies) (FamilyStatus, FamilyStatus, error) {
+	if families == nil || families.IPv4 == nil || families.IPv6 == nil {
+		return "", "", deploymentReplyMalformed("resolve")
+	}
+	ipv4 := FamilyStatus(*families.IPv4)
+	ipv6 := FamilyStatus(*families.IPv6)
+	if !ipv4.Valid() || !ipv6.Valid() {
+		return "", "", deploymentReplyMalformed("resolve")
+	}
+	return ipv4, ipv6, nil
+}
+
+func parseResolveAnswers(rawAnswers *[]deploymentResolveAnswer) ([]netip.Addr, error) {
+	if rawAnswers == nil {
+		return nil, deploymentReplyMalformed("resolve")
+	}
+	answers := *rawAnswers
+	if len(answers) > maxDNSAnswers {
+		return nil, deploymentReplyMalformed("resolve")
+	}
+	parsed := make([]netip.Addr, 0, len(answers))
+	for _, answer := range answers {
 		address, ok := parseResolvedAnswer(answer)
 		if !ok {
-			return ResolveObservation{}, deploymentReplyMalformed("resolve")
+			return nil, deploymentReplyMalformed("resolve")
 		}
-		if seen[address] {
-			continue
-		}
-		seen[address] = true
-		answers = append(answers, address)
+		parsed = append(parsed, address)
 	}
-	families, ok := validateFamilies(reply.UnsupportedFamilies)
+	return parsed, nil
+}
+
+// rejectDuplicateJSONKeys refuses any object that repeats a member name, at
+// any depth. Go's decoder otherwise keeps the last value, which would let a
+// conflicting status or family silently replace the earlier one.
+func rejectDuplicateJSONKeys(raw []byte) error {
+	scanner := &duplicateKeyScanner{decoder: json.NewDecoder(bytes.NewReader(raw))}
+	scanner.decoder.UseNumber()
+	if err := scanner.walk(); err != nil {
+		return err
+	}
+	if _, err := scanner.decoder.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+type duplicateKeyScanner struct {
+	decoder *json.Decoder
+}
+
+func (s *duplicateKeyScanner) walk() error {
+	token, err := s.decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := token.(json.Delim)
 	if !ok {
-		return ResolveObservation{}, deploymentReplyMalformed("resolve")
+		return nil
 	}
-	return ResolveObservation{Addresses: answers, UnsupportedFamilies: families}, nil
+	switch delim {
+	case '{':
+		return s.walkObject()
+	case '[':
+		return s.walkArray()
+	default:
+		return errors.New("unexpected JSON delimiter")
+	}
+}
+
+func (s *duplicateKeyScanner) walkObject() error {
+	seen := map[string]bool{}
+	for s.decoder.More() {
+		key, err := s.objectKey()
+		if err != nil {
+			return err
+		}
+		if seen[key] {
+			return fmt.Errorf("duplicate JSON member %q", key)
+		}
+		seen[key] = true
+		if err := s.walk(); err != nil {
+			return err
+		}
+	}
+	return s.expectDelimiter('}')
+}
+
+func (s *duplicateKeyScanner) objectKey() (string, error) {
+	keyToken, err := s.decoder.Token()
+	if err != nil {
+		return "", err
+	}
+	key, ok := keyToken.(string)
+	if !ok {
+		return "", errors.New("object member name is not a string")
+	}
+	return key, nil
+}
+
+func (s *duplicateKeyScanner) walkArray() error {
+	for s.decoder.More() {
+		if err := s.walk(); err != nil {
+			return err
+		}
+	}
+	return s.expectDelimiter(']')
+}
+
+func (s *duplicateKeyScanner) expectDelimiter(expected rune) error {
+	closing, err := s.decoder.Token()
+	if err != nil || closing != json.Delim(expected) {
+		return errors.New("unterminated JSON container")
+	}
+	return nil
 }
 
 func parseResolvedAnswer(answer deploymentResolveAnswer) (netip.Addr, bool) {
@@ -113,22 +226,6 @@ func parseResolvedAnswer(answer deploymentResolveAnswer) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return address, true
-}
-
-func validateFamilies(raw []string) ([]string, bool) {
-	if len(raw) == 0 {
-		return nil, true
-	}
-	out := make([]string, 0, len(raw))
-	for _, family := range raw {
-		if family != "ipv4" && family != "ipv6" {
-			return nil, false
-		}
-		if !containsString(out, family) {
-			out = append(out, family)
-		}
-	}
-	return out, true
 }
 
 func containsString(values []string, target string) bool {

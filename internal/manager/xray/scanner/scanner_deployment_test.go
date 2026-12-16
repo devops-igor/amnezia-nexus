@@ -20,7 +20,7 @@ func TestScanSNIMultipleAddressesCarryNativeObservations(t *testing.T) {
 	var measured []netip.Addr
 	deployment := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{Addresses: addresses}, nil
+			return answerObservation(addresses), nil
 		},
 		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 			measured = append(measured, address)
@@ -87,7 +87,7 @@ func TestScanSNIBoundsTestedAnswers(t *testing.T) {
 	}
 	deployment := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{Addresses: addresses}, nil
+			return answerObservation(addresses), nil
 		},
 	}
 	options := stubScanOptions(t, deployment, scanFixtureDomain)
@@ -96,8 +96,8 @@ func TestScanSNIBoundsTestedAnswers(t *testing.T) {
 		t.Fatalf("bounded report=%+v err=%v", report, err)
 	}
 	row := report.Results[0]
-	if row.Status != "ok" || deployment.measuredCount() != maxMeasuredAddresses || len(row.Addresses) != maxMeasuredAddresses {
-		t.Fatalf("row=%+v measured=%d, want %d tested addresses", row, deployment.measuredCount(), maxMeasuredAddresses)
+	if row.Status != "partial_evidence" || deployment.measuredCount() != maxMeasuredAddresses || len(row.Addresses) != maxMeasuredAddresses {
+		t.Fatalf("row=%+v measured=%d, want %d tested addresses with partial destination evidence", row, deployment.measuredCount(), maxMeasuredAddresses)
 	}
 	if row.SampleCount != maxMeasuredAddresses {
 		t.Fatalf("sample_count = %d, want %d", row.SampleCount, maxMeasuredAddresses)
@@ -107,7 +107,7 @@ func TestScanSNIBoundsTestedAnswers(t *testing.T) {
 	// before any per-address measurement request.
 	unsafe := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{Addresses: []netip.Addr{scanFixtureAddress, netip.MustParseAddr("3001::9")}}, nil
+			return answerObservation([]netip.Addr{scanFixtureAddress, netip.MustParseAddr("3001::9")}), nil
 		},
 		measure: func(context.Context, string, netip.Addr, time.Duration) (AddressMeasurement, error) {
 			t.Fatal("unsafe answer reached measurement")
@@ -126,7 +126,7 @@ func TestScanSNIMixedFamilyUnsupportedIsNotAFailure(t *testing.T) {
 	ipv4 := netip.MustParseAddr("11.0.0.1")
 	deployment := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{Addresses: []netip.Addr{ipv6, ipv4}}, nil
+			return answerObservation([]netip.Addr{ipv6, ipv4}), nil
 		},
 		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 			if address == ipv6 {
@@ -142,8 +142,8 @@ func TestScanSNIMixedFamilyUnsupportedIsNotAFailure(t *testing.T) {
 		t.Fatalf("mixed family report=%+v err=%v", report, err)
 	}
 	row := report.Results[0]
-	if report.Outcome != OutcomeMeasured || row.Status != "ok" || row.RTTMS == nil || *row.RTTMS != 5 {
-		t.Fatalf("mixed family row=%+v outcome=%s, want the IPv4 observation to stay compatible", row, report.Outcome)
+	if report.Outcome != OutcomePartial || row.Status != "partial_evidence" || row.RTTMS == nil || *row.RTTMS != 5 {
+		t.Fatalf("mixed family row=%+v outcome=%s, want the IPv4 observation retained as partial evidence rather than rejected", row, report.Outcome)
 	}
 	if len(row.Addresses) != 2 || row.Addresses[0].Status != "family_unsupported" ||
 		row.Addresses[0].Reason != "IPv6 is not available on the deployment host" || row.Addresses[0].ConnectMS != nil ||
@@ -162,7 +162,7 @@ func TestScanSNIIPv6OnlyUnsupportedFamilyIsExplicit(t *testing.T) {
 	ipv6 := netip.MustParseAddr("2600::9")
 	deployment := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{Addresses: []netip.Addr{ipv6}}, nil
+			return answerObservation([]netip.Addr{ipv6}), nil
 		},
 		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 			return deploymentFamilyUnsupported(address), nil
@@ -196,10 +196,7 @@ func TestScanSNIIPv6OnlyUnsupportedFamilyIsExplicit(t *testing.T) {
 func TestScanSNIResolverUnsupportedFamilyIsRecorded(t *testing.T) {
 	deployment := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{
-				Addresses:           []netip.Addr{scanFixtureAddress},
-				UnsupportedFamilies: []string{"ipv6"},
-			}, nil
+			return answerObservation([]netip.Addr{scanFixtureAddress}, "ipv6"), nil
 		},
 	}
 	report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), stubScanOptions(t, deployment, scanFixtureDomain))
@@ -217,7 +214,7 @@ func TestScanSNIResolverUnsupportedFamilyIsRecorded(t *testing.T) {
 	// requested and the row says family_unsupported explicitly.
 	none := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{UnsupportedFamilies: []string{"ipv4", "ipv6"}}, nil
+			return ResolveObservation{IPv4Status: FamilyStatusUnsupported, IPv6Status: FamilyStatusUnsupported}, nil
 		},
 		measure: func(context.Context, string, netip.Addr, time.Duration) (AddressMeasurement, error) {
 			t.Fatal("unsupported families reached measurement")

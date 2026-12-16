@@ -22,6 +22,11 @@ type gateTestPeer struct {
 	holdCommand string
 	holdRelease chan struct{}
 	seen        chan string
+	openGate    chan struct{}
+	rejectOpen  bool
+	execHold    chan struct{}
+	rejectExec  bool
+	omitExit    bool
 }
 
 func startGateTestPeer(t *testing.T) (*gateTestPeer, *gossh.Client) {
@@ -52,6 +57,20 @@ func startGateTestPeer(t *testing.T) (*gateTestPeer, *gossh.Client) {
 		for next := range channels {
 			if next.ChannelType() != "session" {
 				_ = next.Reject(gossh.UnknownChannelType, "session only")
+				continue
+			}
+			peer.mu.Lock()
+			openGate := peer.openGate
+			rejectOpen := peer.rejectOpen
+			peer.mu.Unlock()
+			if openGate != nil {
+				<-openGate
+			}
+			if rejectOpen {
+				peer.mu.Lock()
+				peer.refused++
+				peer.mu.Unlock()
+				_ = next.Reject(gossh.Prohibited, "capacity")
 				continue
 			}
 			if !peer.admit() {
@@ -132,7 +151,21 @@ func (p *gateTestPeer) serveSession(next gossh.NewChannel) {
 			continue
 		}
 		var payload struct{ Command string }
-		if gossh.Unmarshal(request.Payload, &payload) != nil || request.Reply(true, nil) != nil {
+		if gossh.Unmarshal(request.Payload, &payload) != nil {
+			return
+		}
+		p.mu.Lock()
+		execHold := p.execHold
+		rejectExec := p.rejectExec
+		p.mu.Unlock()
+		if execHold != nil {
+			<-execHold
+		}
+		if rejectExec {
+			_ = request.Reply(false, nil)
+			return
+		}
+		if request.Reply(true, nil) != nil {
 			return
 		}
 		select {
@@ -142,12 +175,15 @@ func (p *gateTestPeer) serveSession(next gossh.NewChannel) {
 		p.mu.Lock()
 		hold := p.holdCommand
 		releaseHold := p.holdRelease
+		omitExit := p.omitExit
 		p.mu.Unlock()
 		if hold != "" && strings.Contains(payload.Command, hold) {
 			<-releaseHold
 		}
 		_, _ = channel.Write([]byte("ok"))
-		_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{0}))
+		if !omitExit {
+			_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{0}))
+		}
 		// A conforming peer frees its session slot before it reports the
 		// terminal channel close, so a client that observes the close also
 		// observes the freed capacity.

@@ -303,8 +303,10 @@ func TestDeploymentProbeParseReplies(t *testing.T) {
 		}
 	})
 	t.Run("resolver family unsupported", func(t *testing.T) {
-		observation, err := parseResolveReply([]byte(`{"status":"family_unsupported","unsupported_families":["ipv6"]}`))
-		if err != nil || len(observation.Addresses) != 0 || len(observation.UnsupportedFamilies) != 1 || observation.UnsupportedFamilies[0] != "ipv6" {
+		observation, err := parseResolveReply([]byte(`{"status":"ok","answers":[{"address":"11.0.0.1","family":"ipv4"}],"families":{"ipv4":"answers","ipv6":"unsupported"}}`))
+		if err != nil || len(observation.Addresses) != 1 || observation.IPv4Status != FamilyStatusAnswers ||
+			observation.IPv6Status != FamilyStatusUnsupported || len(observation.UnsupportedFamilies()) != 1 ||
+			observation.UnsupportedFamilies()[0] != "ipv6" {
 			t.Fatalf("observation=%+v err=%v", observation, err)
 		}
 	})
@@ -387,7 +389,7 @@ func TestDeploymentProbeExecutionFailuresAreUnavailable(t *testing.T) {
 		var gotCommand, gotScript string
 		probe := NewSSHDeploymentProbe(func(_ context.Context, command, script string) (string, string, int, error) {
 			gotCommand, gotScript = command, script
-			return `{"status":"family_unsupported","unsupported_families":["ipv6"]}`, "", 0, nil
+			return `{"status":"ok","answers":[{"address":"11.0.0.1","family":"ipv4"}],"families":{"ipv4":"answers","ipv6":"unsupported"}}`, "", 0, nil
 		})
 		if _, err := probe.Resolve(context.Background(), scanFixtureDomain); err != nil {
 			t.Fatalf("Resolve: %v", err)
@@ -428,7 +430,7 @@ type scriptDeployment struct {
 }
 
 func (d *scriptDeployment) Resolve(context.Context, string) (ResolveObservation, error) {
-	return ResolveObservation{Addresses: d.addresses}, nil
+	return answerObservation(d.addresses), nil
 }
 
 func (d *scriptDeployment) Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration) (AddressMeasurement, error) {

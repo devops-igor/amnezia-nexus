@@ -103,18 +103,18 @@ func (s *scanDeploymentStub) Measure(context.Context, string, netip.Addr, time.D
 
 func TestResolveDeploymentScanInfrastructureFailsClosed(t *testing.T) {
 	ctx := t.Context()
-	if _, err := resolveDeploymentScanInfrastructure(ctx, []string{"managed.example.test"}, nil, nil); err == nil {
+	if _, _, err := resolveDeploymentScanInfrastructure(ctx, []string{"managed.example.test"}, nil, nil); err == nil {
 		t.Fatal("nil deployment resolver must fail closed")
 	}
 	literal := &scanDeploymentStub{}
-	excluded, err := resolveDeploymentScanInfrastructure(ctx, []string{"[2601:3::1]:443"}, nil, literal)
-	if err != nil || len(excluded) != 0 || literal.calls != 0 {
-		t.Fatalf("literal managed endpoint excluded=%v err=%v calls=%d, want no resolver call", excluded, err, literal.calls)
+	excluded, unsupported, err := resolveDeploymentScanInfrastructure(ctx, []string{"[2601:3::1]:443"}, nil, literal)
+	if err != nil || len(excluded) != 0 || len(unsupported) != 0 || literal.calls != 0 {
+		t.Fatalf("literal managed endpoint excluded=%v unsupported=%v err=%v calls=%d, want no resolver call", excluded, unsupported, err, literal.calls)
 	}
 	valid := &scanDeploymentStub{resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
-		return scanner.ResolveObservation{Addresses: []netip.Addr{netip.MustParseAddr("11.0.0.2")}}, nil
+		return scanner.ResolveObservation{Addresses: []netip.Addr{netip.MustParseAddr("11.0.0.2")}, IPv4Status: scanner.FamilyStatusAnswers, IPv6Status: scanner.FamilyStatusNoData}, nil
 	}}
-	excluded, err = resolveDeploymentScanInfrastructure(ctx, []string{"managed.example.test:22"}, nil, valid)
+	excluded, _, err = resolveDeploymentScanInfrastructure(ctx, []string{"managed.example.test:22"}, nil, valid)
 	if err != nil || len(excluded) != 1 || !scanner.DestinationAllowed(netip.MustParseAddr("11.0.0.3"), excluded) ||
 		scanner.DestinationAllowed(netip.MustParseAddr("11.0.0.2"), excluded) {
 		t.Fatalf("deployment-view exclusion=%v err=%v, want 11.0.0.2 excluded only", excluded, err)
@@ -125,14 +125,16 @@ func TestResolveDeploymentScanInfrastructureFailsClosed(t *testing.T) {
 	// enough and the managed IPv4 address stays excluded.
 	ipv4Only := &scanDeploymentStub{resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
 		return scanner.ResolveObservation{
-			Addresses:           []netip.Addr{netip.MustParseAddr("11.0.0.2")},
-			UnsupportedFamilies: []string{"ipv6"},
+			Addresses:  []netip.Addr{netip.MustParseAddr("11.0.0.2")},
+			IPv4Status: scanner.FamilyStatusAnswers,
+			IPv6Status: scanner.FamilyStatusUnsupported,
 		}, nil
 	}}
-	excluded, err = resolveDeploymentScanInfrastructure(ctx, []string{"managed.example.test"}, nil, ipv4Only)
-	if err != nil || len(excluded) != 1 || scanner.DestinationAllowed(netip.MustParseAddr("11.0.0.2"), excluded) ||
+	excluded, unsupported, err = resolveDeploymentScanInfrastructure(ctx, []string{"managed.example.test"}, nil, ipv4Only)
+	if err != nil || len(excluded) != 1 || len(unsupported) != 1 || unsupported[0] != "ipv6" ||
+		scanner.DestinationAllowed(netip.MustParseAddr("11.0.0.2"), excluded) ||
 		!scanner.DestinationAllowed(netip.MustParseAddr("11.0.0.3"), excluded) {
-		t.Fatalf("IPv4-only host exclusion=%v err=%v, want the complete IPv4 answer excluded", excluded, err)
+		t.Fatalf("IPv4-only host exclusion=%v unsupported=%v err=%v, want the complete IPv4 answer excluded", excluded, unsupported, err)
 	}
 	tooMany := make([]netip.Addr, maxManagedScanAnswers+1)
 	for i := range tooMany {
@@ -142,26 +144,56 @@ func TestResolveDeploymentScanInfrastructureFailsClosed(t *testing.T) {
 		"resolve error": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
 			return scanner.ResolveObservation{}, errors.New("offline fixture")
 		}},
-		"no addresses": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
+		"missing family status": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
 			return scanner.ResolveObservation{}, nil
 		}},
-		"unsupported family only": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
-			return scanner.ResolveObservation{UnsupportedFamilies: []string{"ipv6"}}, nil
+		"unknown measurable family": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
+			return scanner.ResolveObservation{IPv4Status: scanner.FamilyStatusUnknown, IPv6Status: scanner.FamilyStatusUnsupported}, nil
 		}},
-		"contradictory unsupported family": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
+		"error measurable family": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
+			return scanner.ResolveObservation{IPv4Status: scanner.FamilyStatusError, IPv6Status: scanner.FamilyStatusUnsupported}, nil
+		}},
+		"contradictory address for unsupported family": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
 			return scanner.ResolveObservation{
-				Addresses:           []netip.Addr{netip.MustParseAddr("2601:2::1")},
-				UnsupportedFamilies: []string{"ipv6"},
+				Addresses:  []netip.Addr{netip.MustParseAddr("2601:2::1")},
+				IPv4Status: scanner.FamilyStatusNoData,
+				IPv6Status: scanner.FamilyStatusUnsupported,
 			}, nil
 		}},
 		"too many answers": {resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
-			return scanner.ResolveObservation{Addresses: tooMany}, nil
+			return scanner.ResolveObservation{Addresses: tooMany, IPv4Status: scanner.FamilyStatusAnswers, IPv6Status: scanner.FamilyStatusNoData}, nil
 		}},
 	}
 	for name, deployment := range refusals {
 		t.Run(name, func(t *testing.T) {
-			if _, err := resolveDeploymentScanInfrastructure(ctx, []string{"managed.example.test"}, nil, deployment); err == nil {
+			if _, _, err := resolveDeploymentScanInfrastructure(ctx, []string{"managed.example.test"}, nil, deployment); err == nil {
 				t.Fatal("incomplete deployment-view managed inventory must fail closed")
+			}
+		})
+	}
+	completeObs := scanner.ResolveObservation{
+		Addresses: []netip.Addr{netip.MustParseAddr("11.0.0.2")}, IPv4Status: scanner.FamilyStatusAnswers, IPv6Status: scanner.FamilyStatusNoData,
+	}
+	unsupportedObs := scanner.ResolveObservation{IPv4Status: scanner.FamilyStatusUnsupported, IPv6Status: scanner.FamilyStatusNoData}
+	for _, tc := range []struct {
+		name   string
+		first  scanner.ResolveObservation
+		second scanner.ResolveObservation
+	}{
+		{"complete then unsupported family", completeObs, unsupportedObs},
+		{"unsupported then complete family", unsupportedObs, completeObs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			crossHost := &scanDeploymentStub{resolve: func(context.Context, string) (scanner.ResolveObservation, error) {
+				calls++
+				if calls == 1 {
+					return tc.first, nil
+				}
+				return tc.second, nil
+			}}
+			if _, _, err := resolveDeploymentScanInfrastructure(ctx, []string{"first.example.test", "second.example.test"}, nil, crossHost); err == nil {
+				t.Fatal("contradictory socket-family evidence across managed names must fail closed")
 			}
 		})
 	}

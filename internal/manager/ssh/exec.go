@@ -377,52 +377,6 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string, r
 	return code, err, false
 }
 
-// SessionGate bounds how many session channels one SSH connection may hold at
-// once, counting a session until its channel has actually been closed. A
-// transient peer capacity refusal is surfaced as ErrSessionUnavailable.
-type SessionGate struct {
-	tokens chan struct{}
-}
-
-// NewSessionGate creates a gate that admits at most limit simultaneous
-// sessions. The limit is clamped to at least one.
-func NewSessionGate(limit int) *SessionGate {
-	if limit < 1 {
-		limit = 1
-	}
-	gate := &SessionGate{tokens: make(chan struct{}, limit)}
-	for range limit {
-		gate.tokens <- struct{}{}
-	}
-	return gate
-}
-
-// Run executes one command while holding a gate token. The token is returned
-// only after the session channel, including an abandoned session's cleanup,
-// has been closed, so consecutive sessions never overlap on the transport's
-// capacity accounting.
-func (g *SessionGate) Run(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader) (stdout string, stderr string, exitCode int, err error) {
-	if g == nil {
-		return RunSession(ctx, client, cmd, stdin)
-	}
-	if client == nil {
-		return "", "", -1, ErrNotConnected
-	}
-	if err := ctx.Err(); err != nil {
-		return "", "", -1, err
-	}
-	select {
-	case <-g.tokens:
-	case <-ctx.Done():
-		return "", "", -1, ctx.Err()
-	}
-	if err := ctx.Err(); err != nil {
-		g.tokens <- struct{}{}
-		return "", "", -1, err
-	}
-	return runSession(ctx, client, cmd, stdin, func() { g.tokens <- struct{}{} })
-}
-
 // RunSession executes a command on an SSH client with context cancellation, stdin support, and exit code capture.
 //
 // The command is opened, dispatched and awaited as separate phases, and the

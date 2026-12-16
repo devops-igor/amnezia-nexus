@@ -118,7 +118,7 @@ func TestDeploymentScanWorkerPool(t *testing.T) {
 			if domain == "nonexistent.domain.test" {
 				return ResolveObservation{}, errCandidateDNS
 			}
-			return ResolveObservation{Addresses: []netip.Addr{scanFixtureAddress}}, nil
+			return answerObservation([]netip.Addr{scanFixtureAddress}), nil
 		},
 		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 			failed := deploymentConnectFailed(address, "tcp dial failed")

@@ -64,7 +64,7 @@ type ScanResult struct {
 	PassedGeoFilter     bool                 `json:"passed_geo_filter"`
 	ProximityScore      int                  `json:"proximity_score,omitempty"`
 	SampleCount         int                  `json:"sample_count,omitempty"`
-	Status              string               `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "rejected_destination", "family_unsupported", "measurement_unavailable", "canceled"
+	Status              string               `json:"status"` // "ok", "partial_evidence", "rejected_geo_mismatch", "tls_failed", "dns_failed", "rejected_destination", "family_unsupported", "measurement_unavailable", "canceled"
 	Reason              string               `json:"reason,omitempty"`
 	Addresses           []AddressMeasurement `json:"addresses,omitempty"`
 	UnsupportedFamilies []string             `json:"unsupported_families,omitempty"`
@@ -88,6 +88,17 @@ type ScanReport struct {
 	Results       []ScanResult `json:"results"`
 }
 
+// CandidateAdmission is the capacity owner's readiness answer for the next
+// native candidate: the session lane is reusable (or has been replaced and its
+// managed exclusions rebuilt) and a first session was accepted for this
+// candidate's resolve. Release runs when the candidate finishes, including on
+// early cancellation, before the next candidate is admitted.
+type CandidateAdmission struct {
+	Release             func()
+	Excluded            []netip.Prefix
+	UnsupportedFamilies []string
+}
+
 // ScannerOptions configures the worker pool and candidate selection.
 //
 //nolint:revive
@@ -96,9 +107,13 @@ type ScannerOptions struct {
 	Timeout     time.Duration
 	Inventory   TargetInventory
 	Excluded    []netip.Prefix
-	GeoDB       *geodb.GeoDB
-	RootCAs     *x509.CertPool
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// AdmitCandidate, when set, runs before a native deployment candidate's
+	// own timeout starts. Its exclusion snapshot replaces Excluded for that
+	// candidate and its UnsupportedFamilies are folded into admission.
+	AdmitCandidate func(ctx context.Context) (CandidateAdmission, error)
+	GeoDB          *geodb.GeoDB
+	RootCAs        *x509.CertPool
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 	// LookupIP defaults to the panel resolver; only TCP is tunneled in this scan.
 	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
 	// ResolveDomain resolves a candidate domain to addresses. When set it takes
@@ -242,26 +257,41 @@ func probeCandidates(ctx context.Context, serverIP netip.Addr, opts ScannerOptio
 }
 
 func scanOutcome(results []ScanResult) Outcome {
-	var compatible, conclusive int
-	for _, r := range results {
-		switch {
-		case r.Status == "ok":
-			compatible++
-			conclusive++
-		case r.NegotiationMeasured && !r.CurveInconclusive, r.Status == "rejected_geo_mismatch", r.Status == "rejected_destination":
-			conclusive++
-		}
-	}
+	counts := countScanOutcomes(results)
 	switch {
-	case conclusive == 0:
-		return OutcomeFailed
-	case compatible == len(results):
+	case len(results) > 0 && counts.compatible == len(results):
 		return OutcomeMeasured
-	case compatible == 0 && conclusive == len(results):
+	case len(results) > 0 && counts.compatible == 0 && counts.conclusive == len(results):
 		return OutcomeNoCompatibleTarget
+	case counts.partialEvidence > 0:
+		return OutcomePartial
+	case counts.conclusive == 0:
+		return OutcomeFailed
 	default:
 		return OutcomePartial
 	}
+}
+
+type scanOutcomeCounts struct {
+	compatible      int
+	conclusive      int
+	partialEvidence int
+}
+
+func countScanOutcomes(results []ScanResult) scanOutcomeCounts {
+	var counts scanOutcomeCounts
+	for _, r := range results {
+		switch {
+		case r.Status == "ok":
+			counts.compatible++
+			counts.conclusive++
+		case r.Status == "partial_evidence":
+			counts.partialEvidence++
+		case r.NegotiationMeasured && !r.CurveInconclusive, r.Status == "rejected_geo_mismatch", r.Status == "rejected_destination":
+			counts.conclusive++
+		}
+	}
+	return counts
 }
 
 // scanResultRTTMS reads the observed duration for ranking; an absent duration
@@ -669,6 +699,10 @@ const hostResolverProbeCommand = "command -v host 2>/dev/null || command -v dig 
 // treating unknown coverage as complete. Scan evidence and revalidation use
 // one resolver so both describe what the deployment host resolves. Remote
 // stderr is never carried into an error.
+type hostCommandRunner interface {
+	RunCommand(ctx context.Context, cmd string) (stdout string, stderr string, exitCode int, err error)
+}
+
 func ResolveOnHost(client ssh.SSHClient) func(ctx context.Context, host string) ([]net.IP, error) {
 	var (
 		once    sync.Once
@@ -702,8 +736,8 @@ func ResolveOnHost(client ssh.SSHClient) func(ctx context.Context, host string) 
 // detectHostResolverTool selects the deployment-host DNS utility that can
 // report one address family's resolver status. A host with neither utility
 // cannot distinguish an empty family from a failed lookup, so it refuses.
-func detectHostResolverTool(ctx context.Context, client ssh.SSHClient) (hostResolverTool, error) {
-	out, _, code, err := client.RunCommand(ctx, hostResolverProbeCommand)
+func detectHostResolverTool(ctx context.Context, runner hostCommandRunner) (hostResolverTool, error) {
+	out, _, code, err := runner.RunCommand(ctx, hostResolverProbeCommand)
 	if err != nil {
 		return "", fmt.Errorf("probe deployment host resolver utilities: %w", err)
 	}
@@ -745,13 +779,13 @@ func hostFamilyLookupCommand(tool hostResolverTool, host string, family addressF
 // empty family is never inferred from a lookup that did not finish.
 func lookupAddressFamilyOnHost(
 	ctx context.Context,
-	client ssh.SSHClient,
+	runner hostCommandRunner,
 	tool hostResolverTool,
 	host string,
 	family addressFamily,
 ) ([]net.IP, error) {
 	cmd := hostFamilyLookupCommand(tool, host, family)
-	out, _, code, err := client.RunCommand(ctx, cmd)
+	out, _, code, err := runner.RunCommand(ctx, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s on deployment host: %s lookup failed: %w", host, family.description(), err)
 	}

@@ -128,7 +128,7 @@ func TestScanSNIAdmissionBeforeDial(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			deployment := &stubDeployment{
 				resolve: func(context.Context, string) (ResolveObservation, error) {
-					return ResolveObservation{Addresses: tc.ips}, nil
+					return answerObservation(tc.ips), nil
 				},
 				measure: func(context.Context, string, netip.Addr, time.Duration) (AddressMeasurement, error) {
 					t.Fatal("unsafe or over-bound answer reached a measurement request")
@@ -151,7 +151,7 @@ func TestScanSNIAllocatedIPv6AdmitsExactNumericAddress(t *testing.T) {
 	var received []netip.Addr
 	deployment := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{Addresses: []netip.Addr{allocated}}, nil
+			return answerObservation([]netip.Addr{allocated}), nil
 		},
 		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 			received = append(received, address)
@@ -184,7 +184,7 @@ func TestScanSNICancellationAndWorkerLimit(t *testing.T) {
 	}
 	deployment := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{Addresses: []netip.Addr{scanFixtureAddress}}, nil
+			return answerObservation([]netip.Addr{scanFixtureAddress}), nil
 		},
 		measure: func(ctx context.Context, _ string, _ netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 			active.Add(1)

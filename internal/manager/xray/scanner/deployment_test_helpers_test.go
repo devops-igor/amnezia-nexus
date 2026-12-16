@@ -19,6 +19,30 @@ type stubDeployment struct {
 	measured []netip.Addr
 }
 
+func answerObservation(addresses []netip.Addr, unsupported ...string) ResolveObservation {
+	observation := ResolveObservation{
+		Addresses:  append([]netip.Addr(nil), addresses...),
+		IPv4Status: FamilyStatusNoData,
+		IPv6Status: FamilyStatusNoData,
+	}
+	for _, address := range addresses {
+		if address.Unmap().Is4() {
+			observation.IPv4Status = FamilyStatusAnswers
+		} else {
+			observation.IPv6Status = FamilyStatusAnswers
+		}
+	}
+	for _, family := range unsupported {
+		switch family {
+		case "ipv4":
+			observation.IPv4Status = FamilyStatusUnsupported
+		case "ipv6":
+			observation.IPv6Status = FamilyStatusUnsupported
+		}
+	}
+	return observation
+}
+
 func (d *stubDeployment) Resolve(ctx context.Context, domain string) (ResolveObservation, error) {
 	d.mu.Lock()
 	d.resolved = append(d.resolved, domain)
@@ -28,9 +52,9 @@ func (d *stubDeployment) Resolve(ctx context.Context, domain string) (ResolveObs
 	}
 	switch domain {
 	case scanFixtureDomain:
-		return ResolveObservation{Addresses: []netip.Addr{scanFixtureAddress}}, nil
+		return answerObservation([]netip.Addr{scanFixtureAddress}), nil
 	case scanFixtureRejected:
-		return ResolveObservation{Addresses: []netip.Addr{scanFixtureAddress.Next()}}, nil
+		return answerObservation([]netip.Addr{scanFixtureAddress.Next()}), nil
 	default:
 		return ResolveObservation{}, errCandidateDNS
 	}

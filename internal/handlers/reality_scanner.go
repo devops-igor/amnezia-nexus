@@ -9,13 +9,11 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
-	gossh "golang.org/x/crypto/ssh"
 )
 
 const (
@@ -169,69 +167,39 @@ func scanRequestOptions(req ScanRealitySNIRequest) (ScanRealitySNIRequest, []str
 }
 
 func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server, opts scanner.ScannerOptions) (*scanner.ScanReport, error) {
-	// This scan owns the connection. Whole-scan cancellation closes the
-	// transport, while one candidate's timeout cancels only its own helper
-	// invocation so the remaining candidates keep measuring on the same
-	// connection. The helper source arrives on stdin and creates no temporary
-	// files; SSH sessions are owned and closed by ssh.RunSession.
-	sshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	client, err := ssh.DialFromServer(sshCtx, server, h.db)
-	cancel()
-	if errors.Is(err, ssh.ErrProviderAbsent) {
-		return nil, err
-	}
-	if err != nil {
-		return scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), nil
-	}
-	var closeOnce sync.Once
-	closeTransport := func() { closeOnce.Do(func() { _ = client.Close() }) }
-	stop := context.AfterFunc(ctx, closeTransport)
-	defer func() {
-		stop()
-		closeTransport()
-	}()
-	raw := client.GetUnderlyingClient()
-	if raw == nil {
-		return scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), nil
-	}
-	endpoint, err := netip.ParseAddrPort(raw.RemoteAddr().String())
+	// This scan owns one serial connection generation. Whole-scan cancellation
+	// closes the current transport; one candidate's timeout cancels only its
+	// own helper invocation, with the capacity owner transferring the slot to
+	// bounded peer retirement before the next candidate is admitted. The
+	// helper source arrives on stdin and creates no temporary files.
+	lane, report, err := newScanSSHLane(ctx, h, server)
 	if err != nil {
 		return nil, err
 	}
-	gate := ssh.NewSessionGate(maxDeploymentSessionsPerConnection)
-	opts.Deployment = scanner.NewSSHDeploymentProbe(func(execCtx context.Context, command, script string) (string, string, int, error) {
-		return runDeploymentExec(execCtx, gate, raw, command, script)
-	})
-	opts.Excluded, err = h.scanExclusions(ctx, endpoint.Addr(), opts.Deployment)
-	if err != nil {
-		return scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
+	if report != nil {
+		return report, nil
 	}
-	// The connection admits maxDeploymentSessionsPerConnection helper session
-	// at a time, so candidates are serialized to that lane: extra workers would
-	// only queue behind the session gate and spend their own per-candidate
-	// budgets waiting instead of measuring. With one candidate at a time each
-	// candidate starts its budget once the lane reaches it, after any canceled
-	// predecessor's session has been retired. Resolution happens on the
-	// deployment host as part of the same native helper, so no panel-side
-	// resolver or tunnel dial is configured for this scan.
+	defer lane.close()
+	stop := context.AfterFunc(ctx, lane.close)
+	defer stop()
+
+	lane.mu.Lock()
+	gen := lane.current
+	endpoint := gen.endpoint
+	excluded := append([]netip.Prefix(nil), gen.excluded...)
+	lane.mu.Unlock()
+
+	opts.Deployment = lane.deploymentProbe()
+	opts.AdmitCandidate = lane.admitCandidate
+	opts.Excluded = excluded
+	// The connection admits one helper session at a time; candidates are
+	// serialized to that single scan-owned lane. Admission completes the
+	// predecessor's settlement/replacement, managed exclusions and the next
+	// candidate's first accepted session before its budget starts. Resolution
+	// happens on the deployment host as part of the same native helper, so no
+	// panel-side resolver or tunnel dial is configured for this scan.
 	opts.Concurrency = maxDeploymentSessionsPerConnection
 	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
-}
-
-func runDeploymentExec(ctx context.Context, gate *ssh.SessionGate, client *gossh.Client, command, script string) (string, string, int, error) {
-	for attempt := 1; ; attempt++ {
-		stdout, stderr, code, err := gate.Run(ctx, client, command, strings.NewReader(script))
-		if err == nil || !errors.Is(err, ssh.ErrSessionUnavailable) || attempt >= deploymentSessionAttempts || ctx.Err() != nil {
-			return stdout, stderr, code, err
-		}
-		timer := time.NewTimer(time.Duration(attempt) * deploymentSessionRetryDelay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", "", -1, ctx.Err()
-		case <-timer.C:
-		}
-	}
 }
 
 func scanConfigList(setting string) []string {

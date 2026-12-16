@@ -121,7 +121,7 @@ func TestScanSNIDeploymentHostScope(t *testing.T) {
 			if domain != scanFixtureDomain {
 				t.Errorf("unexpected resolve domain %q", domain)
 			}
-			return ResolveObservation{Addresses: []netip.Addr{netip.MustParseAddr("2600::9")}}, nil
+			return answerObservation([]netip.Addr{netip.MustParseAddr("2600::9")}), nil
 		},
 		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 			if address != netip.MustParseAddr("2600::9") {

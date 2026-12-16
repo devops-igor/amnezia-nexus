@@ -29,6 +29,7 @@ type scanExecReply struct {
 type scanSSHExecFixture struct {
 	mu              sync.Mutex
 	commands        []string
+	commandsByConn  map[int][]string
 	scripts         map[string]string
 	seen            chan string
 	closed          chan struct{}
@@ -42,6 +43,15 @@ type scanSSHExecFixture struct {
 	maxActiveSessions  int
 	refusedSessions    int
 	refuseNextSessions int
+	connSeq            int
+	connections        map[int]*scanFixtureConnection
+}
+
+type scanFixtureConnection struct {
+	id        int
+	active    int
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func startScanSSHExecFixture(t *testing.T, stall func(string) bool, handle func(command, stdin string) scanExecReply) (*scanSSHExecFixture, netip.AddrPort, gossh.Signer) {
@@ -55,9 +65,11 @@ func startScanSSHExecFixture(t *testing.T, stall func(string) bool, handle func(
 	cfg := &gossh.ServerConfig{NoClientAuth: true}
 	cfg.AddHostKey(signer)
 	fixture := &scanSSHExecFixture{
-		scripts: make(map[string]string),
-		seen:    make(chan string, 128),
-		closed:  make(chan struct{}, 8),
+		scripts:        make(map[string]string),
+		commandsByConn: make(map[int][]string),
+		connections:    make(map[int]*scanFixtureConnection),
+		seen:           make(chan string, 128),
+		closed:         make(chan struct{}, 8),
 	}
 	exited := make(chan struct{})
 	fixture.exited = exited
@@ -92,6 +104,15 @@ func startScanSSHExecFixture(t *testing.T, stall func(string) bool, handle func(
 	return fixture, sshAddr, signer
 }
 
+func (f *scanSSHExecFixture) newConnection() *scanFixtureConnection {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.connSeq++
+	conn := &scanFixtureConnection{id: f.connSeq, closed: make(chan struct{})}
+	f.connections[conn.id] = conn
+	return conn
+}
+
 func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerConfig, stall func(string) bool, handle func(string, string) scanExecReply) {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
@@ -99,7 +120,12 @@ func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerCon
 	if err != nil {
 		return
 	}
+	state := f.newConnection()
 	defer func() { _ = serverConn.Close() }()
+	go func() {
+		_ = serverConn.Wait()
+		state.closeOnce.Do(func() { close(state.closed) })
+	}()
 	go gossh.DiscardRequests(requests)
 	var wg sync.WaitGroup
 	for next := range channels {
@@ -108,7 +134,7 @@ func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerCon
 			_ = next.Reject(gossh.UnknownChannelType, "only exec sessions are supported")
 			continue
 		}
-		if !f.admitSession() {
+		if !f.admitSession(state) {
 			_ = next.Reject(gossh.Prohibited, "session capacity reached")
 			continue
 		}
@@ -116,14 +142,14 @@ func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerCon
 		wg.Add(1)
 		go func(next gossh.NewChannel) {
 			defer wg.Done()
-			f.serveSession(next, stall, handle)
+			f.serveSession(state, next, stall, handle)
 		}(next)
 	}
 	wg.Wait()
 }
 
-func (f *scanSSHExecFixture) serveSession(next gossh.NewChannel, stall func(string) bool, handle func(string, string) scanExecReply) {
-	release := sync.OnceFunc(f.releaseSession)
+func (f *scanSSHExecFixture) serveSession(state *scanFixtureConnection, next gossh.NewChannel, stall func(string) bool, handle func(string, string) scanExecReply) {
+	release := sync.OnceFunc(func() { f.releaseSession(state) })
 	defer release()
 	channel, requests, err := next.Accept()
 	if err != nil {
@@ -141,7 +167,7 @@ func (f *scanSSHExecFixture) serveSession(next gossh.NewChannel, stall func(stri
 			return
 		}
 		command := payload.Command
-		f.recordCommand(command)
+		f.recordCommand(state, command)
 		if stall != nil && stall(command) {
 			_, _ = io.Copy(io.Discard, channel)
 			return
@@ -167,7 +193,7 @@ func (f *scanSSHExecFixture) serveSession(next gossh.NewChannel, stall func(stri
 	}
 }
 
-func (f *scanSSHExecFixture) admitSession() bool {
+func (f *scanSSHExecFixture) admitSession(state *scanFixtureConnection) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.refuseNextSessions > 0 {
@@ -175,10 +201,11 @@ func (f *scanSSHExecFixture) admitSession() bool {
 		f.refusedSessions++
 		return false
 	}
-	if f.sessionCap > 0 && f.activeSessions >= f.sessionCap {
+	if f.sessionCap > 0 && state.active >= f.sessionCap {
 		f.refusedSessions++
 		return false
 	}
+	state.active++
 	f.activeSessions++
 	if f.activeSessions > f.maxActiveSessions {
 		f.maxActiveSessions = f.activeSessions
@@ -186,9 +213,14 @@ func (f *scanSSHExecFixture) admitSession() bool {
 	return true
 }
 
-func (f *scanSSHExecFixture) releaseSession() {
+func (f *scanSSHExecFixture) releaseSession(state *scanFixtureConnection) {
 	f.mu.Lock()
-	f.activeSessions--
+	if state.active > 0 {
+		state.active--
+	}
+	if f.activeSessions > 0 {
+		f.activeSessions--
+	}
 	f.mu.Unlock()
 }
 
@@ -210,13 +242,41 @@ func (f *scanSSHExecFixture) sessionStats() (active, maxActive, refused int) {
 	return f.activeSessions, f.maxActiveSessions, f.refusedSessions
 }
 
-func (f *scanSSHExecFixture) recordCommand(command string) {
+func (f *scanSSHExecFixture) recordCommand(state *scanFixtureConnection, command string) {
 	f.mu.Lock()
 	f.commands = append(f.commands, command)
+	f.commandsByConn[state.id] = append(f.commandsByConn[state.id], command)
 	f.mu.Unlock()
 	select {
 	case f.seen <- command:
 	default:
+	}
+}
+
+func (f *scanSSHExecFixture) connectionCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.connections)
+}
+
+func (f *scanSSHExecFixture) commandsForConnection(id int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.commandsByConn[id]...)
+}
+
+func (f *scanSSHExecFixture) waitConnectionClosed(t *testing.T, id int) {
+	t.Helper()
+	f.mu.Lock()
+	state := f.connections[id]
+	f.mu.Unlock()
+	if state == nil {
+		t.Fatalf("fixture has no connection %d (connections=%d)", id, f.connectionCount())
+	}
+	select {
+	case <-state.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("connection %d was not closed", id)
 	}
 }
 
@@ -299,15 +359,17 @@ func registerScanSSHServer(t *testing.T, db *database.DB, sshAddr netip.AddrPort
 func scanResolveJSON(t *testing.T, addresses ...string) string {
 	t.Helper()
 	answers := make([]map[string]string, 0, len(addresses))
+	families := map[string]string{"ipv4": "no_data", "ipv6": "no_data"}
 	for _, raw := range addresses {
 		ip := netip.MustParseAddr(raw)
 		family := "ipv4"
 		if ip.Is6() {
 			family = "ipv6"
 		}
+		families[family] = "answers"
 		answers = append(answers, map[string]string{"address": raw, "family": family})
 	}
-	encoded, err := json.Marshal(map[string]any{"status": "ok", "answers": answers})
+	encoded, err := json.Marshal(map[string]any{"status": "ok", "answers": answers, "families": families})
 	if err != nil {
 		t.Fatalf("marshal resolve reply: %v", err)
 	}

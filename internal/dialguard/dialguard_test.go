@@ -98,7 +98,7 @@ var dialSites = []dialSite{
 	// ---- SSH accessors: inherit the transport refusal ----
 	{"internal/handlers/server_config.go", "GetSSHClient", viaBoundarySSH, "operator action over the guarded accessor"},
 	{"internal/handlers/server_containers.go", "GetSSHClient", viaBoundarySSH, "operator action over the guarded accessor"},
-	{"internal/handlers/reality_scanner.go", "ssh.DialFromServer", viaBoundarySSH, "scan-owned connection checks durable provider presence before dialing"},
+	{"internal/handlers/reality_scan_lane.go", "ssh.DialFromServer", viaBoundarySSH, "scan-owned connection checks durable provider presence before dialing"},
 
 	// ---- sites that refuse before dialing on their own ----
 	{"internal/handlers/servers.go", "GetSSHClient", viaRefusesItself, "stats and check handlers answer an absent row without acquisition, and every other use inherits the transport refusal"},

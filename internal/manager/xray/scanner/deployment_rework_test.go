@@ -109,9 +109,9 @@ func TestDeploymentHelperNoRouteKeepsHealthyIPv4Evidence(t *testing.T) {
 	deployment := &stubDeployment{
 		resolve: func(_ context.Context, domain string) (ResolveObservation, error) {
 			if domain == scanFixtureDomain {
-				return ResolveObservation{Addresses: []netip.Addr{netip.MustParseAddr("2600::9"), netip.MustParseAddr("11.0.0.1")}}, nil
+				return answerObservation([]netip.Addr{netip.MustParseAddr("2600::9"), netip.MustParseAddr("11.0.0.1")}), nil
 			}
-			return ResolveObservation{Addresses: []netip.Addr{netip.MustParseAddr("11.0.0.1")}}, nil
+			return answerObservation([]netip.Addr{netip.MustParseAddr("11.0.0.1")}), nil
 		},
 		measure: func(ctx context.Context, domain string, address netip.Addr, timeout time.Duration) (AddressMeasurement, error) {
 			return probe.Measure(ctx, domain, address, timeout)
@@ -119,12 +119,12 @@ func TestDeploymentHelperNoRouteKeepsHealthyIPv4Evidence(t *testing.T) {
 	}
 	options := stubScanOptions(t, deployment, scanFixtureDomain, "second.example.test")
 	report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), options)
-	if err != nil || report == nil || report.Outcome != OutcomeMeasured || len(report.Results) != 2 {
-		t.Fatalf("report=%+v err=%v, want measured report with healthy sibling", report, err)
+	if err != nil || report == nil || report.Outcome != OutcomePartial || len(report.Results) != 2 {
+		t.Fatalf("report=%+v err=%v, want partial report with healthy sibling", report, err)
 	}
 	row := scanResultForDomain(t, report, scanFixtureDomain)
-	if row.Status != "ok" || row.RTTMS == nil || *row.RTTMS != 5 || row.SampleCount != 2 || len(row.Addresses) != 2 {
-		t.Fatalf("mixed row = %+v, want healthy IPv4 evidence at 5 ms over two attempts", row)
+	if row.Status != "partial_evidence" || row.RTTMS == nil || *row.RTTMS != 5 || row.SampleCount != 2 || len(row.Addresses) != 2 {
+		t.Fatalf("mixed row = %+v, want partial evidence retaining healthy IPv4 evidence at 5 ms over two attempts", row)
 	}
 	if row.Addresses[0].Address != "2600::9" || row.Addresses[0].Status != "family_unsupported" ||
 		row.Addresses[0].Attempts != 1 || row.Addresses[0].ConnectMS != nil || row.Addresses[0].TLSMS != nil {
@@ -222,7 +222,7 @@ func TestDeploymentHelperRetryTimingComesFromSelectedAttempt(t *testing.T) {
 	if total, ok := totalDuration(measurement); !ok || total != 20 {
 		t.Fatalf("retry total duration = %d (ok=%v), want 20, not first connect + retry TLS", total, ok)
 	}
-	result := aggregateCandidate(scanFixtureDomain, "US", "US", 714, 714, "whole duration", []AddressMeasurement{measurement}, nil)
+	result := aggregateCandidate(scanFixtureDomain, "US", "US", 714, 714, "whole duration", []AddressMeasurement{measurement}, []netip.Addr{netip.MustParseAddr("11.0.0.1")}, nil)
 	if result.RTTMS == nil || *result.RTTMS != 20 {
 		t.Fatalf("aggregate rtt_ms = %v, want the same-attempt wire total 20", result.RTTMS)
 	}
@@ -294,17 +294,21 @@ _socket.getaddrinfo = _fixture_lookup
 func TestDeploymentHelperIndeterminateSocketErrorIsNotFamilyUnavailable(t *testing.T) {
 	raw, code := runDeploymentScriptSource(t, uncertainSocketPrefix+deploymentProbeSource,
 		[]string{"resolve", "example.test", "500"}, nil, "")
-	if code == 0 {
-		t.Fatalf("helper resolve exit=%d stdout=%q, want a failed reply", code, raw)
+	if code != 0 {
+		t.Fatalf("helper resolve exit=%d stdout=%q, want a completed per-family observation", code, raw)
 	}
 	if strings.Contains(raw, "family_unsupported") || strings.Contains(raw, "unsupported_families") {
 		t.Fatalf("an indeterminate socket error was reported as an unavailable family: %q", raw)
 	}
-	if !strings.Contains(raw, `"status":"error"`) {
-		t.Fatalf("helper reply = %q, want the failed helper status", raw)
+	observation, err := parseResolveReply([]byte(strings.TrimSpace(raw)))
+	if err != nil {
+		t.Fatalf("parse indeterminate socket reply: %v (%q)", err, raw)
 	}
-	if _, err := parseResolveReply([]byte(strings.TrimSpace(raw))); !errors.Is(err, ErrDeploymentProbeUnavailable) {
-		t.Fatalf("parse indeterminate reply err=%v, want ErrDeploymentProbeUnavailable", err)
+	if observation.IPv4Status != FamilyStatusAnswers || observation.IPv6Status != FamilyStatusError {
+		t.Fatalf("observation=%+v, want ipv4=answers ipv6=error", observation)
+	}
+	if len(observation.UnsupportedFamilies()) != 0 {
+		t.Fatalf("unsupported families=%v, want none for an unrelated socket error", observation.UnsupportedFamilies())
 	}
 }
 
@@ -315,7 +319,7 @@ func TestScanSNISessionCapacityRefusalStaysCandidateLocal(t *testing.T) {
 				if domain == "refused.example.test" {
 					return ResolveObservation{}, fmt.Errorf("%w: peer busy", ssh.ErrSessionUnavailable)
 				}
-				return ResolveObservation{Addresses: []netip.Addr{scanFixtureAddress}}, nil
+				return answerObservation([]netip.Addr{scanFixtureAddress}), nil
 			},
 			measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 				return deploymentOK(address, 2, 3), nil
@@ -338,7 +342,7 @@ func TestScanSNISessionCapacityRefusalStaysCandidateLocal(t *testing.T) {
 	t.Run("measure capacity refusal", func(t *testing.T) {
 		deployment := &stubDeployment{
 			resolve: func(context.Context, string) (ResolveObservation, error) {
-				return ResolveObservation{Addresses: []netip.Addr{scanFixtureAddress}}, nil
+				return answerObservation([]netip.Addr{scanFixtureAddress}), nil
 			},
 			measure: func(_ context.Context, domain string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 				if domain == "refused.example.test" {
@@ -375,7 +379,7 @@ func TestScanSNIReservesBothFamiliesUnderAddressCap(t *testing.T) {
 	mixed := append(append([]netip.Addr{}, fourV4...), netip.MustParseAddr("2600::9"))
 	deployment := &stubDeployment{
 		resolve: func(context.Context, string) (ResolveObservation, error) {
-			return ResolveObservation{Addresses: mixed}, nil
+			return answerObservation(mixed), nil
 		},
 		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 			return deploymentOK(address, 2, 3), nil
@@ -389,8 +393,8 @@ func TestScanSNIReservesBothFamiliesUnderAddressCap(t *testing.T) {
 	}
 	row := report.Results[0]
 	measured := deployment.measuredAddresses()
-	if len(measured) != maxMeasuredAddresses || row.Status != "ok" || len(row.Addresses) != maxMeasuredAddresses {
-		t.Fatalf("row=%+v measured=%v, want four tested addresses", row, measured)
+	if len(measured) != maxMeasuredAddresses || row.Status != "partial_evidence" || len(row.Addresses) != maxMeasuredAddresses {
+		t.Fatalf("row=%+v measured=%v, want four tested addresses with partial destination evidence", row, measured)
 	}
 	var sawV4, sawV6 bool
 	for _, address := range measured {
@@ -423,7 +427,7 @@ func TestScanSNIReservesBothFamiliesUnderAddressCap(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			single := &stubDeployment{
 				resolve: func(context.Context, string) (ResolveObservation, error) {
-					return ResolveObservation{Addresses: tc.addresses}, nil
+					return answerObservation(tc.addresses), nil
 				},
 				measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 					return deploymentOK(address, 2, 3), nil

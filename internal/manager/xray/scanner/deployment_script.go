@@ -65,29 +65,40 @@ def resolve(host):
     query = host if host.endswith(".") else host + "."
     answers = []
     seen = set()
-    unsupported = []
+    families = {}
     for family in (socket.AF_INET, socket.AF_INET6):
         label = family_label(family)
-        if not family_available(family):
-            unsupported.append(label)
+        try:
+            available = family_available(family)
+        except OSError:
+            # A socket error that is not an explicit family incapability is a
+            # failed query, never proof that the family has no addresses.
+            families[label] = "error"
+            continue
+        if not available:
+            families[label] = "unsupported"
             continue
         try:
             infos = socket.getaddrinfo(query, DEFAULT_PORT, family, socket.SOCK_STREAM)
         except socket.gaierror as exc:
             code = exc.args[0] if exc.args else None
-            if code == getattr(socket, "EAI_ADDRFAMILY", -9):
-                unsupported.append(label)
-                continue
+            # EAI_NODATA/EAI_NONAME/EAI_ADDRFAMILY are resolver outcomes, not
+            # socket capability tests or terminal negative proofs: the panel
+            # confirms a terminal negative with the same deployment resolver
+            # view before accepting an empty family.
             if code in (
-                getattr(socket, "EAI_NONAME", -2),
                 getattr(socket, "EAI_NODATA", -5),
+                getattr(socket, "EAI_NONAME", -2),
+                getattr(socket, "EAI_ADDRFAMILY", -9),
             ):
-                continue
-            emit({"status": "dns_failed"})
-            return 0
+                families[label] = "unknown"
+            else:
+                families[label] = "error"
+            continue
         except OSError:
-            emit({"status": "dns_failed"})
-            return 0
+            families[label] = "error"
+            continue
+        parsed = 0
         for info in infos:
             raw = info[4][0]
             host_part, separator, zone = raw.partition("%")
@@ -100,23 +111,18 @@ def resolve(host):
                 if ip.ipv4_mapped is not None:
                     ip = ip.ipv4_mapped
             address = str(ip) + (separator + zone if separator else "")
+            if ("ipv4" if ip.version == 4 else "ipv6") != label:
+                continue
             if address in seen:
                 continue
             seen.add(address)
             answers.append({"address": address, "family": "ipv4" if ip.version == 4 else "ipv6"})
+            parsed += 1
             if len(answers) > MAX_ANSWERS:
                 emit({"status": "dns_failed"})
                 return 0
-    if not answers:
-        if unsupported:
-            emit({"status": "family_unsupported", "unsupported_families": sorted(set(unsupported))})
-            return 0
-        emit({"status": "dns_failed"})
-        return 0
-    payload = {"status": "ok", "answers": answers}
-    if unsupported:
-        payload["unsupported_families"] = sorted(set(unsupported))
-    emit(payload)
+        families[label] = "answers" if parsed > 0 else "unknown"
+    emit({"status": "ok", "answers": answers, "families": families})
     return 0
 
 

@@ -308,8 +308,9 @@ func TestScanRealitySNIMixedFamiliesAndIPv6Only(t *testing.T) {
 		t.Fatalf("mixed family report=%+v err=%v", report, err)
 	}
 	mixed := scanResultForDomain(t, report, "mixed.example.test")
-	if mixed.Status != "ok" || mixed.RTTMS == nil || *mixed.RTTMS != 5 || len(mixed.Addresses) != 2 {
-		t.Fatalf("mixed row = %+v, want IPv4 compatible with recorded IPv6 family gap", mixed)
+	if mixed.Status != "partial_evidence" || mixed.RTTMS == nil || *mixed.RTTMS != 5 || len(mixed.Addresses) != 2 ||
+		!strings.Contains(mixed.Reason, "1 of 2 resolved addresses") {
+		t.Fatalf("mixed row = %+v, want partial destination evidence retaining the IPv4 observation", mixed)
 	}
 	if mixed.Addresses[0].Status != "family_unsupported" || mixed.Addresses[1].Status != "ok" ||
 		len(mixed.UnsupportedFamilies) != 1 || mixed.UnsupportedFamilies[0] != "ipv6" {

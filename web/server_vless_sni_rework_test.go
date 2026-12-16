@@ -179,7 +179,19 @@ type webScanDeployment struct {
 }
 
 func (d *webScanDeployment) Resolve(context.Context, string) (scanner.ResolveObservation, error) {
-	return scanner.ResolveObservation{Addresses: d.addresses}, nil
+	observation := scanner.ResolveObservation{
+		Addresses:  append([]netip.Addr(nil), d.addresses...),
+		IPv4Status: scanner.FamilyStatusNoData,
+		IPv6Status: scanner.FamilyStatusNoData,
+	}
+	for _, address := range d.addresses {
+		if address.Unmap().Is4() {
+			observation.IPv4Status = scanner.FamilyStatusAnswers
+		} else {
+			observation.IPv6Status = scanner.FamilyStatusAnswers
+		}
+	}
+	return observation, nil
 }
 
 func (d *webScanDeployment) Measure(_ context.Context, _ string, address netip.Addr, _ time.Duration) (scanner.AddressMeasurement, error) {

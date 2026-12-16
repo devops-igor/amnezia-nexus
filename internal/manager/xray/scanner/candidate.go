@@ -25,6 +25,18 @@ type candidateGeo struct {
 }
 
 func scanDeploymentCandidate(parent context.Context, domain string, serverIP netip.Addr, opts ScannerOptions) ScanResult {
+	var inventoryUnsupported []string
+	if opts.AdmitCandidate != nil {
+		admission, err := opts.AdmitCandidate(parent)
+		if err != nil {
+			return classifyAdmissionFailure(parent, domain, err)
+		}
+		if admission.Release != nil {
+			defer admission.Release()
+		}
+		opts.Excluded = admission.Excluded
+		inventoryUnsupported = admission.UnsupportedFamilies
+	}
 	ctx, cancel := context.WithTimeout(parent, opts.Timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -34,23 +46,67 @@ func scanDeploymentCandidate(parent context.Context, domain string, serverIP net
 	if err != nil {
 		return classifyResolutionFailure(ctx, parent, domain, err)
 	}
-	return evaluateCandidate(ctx, parent, domain, serverIP, observation, opts)
+	return evaluateCandidate(ctx, parent, domain, serverIP, observation, inventoryUnsupported, opts)
 }
 
-func evaluateCandidate(ctx, parent context.Context, domain string, serverIP netip.Addr, observation ResolveObservation, opts ScannerOptions) ScanResult {
+func classifyAdmissionFailure(parent context.Context, domain string, err error) ScanResult {
+	if errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ErrDeploymentProbeUnavailable) {
+		return ScanResult{Domain: domain, cause: err}
+	}
+	if errors.Is(err, ssh.ErrSessionUnavailable) {
+		return ScanResult{Domain: domain, Status: "measurement_unavailable", Reason: deploymentSessionUnavailableReason}
+	}
+	if parent.Err() != nil {
+		return ScanResult{Domain: domain, Status: "canceled", Reason: parent.Err().Error()}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ScanResult{Domain: domain, Status: "canceled", Reason: err.Error()}
+	}
+	return ScanResult{Domain: domain, cause: fmt.Errorf("%w: candidate admission failed", ErrDeploymentProbeUnavailable)}
+}
+
+func evaluateCandidate(ctx, parent context.Context, domain string, serverIP netip.Addr, observation ResolveObservation, inventoryUnsupported []string, opts ScannerOptions) ScanResult {
+	if err := observation.Validate(); err != nil {
+		return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}
+	}
+	if len(observation.UnresolvedFamilies()) > 0 {
+		return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}
+	}
+	unsupported := observation.UnsupportedFamilies()
 	if len(observation.Addresses) == 0 {
-		return candidateWithoutAddresses(domain, observation.UnsupportedFamilies)
+		return candidateWithoutAddresses(domain, unsupported)
+	}
+	if contradictsInventoryFamilies(observation.Addresses, inventoryUnsupported) {
+		return ScanResult{
+			Domain:              domain,
+			Status:              "rejected_destination",
+			Reason:              "managed exclusions are incomplete for an address family reported unavailable during inventory",
+			UnsupportedFamilies: unsupported,
+		}
 	}
 	addresses, rejected := admittedCandidateAddresses(domain, observation, opts.Excluded)
 	if rejected != nil {
 		return *rejected
 	}
 	resolvedIPs := addrStrings(canonicalAddrSet(addresses))
-	geo, geoRejected, passed := geoCheckedCandidate(domain, serverIP, addresses, resolvedIPs, observation.UnsupportedFamilies, opts)
+	geo, geoRejected, passed := geoCheckedCandidate(domain, serverIP, addresses, resolvedIPs, unsupported, opts)
 	if !passed {
 		return geoRejected
 	}
-	return measuredCandidate(ctx, parent, domain, addresses, resolvedIPs, geo, observation.UnsupportedFamilies, opts)
+	return measuredCandidate(ctx, parent, domain, addresses, resolvedIPs, geo, unsupported, opts)
+}
+
+// contradictsInventoryFamilies refuses a candidate that now resolves an
+// address in a family the managed-exclusion inventory reported unavailable:
+// its exclusions for that family were never built, so dialing it would skip
+// the managed-infrastructure boundary.
+func contradictsInventoryFamilies(addresses []netip.Addr, inventoryUnsupported []string) bool {
+	for _, address := range addresses {
+		if slices.Contains(inventoryUnsupported, addressFamilyLabel(address)) {
+			return true
+		}
+	}
+	return false
 }
 
 func candidateWithoutAddresses(domain string, families []string) ScanResult {
@@ -74,7 +130,7 @@ func admittedCandidateAddresses(domain string, observation ResolveObservation, e
 		Domain:              domain,
 		Status:              status,
 		Reason:              reason,
-		UnsupportedFamilies: observation.UnsupportedFamilies,
+		UnsupportedFamilies: observation.UnsupportedFamilies(),
 	}
 }
 
@@ -110,7 +166,7 @@ func measuredCandidate(ctx, parent context.Context, domain string, addresses []n
 		result.ResolvedIPs = resolvedIPs
 		return result
 	}
-	result := aggregateCandidate(domain, geo.serverCountry, geo.candCountry, geo.serverASN, geo.candASN, geo.reason, measurements, unsupported)
+	result := aggregateCandidate(domain, geo.serverCountry, geo.candCountry, geo.serverASN, geo.candASN, geo.reason, measurements, addresses, unsupported)
 	result.ResolvedIPs = resolvedIPs
 	return result
 }
@@ -307,7 +363,7 @@ func countAttempts(measurements []AddressMeasurement) int {
 	return total
 }
 
-func aggregateCandidate(domain, serverCountry, candCountry string, serverASN, candASN uint32, geoReason string, measurements []AddressMeasurement, resolverUnsupported []string) ScanResult {
+func aggregateCandidate(domain, serverCountry, candCountry string, serverASN, candASN uint32, geoReason string, measurements []AddressMeasurement, resolved []netip.Addr, resolverUnsupported []string) ScanResult {
 	unsupported := mergeUnsupportedFamilies(resolverUnsupported, measurements)
 	result := ScanResult{
 		Domain:              domain,
@@ -318,7 +374,7 @@ func aggregateCandidate(domain, serverCountry, candCountry string, serverASN, ca
 		Addresses:           measurements,
 		UnsupportedFamilies: unsupported,
 	}
-	classification := classifyMeasurements(measurements, unsupported)
+	classification := classifyMeasurements(measurements, unsupported, resolved)
 	result.Status = classification.status
 	result.Reason = classification.reason
 	if classification.hasRepresentative {
@@ -349,10 +405,7 @@ var failureStatusRules = []failureStatusRule{
 	{matches: []string{"canceled"}, status: "canceled"},
 }
 
-func classifyMeasurements(measurements []AddressMeasurement, unsupported []string) measurementClassification {
-	if classification, ok := classifyOKMeasurements(measurements); ok {
-		return classification
-	}
+func classifyMeasurements(measurements []AddressMeasurement, unsupported []string, resolved []netip.Addr) measurementClassification {
 	if classification, ok := classifyFailedMeasurements(measurements); ok {
 		return classification
 	}
@@ -367,15 +420,71 @@ func classifyMeasurements(measurements []AddressMeasurement, unsupported []strin
 			hasRepresentative: true,
 		}
 	}
+	okCount, fastest, hasOK := summarizeOKMeasurements(measurements)
+	if okCount > 0 {
+		if completeDestinationObservation(measurements, resolved) {
+			return measurementClassification{status: "ok", representative: fastest, hasRepresentative: hasOK}
+		}
+		return measurementClassification{
+			status:            "partial_evidence",
+			reason:            fmt.Sprintf("incomplete destination evidence: %d of %d resolved addresses positively compatible", positiveObservationCount(measurements, resolved), len(canonicalAddrSet(resolved))),
+			representative:    fastest,
+			hasRepresentative: hasOK,
+		}
+	}
 	return selectedMeasurement("measurement_unavailable", measurements[0])
 }
 
-func classifyOKMeasurements(measurements []AddressMeasurement) (measurementClassification, bool) {
-	okCount, fastest, hasOK := summarizeOKMeasurements(measurements)
-	if okCount == 0 || okCount != len(measurements)-countMeasurementStatus(measurements, "family_unsupported") {
-		return measurementClassification{}, false
+// completeDestinationObservation requires the exact canonical resolved
+// address set to equal the set of positively compatible per-address
+// observations. Identities, not counts, decide coverage: skipped, unsupported
+// or inconclusive observations never stand in for a compatible endpoint.
+func completeDestinationObservation(measurements []AddressMeasurement, resolved []netip.Addr) bool {
+	resolvedSet := canonicalAddrSet(resolved)
+	if len(resolvedSet) == 0 {
+		return false
 	}
-	return measurementClassification{status: "ok", representative: fastest, hasRepresentative: hasOK}, true
+	positive := make(map[netip.Addr]struct{}, len(resolvedSet))
+	for _, measurement := range measurements {
+		if measurement.Status != "ok" {
+			continue
+		}
+		address, err := netip.ParseAddr(measurement.Address)
+		if err != nil {
+			return false
+		}
+		address = address.Unmap()
+		if !slices.Contains(resolvedSet, address) {
+			return false
+		}
+		positive[address] = struct{}{}
+	}
+	if len(positive) != len(resolvedSet) {
+		return false
+	}
+	for _, address := range resolvedSet {
+		if _, observed := positive[address]; !observed {
+			return false
+		}
+	}
+	return true
+}
+
+func positiveObservationCount(measurements []AddressMeasurement, resolved []netip.Addr) int {
+	resolvedSet := canonicalAddrSet(resolved)
+	positive := map[netip.Addr]struct{}{}
+	for _, measurement := range measurements {
+		if measurement.Status != "ok" {
+			continue
+		}
+		if address, err := netip.ParseAddr(measurement.Address); err == nil {
+			address = address.Unmap()
+			if slices.Contains(resolvedSet, address) {
+				positive[address] = struct{}{}
+			}
+		}
+	}
+	return len(positive)
 }
 
 func summarizeOKMeasurements(measurements []AddressMeasurement) (int, AddressMeasurement, bool) {
