@@ -103,7 +103,7 @@ func TestResolveEngineProfile(t *testing.T) {
 
 func TestXrayManager_ProfileSwitchingPreservesConfigAndCredentials(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{ID: 101, Host: "192.0.2.101"}
 	ctx := context.Background()
 
@@ -250,7 +250,7 @@ func TestXrayManager_ProfileSwitchingPreservesConfigAndCredentials(t *testing.T)
 func TestXrayManager_AddClientPropagatesEngineProfile(t *testing.T) {
 	ctx := context.Background()
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	server := &models.Server{
 		ID:      2,

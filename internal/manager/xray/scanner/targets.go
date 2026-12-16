@@ -1,7 +1,9 @@
 package scanner
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -133,6 +135,9 @@ func normalizeTargets(domains []string) ([]string, error) {
 // Empty reports whether the admitted scan has any targets.
 func (i TargetInventory) Empty() bool { return len(i.domains) == 0 }
 
+type dialContextFunc func(context.Context, string, string) (net.Conn, error)
+type lookupIPFunc func(context.Context, string, string) ([]netip.Addr, error)
+
 // DestinationAllowed is independent of GeoDB, DNS names and the request. It
 // applies equally to the resolution snapshot and the literal dial destination.
 func DestinationAllowed(ip netip.Addr, excluded []netip.Prefix) bool {
@@ -148,4 +153,33 @@ func DestinationAllowed(ip netip.Addr, excluded []netip.Prefix) bool {
 
 func matchesPrefix(ip netip.Addr, prefixes []netip.Prefix) bool {
 	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
+func resolveCandidate(ctx context.Context, lookup lookupIPFunc, domain string, excluded []netip.Prefix) ([]netip.Addr, error) {
+	// An absolute DNS name prevents resolver search suffixes from changing the admitted name.
+	ips, err := lookup(ctx, "ip", domain+".")
+	if err != nil || len(ips) == 0 || len(ips) > maxDNSAnswers {
+		return nil, errCandidateDNS
+	}
+	for _, ip := range ips {
+		if !DestinationAllowed(ip, excluded) {
+			return nil, errUnsafeDestination
+		}
+	}
+	// Return the canonical set (IPv4 before IPv6, sorted, deduplicated) so every
+	// resolved address is probed in an order independent of the resolver reply.
+	return canonicalAddrSet(ips), nil
+}
+
+func guardedDial(dial dialContextFunc, selected netip.Addr, excluded []netip.Prefix) dialContextFunc {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		target, err := netip.ParseAddrPort(address)
+		if err != nil || network != "tcp" || target.Port() != 443 || target.Addr() != selected || !DestinationAllowed(target.Addr(), excluded) {
+			return nil, errUnsafeDestination
+		}
+		return dial(ctx, network, address)
+	}
 }

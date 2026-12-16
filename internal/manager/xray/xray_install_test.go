@@ -19,7 +19,7 @@ import (
 
 func TestXrayManagerReinstallPreservesEmptyFirstShortIDs(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{ID: 42, Host: "192.0.2.42"}
 	ctx := context.Background()
 
@@ -51,7 +51,7 @@ func TestXrayManagerReinstallPreservesEmptyFirstShortIDs(t *testing.T) {
 
 func TestXrayManagerProfileSwitchPreservesCustomPort(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{
 		ID:   101,
 		Host: "192.0.2.101",
@@ -130,7 +130,7 @@ func TestXrayManagerUnprofiledExistingInstallation_ResolvesModernPQ(t *testing.T
 		mockXraySSHClient: newMockXraySSHClient(),
 		xrayVersionOutput: "Xray 26.10.21 (Xray, Penetrates Everything.) 26.10.21 (go1.23.2 linux/amd64)\n",
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{
 		ID:        202,
 		Host:      "192.0.2.202",
@@ -194,7 +194,7 @@ func TestXrayManagerLaunchContainer_RollbackOnFailure(t *testing.T) {
 		mockXraySSHClient: newMockXraySSHClient(),
 		failDockerRun:     true,
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{
 		ID:        303,
 		Host:      "192.0.2.203",
@@ -249,7 +249,7 @@ func TestXrayManagerLaunchContainer_RollbackRestoresPreviousConfig(t *testing.T)
 		mockXraySSHClient: newMockXraySSHClient(),
 		failDockerRun:     true,
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{
 		ID:   4401,
 		Host: "192.0.2.41",
@@ -314,7 +314,7 @@ func TestXrayManagerInstall_ImagePullFailurePreservesConfig(t *testing.T) {
 		mockXraySSHClient: newMockXraySSHClient(),
 		failDockerPull:    true,
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{
 		ID:   501,
 		Host: "192.0.2.51",
@@ -374,7 +374,7 @@ type delayedCrashMockSSHClient struct {
 }
 
 func (m *delayedCrashMockSSHClient) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
-	if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, XrayContainerName) && !strings.Contains(cmd, "amnezia-xray-backup") {
+	if strings.Contains(cmd, "docker inspect") && strings.Contains(cmd, XrayContainerName) && !strings.Contains(cmd, "amnezia-xray-backup") && !strings.Contains(cmd, "json .Config") {
 		m.inspectCount++
 		// Initial check before launch: existing container was running (inspectCount 1)
 		// Check 1 during readiness: new container is running (inspectCount 2)
@@ -391,7 +391,7 @@ func TestXrayManagerLaunchContainer_DelayedStartupFailureRollback(t *testing.T) 
 	mockSSH := &delayedCrashMockSSHClient{
 		mockXraySSHClient: newMockXraySSHClient(),
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{
 		ID:   601,
 		Host: "192.0.2.61",
@@ -462,7 +462,7 @@ func TestXrayManagerLaunchContainer_DelayedStartupFailureRollback(t *testing.T) 
 
 func TestXrayManagerLaunchContainer_FailedHandshakeRollback(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	// Configure failing handshake probe
 	handshakeAttempted := false
@@ -548,7 +548,7 @@ func TestXrayManagerLaunchContainer_FailedHandshakeRollback(t *testing.T) {
 func TestXrayManager_DefaultConstructor_AuthenticatesReadinessAndRollsBackOnFailure(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
 	// Default construction without test-only setters wires production REALITY probe (vless.ProbeVLESSReality).
-	mgr := NewXrayManager(&mockXrayPool{client: mockSSH})
+	mgr := newTestXrayManager(&mockXrayPool{client: mockSSH})
 
 	// Allocate a local port and immediately close the listener to ensure a closed TCP port.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -645,7 +645,7 @@ func TestXrayManager_ProbeParams_ForwardsEngineProfile(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mockSSH := newMockXraySSHClient()
-			mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+			mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 			var captured models.VLESSRealityParams
 			probeCalled := false
@@ -692,7 +692,7 @@ func TestXrayManager_ProbeParams_ForwardsEngineProfile(t *testing.T) {
 
 func TestXrayManager_FreshInstallWithoutClients_Succeeds(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	var captured models.VLESSRealityParams
 	probeCalled := false
@@ -800,7 +800,7 @@ func (m *renameFailMockSSH) RunSudoCommand(ctx context.Context, cmd string) (str
 
 func TestXrayManager_StageExistingContainer_RenameFailureRestartsContainer(t *testing.T) {
 	mockSSH := &renameFailMockSSH{mockXraySSHClient: newMockXraySSHClient()}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	cfg := setupInitialXrayConfig(t, "c1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
@@ -850,7 +850,7 @@ func TestXrayManager_LaunchContainer_ContextCanceledAfterStaging_RollsBackSucces
 			}
 		},
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	cfg := setupInitialXrayConfig(t, "d1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
@@ -868,7 +868,7 @@ func TestXrayManager_LaunchContainer_ContextCanceledDuringReadiness_RollsBackSuc
 	defer cancel()
 
 	mockSSH := &cancelAwareMockSSH{mockXraySSHClient: newMockXraySSHClient()}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	mgr.SetVLESSProbeFunc(func(probeCtx context.Context, endpoint string, params models.VLESSRealityParams, timeout time.Duration) (int64, error) {
 		cancel()
 		return 0, context.Canceled
@@ -887,7 +887,7 @@ func TestXrayManager_LaunchContainer_ContextCanceledDuringReadiness_RollsBackSuc
 
 func TestXrayManager_UpgradeWithClients_VerifiesVLESSTrafficProbe(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	var capturedTrafficParams models.VLESSRealityParams
 	called := false
@@ -911,7 +911,7 @@ func TestXrayManager_UpgradeWithClients_VerifiesVLESSTrafficProbe(t *testing.T) 
 
 func TestXrayManager_UpgradeWithClients_TrafficProbeFailureRollsBack(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	mgr.SetVLESSTrafficProbeFunc(func(ctx context.Context, endpoint string, params models.VLESSRealityParams, timeout time.Duration) (int64, error) {
 		return 0, errors.New("vless: client unauthorized")
 	})

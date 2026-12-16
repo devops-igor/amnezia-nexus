@@ -34,7 +34,7 @@ func (m *modeRecordingXraySSHClient) UploadSudoFile(
 func TestXraySecretConfigPermissions(t *testing.T) {
 	base := newMockXraySSHClient()
 	client := &modeRecordingXraySSHClient{mockXraySSHClient: base}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: client}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: client}, awg.NewServerLockRegistry())
 	server := &models.Server{ID: 42, Host: "192.0.2.42", SSHPort: 22}
 	ctx := context.Background()
 

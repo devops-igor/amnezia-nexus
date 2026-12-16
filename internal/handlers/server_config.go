@@ -288,7 +288,80 @@ func (h *Handlers) writeInstallError(w http.ResponseWriter, serverID int64, err 
 		h.JSONError(w, http.StatusBadRequest, "dns_validation_failed", err.Error())
 		return
 	}
+	if h.writeXrayInstallError(w, err) {
+		return
+	}
 	h.JSONError(w, http.StatusInternalServerError, "install_failed", "Failed to install protocol")
+}
+
+// writeXrayInstallError maps an Xray install failure to its operator-visible
+// response: the target revalidation refusal detail first, then the recovery
+// outcomes. The fixed details for the launch outcomes keep raw remote command
+// output out of the API response, and each one reports only what the manager
+// established.
+//
+// A launch error carries the stage sentinel alone only when the previous
+// container and configuration were both restored, so the "rolled back" details
+// are reachable only for that state. Every other recovery state has its own
+// sentinel and says which part of the restoration is missing.
+func (h *Handlers) writeXrayInstallError(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, xray.ErrTargetRevalidation) {
+		h.JSONError(w, http.StatusConflict, "target_revalidation_failed", err.Error())
+		return true
+	}
+	// A failed rollback is the more severe outcome: the previous configuration
+	// or container could not be restored, so the operator must check the
+	// server.
+	if errors.Is(err, xray.ErrXrayRollback) {
+		h.JSONError(w, http.StatusInternalServerError, "install_rollback_failed",
+			"The Xray change failed and the previous configuration or container could not be restored; check the server before retrying.")
+		return true
+	}
+	// A fresh installation has no previous state to restore: the new
+	// configuration stays on disk and the failed container's removal was not
+	// confirmed, so this is not reported as a rollback.
+	if errors.Is(err, xray.ErrXrayFreshInstallLeftover) {
+		h.JSONError(w, http.StatusInternalServerError, "install_fresh_failed",
+			fmt.Sprintf("The fresh Xray installation failed: %s. There was no previous configuration to restore, so the new configuration remains on disk and the failed container's removal was not confirmed. Check the server before retrying.",
+				xrayLaunchFailureStage(err)))
+		return true
+	}
+	// There was no previous container to restart: the previous configuration
+	// was restored, but the failed container's removal was not confirmed.
+	if errors.Is(err, xray.ErrXrayConfigRestoredCleanupUnconfirmed) {
+		h.JSONError(w, http.StatusInternalServerError, "install_cleanup_unconfirmed",
+			fmt.Sprintf("The Xray change failed: %s. The previous configuration was restored, but there was no previous container to restart and the failed container's removal was not confirmed. Check the server before retrying.",
+				xrayLaunchFailureStage(err)))
+		return true
+	}
+	// The stage outcomes below are reached only when the previous container
+	// and configuration were both restored: the manager attaches no recovery
+	// sentinel for that established rollback.
+	if errors.Is(err, xray.ErrXrayReadiness) {
+		h.JSONError(w, http.StatusConflict, "install_readiness_failed",
+			"The new Xray configuration failed its readiness check; the change was rolled back and the previous configuration left in place.")
+		return true
+	}
+	if errors.Is(err, xray.ErrXrayContainerStart) {
+		h.JSONError(w, http.StatusConflict, "install_apply_failed",
+			"The new Xray container failed to start; the change was rolled back and the previous configuration left in place.")
+		return true
+	}
+	return false
+}
+
+// xrayLaunchFailureStage names the launch step the manager's error reports,
+// taken from the stage sentinel it preserved. It returns fixed phrases only, so
+// no remote command output can reach the API response.
+func xrayLaunchFailureStage(err error) string {
+	switch {
+	case errors.Is(err, xray.ErrXrayReadiness):
+		return "the new configuration failed its readiness check"
+	case errors.Is(err, xray.ErrXrayContainerStart):
+		return "the new container could not be started"
+	default:
+		return "the new configuration could not be launched"
+	}
 }
 
 // writeUninstallError maps a protocol uninstall failure to its response: the fixed

@@ -37,7 +37,7 @@ func (m *stopFailMockSSH) RunSudoCommand(ctx context.Context, cmd string) (strin
 
 func TestXrayManager_StageExistingContainer_StopFailureRestartsContainer(t *testing.T) {
 	mockSSH := &stopFailMockSSH{mockXraySSHClient: newMockXraySSHClient()}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	cfg := setupInitialXrayConfig(t, "c1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
@@ -61,7 +61,7 @@ func TestXrayManager_StageExistingContainer_StopCancellationAfterEffectRestoresS
 		mockXraySSHClient:   newMockXraySSHClient(),
 		canceledAfterEffect: true,
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	cfg := setupInitialXrayConfig(t, "d1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
@@ -87,7 +87,7 @@ func TestXrayManager_StageExistingContainer_FailsClosedWhenConfigMissing(t *test
 	mockSSH.dockerAlive = true
 	// mockSSH.files[XrayConfigPath] is deliberately not set: existing container running without config
 
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{ID: 930, Host: "192.0.2.130"}
 
 	err := mgr.Install(context.Background(), server, map[string]any{"port": 8443})
@@ -124,7 +124,7 @@ func TestXrayManager_StageExistingContainer_FailsClosedWhenStoppedContainerConfi
 	mockSSH.existingRunning = &no
 	mockSSH.dockerAlive = false
 
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{ID: 934, Host: "192.0.2.134"}
 
 	err := mgr.Install(context.Background(), server, map[string]any{"port": 8443})
@@ -186,7 +186,7 @@ func TestXrayManager_StageExistingContainer_RenameFailureSurfacesConfigUploadErr
 		mockXraySSHClient: newMockXraySSHClient(),
 		failConfigRestore: true,
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	cfg := setupInitialXrayConfig(t, "e1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
@@ -207,7 +207,7 @@ func TestXrayManager_StageExistingContainer_RenameFailureSurfacesContainerStartE
 		mockXraySSHClient:  newMockXraySSHClient(),
 		failContainerStart: true,
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	cfg := setupInitialXrayConfig(t, "f1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
@@ -250,7 +250,7 @@ func TestXrayManager_StageExistingContainer_StopFailureSurfacesContainerStartErr
 		mockXraySSHClient:  newMockXraySSHClient(),
 		failContainerStart: true,
 	}
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	cfg := setupInitialXrayConfig(t, "a1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8e")
 	mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
@@ -310,7 +310,7 @@ func TestXrayManager_StageExistingContainer_InspectFailureFailsClosedWithoutRemo
 		cfg := setupInitialXrayConfig(t, "b1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 		mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
-		mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+		mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 		err := mgr.Install(context.Background(), &models.Server{ID: 935, Host: "192.0.2.135"}, map[string]any{"port": 8443})
 		if err == nil {
 			t.Fatal("expected Install to fail closed when inspect fails, got nil error")
@@ -339,7 +339,7 @@ func TestXrayManager_StageExistingContainer_InspectFailureFailsClosedWithoutRemo
 		cfg := setupInitialXrayConfig(t, "b2b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 		mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
-		mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+		mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 		err := mgr.Install(context.Background(), &models.Server{ID: 936, Host: "192.0.2.136"}, map[string]any{"port": 8443})
 		if err == nil {
 			t.Fatal("expected Install to fail closed on daemon inspect error, got nil error")
@@ -368,7 +368,7 @@ func TestXrayManager_StageExistingContainer_InspectFailureFailsClosedWithoutRemo
 		cfg := setupInitialXrayConfig(t, "b3b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 		mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
-		mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+		mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 		err := mgr.Install(context.Background(), &models.Server{ID: 939, Host: "192.0.2.139"}, map[string]any{"port": 8443})
 		if err == nil {
 			t.Fatal("expected Install to fail closed when inspect fails, got nil error")
@@ -411,7 +411,7 @@ func TestXrayManager_StageExistingContainer_AmbiguousRenameFailureRecovery(t *te
 		cfg := setupInitialXrayConfig(t, "c2b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 		mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
-		mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+		mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 		err := mgr.Install(context.Background(), &models.Server{ID: 937, Host: "192.0.2.137"}, map[string]any{"port": 8443})
 		if err == nil {
 			t.Fatal("expected staging error from rename failure, got nil")
@@ -454,7 +454,7 @@ func TestXrayManager_StageExistingContainer_AmbiguousRenameFailureRecovery(t *te
 		cfg := setupInitialXrayConfig(t, "c3b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d")
 		mockSSH.files[XrayConfigPath] = append([]byte(nil), cfg...)
 
-		mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+		mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 		err := mgr.Install(context.Background(), &models.Server{ID: 938, Host: "192.0.2.138"}, map[string]any{"port": 8443})
 		if err == nil {
 			t.Fatal("expected staging error from rename failure, got nil")
@@ -480,7 +480,7 @@ func TestXrayManager_StageExistingContainer_AmbiguousRenameFailureRecovery(t *te
 
 func TestXrayManager_UpgradeWithExistingClient_EmptyFlowProbedWithEmptyFlow(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	clientUUID := "f1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d"
 	key, _, err := GenerateRealityKeypair()
@@ -548,7 +548,7 @@ func TestXrayManager_UpgradeWithExistingClient_EmptyFlowProbedWithEmptyFlow(t *t
 
 func TestXrayManager_FlowConversion_PlainToVision(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	clientUUID := "f1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d"
 	key, _, err := GenerateRealityKeypair()
@@ -624,7 +624,7 @@ func TestXrayManager_FlowConversion_PlainToVision(t *testing.T) {
 
 func TestXrayManager_FlowConversion_VisionToPlain(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	clientUUID := "f1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d"
 	key, _, err := GenerateRealityKeypair()
@@ -704,7 +704,7 @@ func TestXrayManager_FlowConversion_VisionToPlain(t *testing.T) {
 
 func TestXrayManager_ProfileSwitch_OmittedPortPreservesExistingInboundPort(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	key, _, err := GenerateRealityKeypair()
 	if err != nil {
@@ -760,7 +760,7 @@ func TestXrayManager_ProfileSwitch_OmittedPortPreservesExistingInboundPort(t *te
 
 func TestXrayManager_H2OnlyDestination_NoRollback(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	clientUUID := "a1b2c3d4-e5f6-4a1b-8c2d-3e4f5a6b7c8d"
 	key, _, err := GenerateRealityKeypair()
@@ -820,7 +820,7 @@ func TestXrayManager_H2OnlyDestination_NoRollback(t *testing.T) {
 
 func TestXrayManager_ExternalDestinationError_NoRollback(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	clientUUID := "b2c3d4e5-f6a1-4b2c-9d3e-4f5a6b7c8d9e"
 	key, _, err := GenerateRealityKeypair()
@@ -873,7 +873,7 @@ func TestXrayManager_ExternalDestinationError_NoRollback(t *testing.T) {
 
 func TestXrayManager_InternalVLESSFailure_TriggersRollback(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 	clientUUID := "c3d4e5f6-a1b2-4c3d-ae4f-5a6b7c8d9e0f"
 	key, _, err := GenerateRealityKeypair()

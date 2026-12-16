@@ -456,3 +456,200 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
 });
 `, zeroWire), "VLESS_SNI_ZERO_DURATION_PASS")
 }
+
+// TestVlessSniInstallPayloadCarriesSelectedScanEvidence proves the install
+// payload carries the scan evidence for the chosen candidate with the exact
+// field names the server decodes, and omits it for a manual target or when the
+// selection no longer belongs to the current report.
+func TestVlessSniInstallPayloadCarriesSelectedScanEvidence(t *testing.T) {
+	runVlessSniScript(t, `
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    const installCalls = [];
+    let scanReport = sshReport([okResult('ok-one.example.net', {
+        resolved_ips: ['198.51.100.10', '198.51.100.11'],
+    })]);
+    pendingImpl = function(url, options) {
+        if (url.indexOf('/reality/scan-sni') !== -1) {
+            return Promise.resolve(jsonResponse(200, scanReport));
+        }
+        if (url.indexOf('/install') !== -1) {
+            installCalls.push(JSON.parse(options.body));
+            return Promise.resolve(jsonResponse(200, { status: 'ok' }));
+        }
+        throw new Error('unexpected request ' + url);
+    };
+
+    await w.scanRealitySNI();
+    useButtons()[0].click();
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 1, 'the chosen candidate installs once');
+    const evidence = installCalls[0].vless_options.scan_evidence;
+    assert(evidence, 'a scan-chosen target must carry its scan evidence');
+    assert.strictEqual(evidence.domain, 'ok-one.example.net', 'the evidence names the chosen domain');
+    assert.strictEqual(JSON.stringify(evidence.resolved_ips), JSON.stringify(['198.51.100.10', '198.51.100.11']),
+        'the scanned resolved address set travels with the install');
+    assert.strictEqual(evidence.scanned_at, scanReport.scanned_at, 'the measurement timestamp travels with the install');
+    assert.strictEqual(evidence.scope, 'deployment_host_native', 'the measurement origin travels with the install');
+    assert.strictEqual(evidence.status, 'ok', 'the compatible status travels with the install');
+    assert.strictEqual(evidence.tls13, true, 'the TLS 1.3 profile flag travels with the install');
+    assert.strictEqual(evidence.x25519, true, 'the X25519 profile flag travels with the install');
+    assert.strictEqual(evidence.alpn_h2, true, 'the ALPN h2 profile flag travels with the install');
+    assert.strictEqual(evidence.negotiation_measured, true, 'the measurement presence travels with the install');
+
+    // A manual entry carries no scan evidence: the server revalidates it freshly.
+    w.openInstallModal('vless');
+    input.value = 'manual.example.com';
+    input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 2, 'the manual entry installs once');
+    assert(!('scan_evidence' in installCalls[1].vless_options), 'a manual target must not carry scan evidence');
+
+    // Editing the chosen target away from the selected candidate drops the evidence.
+    w.openInstallModal('vless');
+    await w.scanRealitySNI();
+    useButtons()[0].click();
+    input.value = 'typed-other.example.com';
+    input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 3, 'the edited target installs once');
+    assert(!('scan_evidence' in installCalls[2].vless_options),
+        'evidence for the previous selection must not describe the edited target');
+
+    // A new scan discards the evidence the earlier choice was made from, so the
+    // old scan choice no longer counts as confirmed: Install is refused before
+    // any POST instead of falling through to an evidence-less manual install.
+    w.openInstallModal('vless');
+    await w.scanRealitySNI();
+    useButtons()[0].click();
+    scanReport = sshReport([okResult('ok-one.example.net', { resolved_ips: ['198.51.100.12'] })]);
+    const installsBeforeRescan = installCalls.length;
+    await w.scanRealitySNI();
+    assert.strictEqual(region.dataset.state, 'complete', 'the fresh report offers its compatible candidate');
+    assert.strictEqual(input.value, 'ok-one.example.net', 'a rescan leaves the field value in place');
+    const fetchesBeforeRefusal = fetchCalls.length;
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, installsBeforeRescan,
+        'a scan choice whose evidence was discarded must not install without evidence');
+    assert.strictEqual(fetchCalls.length, fetchesBeforeRefusal,
+        'refusing an evidence-less rescan target must not issue any request');
+    assert(toasts.length > 0 && toasts[toasts.length - 1].message.indexOf('choose a candidate explicitly') !== -1,
+        'the refusal must tell the operator to choose a candidate explicitly');
+    assert.strictEqual(toasts[toasts.length - 1].type, 'warning',
+        'the refusal must be a warning toast');
+
+    // Re-selecting the candidate from the fresh report is explicit and carries
+    // the fresh observation, not the superseded one.
+    useButtons()[0].click();
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, installsBeforeRescan + 1, 'reselection after a rescan installs once');
+    const reselectedEvidence = installCalls[installsBeforeRescan].vless_options.scan_evidence;
+    assert(reselectedEvidence, 'a reselected candidate must carry the fresh report evidence');
+    assert.strictEqual(reselectedEvidence.domain, 'ok-one.example.net', 'the fresh evidence names the target');
+    assert.strictEqual(JSON.stringify(reselectedEvidence.resolved_ips), JSON.stringify(['198.51.100.12']),
+        'the fresh observation, not the superseded scan, must travel with the reselection');
+
+    console.log('VLESS_SNI_EVIDENCE_PAYLOAD_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, "VLESS_SNI_EVIDENCE_PAYLOAD_PASS")
+}
+
+// TestVlessSniRescanAndCancelDiscardScanConsent proves the two ways a rescan
+// drops the selected observation (completion and cancellation) both refuse an
+// Install until a fresh explicit selection or deliberate manual edit, while
+// keeping those distinct from an untouched prefill and from a manual entry.
+func TestVlessSniRescanAndCancelDiscardScanConsent(t *testing.T) {
+	runVlessSniScript(t, `
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    const installCalls = [];
+    let scanQueue = [];
+    pendingImpl = function(url, options) {
+        if (url.indexOf('/reality/scan-sni') !== -1) {
+            if (scanQueue.length === 0) throw new Error('unexpected scan request');
+            return scanQueue.shift()();
+        }
+        if (url.indexOf('/install') !== -1) {
+            installCalls.push(JSON.parse(options.body));
+            return Promise.resolve(jsonResponse(200, { status: 'ok' }));
+        }
+        throw new Error('unexpected request ' + url);
+    };
+
+    // Cancelling a rescan while the earlier selection's report is still the
+    // only evidence must not leave the target confirmed without evidence.
+    scanQueue = [function() { return Promise.resolve(jsonResponse(200, sshReport([okResult('candidate.example.net')]))); }];
+    await w.scanRealitySNI();
+    useButtons()[0].click();
+    assert.strictEqual(input.value, 'candidate.example.net', 'the candidate click sets the target');
+
+    let releaseSecondScan;
+    scanQueue = [function() { return new Promise(function(resolve) { releaseSecondScan = resolve; }); }];
+    const inflight = w.scanRealitySNI();
+    await Promise.resolve();
+    assert.strictEqual(region.dataset.state, 'loading', 'the rescan is in flight');
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 0, 'Install during a rescan must not post with the discarded evidence');
+    w.cancelVlessSniScan();
+    releaseSecondScan(jsonResponse(200, sshReport([okResult('candidate.example.net')])));
+    await inflight;
+    assert.strictEqual(region.dataset.state, 'cancelled', 'the cancelled rescan reports its state');
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 0, 'a cancelled rescan must require a fresh choice before Install');
+    assert.strictEqual(toasts[toasts.length - 1].type, 'warning', 'the refusal after cancel is a warning');
+
+    // A completed rescan returning changed DNS for the same hostname must not
+    // reuse the previous choice's confirmation either.
+    scanQueue = [
+        function() { return Promise.resolve(jsonResponse(200, sshReport([okResult('candidate.example.net', { resolved_ips: ['192.0.2.9'] })]))); },
+        function() { return Promise.resolve(jsonResponse(200, sshReport([okResult('candidate.example.net', { resolved_ips: ['192.0.2.10'] })]))); },
+    ];
+    await w.scanRealitySNI();
+    useButtons()[0].click();
+    await w.scanRealitySNI();
+    assert.strictEqual(region.dataset.state, 'complete', 'the changed-DNS report is rendered');
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 0, 'a changed answer after rescan must not install without reselecting');
+    assert.strictEqual(toasts[toasts.length - 1].type, 'warning', 'the post-rescan refusal is a warning');
+
+    // Reselection from the fresh report posts the fresh evidence.
+    useButtons()[0].click();
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, 1, 'reselection after the changed-DNS rescan installs once');
+    const evidence = installCalls[0].vless_options.scan_evidence;
+    assert(evidence, 'reselection must carry the fresh scan evidence');
+    assert.strictEqual(JSON.stringify(evidence.resolved_ips), JSON.stringify(['192.0.2.10']),
+        'the changed answer must be carried by the new selection');
+
+    // A deliberate manual edit after a rescan is a choice of its own and posts
+    // without scan evidence; it is not inferred from the lost observation.
+    w.openInstallModal('vless');
+    scanQueue = [function() { return Promise.resolve(jsonResponse(200, sshReport([okResult('candidate.example.net')]))); }];
+    await w.scanRealitySNI();
+    useButtons()[0].click();
+    scanQueue = [function() { return Promise.resolve(jsonResponse(200, sshReport([okResult('candidate.example.net')]))); }];
+    await w.scanRealitySNI();
+    const installsBeforeManual = installCalls.length;
+    input.value = 'manual-after-rescan.example.com';
+    input.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await w.installProtocol();
+    assert.strictEqual(installCalls.length, installsBeforeManual + 1, 'a deliberate manual edit after a rescan installs once');
+    assert.strictEqual(installCalls[installsBeforeManual].vless_options.server_name, 'manual-after-rescan.example.com',
+        'the install sends the exact manually entered target');
+    assert(!('scan_evidence' in installCalls[installsBeforeManual].vless_options),
+        'a deliberate manual edit must not carry the discarded scan evidence');
+
+    console.log('VLESS_SNI_RESCAN_CANCEL_CONSENT_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, "VLESS_SNI_RESCAN_CANCEL_CONSENT_PASS")
+}

@@ -87,6 +87,15 @@ func generateTestCertificateDetails(t *testing.T, domain string) (tls.Certificat
 	return tlsCert, pool, caBytes
 }
 
+// generateTestCertificate generates an in-memory CA and server certificate
+// valid for domain and 127.0.0.1, the fixture shape the tunneled-path tests
+// consume.
+func generateTestCertificate(t *testing.T, domain string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	certificate, pool, _ := generateTestCertificateDetails(t, domain)
+	return certificate, pool
+}
+
 // generateTestCertificateCAFile writes the test CA certificate as PEM for the
 // deployment helper's standard trust store override.
 func generateTestCertificateCAFile(t *testing.T, domain string) (tls.Certificate, *x509.CertPool, string) {

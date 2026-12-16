@@ -211,7 +211,9 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 	// only queue behind the session gate and spend their own per-candidate
 	// budgets waiting instead of measuring. With one candidate at a time each
 	// candidate starts its budget once the lane reaches it, after any canceled
-	// predecessor's session has been retired.
+	// predecessor's session has been retired. Resolution happens on the
+	// deployment host as part of the same native helper, so no panel-side
+	// resolver or tunnel dial is configured for this scan.
 	opts.Concurrency = maxDeploymentSessionsPerConnection
 	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
 }

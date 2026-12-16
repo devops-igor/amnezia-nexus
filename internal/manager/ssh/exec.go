@@ -295,18 +295,33 @@ func retireStartedWhenAccepted(session *gossh.Session, startErr error) {
 }
 
 // handOffSession starts the terminal cleanup for a canceled session on its
-// own goroutine and returns without waiting for it: the cleanup writes to the
-// SSH transport, and a write to a connection that stopped draining blocks. A
-// canceled caller must not add the retirement grace to its own latency, so a
-// caller already at its deadline (for example a remote-lock release) returns
-// as soon as its context is done.
+// own goroutine: the cleanup writes to the SSH transport, and a write to a
+// connection that stopped draining blocks. An ungated caller returns without
+// waiting, so a caller already at its deadline (for example a remote-lock
+// release) does not add the retirement grace to its own latency.
 //
-// The cleanup still owns the session until the peer has retired it, and the
-// release callback it carries returns the session-gate slot only after that
-// retirement, so capacity is never handed back while the peer still counts the
-// session.
-func handOffSession(retire func()) {
-	go retire()
+// A caller that holds a session-gate slot waits for the cleanup, bounded, so
+// the serialized lane it shares with the next session only starts that
+// session's budget once the peer has retired this one. The cleanup owns the
+// slot in both cases: the release callback it carries returns the token only
+// after the peer has retired the session, so capacity is never handed back
+// while the peer still counts the session.
+func handOffSession(retire func(), gated bool) {
+	if !gated {
+		go retire()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		retire()
+	}()
+	timer := time.NewTimer(abandonedSessionRetireGrace + abandonedSessionCloseGrace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 // executeOnSession writes the command to a started session and reads its terminal
@@ -323,7 +338,7 @@ func handOffSession(retire func()) {
 // tells the operator the opposite of what is known and invites a retry beside a
 // command that may still be running, so those attempts carry
 // ErrCommandOutcomeUnknown.
-func executeOnSession(ctx context.Context, session *gossh.Session, cmd string, release func()) (int, error, bool) {
+func executeOnSession(ctx context.Context, session *gossh.Session, cmd string, release func(), gated bool) (int, error, bool) {
 	startCh := make(chan error, 1)
 	go func() {
 		startCh <- session.Start(cmd)
@@ -334,7 +349,7 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string, r
 		handOffSession(func() {
 			defer release()
 			retireUnacknowledgedCommand(session, startCh)
-		})
+		}, gated)
 		return -1, abandonedCommandResult(ctx.Err()), true
 	}
 	if startErr != nil {
@@ -354,7 +369,7 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string, r
 		handOffSession(func() {
 			defer release()
 			retireAbandonedCommand(session, runCh)
-		})
+		}, gated)
 		return -1, abandonedCommandResult(ctx.Err()), true
 	}
 
@@ -434,6 +449,7 @@ func releaseSlotFunc(release func()) func() {
 
 func runSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader, release func()) (stdout string, stderr string, exitCode int, err error) {
 	releaseSlot := releaseSlotFunc(release)
+	gated := release != nil
 	if client == nil {
 		releaseSlot()
 		return "", "", -1, ErrNotConnected
@@ -446,7 +462,7 @@ func runSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 	if err != nil {
 		return "", "", -1, err
 	}
-	return runOpenedSession(ctx, session, cmd, stdin, releaseSlot)
+	return runOpenedSession(ctx, session, cmd, stdin, releaseSlot, gated)
 }
 
 func openSession(ctx context.Context, client *gossh.Client, release func()) (*gossh.Session, error) {
@@ -490,7 +506,7 @@ func openSession(ctx context.Context, client *gossh.Client, release func()) (*go
 	}
 }
 
-func runOpenedSession(ctx context.Context, session *gossh.Session, cmd string, stdin io.Reader, release func()) (stdout string, stderr string, exitCode int, err error) {
+func runOpenedSession(ctx context.Context, session *gossh.Session, cmd string, stdin io.Reader, release func(), gated bool) (stdout string, stderr string, exitCode int, err error) {
 	// The session is closed here instead of from a deferred call so the
 	// cancellation path can hand it to a background owner without closing it
 	// twice. The gate token is released after that close in either path.
@@ -515,6 +531,6 @@ func runOpenedSession(ctx context.Context, session *gossh.Session, cmd string, s
 		}
 	}
 
-	exitCode, err, abandoned = executeOnSession(ctx, session, cmd, release)
+	exitCode, err, abandoned = executeOnSession(ctx, session, cmd, release, gated)
 	return strings.TrimSpace(stdoutBuf.String()), strings.TrimSpace(stderrBuf.String()), exitCode, err
 }

@@ -24,7 +24,7 @@ type candidateGeo struct {
 	reason        string
 }
 
-func scanCandidateDomain(parent context.Context, domain string, serverIP netip.Addr, opts ScannerOptions) ScanResult {
+func scanDeploymentCandidate(parent context.Context, domain string, serverIP netip.Addr, opts ScannerOptions) ScanResult {
 	ctx, cancel := context.WithTimeout(parent, opts.Timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -45,11 +45,12 @@ func evaluateCandidate(ctx, parent context.Context, domain string, serverIP neti
 	if rejected != nil {
 		return *rejected
 	}
-	geo, geoRejected, passed := geoCheckedCandidate(domain, serverIP, addresses, observation.UnsupportedFamilies, opts)
+	resolvedIPs := addrStrings(canonicalAddrSet(addresses))
+	geo, geoRejected, passed := geoCheckedCandidate(domain, serverIP, addresses, resolvedIPs, observation.UnsupportedFamilies, opts)
 	if !passed {
 		return geoRejected
 	}
-	return measuredCandidate(ctx, parent, domain, addresses, geo, observation.UnsupportedFamilies, opts)
+	return measuredCandidate(ctx, parent, domain, addresses, resolvedIPs, geo, observation.UnsupportedFamilies, opts)
 }
 
 func candidateWithoutAddresses(domain string, families []string) ScanResult {
@@ -77,7 +78,7 @@ func admittedCandidateAddresses(domain string, observation ResolveObservation, e
 	}
 }
 
-func geoCheckedCandidate(domain string, serverIP netip.Addr, addresses []netip.Addr, unsupported []string, opts ScannerOptions) (candidateGeo, ScanResult, bool) {
+func geoCheckedCandidate(domain string, serverIP netip.Addr, addresses []netip.Addr, resolvedIPs []string, unsupported []string, opts ScannerOptions) (candidateGeo, ScanResult, bool) {
 	geoAddress := geoRepresentative(addresses)
 	passed, serverCountry, candCountry, serverASN, candASN, reason := opts.GeoDB.ValidateGeoProximity(serverIP.AsSlice(), geoAddress.AsSlice())
 	geo := candidateGeo{serverCountry: serverCountry, candCountry: candCountry, serverASN: serverASN, candASN: candASN, reason: reason}
@@ -86,6 +87,7 @@ func geoCheckedCandidate(domain string, serverIP netip.Addr, addresses []netip.A
 	}
 	return geo, ScanResult{
 		Domain:              domain,
+		ResolvedIPs:         resolvedIPs,
 		Country:             candCountry,
 		ASN:                 candASN,
 		Status:              "rejected_geo_mismatch",
@@ -94,7 +96,7 @@ func geoCheckedCandidate(domain string, serverIP netip.Addr, addresses []netip.A
 	}, false
 }
 
-func measuredCandidate(ctx, parent context.Context, domain string, addresses []netip.Addr, geo candidateGeo, unsupported []string, opts ScannerOptions) ScanResult {
+func measuredCandidate(ctx, parent context.Context, domain string, addresses []netip.Addr, resolvedIPs []string, geo candidateGeo, unsupported []string, opts ScannerOptions) ScanResult {
 	tested := testedCandidateAddresses(addresses)
 	measurements, cause, rejected, canceled := measureDeploymentAddresses(ctx, parent, domain, tested, opts)
 	if cause != nil {
@@ -104,9 +106,13 @@ func measuredCandidate(ctx, parent context.Context, domain string, addresses []n
 		return ScanResult{Domain: domain, Status: "rejected_destination", Reason: errUnsafeDestination.Error()}
 	}
 	if canceled {
-		return canceledCandidateResult(domain, measurements, unsupported)
+		result := canceledCandidateResult(domain, measurements, unsupported)
+		result.ResolvedIPs = resolvedIPs
+		return result
 	}
-	return aggregateCandidate(domain, geo.serverCountry, geo.candCountry, geo.serverASN, geo.candASN, geo.reason, measurements, unsupported)
+	result := aggregateCandidate(domain, geo.serverCountry, geo.candCountry, geo.serverASN, geo.candASN, geo.reason, measurements, unsupported)
+	result.ResolvedIPs = resolvedIPs
+	return result
 }
 
 // testedCandidateAddresses bounds how many admitted addresses one candidate

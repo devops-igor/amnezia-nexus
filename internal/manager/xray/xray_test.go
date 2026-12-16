@@ -22,6 +22,7 @@ type mockXraySSHClient struct {
 	mu                   sync.Mutex
 	commands             []string
 	files                map[string][]byte
+	uploads              int
 	dockerAlive          bool
 	backupContainerAlive bool
 	existingContainer    *bool
@@ -31,6 +32,12 @@ type mockXraySSHClient struct {
 	sshUser              string
 	denyConfigDownload   bool
 	denyConfigStat       bool
+	launchImage          string
+	launchImageSet       bool
+	launchEntrypoint     []string
+	launchCmd            []string
+	launchEnv            []string
+	launchMounts         []incumbentMount
 }
 
 func newMockXraySSHClient() *mockXraySSHClient {
@@ -64,6 +71,9 @@ func (m *mockXraySSHClient) RunSudoCommand(ctx context.Context, cmd string) (str
 	m.commands = append(m.commands, "sudo: "+cmd)
 
 	if strings.Contains(cmd, "docker inspect") {
+		if strings.Contains(cmd, "json .Config") {
+			return m.incumbentLaunchInspectReply()
+		}
 		if strings.Contains(cmd, "amnezia-xray-backup") {
 			if m.backupContainerAlive {
 				if strings.Contains(cmd, "{{.State.Running}}") && !strings.Contains(cmd, "{{.State.Restarting}}") {
@@ -131,6 +141,9 @@ func (m *mockXraySSHClient) RunSudoCommand(ctx context.Context, cmd string) (str
 		m.dockerAlive = true
 		return "amnezia-xray", "", 0, nil
 	}
+	if names, listed := mockConfigDirListing(cmd, m.files); listed {
+		return names, "", 0, nil
+	}
 	if strings.HasPrefix(cmd, "test -f ") {
 		path := strings.Trim(strings.TrimPrefix(cmd, "test -f "), "'")
 		if path == XrayConfigPath && !m.checkedInitialCfg {
@@ -172,6 +185,7 @@ func (m *mockXraySSHClient) UploadSudoFile(ctx context.Context, remotePath strin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.files[remotePath] = append([]byte(nil), content...)
+	m.uploads++
 	return nil
 }
 
@@ -345,7 +359,7 @@ func TestXrayManager_Lifecycle(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
 	pool := &mockXrayPool{client: mockSSH}
 	locks := awg.NewServerLockRegistry()
-	mgr := NewXrayManagerWithServerLocks(pool, locks)
+	mgr := newTestXrayManagerWithServerLocks(pool, locks)
 
 	if mgr.Protocol() != "vless" {
 		t.Errorf("expected Protocol() == 'vless', got %q", mgr.Protocol())
@@ -480,7 +494,7 @@ func TestXrayManager_GetClientsReturnsEnumerationErrors(t *testing.T) {
 			if tt.content != nil {
 				mockSSH.files[XrayConfigPath] = tt.content
 			}
-			mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+			mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 
 			clients, err := mgr.GetClients(context.Background(), &models.Server{ID: 42})
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -495,7 +509,7 @@ func TestXrayManager_GetClientsReturnsEnumerationErrors(t *testing.T) {
 
 func TestXrayManager_SudoNodeClientOperationsAfterRawConfigSave(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
-	mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
 	server := &models.Server{ID: 45, Host: "192.0.2.4", SSHUser: "ubuntu"}
 	ctx := context.Background()
 
@@ -529,7 +543,7 @@ func TestXrayManager_DuplicateClientNameDistinctEmails(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
 	pool := &mockXrayPool{client: mockSSH}
 	locks := awg.NewServerLockRegistry()
-	mgr := NewXrayManagerWithServerLocks(pool, locks)
+	mgr := newTestXrayManagerWithServerLocks(pool, locks)
 
 	server := &models.Server{
 		ID:      43,
@@ -593,7 +607,7 @@ func TestXrayManager_ContainerFlagsAndSudo(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
 	pool := &mockXrayPool{client: mockSSH}
 	locks := awg.NewServerLockRegistry()
-	mgr := NewXrayManagerWithServerLocks(pool, locks)
+	mgr := newTestXrayManagerWithServerLocks(pool, locks)
 
 	server := &models.Server{
 		ID:      44,
@@ -673,7 +687,7 @@ func xrayContainerRunCommand(t *testing.T, params map[string]any) string {
 	t.Helper()
 	mockSSH := newMockXraySSHClient()
 	pool := &mockXrayPool{client: mockSSH}
-	mgr := NewXrayManagerWithServerLocks(pool, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(pool, awg.NewServerLockRegistry())
 	server := &models.Server{ID: 45, Host: "192.0.2.4", SSHPort: 22}
 
 	if err := mgr.Install(context.Background(), server, params); err != nil {
@@ -742,7 +756,7 @@ func TestXrayManager_UninstallFailurePropagation(t *testing.T) {
 	}
 	pool := &mockXrayPool{client: mockSSH}
 	locks := awg.NewServerLockRegistry()
-	mgr := NewXrayManagerWithServerLocks(pool, locks)
+	mgr := newTestXrayManagerWithServerLocks(pool, locks)
 
 	server := &models.Server{
 		ID:        99,
@@ -777,7 +791,7 @@ func TestXrayManager_UninstallFailurePropagation(t *testing.T) {
 	// Also verify idempotent uninstall when container is absent
 	absentMockSSH := newMockXraySSHClient()
 	absentMockSSH.dockerAlive = false
-	absentMgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: absentMockSSH}, awg.NewServerLockRegistry())
+	absentMgr := newTestXrayManagerWithServerLocks(&mockXrayPool{client: absentMockSSH}, awg.NewServerLockRegistry())
 	server2 := &models.Server{
 		ID:        100,
 		Host:      "198.51.100.3",
@@ -794,7 +808,7 @@ func TestXrayManager_UninstallFailurePropagation(t *testing.T) {
 func TestXrayManager_ReinstallPreservesClientsAndKeys(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
 	pool := &mockXrayPool{client: mockSSH}
-	mgr := NewXrayManagerWithServerLocks(pool, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(pool, awg.NewServerLockRegistry())
 
 	server := &models.Server{
 		ID:        77,
@@ -880,7 +894,7 @@ func TestXrayManager_ReinstallPreservesClientsAndKeys(t *testing.T) {
 func TestXrayManager_StandardVLESS_EmptyFlow(t *testing.T) {
 	mockSSH := newMockXraySSHClient()
 	pool := &mockXrayPool{client: mockSSH}
-	mgr := NewXrayManagerWithServerLocks(pool, awg.NewServerLockRegistry())
+	mgr := newTestXrayManagerWithServerLocks(pool, awg.NewServerLockRegistry())
 
 	server := &models.Server{
 		ID:        80,
@@ -942,46 +956,4 @@ func TestXrayManager_StandardVLESS_EmptyFlow(t *testing.T) {
 	if clientInConfig.Flow != "" {
 		t.Errorf("expected empty flow in config.json client, got %q", clientInConfig.Flow)
 	}
-}
-
-func TestXrayManager_InstallFailsClosedOnMalformedOrUncertainConfig(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("Malformed JSON config fails closed", func(t *testing.T) {
-		mockSSH := newMockXraySSHClient()
-		malformed := []byte(`{"inbounds": [{"settings": {"clients": [{"id": "abc"}]`) // truncated JSON
-		mockSSH.files[XrayConfigPath] = malformed
-
-		mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
-		server := &models.Server{ID: 1, Host: "192.0.2.1"}
-
-		err := mgr.Install(ctx, server, map[string]any{"port": 443})
-		if err == nil {
-			t.Fatalf("expected Install to fail closed on malformed config, got nil error")
-		}
-		if !strings.Contains(err.Error(), "parse") {
-			t.Errorf("expected error to mention parsing failure, got: %v", err)
-		}
-		// Verify file was NOT overwritten with fresh credentials
-		if string(mockSSH.files[XrayConfigPath]) != string(malformed) {
-			t.Errorf("malformed config was overwritten despite failure!")
-		}
-	})
-
-	t.Run("Missing reality private key fails closed", func(t *testing.T) {
-		mockSSH := newMockXraySSHClient()
-		noKey := []byte(`{"inbounds": [{"protocol": "vless", "streamSettings": {"realitySettings": {}}}]}`)
-		mockSSH.files[XrayConfigPath] = noKey
-
-		mgr := NewXrayManagerWithServerLocks(&mockXrayPool{client: mockSSH}, awg.NewServerLockRegistry())
-		server := &models.Server{ID: 1, Host: "192.0.2.1"}
-
-		err := mgr.Install(ctx, server, map[string]any{"port": 443})
-		if err == nil {
-			t.Fatalf("expected Install to fail closed on missing private key, got nil error")
-		}
-		if !strings.Contains(err.Error(), "private key") {
-			t.Errorf("expected error to mention missing private key, got: %v", err)
-		}
-	})
 }

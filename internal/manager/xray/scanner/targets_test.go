@@ -38,6 +38,17 @@ func testInventory(t *testing.T, domains ...string) TargetInventory {
 	return inventory
 }
 
+func scanFixtureLookup(_ context.Context, _, host string) ([]netip.Addr, error) {
+	switch host {
+	case scanFixtureDomain + ".":
+		return []netip.Addr{scanFixtureAddress}, nil
+	case scanFixtureRejected + ".":
+		return []netip.Addr{scanFixtureAddress.Next()}, nil
+	default:
+		return nil, errors.New("fixture DNS returned no records")
+	}
+}
+
 func TestAdmitTargets(t *testing.T) {
 	allowed := []string{"One.Example.Test.", "two.example.test"}
 	for _, tc := range []struct {
