@@ -1,0 +1,374 @@
+package scanner
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"strings"
+	"time"
+)
+
+type deploymentResolveReply struct {
+	Status              string                    `json:"status"`
+	Answers             []deploymentResolveAnswer `json:"answers,omitempty"`
+	UnsupportedFamilies []string                  `json:"unsupported_families,omitempty"`
+}
+
+type deploymentResolveAnswer struct {
+	Address string `json:"address"`
+	Family  string `json:"family"`
+}
+
+type deploymentMeasureReply struct {
+	Status              string `json:"status"`
+	Family              string `json:"family,omitempty"`
+	MeasuredAt          string `json:"measured_at,omitempty"`
+	Attempts            int    `json:"attempts,omitempty"`
+	ConnectMS           *int64 `json:"connect_ms,omitempty"`
+	TLSMS               *int64 `json:"tls_ms,omitempty"`
+	NegotiationMeasured bool   `json:"negotiation_measured,omitempty"`
+	TLS13               bool   `json:"tls13,omitempty"`
+	Curve               string `json:"curve,omitempty"`
+	X25519              bool   `json:"x25519,omitempty"`
+	ALPN                string `json:"alpn,omitempty"`
+	ALPNH2              bool   `json:"alpn_h2,omitempty"`
+	CertValid           bool   `json:"cert_valid,omitempty"`
+	CurveInconclusive   bool   `json:"curve_inconclusive,omitempty"`
+	Failure             string `json:"failure,omitempty"`
+}
+
+func decodeDeploymentReply(raw []byte, out any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(out); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing deployment reply data")
+	}
+	return nil
+}
+
+func deploymentReplyMalformed(kind string) error {
+	return fmt.Errorf("%w: invalid %s reply from deployment host", ErrDeploymentProbeUnavailable, kind)
+}
+
+func parseResolveReply(raw []byte) (ResolveObservation, error) {
+	var reply deploymentResolveReply
+	if err := decodeDeploymentReply(raw, &reply); err != nil {
+		return ResolveObservation{}, deploymentReplyMalformed("resolve")
+	}
+	switch reply.Status {
+	case "ok":
+		return parseResolvedAnswers(reply)
+	case "dns_failed":
+		return ResolveObservation{}, errCandidateDNS
+	case "family_unsupported":
+		families, ok := validateFamilies(reply.UnsupportedFamilies)
+		if !ok || len(families) == 0 || len(reply.Answers) != 0 {
+			return ResolveObservation{}, deploymentReplyMalformed("resolve")
+		}
+		return ResolveObservation{UnsupportedFamilies: families}, nil
+	default:
+		return ResolveObservation{}, deploymentReplyMalformed("resolve")
+	}
+}
+
+func parseResolvedAnswers(reply deploymentResolveReply) (ResolveObservation, error) {
+	if len(reply.Answers) == 0 || len(reply.Answers) > maxDNSAnswers {
+		return ResolveObservation{}, deploymentReplyMalformed("resolve")
+	}
+	answers := make([]netip.Addr, 0, len(reply.Answers))
+	seen := make(map[netip.Addr]bool, len(reply.Answers))
+	for _, answer := range reply.Answers {
+		address, ok := parseResolvedAnswer(answer)
+		if !ok {
+			return ResolveObservation{}, deploymentReplyMalformed("resolve")
+		}
+		if seen[address] {
+			continue
+		}
+		seen[address] = true
+		answers = append(answers, address)
+	}
+	families, ok := validateFamilies(reply.UnsupportedFamilies)
+	if !ok {
+		return ResolveObservation{}, deploymentReplyMalformed("resolve")
+	}
+	return ResolveObservation{Addresses: answers, UnsupportedFamilies: families}, nil
+}
+
+func parseResolvedAnswer(answer deploymentResolveAnswer) (netip.Addr, bool) {
+	address, err := netip.ParseAddr(answer.Address)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	if address.Is4In6() {
+		address = address.Unmap()
+	}
+	if answer.Family != addressFamilyLabel(address) || answer.Address != address.String() {
+		return netip.Addr{}, false
+	}
+	return address, true
+}
+
+func validateFamilies(raw []string) ([]string, bool) {
+	if len(raw) == 0 {
+		return nil, true
+	}
+	out := make([]string, 0, len(raw))
+	for _, family := range raw {
+		if family != "ipv4" && family != "ipv6" {
+			return nil, false
+		}
+		if !containsString(out, family) {
+			out = append(out, family)
+		}
+	}
+	return out, true
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func parseMeasureReply(raw []byte, address netip.Addr) (AddressMeasurement, error) {
+	var reply deploymentMeasureReply
+	if err := decodeDeploymentReply(raw, &reply); err != nil {
+		return AddressMeasurement{}, deploymentReplyMalformed("measure")
+	}
+	measuredAt, err := time.Parse(time.RFC3339Nano, reply.MeasuredAt)
+	if err != nil || reply.Family != addressFamilyLabel(address) {
+		return AddressMeasurement{}, deploymentReplyMalformed("measure")
+	}
+	alpn, ok := safeALPN(reply.ALPN)
+	if !ok {
+		return AddressMeasurement{}, deploymentReplyMalformed("measure")
+	}
+	measurement, ok := buildAddressMeasurement(reply, address, alpn, measuredAt.UTC())
+	if !ok {
+		return AddressMeasurement{}, deploymentReplyMalformed("measure")
+	}
+	measurement.Reason = measureFailureReason(reply, alpn)
+	return measurement, nil
+}
+
+func buildAddressMeasurement(reply deploymentMeasureReply, address netip.Addr, alpn string, measuredAt time.Time) (AddressMeasurement, bool) {
+	measurement := AddressMeasurement{
+		Address:             address.String(),
+		Family:              addressFamilyLabel(address),
+		Origin:              OriginDeploymentHost,
+		MeasuredAt:          measuredAt,
+		Status:              reply.Status,
+		ConnectMS:           reply.ConnectMS,
+		TLSMS:               reply.TLSMS,
+		TLS13:               reply.TLS13,
+		Curve:               reply.Curve,
+		X25519:              reply.X25519,
+		ALPN:                alpn,
+		ALPNH2:              reply.ALPNH2,
+		NegotiationMeasured: reply.NegotiationMeasured,
+		CertValid:           reply.CertValid,
+		CurveInconclusive:   reply.CurveInconclusive,
+		Attempts:            reply.Attempts,
+	}
+	switch reply.Status {
+	case "ok":
+		return measurement, validOKMeasurement(reply, alpn)
+	case "tls_failed":
+		return measurement, validTLSFailedMeasurement(reply, alpn)
+	case "connect_failed":
+		return measurement, validConnectFailedMeasurement(reply)
+	case "family_unsupported":
+		return measurement, validFamilyUnsupportedMeasurement(reply)
+	default:
+		return AddressMeasurement{}, false
+	}
+}
+
+func validDuration(value *int64) bool {
+	return value == nil || *value >= 0
+}
+
+func validOKMeasurement(reply deploymentMeasureReply, alpn string) bool {
+	if !validDurations(reply.Attempts, reply) {
+		return false
+	}
+	if !validOKFlags(reply) {
+		return false
+	}
+	return reply.X25519 && reply.Curve == "X25519" && alpn == "h2" && reply.ALPNH2
+}
+
+func validOKFlags(reply deploymentMeasureReply) bool {
+	return reply.NegotiationMeasured && reply.TLS13 && reply.CertValid &&
+		!reply.CurveInconclusive && reply.Failure == ""
+}
+
+func validTLSFailedMeasurement(reply deploymentMeasureReply, alpn string) bool {
+	if !validFailedDurations(reply) || !validTLSFailureShape(reply) {
+		return false
+	}
+	return validTLSFailureVerdict(reply, alpn)
+}
+
+func validDurations(attempts int, reply deploymentMeasureReply) bool {
+	return attempts >= 1 && reply.ConnectMS != nil && reply.TLSMS != nil &&
+		validDuration(reply.ConnectMS) && validDuration(reply.TLSMS)
+}
+
+func validFailedDurations(reply deploymentMeasureReply) bool {
+	return reply.Attempts >= 1 && reply.ConnectMS != nil && validDuration(reply.ConnectMS) && validDuration(reply.TLSMS)
+}
+
+func validTLSFailureShape(reply deploymentMeasureReply) bool {
+	if !containsString(tlsFailureTokens, reply.Failure) {
+		return false
+	}
+	if reply.NegotiationMeasured != (reply.TLSMS != nil) {
+		return false
+	}
+	if reply.X25519 && reply.Curve != "X25519" {
+		return false
+	}
+	return reply.Curve == "" || reply.Curve == "X25519"
+}
+
+func validTLSFailureVerdict(reply deploymentMeasureReply, alpn string) bool {
+	if reply.CurveInconclusive {
+		return reply.Failure == "x25519_retry_inconclusive" && reply.NegotiationMeasured && !reply.X25519
+	}
+	switch reply.Failure {
+	case "x25519_retry_inconclusive":
+		return false
+	case "alpn_mismatch":
+		return reply.NegotiationMeasured && alpn != "h2" && !reply.ALPNH2
+	default:
+		return true
+	}
+}
+
+var tlsFailureTokens = []string{
+	"tls_timeout",
+	"tls_handshake_failed",
+	"cert_verification_failed",
+	"tls_unavailable",
+	"tls_version",
+	"alpn_mismatch",
+	"x25519_retry_inconclusive",
+	"retry_connect_timeout",
+	"retry_tls_timeout",
+}
+
+func validConnectFailedMeasurement(reply deploymentMeasureReply) bool {
+	if reply.Attempts < 1 || reply.ConnectMS != nil || reply.TLSMS != nil || reply.NegotiationMeasured {
+		return false
+	}
+	return reply.Failure == "connect_timeout" || reply.Failure == "connect_failed"
+}
+
+func validFamilyUnsupportedMeasurement(reply deploymentMeasureReply) bool {
+	return reply.Attempts == 0 && reply.ConnectMS == nil && reply.TLSMS == nil &&
+		!reply.NegotiationMeasured && (reply.Failure == "" || reply.Failure == "family_unsupported")
+}
+
+func measureFailureReason(reply deploymentMeasureReply, alpn string) string {
+	switch reply.Status {
+	case "ok":
+		return ""
+	case "family_unsupported":
+		return familyUnsupportedReason(reply.Family)
+	case "connect_failed", "tls_failed":
+		return failureTokenReason(reply.Failure, alpn, reply.Family)
+	default:
+		return "deployment-host measurement failed"
+	}
+}
+
+var fixedFailureReasons = map[string]string{
+	"connect_timeout":           "tcp dial timed out",
+	"connect_failed":            "tcp dial failed",
+	"tls_timeout":               "tls handshake timed out",
+	"tls_handshake_failed":      "tls handshake failed",
+	"cert_verification_failed":  "tls handshake failed: certificate verification failed",
+	"tls_unavailable":           "deployment host cannot perform TLS 1.3 observations",
+	"tls_version":               "unsupported TLS version (requires TLS 1.3)",
+	"x25519_retry_inconclusive": "X25519 retry inconclusive: tls handshake failed",
+	"retry_connect_timeout":     "X25519 retry inconclusive: tcp dial timed out",
+	"retry_tls_timeout":         "X25519 retry inconclusive: tls handshake timed out",
+}
+
+func failureTokenReason(failure, alpn, family string) string {
+	switch failure {
+	case "alpn_mismatch":
+		return fmt.Sprintf("negotiated ALPN %q instead of h2", alpn)
+	case "family_unsupported":
+		return familyUnsupportedReason(family)
+	}
+	if reason, ok := fixedFailureReasons[failure]; ok {
+		return reason
+	}
+	return "tls handshake failed"
+}
+
+func familyUnsupportedReason(family string) string {
+	switch family {
+	case "ipv4":
+		return "IPv4 is not available on the deployment host"
+	case "ipv6":
+		return "IPv6 is not available on the deployment host"
+	default:
+		return "address family is not available on the deployment host"
+	}
+}
+
+func unsupportedFamiliesReason(families []string) string {
+	if len(families) == 0 {
+		return familyUnsupportedReason("")
+	}
+	if len(families) == 1 {
+		return familyUnsupportedReason(families[0])
+	}
+	parts := make([]string, 0, len(families))
+	for _, family := range families {
+		switch family {
+		case "ipv4":
+			parts = append(parts, "IPv4")
+		case "ipv6":
+			parts = append(parts, "IPv6")
+		default:
+			parts = append(parts, family)
+		}
+	}
+	return strings.Join(parts, " and ") + " are not available on the deployment host"
+}
+
+func safeALPN(raw string) (string, bool) {
+	if raw == "" {
+		return "", true
+	}
+	if len(raw) > 32 {
+		return "", false
+	}
+	for _, char := range []byte(raw) {
+		if char < 0x20 || char > 0x7e {
+			return "", false
+		}
+	}
+	return raw, true
+}
+
+func addressFamilyLabel(address netip.Addr) string {
+	if address.Unmap().Is4() {
+		return "ipv4"
+	}
+	return "ipv6"
+}

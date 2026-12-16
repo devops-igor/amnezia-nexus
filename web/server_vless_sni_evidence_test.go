@@ -148,7 +148,7 @@ function freshAt(offsetMs) {
 
 function sshReport(results) {
     return {
-        scope: 'ssh_tunneled_proximity',
+        scope: 'deployment_host_native',
         scanned_at: freshAt(0),
         server_ip: '198.51.100.1',
         server_country: 'US',
@@ -392,8 +392,8 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
     assert(statusEl.textContent.indexOf('MISSING:') === -1, 'every partial message key must resolve');
 
     // Compact evidence metadata.
-    assert(metaEl.textContent.indexOf('Measured from the deployment host over SSH') !== -1, 'the measurement origin must be shown');
-    assert(metaEl.textContent.indexOf('observed duration includes SSH transport overhead') !== -1, 'a tunneled observation must state its duration scope');
+    assert(metaEl.textContent.indexOf('Measured natively on the deployment host') !== -1, 'the measurement origin must be shown');
+    assert(metaEl.textContent.indexOf('connect and TLS durations are observed there') !== -1, 'a native observation must state its duration scope');
     const timeEl = metaEl.querySelector('time');
     assert(timeEl, 'the measurement time must be rendered as a time element');
     assert.strictEqual(timeEl.getAttribute('datetime'), report.scanned_at, 'the time element must carry the measured timestamp');
@@ -551,7 +551,7 @@ func TestVlessSniScanDialogUnavailableStates(t *testing.T) {
     assert(statusEl.textContent.indexOf('No measurement from the deployment environment is available') !== -1, 'unavailable must say what it means');
     assert(statusEl.textContent.indexOf('cannot be selected') !== -1, 'unavailable must say the results cannot be selected');
     assert(metaEl.textContent.indexOf('Measured from the panel host, not the deployment host') !== -1, 'unavailable must name the panel origin and its duration scope');
-    assert(metaEl.textContent.indexOf('observed duration includes SSH transport overhead') === -1, 'panel-side evidence must not claim a tunneled observation');
+    assert(metaEl.textContent.indexOf('connect and TLS durations are observed there') === -1, 'panel-side evidence must not claim a native deployment-host observation');
     assert(metaEl.textContent.indexOf('SSH tunnel unavailable; probe conducted from panel host') !== -1, 'the server diagnostic warning must be shown');
     assert(metaEl.textContent.indexOf('Warning: ') !== -1, 'the diagnostic warning must be labelled with the existing warning label');
     assert.strictEqual(rows().length, 1, 'panel-side observations remain visible as evidence');

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -83,6 +82,8 @@ func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r 
 		h.scanProviderAbsent(w, r, server.ID)
 	case readErr != nil:
 		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeFailed, "provider_observation_unavailable"))
+	case errors.Is(err, scanner.ErrDeploymentProbeUnavailable):
+		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeUnavailable, "server_measurement_unavailable"))
 	case err != nil:
 		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeFailed, "scan_failed"))
 	default:
@@ -161,8 +162,10 @@ func scanRequestOptions(req ScanRealitySNIRequest) (ScanRealitySNIRequest, []str
 
 func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server, opts scanner.ScannerOptions) (*scanner.ScanReport, error) {
 	// This scan owns the connection. Whole-scan cancellation closes the
-	// transport, while one candidate's timeout only cancels its own attempt so
-	// the remaining candidates keep measuring on the same connection.
+	// transport, while one candidate's timeout cancels only its own helper
+	// invocation so the remaining candidates keep measuring on the same
+	// connection. The helper source arrives on stdin and creates no temporary
+	// files; SSH sessions are owned and closed by ssh.RunSession.
 	sshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	client, err := ssh.DialFromServer(sshCtx, server, h.db)
 	cancel()
@@ -175,21 +178,14 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 	var closeOnce sync.Once
 	closeTransport := func() { closeOnce.Do(func() { _ = client.Close() }) }
 	stop := context.AfterFunc(ctx, closeTransport)
-	var opener *scanChannelOpener
 	defer func() {
 		stop()
 		closeTransport()
-		if opener != nil {
-			opener.wait()
-		}
 	}()
 	raw := client.GetUnderlyingClient()
 	if raw == nil {
 		return scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), nil
 	}
-	opener = newScanChannelOpener(func(network, address string) (net.Conn, error) {
-		return raw.Dial(network, address)
-	})
 	endpoint, err := netip.ParseAddrPort(raw.RemoteAddr().String())
 	if err != nil {
 		return nil, err
@@ -198,7 +194,9 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 	if err != nil {
 		return scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
 	}
-	opts.DialContext = opener.dial
+	opts.Deployment = scanner.NewSSHDeploymentProbe(func(execCtx context.Context, command, script string) (string, string, int, error) {
+		return ssh.RunSession(execCtx, raw, command, strings.NewReader(script))
+	})
 	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
 }
 

@@ -101,8 +101,10 @@ function vlessSniResultCounts(report) {
     return counts;
 }
 
-// Only a measurement taken from the deployment environment (through the SSH
-// tunnel) is selectable; panel-side, unmeasured and unknown origins are not.
+// Only a measurement taken from the deployment environment is selectable;
+// panel-side, unmeasured and unknown origins are not. The native scope is the
+// current server-side observation path; the older tunneled scope is kept for
+// reports produced before native measurement existed.
 function vlessSniOrigin(report) {
     if (!report || report.provider_absent || report.not_measured) {
         return { key: 'provider_absent', selectable: false };
@@ -110,8 +112,8 @@ function vlessSniOrigin(report) {
     if (report.fallback_to_panel || report.scope === 'panel_side_proximity') {
         return { key: 'panel', selectable: false };
     }
-    if (report.scope === 'ssh_tunneled_proximity') {
-        return { key: 'ssh_tunnel', selectable: true };
+    if (report.scope === 'deployment_host_native' || report.scope === 'ssh_tunneled_proximity') {
+        return { key: 'deployment_host', selectable: true };
     }
     return { key: 'unknown', selectable: false };
 }
@@ -275,7 +277,7 @@ function vlessSniRenderMeta(metaEl, report) {
     const results = vlessSniResults(report);
     const origin = vlessSniOrigin(report);
     const hasMeasurement = !report.outcome || results.some(result => result && result.negotiation_measured === true);
-    if (origin.key === 'ssh_tunnel' && hasMeasurement) {
+    if (origin.key === 'deployment_host' && hasMeasurement) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_tunnel'));
     } else if (origin.key === 'panel') {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_panel'));

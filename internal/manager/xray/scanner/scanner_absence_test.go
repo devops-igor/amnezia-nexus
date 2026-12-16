@@ -3,7 +3,6 @@ package scanner
 import (
 	"context"
 	"errors"
-	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -12,16 +11,28 @@ import (
 )
 
 func TestScanSNI_RefusalIsNotFailedTLSMeasurement(t *testing.T) {
-	var calls int
-	dial := func(context.Context, string, string) (net.Conn, error) { calls++; return nil, ssh.ErrProviderAbsent }
-	report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{Inventory: testInventory(t, scanFixtureDomain), LookupIP: scanFixtureLookup, Concurrency: 1, Timeout: time.Second, DialContext: dial})
-	if calls != 1 || !errors.Is(err, ssh.ErrProviderAbsent) || report != nil {
-		t.Fatalf("refusal became measured report: calls=%d report=%+v err=%v", calls, report, err)
+	var measures int
+	deployment := &stubDeployment{
+		resolve: func(_ context.Context, _ string) (ResolveObservation, error) {
+			return ResolveObservation{}, ssh.ErrProviderAbsent
+		},
+		measure: func(_ context.Context, _ string, _ netip.Addr, _ time.Duration) (AddressMeasurement, error) {
+			measures++
+			return AddressMeasurement{}, ssh.ErrProviderAbsent
+		},
 	}
-	_, err = ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{Inventory: testInventory(t, scanFixtureDomain), LookupIP: scanFixtureLookup, Concurrency: 1, Timeout: time.Second, DialContext: func(context.Context, string, string) (net.Conn, error) {
-		return nil, errors.New("actual network failure")
-	}})
-	if err != nil {
-		t.Fatalf("ordinary failed TLS measurement changed: %v", err)
+	report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), stubScanOptions(t, deployment, scanFixtureDomain))
+	if measures != 0 || !errors.Is(err, ssh.ErrProviderAbsent) || report != nil {
+		t.Fatalf("refusal became measured report: measures=%d report=%+v err=%v", measures, report, err)
+	}
+	// An ordinary failed measurement is a reported row, not a scan error.
+	ordinary := &stubDeployment{
+		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
+			return deploymentConnectFailed(address, "tcp dial failed"), nil
+		},
+	}
+	report, err = ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), stubScanOptions(t, ordinary, scanFixtureDomain))
+	if err != nil || report == nil || len(report.Results) != 1 || report.Results[0].Status != "tls_failed" {
+		t.Fatalf("ordinary failed TLS measurement changed: report=%+v err=%v", report, err)
 	}
 }

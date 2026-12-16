@@ -1187,7 +1187,7 @@
   "sni_scan_status_compatible": "Compatible",
   "sni_scan_status_rejected": "Rejected",
   "sni_scan_status_inconclusive": "Inconclusive",
-  "sni_scan_origin_tunnel": "Measured from the deployment host over SSH; observed duration includes SSH transport overhead, not an isolated remote RTT.",
+  "sni_scan_origin_tunnel": "Measured natively on the deployment host; connect and TLS durations are observed there, not on the panel.",
   "sni_scan_origin_panel": "Measured from the panel host, not the deployment host; observed duration was measured from the panel host.",
   "sni_scan_origin_unknown": "Measurement origin unknown; this evidence cannot be used for selection.",
   "sni_scan_probes_row": "Probe attempts: {count}",

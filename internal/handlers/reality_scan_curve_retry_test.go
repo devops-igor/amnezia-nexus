@@ -1,15 +1,6 @@
 package handlers
 
 import (
-	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"errors"
-	"net"
-	"net/http"
-	"net/http/httptest"
-	"net/netip"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,104 +8,73 @@ import (
 
 	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
-	"github.com/devops-igor/amnezia-nexus/internal/models"
-	gossh "golang.org/x/crypto/ssh"
 )
 
-// The handler-owned SSH measurement publishes the new retry outcome
-// unchanged: a transient generic peer alert on the X25519 retry is an
-// inconclusive failed row, not a definitive curve rejection.
+// The handler-owned SSH helper publishes the new native retry outcome
+// unchanged: a generic peer alert on the X25519-only offer is an inconclusive
+// failed row, not a definitive curve rejection, and a later scan with the same
+// peer still completes X25519/h2.
 func TestScanRealitySNITransientPeerAlertReport(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
 	h, db, _ := setupTestHandlers(t)
-
-	tlsPeer := httptest.NewUnstartedServer(http.NotFoundHandler())
-	tlsPeer.EnableHTTP2 = true
-	tlsPeer.TLS = &tls.Config{
-		NextProtos: []string{"h2", "http/1.1"},
-		MinVersion: tls.VersionTLS13,
-	}
-	var narrow atomic.Int32
-	tlsPeer.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-		chosen := tlsPeer.TLS.Clone()
-		chosen.GetConfigForClient = nil
-		if slices.Contains(hello.SupportedCurves, tls.CurveP256) {
-			chosen.CurvePreferences = []tls.CurveID{tls.CurveP256}
-			return chosen, nil
+	var measureCalls atomic.Int32
+	fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
+		switch scanExecMode(command) {
+		case "resolve":
+			return scanExecReply{stdout: scanResolveJSON(t, "2600::9")}
+		case "measure":
+			address := scanAddressFromMeasureCommand(command)
+			if measureCalls.Add(1) == 1 {
+				return scanExecReply{stdout: scanMeasureJSON(t, address, map[string]any{
+					"status": "tls_failed", "failure": "x25519_retry_inconclusive",
+					"attempts": 2, "connect_ms": 1, "tls_ms": 2,
+					"negotiation_measured": true, "tls13": true, "x25519": false,
+					"alpn": "h2", "alpn_h2": true, "cert_valid": true, "curve_inconclusive": true,
+				})}
+			}
+			return scanExecReply{stdout: scanMeasureJSON(t, address, scanOKFields(2, 3, 1))}
+		default:
+			return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
 		}
-		if !slices.Equal(hello.SupportedCurves, []tls.CurveID{tls.X25519}) {
-			return nil, errors.New("unexpected fixture curve offer")
-		}
-		if narrow.Add(1) == 1 {
-			return nil, errors.New("fixture temporarily unavailable TLS config")
-		}
-		chosen.CurvePreferences = []tls.CurveID{tls.X25519}
-		return chosen, nil
-	}
-	tlsPeer.StartTLS()
-	t.Cleanup(tlsPeer.Close)
-	roots := x509.NewCertPool()
-	roots.AddCert(tlsPeer.Certificate())
-
-	const approved = "example.com"
-	selected := netip.MustParseAddr("2600::9")
-	inventory, err := scanner.AdmitTargets([]string{approved}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshAddr := netip.MustParseAddrPort(listener.Addr().String())
-	signer := newHandshakeSigner(t)
-	cfg := &gossh.ServerConfig{NoClientAuth: true}
-	cfg.AddHostKey(signer)
-	var opens atomic.Int32
-	exited := serveRealitySSHFixture(listener, cfg, func(next gossh.NewChannel, packet realityChannelPacket) {
-		if packet.Host != selected.String() || packet.Port != 443 {
-			_ = next.Reject(gossh.Prohibited, "unexpected fixture destination")
-			return
-		}
-		opens.Add(1)
-		relayRealityFixtureChannel(next, tlsPeer.Listener.Addr().String())
 	})
-	t.Cleanup(func() { _ = listener.Close(); <-exited })
-
-	server := &models.Server{Name: "scan-ssh-fixture", Host: sshAddr.Addr().String(), SSHPort: int(sshAddr.Port()), SSHUser: "fixture", SSHPass: "fixture-credential"}
-	server.ID, err = db.CreateServer(ctx, server)
+	server := registerScanSSHServer(t, db, sshAddr, signer)
+	inventory, err := scanner.AdmitTargets([]string{"example.com"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveKnownHostFingerprint(ctx, server.ID, gossh.FingerprintSHA256(signer.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-
 	scan := func() *scanner.ScanReport {
 		t.Helper()
-		report, err := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
-			Inventory: inventory, RootCAs: roots, GeoDB: geodb.NewGeoDBFromRanges(nil), Timeout: 2 * time.Second,
-			LookupIP: func(_ context.Context, network, name string) ([]netip.Addr, error) {
-				if network != "ip" || name != approved+"." {
-					t.Errorf("unexpected lookup %q %q", network, name)
-				}
-				return []netip.Addr{selected}, nil
-			},
+		report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+			Inventory: inventory, GeoDB: geodb.NewGeoDBFromRanges(nil), Timeout: 2 * time.Second,
 		})
-		if err != nil || report == nil || len(report.Results) != 1 {
-			t.Fatalf("measureRealityScan report=%+v err=%v", report, err)
+		if scanErr != nil || report == nil || len(report.Results) != 1 {
+			t.Fatalf("handler report=%+v err=%v", report, scanErr)
 		}
 		return report
 	}
 
 	first := scan()
 	row := first.Results[0]
-	if narrow.Load() != 1 || opens.Load() != 2 || first.Outcome != scanner.OutcomeFailed || row.Status != "tls_failed" ||
-		row.Curve != "CurveP256" || row.X25519 || row.CurveIncompatible || !row.CurveInconclusive || !row.NegotiationMeasured || row.SampleCount != 2 {
-		t.Fatalf("transient peer alert report = outcome=%s row=%+v narrow=%d opens=%d", first.Outcome, row, narrow.Load(), opens.Load())
+	if first.Outcome != scanner.OutcomeFailed || row.Status != "tls_failed" || !row.NegotiationMeasured ||
+		!row.TLS13 || row.X25519 || row.Curve != "" || row.CurveIncompatible || !row.CurveInconclusive ||
+		row.SampleCount != 2 || row.RTTMS == nil || *row.RTTMS != 3 {
+		t.Fatalf("transient peer alert report = outcome=%s row=%+v", first.Outcome, row)
 	}
 	if !strings.Contains(row.Reason, "X25519 retry inconclusive") || strings.Contains(row.Reason, "without X25519 support") {
 		t.Fatalf("row reason = %q, want inconclusive retry reason without a curve-support claim", row.Reason)
+	}
+	if len(row.Addresses) != 1 || row.Addresses[0].Status != "tls_failed" ||
+		row.Addresses[0].Origin != scanner.OriginDeploymentHost || !row.Addresses[0].CurveInconclusive {
+		t.Fatalf("address observation = %+v", row.Addresses)
+	}
+
+	control := scan()
+	controlRow := control.Results[0]
+	if control.Outcome != scanner.OutcomeMeasured || controlRow.Status != "ok" || !controlRow.X25519 ||
+		controlRow.Curve != "X25519" || controlRow.ALPN != "h2" || controlRow.SampleCount != 1 ||
+		controlRow.CurveInconclusive || controlRow.CurveIncompatible {
+		t.Fatalf("same-peer recovery control failed: outcome=%s row=%+v", control.Outcome, controlRow)
+	}
+	if fixture.countMode("measure") != 2 {
+		t.Fatalf("measure commands = %d, want one per scan", fixture.countMode("measure"))
 	}
 }

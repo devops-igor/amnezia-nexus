@@ -99,8 +99,6 @@ var dialSites = []dialSite{
 	{"internal/handlers/server_config.go", "GetSSHClient", viaBoundarySSH, "operator action over the guarded accessor"},
 	{"internal/handlers/server_containers.go", "GetSSHClient", viaBoundarySSH, "operator action over the guarded accessor"},
 	{"internal/handlers/reality_scanner.go", "ssh.DialFromServer", viaBoundarySSH, "scan-owned connection checks durable provider presence before dialing"},
-	{"internal/handlers/reality_scanner.go", "Dial", viaBoundarySSH, "direct-tcpip opens through presenceConn.OpenChannel on that connection; the candidate IP is separately admitted"},
-	{"internal/handlers/reality_scanner.go", "DialContext", viaBoundarySSH, "sets the scanner's dial callback to that guarded SSH channel path; there is no panel fallback"},
 
 	// ---- sites that refuse before dialing on their own ----
 	{"internal/handlers/servers.go", "GetSSHClient", viaRefusesItself, "stats and check handlers answer an absent row without acquisition, and every other use inherits the transport refusal"},
@@ -115,10 +113,6 @@ var dialSites = []dialSite{
 	{"internal/handlers/gigahost.go", "gigahost.NewClient", viaNotAServer, "provider REST API client, not a host connection"},
 	{"internal/manager/awg/health/probe.go", "net.Dialer", viaNotAServer, "AWG handshake sender: takes an endpoint string and holds no server identity; every caller is a guarded loop or the guarded dispatch"},
 	{"internal/manager/awg/health/probe.go", "DialContext", viaNotAServer, "same handshake sender"},
-	{"internal/manager/xray/scanner/probe.go", "net.Dialer", viaNotAServer, "reality candidate scan against public domains, not a managed server"},
-	{"internal/manager/xray/scanner/probe.go", "Dialer", viaNotAServer, "candidate scan dialer field"},
-	{"internal/manager/xray/scanner/probe.go", "DialContext", viaNotAServer, "candidate scan dial"},
-	{"internal/manager/xray/scanner/scanner.go", "DialContext", viaNotAServer, "candidate scan dial"},
 	{"internal/manager/xray/xray.go", "vless.ProbeVLESSReality", viaNotAServer, "install-time protocol verification; the install itself ran over an SSH session the transport admitted"},
 	{"internal/notifications/client.go", "net.Dialer", viaNotAServer, "outbound notification delivery to a configured receiver"},
 	{"internal/notifications/client.go", "DialContext", viaNotAServer, "same delivery"},

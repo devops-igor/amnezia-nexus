@@ -1,9 +1,7 @@
 package scanner
 
 import (
-	"context"
 	"errors"
-	"net"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -135,9 +133,6 @@ func normalizeTargets(domains []string) ([]string, error) {
 // Empty reports whether the admitted scan has any targets.
 func (i TargetInventory) Empty() bool { return len(i.domains) == 0 }
 
-type dialContextFunc func(context.Context, string, string) (net.Conn, error)
-type lookupIPFunc func(context.Context, string, string) ([]netip.Addr, error)
-
 // DestinationAllowed is independent of GeoDB, DNS names and the request. It
 // applies equally to the resolution snapshot and the literal dial destination.
 func DestinationAllowed(ip netip.Addr, excluded []netip.Prefix) bool {
@@ -153,38 +148,4 @@ func DestinationAllowed(ip netip.Addr, excluded []netip.Prefix) bool {
 
 func matchesPrefix(ip netip.Addr, prefixes []netip.Prefix) bool {
 	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
-}
-
-func resolveCandidate(ctx context.Context, lookup lookupIPFunc, domain string, excluded []netip.Prefix) (netip.Addr, error) {
-	// An absolute DNS name prevents resolver search suffixes from changing the admitted name.
-	ips, err := lookup(ctx, "ip", domain+".")
-	if err != nil || len(ips) == 0 || len(ips) > maxDNSAnswers {
-		return netip.Addr{}, errCandidateDNS
-	}
-	var firstIPv4 netip.Addr
-	for _, ip := range ips {
-		if !DestinationAllowed(ip, excluded) {
-			return netip.Addr{}, errUnsafeDestination
-		}
-		if !firstIPv4.IsValid() && ip.Unmap().Is4() {
-			firstIPv4 = ip.Unmap()
-		}
-	}
-	if firstIPv4.IsValid() {
-		return firstIPv4, nil // Preserve the IPv4 preference for existing geo evidence.
-	}
-	return ips[0], nil
-}
-
-func guardedDial(dial dialContextFunc, selected netip.Addr, excluded []netip.Prefix) dialContextFunc {
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		target, err := netip.ParseAddrPort(address)
-		if err != nil || network != "tcp" || target.Port() != 443 || target.Addr() != selected || !DestinationAllowed(target.Addr(), excluded) {
-			return nil, errUnsafeDestination
-		}
-		return dial(ctx, network, address)
-	}
 }
