@@ -269,6 +269,7 @@ func buildAddressMeasurement(reply deploymentMeasureReply, address netip.Addr, a
 		Origin:              OriginDeploymentHost,
 		MeasuredAt:          measuredAt,
 		Status:              reply.Status,
+		Failure:             reply.Failure,
 		ConnectMS:           reply.ConnectMS,
 		TLSMS:               reply.TLSMS,
 		TLS13:               reply.TLS13,

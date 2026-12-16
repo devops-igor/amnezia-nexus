@@ -171,12 +171,16 @@ func (o ResolveObservation) validateAnswerPresence(counts map[string]int) error 
 // AddressMeasurement is one native server-side observation for an address.
 // ConnectMS and TLSMS are separate observations and are absent when that step
 // did not complete. MeasuredAt is the deployment host's own observation time.
+// Failure is the helper's validated failure token for this observation (for
+// example cert_verification_failed), absent when measurement succeeded, so an
+// affirmative rejection survives aggregation as data.
 type AddressMeasurement struct {
 	Address             string    `json:"address"`
 	Family              string    `json:"family"`
 	Origin              string    `json:"origin"`
 	MeasuredAt          time.Time `json:"measured_at,omitzero"`
 	Status              string    `json:"status"`
+	Failure             string    `json:"failure,omitempty"`
 	ConnectMS           *int64    `json:"connect_ms,omitempty"`
 	TLSMS               *int64    `json:"tls_ms,omitempty"`
 	TLS13               bool      `json:"tls13"`

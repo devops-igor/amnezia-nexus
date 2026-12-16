@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -15,19 +16,34 @@ import (
 // every per-address observation and the positive representative timing.
 func TestScanSNICompatibleSampleAndInconclusiveAddressIsPartialEvidence(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		secondBody string
-		secondStat string
+		name           string
+		secondBody     string
+		secondStat     string
+		secondAttempts int
 	}{
 		{
-			name:       "tls handshake timeout",
-			secondBody: `"status":"tls_failed","attempts":1,"connect_ms":2,"failure":"tls_timeout"`,
-			secondStat: "tls_failed",
+			name:           "tls handshake timeout",
+			secondBody:     `"status":"tls_failed","attempts":1,"connect_ms":2,"failure":"tls_timeout"`,
+			secondStat:     "tls_failed",
+			secondAttempts: 1,
 		},
 		{
-			name:       "measurement timed out without an observation",
-			secondBody: `"status":"unavailable","attempts":1,"failure":"timeout"`,
-			secondStat: "unavailable",
+			name:           "measurement timed out without an observation",
+			secondBody:     `"status":"unavailable","attempts":1,"failure":"timeout"`,
+			secondStat:     "unavailable",
+			secondAttempts: 1,
+		},
+		{
+			name:           "generic TLS alert",
+			secondBody:     `"status":"tls_failed","attempts":1,"connect_ms":2,"failure":"tls_handshake_failed"`,
+			secondStat:     "tls_failed",
+			secondAttempts: 1,
+		},
+		{
+			name:           "inconclusive X25519 retry",
+			secondBody:     `"status":"tls_failed","attempts":2,"connect_ms":2,"failure":"retry_tls_timeout"`,
+			secondStat:     "tls_failed",
+			secondAttempts: 2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -55,8 +71,8 @@ func TestScanSNICompatibleSampleAndInconclusiveAddressIsPartialEvidence(t *testi
 			if row.Status != "partial_evidence" || !row.NegotiationMeasured || !row.TLS13 || !row.X25519 || row.ALPN != "h2" || !row.ALPNH2 {
 				t.Fatalf("row=%+v, want partial_evidence with the positive representative negotiation", row)
 			}
-			if row.RTTMS == nil || *row.RTTMS != 5 || row.SampleCount != 2 {
-				t.Fatalf("rtt_ms=%v sample_count=%d, want the positive 2+3 ms timing over two attempts", row.RTTMS, row.SampleCount)
+			if row.RTTMS == nil || *row.RTTMS != 5 || row.SampleCount != 1+tc.secondAttempts {
+				t.Fatalf("rtt_ms=%v sample_count=%d, want the positive 2+3 ms timing over %d attempts", row.RTTMS, row.SampleCount, 1+tc.secondAttempts)
 			}
 			if len(row.ResolvedIPs) != 2 || row.ResolvedIPs[0] != "11.0.0.3" || row.ResolvedIPs[1] != "11.0.0.4" {
 				t.Fatalf("resolved_ips=%v, want the full canonical resolved set", row.ResolvedIPs)
@@ -76,6 +92,68 @@ func TestScanSNICompatibleSampleAndInconclusiveAddressIsPartialEvidence(t *testi
 				t.Fatalf("reason=%q, want diagnostic partial-evidence coverage reason", row.Reason)
 			}
 		})
+	}
+}
+
+// An affirmative certificate verification rejection beside a positively
+// compatible address keeps the certificate rejection as the row verdict. The
+// observation comes from the shipped Python helper against loopback TLS
+// peers: the untrusted certificate is a definitive rejection, not absent
+// evidence, and the sibling success must not demote it to partial coverage.
+func TestScanSNICompatibleSampleAndCertificateRejectionStaysFailed(t *testing.T) {
+	domain := scanFixtureDomain
+	good, trust := startScriptPeer(t, domain, nil)
+	bad, _ := startScriptPeer(t, "other.example.test", nil)
+	goodHost, goodPort, err := net.SplitHostPort(good.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	badHost, badPort, err := net.SplitHostPort(bad.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodExec := localScriptExec(goodHost, goodPort, domain, trust)
+	badExec := localScriptExec(badHost, badPort, domain, trust)
+	probe := NewSSHDeploymentProbe(func(ctx context.Context, command, script string) (string, string, int, error) {
+		switch {
+		case strings.HasPrefix(command, "python3 - resolve "):
+			return `{"status":"ok","families":{"ipv4":"answers","ipv6":"no_data"},"answers":[{"address":"11.0.0.3","family":"ipv4"},{"address":"11.0.0.4","family":"ipv4"}]}`, "", 0, nil
+		case strings.HasPrefix(command, "python3 - measure ") && strings.Contains(command, "'11.0.0.3'"):
+			return goodExec(ctx, command, script)
+		case strings.HasPrefix(command, "python3 - measure ") && strings.Contains(command, "'11.0.0.4'"):
+			return badExec(ctx, command, script)
+		default:
+			return "", "unexpected fixture command", 2, nil
+		}
+	})
+	report, err := ScanSNI(t.Context(), netip.MustParseAddr("192.0.2.200"), stubScanOptions(t, probe, domain))
+	if err != nil || report == nil || len(report.Results) != 1 {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	row := report.Results[0]
+	if len(row.ResolvedIPs) != 2 || len(row.Addresses) != 2 {
+		t.Fatalf("row resolved=%v addresses=%+v, want both addresses retained", row.ResolvedIPs, row.Addresses)
+	}
+	positive, rejected := row.Addresses[0], row.Addresses[1]
+	if positive.Address != "11.0.0.3" || positive.Status != "ok" || !positive.CertValid || positive.Failure != "" {
+		t.Fatalf("positive observation=%+v, want the compatible sample", positive)
+	}
+	if rejected.Address != "11.0.0.4" || rejected.Status != "tls_failed" || rejected.Failure != "cert_verification_failed" ||
+		rejected.NegotiationMeasured || rejected.TLSMS != nil || rejected.ConnectMS == nil ||
+		!strings.Contains(rejected.Reason, "certificate verification failed") {
+		t.Fatalf("rejected observation=%+v, want the helper's affirmative certificate rejection without fabricated negotiation", rejected)
+	}
+	if report.Outcome != OutcomeFailed {
+		t.Fatalf("outcome=%s, want failed for the affirmative certificate rejection", report.Outcome)
+	}
+	if row.Status != "tls_failed" || row.Reason != "tls handshake failed: certificate verification failed" {
+		t.Fatalf("row=%+v, want tls_failed with the certificate reason as the row verdict", row)
+	}
+	if row.NegotiationMeasured || row.RTTMS != nil {
+		t.Fatalf("row negotiation=%t rtt=%v, want no fabricated negotiation or timing on a pre-negotiation rejection", row.NegotiationMeasured, row.RTTMS)
+	}
+	if row.SampleCount != 2 {
+		t.Fatalf("sample_count=%d, want one attempt per address", row.SampleCount)
 	}
 }
 

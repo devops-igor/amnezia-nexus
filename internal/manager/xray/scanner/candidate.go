@@ -434,18 +434,37 @@ func classifyMeasurements(measurements []AddressMeasurement, unsupported []strin
 	return selectedMeasurement("measurement_unavailable", measurements[0])
 }
 
-// classifyConclusiveIncompatibility reports a completed TLS negotiation that
-// proved the endpoint does not offer the compatible profile. Dial failures,
-// handshake timeouts and inconclusive retries measured no incompatibility and
-// do not qualify.
+// affirmativeTLSFailureTokens name the tls_failed observations that reject an
+// endpoint before any TLS negotiation completed. These are explicit verifier
+// outcomes, not absent evidence; timeouts, generic peer alerts, host
+// limitations and inconclusive retries are deliberately absent and remain
+// incomplete evidence when a sibling address is compatible.
+var affirmativeTLSFailureTokens = []string{"cert_verification_failed"}
+
+// classifyConclusiveIncompatibility reports an observation that proved the
+// endpoint does not offer the compatible profile: either an affirmative
+// pre-negotiation verifier rejection (an expired, untrusted or wrong-host
+// certificate) or a completed TLS negotiation that measured an incompatible
+// version or ALPN. Dial failures, handshake timeouts, generic alerts and
+// inconclusive retries measured no incompatibility and do not qualify.
 func classifyConclusiveIncompatibility(measurements []AddressMeasurement) (measurementClassification, bool) {
 	for _, measurement := range measurements {
-		if measurement.Status != "tls_failed" || !measurement.NegotiationMeasured || measurement.CurveInconclusive {
+		if !conclusiveTLSFailure(measurement) {
 			continue
 		}
 		return selectedMeasurement("tls_failed", measurement), true
 	}
 	return measurementClassification{}, false
+}
+
+func conclusiveTLSFailure(measurement AddressMeasurement) bool {
+	if measurement.Status != "tls_failed" {
+		return false
+	}
+	if slices.Contains(affirmativeTLSFailureTokens, measurement.Failure) {
+		return true
+	}
+	return measurement.NegotiationMeasured && !measurement.CurveInconclusive
 }
 
 func classifyPositiveSamples(measurements []AddressMeasurement, resolved []netip.Addr, unsupported []string, fastest AddressMeasurement) measurementClassification {
