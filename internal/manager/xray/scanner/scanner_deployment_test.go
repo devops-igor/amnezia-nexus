@@ -204,8 +204,10 @@ func TestScanSNIResolverUnsupportedFamilyIsRecorded(t *testing.T) {
 		t.Fatalf("resolver-family report=%+v err=%v", report, err)
 	}
 	row := report.Results[0]
-	if row.Status != "ok" || len(row.Addresses) != 1 || row.Addresses[0].Address != scanFixtureAddress.String() {
-		t.Fatalf("row = %+v", row)
+	if report.Outcome != OutcomePartial || row.Status != "partial_evidence" ||
+		!strings.Contains(row.Reason, "DNS coverage unverified") || len(row.Addresses) != 1 ||
+		row.Addresses[0].Address != scanFixtureAddress.String() || row.Addresses[0].Status != "ok" {
+		t.Fatalf("resolver-family report = %+v, want a successful IPv4 observation without claiming full DNS coverage", report)
 	}
 	if len(row.UnsupportedFamilies) != 1 || row.UnsupportedFamilies[0] != "ipv6" {
 		t.Fatalf("unsupported families = %v, want [ipv6]", row.UnsupportedFamilies)

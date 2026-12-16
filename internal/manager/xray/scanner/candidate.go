@@ -420,19 +420,25 @@ func classifyMeasurements(measurements []AddressMeasurement, unsupported []strin
 			hasRepresentative: true,
 		}
 	}
-	okCount, fastest, hasOK := summarizeOKMeasurements(measurements)
-	if okCount > 0 {
-		if completeDestinationObservation(measurements, resolved) {
-			return measurementClassification{status: "ok", representative: fastest, hasRepresentative: hasOK}
-		}
-		return measurementClassification{
-			status:            "partial_evidence",
-			reason:            fmt.Sprintf("incomplete destination evidence: %d of %d resolved addresses positively compatible", positiveObservationCount(measurements, resolved), len(canonicalAddrSet(resolved))),
-			representative:    fastest,
-			hasRepresentative: hasOK,
-		}
+	_, fastest, hasOK := summarizeOKMeasurements(measurements)
+	if hasOK {
+		return classifyPositiveSamples(measurements, resolved, unsupported, fastest)
 	}
 	return selectedMeasurement("measurement_unavailable", measurements[0])
+}
+
+func classifyPositiveSamples(measurements []AddressMeasurement, resolved []netip.Addr, unsupported []string, fastest AddressMeasurement) measurementClassification {
+	result := measurementClassification{status: "ok", representative: fastest, hasRepresentative: true}
+	if !completeDestinationObservation(measurements, resolved) {
+		result.status = "partial_evidence"
+		result.reason = fmt.Sprintf("incomplete destination evidence: %d of %d resolved addresses positively compatible", positiveObservationCount(measurements, resolved), len(canonicalAddrSet(resolved)))
+	} else if len(unsupported) > 0 {
+		// All returned addresses were measured, but unavailable sockets can
+		// prevent a family's DNS lookup. That does not prove DNS absence.
+		result.status = "partial_evidence"
+		result.reason = "incomplete destination evidence: DNS coverage unverified for an unavailable address family"
+	}
+	return result
 }
 
 // completeDestinationObservation requires the exact canonical resolved

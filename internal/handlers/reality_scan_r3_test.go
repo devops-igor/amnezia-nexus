@@ -159,8 +159,8 @@ func TestScanRealitySNIManagedNameOnIPv4OnlyHost(t *testing.T) {
 				t.Fatalf("managed alias = %+v, want rejection before measurement", alias)
 			}
 			healthy := scanResultForDomain(t, report, "healthy.example.test")
-			if healthy.Status != "ok" || healthy.RTTMS == nil || *healthy.RTTMS != 5 || healthy.SampleCount != 1 {
-				t.Fatalf("healthy IPv4 = %+v, want one measured ok result", healthy)
+			if healthy.Status != "partial_evidence" || healthy.RTTMS == nil || *healthy.RTTMS != 5 || healthy.SampleCount != 1 {
+				t.Fatalf("healthy IPv4 = %+v, want one measurement without claiming IPv6 DNS coverage", healthy)
 			}
 			if managedMeasures.Load() != 0 || healthyMeasures.Load() != 1 {
 				t.Fatalf("measure calls managed=%d healthy=%d, want zero to the managed alias and one healthy IPv4 measurement",

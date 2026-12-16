@@ -124,11 +124,11 @@ func TestScanRealitySNIManagedNamePerFamilyStatuses(t *testing.T) {
 		if scanErr != nil || report == nil {
 			t.Fatalf("report=%+v err=%v", report, scanErr)
 		}
-		if report.Outcome != scanner.OutcomeMeasured || len(report.Results) != 1 {
-			t.Fatalf("report=%+v, want one measured IPv4 candidate", report)
+		if report.Outcome != scanner.OutcomePartial || len(report.Results) != 1 {
+			t.Fatalf("report=%+v, want one diagnostic IPv4 candidate with unverified IPv6 DNS coverage", report)
 		}
 		healthy := scanResultForDomain(t, report, "healthy.example.test")
-		if healthy.Status != "ok" || healthy.RTTMS == nil || *healthy.RTTMS != 5 || healthy.SampleCount != 1 ||
+		if healthy.Status != "partial_evidence" || healthy.RTTMS == nil || *healthy.RTTMS != 5 || healthy.SampleCount != 1 ||
 			len(healthy.ResolvedIPs) != 1 || healthy.ResolvedIPs[0] != "11.0.0.3" ||
 			len(healthy.Addresses) != 1 || healthy.Addresses[0].Address != "11.0.0.3" {
 			t.Fatalf("healthy row = %+v, want one real literal-IP IPv4 observation", healthy)

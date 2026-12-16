@@ -53,6 +53,42 @@ func TestScanRealitySNICommandSessionRefusalRetriesInsideCandidate(t *testing.T)
 	}
 }
 
+func TestScanRealitySNILaneRecoveryIsNotRepeated(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	held := make(chan struct{})
+	fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
+		switch scanExecMode(command) {
+		case "resolve":
+			return scanExecReply{stdout: scanResolveJSON(t, "11.0.0.4")}
+		case "measure":
+			if scanExecArg(command, 3) != "c.example.test" {
+				<-held
+			}
+			return scanExecReply{stdout: scanMeasureJSON(t, "11.0.0.4", scanOKFields(2, 3, 1))}
+		}
+		return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
+	})
+	t.Cleanup(func() { close(held) })
+	fixture.setSessionCap(1)
+	server := registerScanSSHServer(t, db, sshAddr, signer)
+	inventory, err := scanner.AdmitTargets([]string{"a.example.test", "b.example.test", "c.example.test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+		Inventory: inventory, Timeout: 600 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
+	})
+	if !errors.Is(scanErr, scanner.ErrDeploymentProbeUnavailable) || report != nil || ctx.Err() != nil {
+		t.Fatalf("report=%+v err=%v overall=%v, want unavailable after the sole replacement was retired", report, scanErr, ctx.Err())
+	}
+	if fixture.connectionCount() != 2 || fixture.countMode("resolve") != 2 || fixture.countMode("measure") != 2 {
+		t.Fatalf("connections=%d commands=%v, want only A and B, once each", fixture.connectionCount(), fixture.commandsSnapshot())
+	}
+	fixture.waitConnectionClosed(t, 2)
+}
+
 func TestDeploymentSessionRetryWaitHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

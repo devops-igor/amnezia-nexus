@@ -305,6 +305,9 @@ func (l *scanSSHLane) recoverGeneration(ctx context.Context, old *scanSSHGenerat
 	if err := l.requireProviderPresent(ctx); err != nil {
 		return nil, err
 	}
+	if old.id > 1 {
+		return nil, scanner.ErrDeploymentProbeUnavailable
+	}
 	replacement, err := l.dialReplacement(ctx, old)
 	if err != nil {
 		return nil, err
