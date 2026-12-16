@@ -199,6 +199,11 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 		return scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
 	}
 	opts.DialContext = opener.dial
+	// Resolve candidates on the deployment host, like the tunnel and
+	// revalidation, unless a caller supplied its own lookup for this scan.
+	if opts.ResolveDomain == nil && opts.LookupIP == nil {
+		opts.ResolveDomain = scanner.ResolveOnHost(client)
+	}
 	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
 }
 

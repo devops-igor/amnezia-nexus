@@ -151,7 +151,7 @@ func TestRework2_FreshProxyHostBootstrapsDocker(t *testing.T) {
 			}
 			pool := &testMockSSHPool{client: client}
 			if proto == models.ProtocolVLESS {
-				h.registry.Register(xray.NewXrayManager(pool))
+				h.registry.Register(allowXrayTargetRevalidation(xray.NewXrayManager(pool)))
 			} else {
 				h.registry.Register(naive.NewNaiveManager(pool))
 			}

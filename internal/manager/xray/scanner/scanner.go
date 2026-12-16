@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"path"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,17 +38,23 @@ const (
 // X25519-only retry when one happened); it is absent when the candidate was
 // never probed.
 type ScanResult struct {
-	cause               error
-	Domain              string `json:"domain"`
-	Country             string `json:"country,omitempty"`
-	ASN                 uint32 `json:"asn,omitempty"`
-	RTTMS               *int64 `json:"rtt_ms,omitempty"`
-	TLS13               bool   `json:"tls13"`
-	Curve               string `json:"curve,omitempty"`
-	X25519              bool   `json:"x25519"`
-	ALPN                string `json:"alpn,omitempty"`
-	ALPNH2              bool   `json:"alpn_h2"`
-	NegotiationMeasured bool   `json:"negotiation_measured"`
+	cause  error
+	Domain string `json:"domain"`
+	// ResolvedIPs is the sorted IPv4 and IPv6 address set the candidate
+	// resolved to in the environment that resolved it (the deployment host when
+	// the caller resolves there). Every address in this set is probed; it is
+	// the destination surface the deployed hostname can use, and is absent when
+	// resolution failed.
+	ResolvedIPs         []string `json:"resolved_ips,omitempty"`
+	Country             string   `json:"country,omitempty"`
+	ASN                 uint32   `json:"asn,omitempty"`
+	RTTMS               *int64   `json:"rtt_ms,omitempty"`
+	TLS13               bool     `json:"tls13"`
+	Curve               string   `json:"curve,omitempty"`
+	X25519              bool     `json:"x25519"`
+	ALPN                string   `json:"alpn,omitempty"`
+	ALPNH2              bool     `json:"alpn_h2"`
+	NegotiationMeasured bool     `json:"negotiation_measured"`
 	// CurveIncompatible is a conclusive X25519 rejection measured by a
 	// completed negotiation; CurveInconclusive records that the first
 	// handshake was measured but the retry did not complete one. Generic peer
@@ -88,6 +96,16 @@ type ScannerOptions struct {
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// LookupIP defaults to the panel resolver; only TCP is tunneled in this scan.
 	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
+	// ResolveDomain resolves a candidate domain to addresses. When set it takes
+	// precedence over LookupIP so the reported addresses are the ones the
+	// deployment host resolves. Nil uses LookupIP (the panel resolver by
+	// default).
+	ResolveDomain func(ctx context.Context, domain string) ([]net.IP, error)
+	// SkipGeoFilter disables the discovery-only geographic proximity veto.
+	// Discovery leaves it false; target revalidation sets it true so a
+	// compatible target is measured by deployment DNS and TLS instead of being
+	// vetoed by a finder heuristic.
+	SkipGeoFilter bool
 }
 
 // calculateProximityScore ranks candidate domains by locality, treating Anycast CDNs as graceful fallback.
@@ -153,7 +171,7 @@ func prepareScannerOptions(opts *ScannerOptions) error {
 	if opts.Concurrency < 1 || opts.Concurrency > MaxConcurrency || opts.Timeout < 0 || opts.Timeout > MaxTimeoutSec*time.Second {
 		return errors.New("scan settings exceed resource limits")
 	}
-	if opts.LookupIP == nil {
+	if opts.ResolveDomain == nil && opts.LookupIP == nil {
 		opts.LookupIP = net.DefaultResolver.LookupNetIP
 	}
 	if opts.GeoDB == nil {
@@ -268,69 +286,447 @@ func probeDuration(p ProbeResult) *int64 {
 }
 
 func scanCandidateDomain(ctx context.Context, domain string, serverIP netip.Addr, opts ScannerOptions) ScanResult {
-	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	candidateCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
-	if err := ctx.Err(); err != nil {
+	if err := candidateCtx.Err(); err != nil {
 		return ScanResult{Domain: domain, Status: "canceled", Reason: err.Error()}
 	}
 
-	candIP, err := resolveCandidate(ctx, opts.LookupIP, domain, opts.Excluded)
+	addrs, err := resolveCandidateAddresses(candidateCtx, opts, domain)
 	if errors.Is(err, errUnsafeDestination) {
 		return ScanResult{Domain: domain, Status: "rejected_destination", Reason: errUnsafeDestination.Error()}
 	}
 	if err != nil {
-		return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}
+		reason := errCandidateDNS.Error()
+		if opts.ResolveDomain != nil && !errors.Is(err, errCandidateDNS) {
+			reason = fmt.Sprintf("DNS resolution failed: %v", err)
+		}
+		return ScanResult{Domain: domain, Status: "dns_failed", Reason: reason}
 	}
+	resolvedIPs := addrStrings(addrs)
+	candIP := addrs[0]
 
-	// GeoDB is a ranking/compatibility input, not an address safety check.
-	passed, serverCountry, candCountry, serverASN, candASN, geoReason := opts.GeoDB.ValidateGeoProximity(serverIP.AsSlice(), candIP.AsSlice())
+	// GeoDB is a ranking/compatibility input, not an address safety check. The
+	// geographic veto is discovery-only; revalidation skips it and still keeps
+	// the descriptive metadata.
+	serverCountry, serverASN, candCountry, candASN, geoReason, passed := evaluateCandidateGeo(serverIP, candIP, opts.GeoDB, opts.SkipGeoFilter)
 	if !passed {
-		return ScanResult{Domain: domain, Country: candCountry, ASN: candASN, Status: "rejected_geo_mismatch", Reason: geoReason}
+		return ScanResult{
+			Domain:          domain,
+			ResolvedIPs:     resolvedIPs,
+			Country:         candCountry,
+			ASN:             candASN,
+			PassedGeoFilter: false,
+			Status:          "rejected_geo_mismatch",
+			Reason:          geoReason,
+		}
 	}
 
-	// This is a TLS handshake only; there is no HTTP request or redirect path.
-	probeRes := ProbeTLSH2(ctx, domain, ProbeOptions{
-		Timeout:     opts.Timeout,
-		RootCAs:     opts.RootCAs,
-		TargetIP:    candIP.AsSlice(),
-		DialContext: guardedDial(opts.DialContext, candIP, opts.Excluded),
-	})
-	return candidateResult(domain, serverCountry, candCountry, serverASN, candASN, geoReason, probeRes)
+	// Probe every resolved address: the hostname stays in the config, and any
+	// address the deployment host resolves must serve the REALITY profile.
+	outcome := probeResolvedAddresses(candidateCtx, domain, addrs, opts)
+	if outcome.providerAbsent {
+		return ScanResult{Domain: domain, cause: ssh.ErrProviderAbsent}
+	}
+	if outcome.failed {
+		return tlsFailedScanResult(domain, resolvedIPs, candCountry, candASN, outcome)
+	}
+	return compatibleScanResult(domain, resolvedIPs, candCountry, candASN, geoReason, serverCountry, serverASN, outcome)
 }
 
-func candidateResult(domain, serverCountry, candCountry string, serverASN, candASN uint32, geoReason string, probeRes ProbeResult) ScanResult {
-	if errors.Is(probeRes.cause, ssh.ErrProviderAbsent) {
-		return ScanResult{Domain: domain, cause: probeRes.cause}
+// resolveCandidateAddresses resolves a candidate through the deployment-host
+// resolver when one is configured, otherwise through LookupIP, and validates
+// every resolved address against the destination boundary before any probe.
+func resolveCandidateAddresses(ctx context.Context, opts ScannerOptions, domain string) ([]netip.Addr, error) {
+	if opts.ResolveDomain != nil {
+		ips, err := opts.ResolveDomain(ctx, domain)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 || len(ips) > maxDNSAnswers {
+			return nil, errCandidateDNS
+		}
+		addrs := make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			addr, ok := netip.AddrFromSlice(ip)
+			if !ok {
+				return nil, errCandidateDNS
+			}
+			addrs = append(addrs, addr.Unmap())
+		}
+		for _, addr := range addrs {
+			if !DestinationAllowed(addr, opts.Excluded) {
+				return nil, errUnsafeDestination
+			}
+		}
+		return canonicalAddrSet(addrs), nil
 	}
-	result := ScanResult{
+	return resolveCandidate(ctx, opts.LookupIP, domain, opts.Excluded)
+}
+
+// evaluateCandidateGeo returns the server and candidate geo metadata together
+// with discovery-filter eligibility. Skipping the filter still records the
+// metadata for display; it never vetoes the target.
+func evaluateCandidateGeo(serverIP, candIP netip.Addr, geoDB *geodb.GeoDB, skip bool) (serverCountry string, serverASN uint32, candCountry string, candASN uint32, reason string, passed bool) {
+	if skip {
+		serverASN, serverCountry, _ = geoDB.Lookup(serverIP.AsSlice())
+		candASN, candCountry, _ = geoDB.Lookup(candIP.AsSlice())
+		return serverCountry, serverASN, candCountry, candASN, "", true
+	}
+	passed, serverCountry, candCountry, serverASN, candASN, reason = geoDB.ValidateGeoProximity(serverIP.AsSlice(), candIP.AsSlice())
+	return serverCountry, serverASN, candCountry, candASN, reason, passed
+}
+
+// addressProbeOutcome aggregates the probes of one candidate's resolved
+// addresses. probe is the first failing probe (with failedIP) or the first
+// address's probe when every address is compatible; attempts and rttMS cover
+// all probes actually performed.
+type addressProbeOutcome struct {
+	probe          ProbeResult
+	failedIP       netip.Addr
+	failed         bool
+	providerAbsent bool
+	attempts       int
+	rttMS          *int64
+}
+
+func probeResolvedAddresses(ctx context.Context, domain string, addrs []netip.Addr, opts ScannerOptions) addressProbeOutcome {
+	var (
+		first     ProbeResult
+		haveFirst bool
+		attempts  int
+		rttMS     *int64
+	)
+	for _, ip := range addrs {
+		probeRes := ProbeTLSH2(ctx, domain, ProbeOptions{
+			Timeout:     opts.Timeout,
+			RootCAs:     opts.RootCAs,
+			TargetIP:    ip.AsSlice(),
+			DialContext: guardedDial(opts.DialContext, ip, opts.Excluded),
+		})
+		if errors.Is(probeRes.cause, ssh.ErrProviderAbsent) {
+			return addressProbeOutcome{providerAbsent: true}
+		}
+		attempts += probeRes.Attempts
+		rttMS = maxMeasuredRTT(rttMS, probeDuration(probeRes))
+		if !haveFirst {
+			first, haveFirst = probeRes, true
+		}
+		if probeIncompatible(probeRes) {
+			return addressProbeOutcome{probe: probeRes, failedIP: ip, failed: true, attempts: attempts, rttMS: rttMS}
+		}
+	}
+	return addressProbeOutcome{probe: first, attempts: attempts, rttMS: rttMS}
+}
+
+func probeIncompatible(p ProbeResult) bool {
+	return p.Error != "" || !p.TLS13 || !p.X25519 || p.ALPN != "h2"
+}
+
+func maxMeasuredRTT(current, observed *int64) *int64 {
+	if observed == nil {
+		return current
+	}
+	if current == nil || *observed > *current {
+		return observed
+	}
+	return current
+}
+
+func probeFailureReason(p ProbeResult) string {
+	if p.Error != "" {
+		return p.Error
+	}
+	switch {
+	case !p.TLS13:
+		return "requires TLS 1.3"
+	case !p.X25519:
+		return "requires X25519 key exchange"
+	case p.ALPN != "h2":
+		return "requires ALPN h2 negotiation"
+	default:
+		return "incompatible TLS configuration"
+	}
+}
+
+// probeFailureDetail keeps the reason category without returning a
+// peer-controlled error or the numeric destination address contained in a raw
+// transport error.
+func probeFailureDetail(p ProbeResult) string {
+	switch {
+	case p.cause != nil:
+		return "tcp dial failed"
+	case !p.Negotiated:
+		return "tls handshake failed"
+	case p.Error != "":
+		return p.Error
+	default:
+		return probeFailureReason(p)
+	}
+}
+
+func tlsFailedScanResult(domain string, resolvedIPs []string, candCountry string, candASN uint32, outcome addressProbeOutcome) ScanResult {
+	reason := probeFailureDetail(outcome.probe)
+	if len(resolvedIPs) > 1 && outcome.failedIP.IsValid() {
+		reason = fmt.Sprintf("address %s: %s", outcome.failedIP.String(), reason)
+	}
+	return ScanResult{
 		Domain:              domain,
+		ResolvedIPs:         resolvedIPs,
 		Country:             candCountry,
 		ASN:                 candASN,
-		RTTMS:               probeDuration(probeRes),
-		TLS13:               probeRes.TLS13,
-		Curve:               probeRes.Curve,
-		X25519:              probeRes.X25519,
-		ALPN:                probeRes.ALPN,
-		ALPNH2:              probeRes.ALPN == "h2",
-		NegotiationMeasured: probeRes.Negotiated,
-		CurveIncompatible:   probeRes.CurveIncompatible,
-		CurveInconclusive:   probeRes.CurveInconclusive,
+		RTTMS:               outcome.rttMS,
+		TLS13:               outcome.probe.TLS13,
+		Curve:               outcome.probe.Curve,
+		X25519:              outcome.probe.X25519,
+		ALPN:                outcome.probe.ALPN,
+		ALPNH2:              outcome.probe.ALPN == "h2",
+		NegotiationMeasured: outcome.probe.Negotiated,
+		CurveIncompatible:   outcome.probe.CurveIncompatible,
+		CurveInconclusive:   outcome.probe.CurveInconclusive,
 		PassedGeoFilter:     true,
-		SampleCount:         probeRes.Attempts,
+		SampleCount:         outcome.attempts,
 		Status:              "tls_failed",
-		Reason:              probeRes.Error,
+		Reason:              reason,
 	}
-	// Keep the reason category without returning a peer-controlled SSH error or
-	// the numeric destination address contained in a raw transport error.
-	if probeRes.cause != nil {
-		result.Reason = "tcp dial failed"
-	} else if !probeRes.Negotiated {
-		result.Reason = "tls handshake failed"
+}
+
+func compatibleScanResult(domain string, resolvedIPs []string, candCountry string, candASN uint32, geoReason, serverCountry string, serverASN uint32, outcome addressProbeOutcome) ScanResult {
+	return ScanResult{
+		Domain:              domain,
+		ResolvedIPs:         resolvedIPs,
+		Country:             candCountry,
+		ASN:                 candASN,
+		RTTMS:               outcome.rttMS,
+		TLS13:               true,
+		Curve:               outcome.probe.Curve,
+		X25519:              true,
+		ALPN:                outcome.probe.ALPN,
+		ALPNH2:              true,
+		NegotiationMeasured: outcome.probe.Negotiated,
+		CurveIncompatible:   false,
+		CurveInconclusive:   false,
+		PassedGeoFilter:     true,
+		ProximityScore:      calculateProximityScore(serverCountry, serverASN, candCountry, candASN),
+		SampleCount:         outcome.attempts,
+		Status:              "ok",
+		Reason:              geoReason,
 	}
-	if probeRes.Error == "" && result.TLS13 && result.X25519 && result.ALPNH2 {
-		result.Status = "ok"
-		result.Reason = geoReason
-		result.ProximityScore = calculateProximityScore(serverCountry, serverASN, candCountry, candASN)
+}
+
+func canonicalIPs(ips []net.IP) []net.IP {
+	addrs := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			addrs = append(addrs, addr)
+		}
 	}
-	return result
+	set := canonicalAddrSet(addrs)
+	out := make([]net.IP, 0, len(set))
+	for _, addr := range set {
+		out = append(out, net.IP(addr.AsSlice()))
+	}
+	return out
+}
+
+// canonicalAddrSet normalizes, deduplicates and sorts an address set. IPv4
+// sorts before IPv6 and ordering never depends on resolver answer order.
+func canonicalAddrSet(addrs []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]struct{}, len(addrs))
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, addr := range addrs {
+		addr = addr.Unmap()
+		if !addr.IsValid() {
+			continue
+		}
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Compare(out[j]) < 0 })
+	return out
+}
+
+// CanonicalIPStrings returns the sorted, deduplicated address set as canonical
+// strings (IPv4 before IPv6), ignoring entries that are not IP addresses. It is
+// the single normalization used for scan results and evidence comparison, so
+// the two cannot drift apart.
+func CanonicalIPStrings(raw []string) []string {
+	addrs := make([]netip.Addr, 0, len(raw))
+	for _, entry := range raw {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(entry)); err == nil {
+			addrs = append(addrs, addr)
+		}
+	}
+	set := canonicalAddrSet(addrs)
+	out := make([]string, 0, len(set))
+	for _, addr := range set {
+		out = append(out, addr.String())
+	}
+	return out
+}
+
+func addrStrings(addrs []netip.Addr) []string {
+	out := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		out = append(out, addr.Unmap().String())
+	}
+	return out
+}
+
+func ipStrings(ips []net.IP) []string {
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			out = append(out, addr.Unmap().String())
+		}
+	}
+	return out
+}
+
+// addressFamily names one DNS address family observed on the deployment host.
+// Its value is the DNS record type, which is also the host(1) and dig(1) query
+// type.
+type addressFamily string
+
+const (
+	addressFamilyV4 addressFamily = "A"
+	addressFamilyV6 addressFamily = "AAAA"
+)
+
+func (f addressFamily) description() string {
+	if f == addressFamilyV6 {
+		return "IPv6 (AAAA)"
+	}
+	return "IPv4 (A)"
+}
+
+func familyOfIP(ip net.IP) addressFamily {
+	if ip.To4() != nil {
+		return addressFamilyV4
+	}
+	return addressFamilyV6
+}
+
+// hostResolverTool is the deployment-host DNS utility used for per-family
+// observation. Both report the resolver's own status for one address family,
+// which an aggregate lookup cannot: glibc's `getent ahosts` exits 0 when one
+// family fails, and `getent`'s per-family queries exit 2 for both "no records"
+// and "lookup failed".
+type hostResolverTool string
+
+const (
+	hostResolverToolHost hostResolverTool = "host"
+	hostResolverToolDig  hostResolverTool = "dig"
+)
+
+// hostResolverProbeCommand reports which status-capable DNS utility the
+// deployment host has, without querying any name.
+const hostResolverProbeCommand = "command -v host 2>/dev/null || command -v dig 2>/dev/null || echo none"
+
+// ResolveOnHost returns a candidate resolver that observes each DNS address
+// family separately on the deployment host over SSH. A family that resolves
+// contributes every address it returned; a family the resolver authoritatively
+// reports as empty contributes none; a family whose lookup could not be
+// classified (resolver failure, unexpected output, no status-capable DNS
+// utility on the host) is an error, so the observation refuses rather than
+// treating unknown coverage as complete. Scan evidence and revalidation use
+// one resolver so both describe what the deployment host resolves. Remote
+// stderr is never carried into an error.
+func ResolveOnHost(client ssh.SSHClient) func(ctx context.Context, host string) ([]net.IP, error) {
+	var (
+		once    sync.Once
+		tool    hostResolverTool
+		toolErr error
+	)
+	return func(ctx context.Context, host string) ([]net.IP, error) {
+		if client == nil {
+			return nil, errors.New("no SSH client for deployment host resolution")
+		}
+		once.Do(func() { tool, toolErr = detectHostResolverTool(ctx, client) })
+		if toolErr != nil {
+			return nil, fmt.Errorf("resolve %s on deployment host: %w", host, toolErr)
+		}
+		var ips []net.IP
+		for _, family := range []addressFamily{addressFamilyV4, addressFamilyV6} {
+			familyIPs, err := lookupAddressFamilyOnHost(ctx, client, tool, host, family)
+			if err != nil {
+				return nil, err
+			}
+			ips = append(ips, familyIPs...)
+		}
+		canonical := canonicalIPs(ips)
+		if len(canonical) == 0 {
+			return nil, fmt.Errorf("resolve %s on deployment host: no address", host)
+		}
+		return canonical, nil
+	}
+}
+
+// detectHostResolverTool selects the deployment-host DNS utility that can
+// report one address family's resolver status. A host with neither utility
+// cannot distinguish an empty family from a failed lookup, so it refuses.
+func detectHostResolverTool(ctx context.Context, client ssh.SSHClient) (hostResolverTool, error) {
+	out, _, code, err := client.RunCommand(ctx, hostResolverProbeCommand)
+	if err != nil {
+		return "", fmt.Errorf("probe deployment host resolver utilities: %w", err)
+	}
+	if code != 0 {
+		return "", fmt.Errorf("probe deployment host resolver utilities: command exited %d", code)
+	}
+	first := strings.TrimSpace(strings.SplitN(strings.TrimSpace(out), "\n", 2)[0])
+	name := hostResolverTool(path.Base(first))
+	switch name {
+	case hostResolverToolHost, hostResolverToolDig:
+		return name, nil
+	default:
+		return "", errors.New("deployment host has no DNS utility that reports per-family status (need host or dig)")
+	}
+}
+
+// hostFamilyLookupCommand builds the single-family query for the chosen
+// utility. Both forms print the complete resolver reply — header status, flags
+// and the answer and authority sections — because a terminal negative answer is
+// proven by the SOA record in the authority section, which the short `host`
+// form and an authority-less `dig` invocation hide. The query name is always
+// the absolute (root-dot) authorized hostname so the deployment resolver's
+// search list and ndots setting cannot substitute a suffix-expanded name for
+// the authorized one; dig keeps the explicit +search flag to apply the same
+// search list as the system resolver, which the absolute name makes inert.
+// LC_ALL=C keeps host(1) messages predictable; dig(1) reports its DNS status
+// word untranslated.
+func hostFamilyLookupCommand(tool hostResolverTool, host string, family addressFamily) string {
+	target := ssh.EscapeShellArg(AbsoluteQueriedDNSName(host))
+	if tool == hostResolverToolDig {
+		return fmt.Sprintf("LC_ALL=C dig +noall +comments +answer +authority +search -t %s %s", family, target)
+	}
+	return fmt.Sprintf("LC_ALL=C host -v -t %s %s", family, target)
+}
+
+// lookupAddressFamilyOnHost runs one family-specific lookup on the deployment
+// host. A nil error with no addresses means the resolver proved a terminal
+// negative answer for this family; every other outcome is an error, so an
+// empty family is never inferred from a lookup that did not finish.
+func lookupAddressFamilyOnHost(
+	ctx context.Context,
+	client ssh.SSHClient,
+	tool hostResolverTool,
+	host string,
+	family addressFamily,
+) ([]net.IP, error) {
+	cmd := hostFamilyLookupCommand(tool, host, family)
+	out, _, code, err := client.RunCommand(ctx, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s on deployment host: %s lookup failed: %w", host, family.description(), err)
+	}
+	ips, parseErr := parseFamilyObservation(host, family, out, code)
+	if parseErr != nil {
+		return nil, fmt.Errorf("resolve %s on deployment host: %s lookup could not be classified: %v", host, family.description(), parseErr)
+	}
+	return ips, nil
 }

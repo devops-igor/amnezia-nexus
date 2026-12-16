@@ -427,6 +427,34 @@ function vlessSniTargetConfirmed() {
     return value !== '' && vlessSniTargetChosen === value;
 }
 
+/**
+ * Scan evidence for the target currently chosen from a scan, or null when the
+ * target is a manual entry. The install request carries it so the server can
+ * refuse a target whose resolved address set or compatible TLS profile changed
+ * since the scan; a manual target carries none and is revalidated freshly from
+ * the deployment environment instead.
+ */
+function vlessSniSelectedEvidence() {
+    if (!vlessSniSelected || !vlessSniReport) return null;
+    const input = vlessSniEl('installVlessSni');
+    if (!input || String(input.value || '').trim() !== vlessSniSelected) return null;
+    const result = vlessSniResults(vlessSniReport).find(function(r) {
+        return r && r.domain === vlessSniSelected && r.status === 'ok';
+    });
+    if (!result) return null;
+    return {
+        domain: result.domain,
+        resolved_ips: Array.isArray(result.resolved_ips) ? result.resolved_ips.slice() : [],
+        scanned_at: vlessSniReport.scanned_at || '',
+        scope: vlessSniReport.scope || '',
+        status: result.status,
+        tls13: result.tls13 === true,
+        x25519: result.x25519 === true,
+        alpn_h2: result.alpn_h2 === true,
+        negotiation_measured: result.negotiation_measured === true,
+    };
+}
+
 // Retire any in-flight scan: advancing the sequence makes its answer inert and
 // aborting the request releases it. Shared by cancel, reset and the start of a
 // new scan.
@@ -442,11 +470,22 @@ function vlessSniRetireRequest() {
     }
 }
 
+// Discard the scan report together with any choice made from it. A target
+// picked from a scan stops counting as chosen once that evidence is gone, so
+// Install cannot turn a lost observation into an implied manual entry; a
+// deliberate manual edit stays a choice of its own.
+function vlessSniDiscardReport() {
+    if (vlessSniSelected && vlessSniTargetChosen === vlessSniSelected) {
+        vlessSniTargetChosen = '';
+    }
+    vlessSniSelected = '';
+    vlessSniReport = null;
+}
+
 function cancelVlessSniScan() {
     if (vlessSniState !== 'loading') return;
     vlessSniRetireRequest();
-    vlessSniReport = null;
-    vlessSniSelected = '';
+    vlessSniDiscardReport();
     vlessSniRender('cancelled', {});
 }
 
@@ -456,8 +495,7 @@ function cancelVlessSniScan() {
 // in-flight scan is retired.
 function resetVlessSniScanEvidence() {
     vlessSniRetireRequest();
-    vlessSniReport = null;
-    vlessSniSelected = '';
+    vlessSniDiscardReport();
     vlessSniTargetChosen = '';
     vlessSniRender('idle', {});
 }
@@ -467,8 +505,7 @@ async function startVlessSniScan() {
     const seq = vlessSniRequestSeq;
     const controller = (typeof AbortController === 'function') ? new AbortController() : null;
     vlessSniAbort = controller;
-    vlessSniReport = null;
-    vlessSniSelected = '';
+    vlessSniDiscardReport();
     vlessSniRender('loading', {});
 
     let res;
