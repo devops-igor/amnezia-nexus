@@ -23,6 +23,16 @@ MAX_TIMEOUT_MS = 30000
 HELPER_LIFESPAN_GRACE_MS = 200
 HYBRID_GROUP_ID = 0x11EC
 PROFILES = ("legacy", "modern_pq")
+# Per-profile criteria a completed deciding handshake must carry before this
+# helper reports status "ok". Both profiles mirror the presented chain inside a
+# bounded handshake buffer, so both require its measured size. The accepted
+# key-exchange group must be observed except that modern_pq's default group
+# list leaves it explicitly unobserved (a recorded descriptor, not a missing
+# group claim). This mirrors the scanner's profile evidence table.
+PROFILE_REQUIRED_CRITERIA = {
+    "legacy": {"require_chain_bytes": True, "allow_unobserved_group": False},
+    "modern_pq": {"require_chain_bytes": True, "allow_unobserved_group": True},
+}
 # Report bound for a presented certificate chain's DER sum. It is far above
 # both profile budgets so an over-budget chain stays positive evidence.
 MAX_CERT_CHAIN_BYTES = 16 * 1024 * 1024
@@ -161,7 +171,8 @@ def certificate_chain_bytes(tls_sock):
     # The presented chain's DER length (what the peer sent), absent when this
     # host stack cannot report it. get_verified_chain() is the verifier's
     # rebuilt trust chain, not the presented chain, so it is not used as the
-    # budget measurement.
+    # budget measurement. An absent size is missing required evidence: the
+    # completed handshake is reported inconclusive, never ok, below.
     try:
         chain = tls_sock.get_unverified_chain()
     except (AttributeError, ssl.SSLError, ValueError):
@@ -409,12 +420,29 @@ def record_observations(reply, result, curve, attempts):
         reply["cert_chain_bytes"] = result["cert_chain_bytes"]
 
 
-def settle_handshake(reply, result, curve, attempts):
+def missing_required_evidence(reply, profile):
+    # Return whether a completed handshake left a criterion the profile
+    # requires unmeasured (for example the presented chain size on a Python
+    # stack below 3.13). An explicit unobserved-group descriptor is allowed
+    # only where the profile criteria allow it.
+    criteria = PROFILE_REQUIRED_CRITERIA.get(profile)
+    if criteria is None:
+        return True
+    if criteria["require_chain_bytes"] and "cert_chain_bytes" not in reply:
+        return True
+    return not criteria["allow_unobserved_group"] and bool(reply.get("group_unobserved"))
+
+
+def settle_handshake(reply, result, curve, attempts, profile):
     record_observations(reply, result, curve, attempts)
     if not reply["tls13"]:
         reply.update({"status": "tls_failed", "failure": "tls_version"})
     elif not reply["alpn_h2"]:
         reply.update({"status": "tls_failed", "failure": "alpn_mismatch"})
+    elif missing_required_evidence(reply, profile):
+        # The host stack could not measure a criterion this profile requires:
+        # the profile budget cannot be verified, so never report ok.
+        reply.update({"status": "tls_failed", "failure": "tls_unavailable"})
     else:
         reply["status"] = "ok"
     return reply
@@ -538,7 +566,7 @@ def measure(host, address_text, port_text, profile, timeout_text):
             return 0
         reply["connect_ms"] = relaxed.get("connect_ms", reply.get("connect_ms", 0))
         if "tls_ms" in relaxed and relaxed.get("version") != "TLSv1.3":
-            emit(settle_handshake(reply, relaxed, None, attempts))
+            emit(settle_handshake(reply, relaxed, None, attempts, profile))
             return 0
         if "tls_ms" not in relaxed and relaxed.get("failure") in (
             "cert_verification_failed",
@@ -556,7 +584,7 @@ def measure(host, address_text, port_text, profile, timeout_text):
         return 0
 
     if profile == "legacy":
-        emit(settle_handshake(reply, gate, "X25519", attempts))
+        emit(settle_handshake(reply, gate, "X25519", attempts, profile))
         return 0
 
     # modern_pq: the deciding handshake is the profile-shaped hello carrying
@@ -582,7 +610,7 @@ def measure(host, address_text, port_text, profile, timeout_text):
         return 0
     if "tls_ms" in hybrid:
         reply["connect_ms"] = hybrid.get("connect_ms", 0)
-        emit(settle_handshake(reply, hybrid, None, attempts))
+        emit(settle_handshake(reply, hybrid, None, attempts, profile))
         return 0
     emit(record_failure(reply, hybrid, attempts, retry=True))
     return 0

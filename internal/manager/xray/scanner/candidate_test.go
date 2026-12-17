@@ -56,7 +56,7 @@ func TestScanSNICompatibleSampleAndInconclusiveAddressIsPartialEvidence(t *testi
 				}
 				body := tc.secondBody
 				if strings.Contains(command, "'11.0.0.3'") {
-					body = `"status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true`
+					body = `"status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true,"cert_chain_bytes":1200`
 				}
 				return fmt.Sprintf(`{"family":"ipv4","measured_at":"%s",%s}`, time.Now().UTC().Format(time.RFC3339Nano), body), "", 0, nil
 			})
@@ -176,7 +176,7 @@ func TestScanSNICompatibleSampleAndObservedIncompatibilityStaysFailed(t *testing
 		}
 		body := `"status":"tls_failed","attempts":1,"connect_ms":2,"tls_ms":3,"failure":"alpn_mismatch","negotiation_measured":true,"tls13":true,"cert_valid":true,"alpn":"http/1.1","alpn_h2":false`
 		if strings.Contains(command, "'11.0.0.3'") {
-			body = `"status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true`
+			body = `"status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true,"cert_chain_bytes":1200`
 		}
 		return fmt.Sprintf(`{"family":"ipv4","measured_at":"%s",%s}`, time.Now().UTC().Format(time.RFC3339Nano), body), "", 0, nil
 	})
@@ -206,7 +206,7 @@ func TestScanSNICompatibleSampleAndTimeoutControlCompleteCoverage(t *testing.T) 
 		if !strings.HasPrefix(command, "python3 - measure ") {
 			return "", "", 2, nil
 		}
-		return fmt.Sprintf(`{"family":"ipv4","measured_at":"%s","status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true}`, time.Now().UTC().Format(time.RFC3339Nano)), "", 0, nil
+		return fmt.Sprintf(`{"family":"ipv4","measured_at":"%s","status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true,"cert_chain_bytes":1200}`, time.Now().UTC().Format(time.RFC3339Nano)), "", 0, nil
 	})
 	report, err := ScanSNI(t.Context(), netip.MustParseAddr("192.0.2.200"), stubScanOptions(t, probe, "complete.example.test"))
 	if err != nil || report == nil || len(report.Results) != 1 {

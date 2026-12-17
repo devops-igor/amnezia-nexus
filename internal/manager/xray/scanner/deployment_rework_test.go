@@ -35,7 +35,7 @@ func testMeasureReplyJSON(t *testing.T, address string, connectMS, tlsMS int64) 
 		"status": "ok", "family": family, "measured_at": "2026-01-02T03:04:05.000Z",
 		"attempts": 1, "connect_ms": connectMS, "tls_ms": tlsMS,
 		"negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true,
-		"alpn": "h2", "alpn_h2": true, "cert_valid": true,
+		"alpn": "h2", "alpn_h2": true, "cert_valid": true, "cert_chain_bytes": 1200,
 	})
 	if err != nil {
 		t.Fatalf("marshal measure reply: %v", err)
@@ -179,6 +179,8 @@ class _FakeTLSSock:
         return "h2"
     def getpeercert(self):
         return {"subject": "fixture"}
+    def get_unverified_chain(self):
+        return [b"x" * 1200]
     def close(self):
         pass
 

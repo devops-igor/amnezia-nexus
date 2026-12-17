@@ -118,6 +118,8 @@ func deploymentOK(address netip.Addr, connectMS, tlsMS int64) AddressMeasurement
 	measurement.NegotiationMeasured = true
 	measurement.CertValid = true
 	measurement.Attempts = 1
+	chainBytes := 1200
+	measurement.CertChainBytes = &chainBytes
 	return measurement
 }
 

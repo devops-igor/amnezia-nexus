@@ -435,8 +435,8 @@ func TestCertificateChainBytesPreservesOverLimitEvidence(t *testing.T) {
 	}
 
 	// The shipped helper reports the presented chain, keeping a large chain
-	// positive instead of dropping it, and omits the budget when the host
-	// stack cannot report the presented chain.
+	// positive instead of dropping it, and reports a host stack that cannot
+	// measure the presented chain as inconclusive rather than ok/compatible.
 	const hugePresentedChain = `import socket as _socket
 import ssl as _ssl
 import time as _time
@@ -538,8 +538,15 @@ _ssl.create_default_context = lambda: _FakeContext()
 	if measurement.CertChainBytes != nil {
 		t.Fatalf("helper measurement = %+v, want the chain budget unknown when the stack cannot report the presented chain", measurement)
 	}
-	if class := deriveCompatibility(EngineProfileLegacy, measurement.Status, []AddressMeasurement{measurement}); class != CompatibilityCompatible {
-		t.Fatalf("missing chain measurement class = %q, want compatible with the budget unknown", class)
+	if measurement.Status != "tls_failed" || measurement.Failure != "tls_unavailable" || !measurement.NegotiationMeasured {
+		t.Fatalf("helper measurement = %+v, want an explicit inconclusive tls_unavailable with the completed negotiation recorded", measurement)
+	}
+	class = deriveCompatibility(EngineProfileLegacy, measurement.Status, []AddressMeasurement{measurement})
+	if class != CompatibilityUnknownCapability || class.Rejected() || class == CompatibilityCompatible {
+		t.Fatalf("missing chain measurement class = %q, want unknown capability (inconclusive, never compatible or rejected)", class)
+	}
+	if !strings.Contains(measurement.Reason, "certificate chain") {
+		t.Fatalf("missing chain reason = %q, want the unmeasured certificate chain named", measurement.Reason)
 	}
 }
 

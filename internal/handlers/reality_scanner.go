@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -67,7 +68,12 @@ func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r 
 	if !ok {
 		return
 	}
-	opts.EngineProfile = scanEngineProfile(server)
+	profile, supported := scanEngineProfile(server)
+	if !supported {
+		h.refuseUnsupportedEngineProfile(w, profile)
+		return
+	}
+	opts.EngineProfile = profile
 	if opts.Inventory.Empty() {
 		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeUnavailable, "no_authorized_targets"))
 		return
@@ -83,20 +89,28 @@ func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r 
 	report, err := h.measureRealityScan(ctx, server, opts)
 	// A scan deadline may already have elapsed. Give the final authoritative
 	// observation its own short budget without detaching from the HTTP request.
+	h.writeScanOutcome(w, r, server.ID, report, err)
+}
+
+// writeScanOutcome reports the authoritative observation after a scan attempt:
+// provider absence and an unavailable deployment-host path are their own
+// outcomes, a failed measurement stays explicit, and only a completed scan
+// returns its report.
+func (h *Handlers) writeScanOutcome(w http.ResponseWriter, r *http.Request, serverID int64, report *scanner.ScanReport, err error) {
 	readCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	absent, readErr := h.db.IsServerProviderAbsent(readCtx, server.ID)
+	absent, readErr := h.db.IsServerProviderAbsent(readCtx, serverID)
 	switch {
 	case absent || errors.Is(err, ssh.ErrProviderAbsent):
-		h.scanProviderAbsent(w, r, server.ID)
+		h.scanProviderAbsent(w, r, serverID)
 	case readErr != nil:
-		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeFailed, "provider_observation_unavailable"))
+		h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeFailed, "provider_observation_unavailable"))
 	case errors.Is(err, scanner.ErrDeploymentProbeUnavailable):
-		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeUnavailable, "server_measurement_unavailable"))
+		h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeUnavailable, "server_measurement_unavailable"))
 	case err != nil:
-		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeFailed, "scan_failed"))
+		h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeFailed, "scan_failed"))
 	default:
-		h.writeScanReport(w, r, server.ID, report)
+		h.writeScanReport(w, r, serverID, report)
 	}
 }
 
@@ -216,16 +230,27 @@ func scanConfigList(setting string) []string {
 	return values
 }
 
+// refuseUnsupportedEngineProfile answers with the configured profile named:
+// scanning it as the default profile would report a compatibility verdict for
+// a profile the server is not configured for.
+func (h *Handlers) refuseUnsupportedEngineProfile(w http.ResponseWriter, profile string) {
+	h.JSONError(w, http.StatusUnprocessableEntity, "unsupported_engine_profile",
+		fmt.Sprintf("server engine profile %q is not supported by the scanner (supported: %s, %s)",
+			profile, scanner.EngineProfileLegacy, scanner.EngineProfileModernPQ))
+}
+
 // scanEngineProfile resolves the server's configured engine profile into the
 // profile name the scan validates. The deployment default applies when the
-// server records none.
-func scanEngineProfile(server *models.Server) string {
+// server records none; a configured profile this build does not support is
+// returned unchanged with false so the handler refuses it explicitly instead
+// of silently scanning the server as the default profile.
+func scanEngineProfile(server *models.Server) (string, bool) {
 	raw := vpn.ResolveServerEngineProfile(server, models.ProtocolVLESS)
 	info, err := xray.ResolveEngineProfile(raw)
 	if err != nil {
-		return string(xray.DefaultEngineProfile)
+		return raw, false
 	}
-	return string(info.Name)
+	return string(info.Name), true
 }
 
 func scanReport(outcome scanner.Outcome, reason string) *scanner.ScanReport {

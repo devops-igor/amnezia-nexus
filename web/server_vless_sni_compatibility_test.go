@@ -147,6 +147,58 @@ func TestVlessSniCompatibilityClassPresentation(t *testing.T) {
 `, "VLESS_SNI_COMPATIBILITY_CLASS_PASS")
 }
 
+// TestVlessSniMissingChainClassIsNotSelectable proves a row the backend marks
+// unknown_capability because a required measurement (certificate chain size)
+// is absent renders as inconclusive with its reason and offers no selection.
+func TestVlessSniMissingChainClassIsNotSelectable(t *testing.T) {
+	runVlessSniScript(t, `
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    input.value = 'gateway.icloud.com';
+    const results = [
+        okResult('measured-chain.example.net', {
+            compatibility: 'compatible',
+            engine_profile: 'legacy',
+            cert_chain_bytes: 1200,
+        }),
+        {
+            domain: 'unmeasured-chain.example.net',
+            status: 'measurement_unavailable',
+            compatibility: 'unknown_capability',
+            negotiation_measured: true,
+            tls13: true,
+            x25519: true,
+            alpn: 'h2',
+            alpn_h2: true,
+            sample_count: 1,
+            reason: 'presented certificate chain size was not measured; the legacy profile handshake budget cannot be verified',
+        },
+    ];
+    const report = sshReport(results);
+    report.engine_profile = 'legacy';
+    pendingImpl = function() { return Promise.resolve(jsonResponse(200, report)); };
+    await w.scanRealitySNI();
+
+    const unmeasuredRow = rowFor('unmeasured-chain.example.net');
+    assert.strictEqual(unmeasuredRow.dataset.resultClass, 'inconclusive', 'missing required evidence is inconclusive, never compatible');
+    assert(unmeasuredRow.textContent.indexOf('Compatibility: Unknown capability') !== -1,
+        'the row names the unknown capability class: ' + unmeasuredRow.textContent);
+    assert(unmeasuredRow.textContent.indexOf('certificate chain size was not measured') !== -1,
+        'the row shows the missing required-evidence reason: ' + unmeasuredRow.textContent);
+    assert.strictEqual(unmeasuredRow.textContent.indexOf('Rejected'), -1, 'missing evidence must not be labelled rejected');
+    const buttons = useButtons();
+    assert.strictEqual(buttons.length, 1, 'only the measured compatible candidate offers selection');
+    assert.strictEqual(buttons[0].dataset.sniSelect, 'measured-chain.example.net', 'the compatible candidate is the only selectable one');
+    console.log('VLESS_SNI_MISSING_CHAIN_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, "VLESS_SNI_MISSING_CHAIN_PASS")
+}
+
 // TestVlessSniUnobservedGroupPresentationAndEvidence proves a modern_pq row
 // whose accepted group the deployment stack could not name renders that
 // observation as unknown (not a measured X25519 negative) and carries the

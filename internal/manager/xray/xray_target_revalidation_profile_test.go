@@ -77,6 +77,29 @@ func TestRevalidateSelectedTarget_EngineProfileEvidence(t *testing.T) {
 		}
 	})
 
+	t.Run("unsupported installed profile is refused before probing", func(t *testing.T) {
+		calls := 0
+		env := targetRevalidationEnv{
+			resolveHost: func(context.Context, string) ([]net.IP, error) {
+				calls++
+				return nil, errors.New("resolver must not be called")
+			},
+			dialContext: func(context.Context, string, string) (net.Conn, error) {
+				calls++
+				return nil, errors.New("dialer must not be called")
+			},
+		}
+		scope := RealityEndpointScope{Target: domain, EngineProfile: "mystery_profile"}
+		err := revalidateSelectedTarget(context.Background(), serverHost, scope, nil, env)
+		if !errors.Is(err, ErrTargetRevalidation) || !strings.Contains(err.Error(), "unsupported engine profile") ||
+			!strings.Contains(err.Error(), "mystery_profile") {
+			t.Fatalf("error = %v, want the unsupported configured profile refusal naming it", err)
+		}
+		if calls != 0 {
+			t.Fatalf("unsupported configured profile probed %d times, want none", calls)
+		}
+	})
+
 	t.Run("evidence class must be compatible when recorded", func(t *testing.T) {
 		evidence := compatibleTargetEvidence(domain, []string{"11.0.0.1"})
 		evidence.Compatibility = "protocol_incompatible"

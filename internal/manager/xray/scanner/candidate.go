@@ -397,8 +397,12 @@ func classifyMeasurements(profile string, measurements []AddressMeasurement, uns
 		// A positive observation is only overridden by a proved
 		// incompatibility. An unmeasured or timed-out address is missing
 		// coverage, not a rejection, so the candidate keeps its positive
-		// representative as partial evidence.
+		// representative as partial evidence. A required criterion the host
+		// could not measure is incomplete evidence too, never compatible.
 		if classification, ok := classifyConclusiveIncompatibility(measurements); ok {
+			return classification
+		}
+		if classification, ok := classifyMissingRequiredEvidence(profile, measurements); ok {
 			return classification
 		}
 		return classifyPositiveSamples(measurements, resolved, unsupported, fastest)
@@ -432,7 +436,9 @@ var affirmativeTLSFailureTokens = []string{"cert_verification_failed"}
 // pre-negotiation verifier rejection (an expired, untrusted or wrong-host
 // certificate) or a completed TLS negotiation that measured an incompatible
 // version or ALPN. Dial failures, handshake timeouts, generic alerts and
-// inconclusive retries measured no incompatibility and do not qualify.
+// inconclusive retries measured no incompatibility and do not qualify, and a
+// token the failure vocabulary maps to unknown capability is never conclusive
+// even when the host recorded a completed negotiation.
 func classifyConclusiveIncompatibility(measurements []AddressMeasurement) (measurementClassification, bool) {
 	for _, measurement := range measurements {
 		if !conclusiveTLSFailure(measurement) {
@@ -449,6 +455,9 @@ func conclusiveTLSFailure(measurement AddressMeasurement) bool {
 	}
 	if slices.Contains(affirmativeTLSFailureTokens, measurement.Failure) {
 		return true
+	}
+	if failureCompatibility[measurement.Failure] == CompatibilityUnknownCapability {
+		return false
 	}
 	return measurement.NegotiationMeasured && !measurement.CurveInconclusive
 }
@@ -628,11 +637,11 @@ func mergeUnsupportedFamilies(resolver []string, measurements []AddressMeasureme
 // Largest presented certificate chain the profile's REALITY server can mirror:
 // the pinned handshake byte budget of each profile. The gate measures the
 // presented chain's DER length, which is a lower-bound proxy for the mirror
-// flight (TLS framing and extensions are not counted) and is only used to
-// reject a positively measured chain above the budget. A target whose chain
-// exceeds it is incompatible even though TLS 1.3, ALPN and the key exchange
-// negotiated; a missing measurement leaves the budget unknown and does not
-// reject.
+// flight (TLS framing and extensions are not counted) and rejects a positively
+// measured chain above the budget. A target whose chain exceeds it is
+// incompatible even though TLS 1.3, ALPN and the key exchange negotiated; a
+// required measurement that is absent leaves the candidate inconclusive
+// (unknown capability), never compatible.
 const (
 	legacyMaxChainBytes   = 8 * 1024
 	modernPQMaxChainBytes = 17 * 1024
@@ -686,17 +695,12 @@ func classifyChainLimitIncompatibility(profile string, measurements []AddressMea
 // missing, or an affirmative certificate rejection, is conclusive; a handshake
 // that could not be exchanged is a transport failure; evidence that attributed
 // nothing is unknown capability. A positive sample is compatible only when the
-// whole destination was validated and every address stays within the profile's
-// handshake budget.
+// whole destination was validated, every address carries the profile's
+// required evidence and stays within the profile's handshake budget.
 func deriveCompatibility(profile, status string, measurements []AddressMeasurement) Compatibility {
 	switch status {
 	case "ok":
-		for _, measurement := range measurements {
-			if class := measurementCompatibility(profile, measurement); class != CompatibilityCompatible {
-				return class
-			}
-		}
-		return CompatibilityCompatible
+		return positiveCompatibility(profile, measurements)
 	case "tls_failed", "connect_failed":
 		return compatibilityFromMeasurements(profile, measurements)
 	case "partial_evidence", "family_unsupported", "measurement_unavailable", "canceled":
@@ -740,20 +744,11 @@ func compatibilityRank(class Compatibility) int {
 func measurementCompatibility(profile string, measurement AddressMeasurement) Compatibility {
 	switch measurement.Status {
 	case "ok":
-		if exceedsProfileChainLimit(profile, measurement.CertChainBytes) {
-			return CompatibilityProtocolIncompatible
-		}
-		return CompatibilityCompatible
+		return okMeasurementCompatibility(profile, measurement)
 	case "connect_failed":
 		return CompatibilityTransportFailure
 	case "tls_failed":
-		if class, ok := failureCompatibility[measurement.Failure]; ok {
-			return class
-		}
-		if measurement.NegotiationMeasured && !measurement.CurveInconclusive {
-			return CompatibilityProtocolIncompatible
-		}
-		return CompatibilityUnknownCapability
+		return tlsFailedCompatibility(measurement)
 	default:
 		return CompatibilityUnknownCapability
 	}

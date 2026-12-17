@@ -50,6 +50,14 @@ func TestDeriveCompatibilityVocabulary(t *testing.T) {
 		measurement.CertChainBytes = chain
 		return measurement
 	}
+	unobservedGroup := func(chain *int) AddressMeasurement {
+		measurement := deploymentOK(scanFixtureAddress, 2, 3)
+		measurement.CertChainBytes = chain
+		measurement.Curve = ""
+		measurement.X25519 = false
+		measurement.GroupUnobserved = true
+		return measurement
+	}
 	failed := func(token string) AddressMeasurement {
 		measurement := baseMeasurement(scanFixtureAddress, "tls_failed")
 		connectMS := int64(3)
@@ -70,7 +78,12 @@ func TestDeriveCompatibilityVocabulary(t *testing.T) {
 		measurements []AddressMeasurement
 		want         Compatibility
 	}{
-		{name: "complete destination is compatible", profile: EngineProfileLegacy, status: "ok", measurements: []AddressMeasurement{ok(nil)}, want: CompatibilityCompatible},
+		{name: "complete destination with a measured chain is compatible", profile: EngineProfileLegacy, status: "ok", measurements: []AddressMeasurement{ok(&underLimit)}, want: CompatibilityCompatible},
+		{name: "missing chain measurement on legacy is unknown capability", profile: EngineProfileLegacy, status: "ok", measurements: []AddressMeasurement{ok(nil)}, want: CompatibilityUnknownCapability},
+		{name: "missing chain measurement on modern_pq is unknown capability", profile: EngineProfileModernPQ, status: "ok", measurements: []AddressMeasurement{ok(nil)}, want: CompatibilityUnknownCapability},
+		{name: "unobserved modern_pq group descriptor with a measured chain is compatible", profile: EngineProfileModernPQ, status: "ok", measurements: []AddressMeasurement{unobservedGroup(&underLimit)}, want: CompatibilityCompatible},
+		{name: "unobserved group descriptor is not accepted by legacy", profile: EngineProfileLegacy, status: "ok", measurements: []AddressMeasurement{unobservedGroup(&underLimit)}, want: CompatibilityUnknownCapability},
+		{name: "missing required evidence outranks a sibling compatible sample", profile: EngineProfileLegacy, status: "ok", measurements: []AddressMeasurement{ok(&underLimit), ok(nil)}, want: CompatibilityUnknownCapability},
 		{name: "chain within the legacy budget is compatible", profile: EngineProfileLegacy, status: "ok", measurements: []AddressMeasurement{ok(&underLimit)}, want: CompatibilityCompatible},
 		{name: "chain over the legacy budget is protocol incompatible", profile: EngineProfileLegacy, status: "ok", measurements: []AddressMeasurement{ok(&limit)}, want: CompatibilityProtocolIncompatible},
 		{name: "chain within the modern budget stays compatible", profile: EngineProfileModernPQ, status: "ok", measurements: []AddressMeasurement{ok(&limit)}, want: CompatibilityCompatible},
@@ -99,7 +112,8 @@ func TestDeriveCompatibilityVocabulary(t *testing.T) {
 		{name: "destination refusal stays outside the vocabulary", profile: EngineProfileLegacy, status: "rejected_destination", measurements: nil, want: ""},
 		{name: "unattributed alert with measured negotiation is protocol incompatible", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{negotiated("mystery_token")}, want: CompatibilityProtocolIncompatible},
 		{name: "unattributed alert without negotiation is unknown capability", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{failed("mystery_token")}, want: CompatibilityUnknownCapability},
-		{name: "conclusive rejection outranks a sibling positive sample", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{ok(nil), negotiated("alpn_mismatch")}, want: CompatibilityProtocolIncompatible},
+		{name: "conclusive rejection outranks a sibling positive sample", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{ok(&underLimit), negotiated("alpn_mismatch")}, want: CompatibilityProtocolIncompatible},
+		{name: "unknown-capability token stays inconclusive beside a positive sample", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{ok(&underLimit), negotiated("tls_unavailable")}, want: CompatibilityUnknownCapability},
 		{name: "transport failure outranks an unknown sibling", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{failed("x25519_retry_inconclusive"), failed("tls_timeout")}, want: CompatibilityTransportFailure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

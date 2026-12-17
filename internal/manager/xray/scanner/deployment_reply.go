@@ -542,7 +542,7 @@ func measureFailureReason(reply deploymentMeasureReply, alpn string) string {
 	case "unavailable":
 		return "deployment-host measurement timed out"
 	case "connect_failed", "tls_failed":
-		return failureTokenReason(reply.Failure, alpn, reply.Family)
+		return failureTokenReason(reply, alpn)
 	default:
 		return "deployment-host measurement failed"
 	}
@@ -563,14 +563,18 @@ var fixedFailureReasons = map[string]string{
 	"retry_tls_timeout":         "retry inconclusive: tls handshake timed out",
 }
 
-func failureTokenReason(failure, alpn, family string) string {
-	switch failure {
+func failureTokenReason(reply deploymentMeasureReply, alpn string) string {
+	switch reply.Failure {
 	case "alpn_mismatch":
 		return fmt.Sprintf("negotiated ALPN %q instead of h2", alpn)
 	case "family_unsupported":
-		return familyUnsupportedReason(family)
+		return familyUnsupportedReason(reply.Family)
+	case "tls_unavailable":
+		if reply.NegotiationMeasured {
+			return "presented certificate chain size was not measured; the profile handshake budget cannot be verified"
+		}
 	}
-	if reason, ok := fixedFailureReasons[failure]; ok {
+	if reason, ok := fixedFailureReasons[reply.Failure]; ok {
 		return reason
 	}
 	return "tls handshake failed"

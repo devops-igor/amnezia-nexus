@@ -607,8 +607,8 @@ func probeResolvedAddresses(ctx context.Context, domain string, addrs []netip.Ad
 	// Every resolved address was probed: evaluate the certificate chain budget
 	// per address on the deciding handshake before accepting the candidate or
 	// choosing a representative, so a later DNS answer with an over-budget
-	// chain cannot pass the all-address claim. A missing measurement leaves the
-	// budget unknown and does not reject.
+	// chain cannot pass the all-address claim. A required measurement that is
+	// absent is classified as incomplete evidence, never compatible.
 	if over, ok := chainOverBudgetAddress(opts.EngineProfile, probes); ok {
 		return addressProbeOutcome{probe: over.probe, failedIP: over.ip, failed: true, attempts: attempts, rttMS: rttMS}
 	}
@@ -749,11 +749,21 @@ func compatibleScanResult(domain string, resolvedIPs []string, geo candidateGeo,
 		Reason:              geo.reason,
 	}
 	if result.Compatibility != CompatibilityCompatible {
-		// The negotiation itself succeeded; the profile's mirrored-handshake
-		// budget did not. A completed negotiation that exceeds the limit is a
-		// conclusive protocol incompatibility.
-		result.Status = "tls_failed"
-		result.Reason = chainLimitReason(profile, outcome.probe.CertChainBytes)
+		if result.Compatibility.Rejected() {
+			// The negotiation itself succeeded; the profile's
+			// mirrored-handshake budget did not. A completed negotiation that
+			// exceeds the limit is a conclusive protocol incompatibility.
+			result.Status = "tls_failed"
+			result.Reason = chainLimitReason(profile, outcome.probe.CertChainBytes)
+		} else {
+			// A required criterion was not measured: incomplete evidence.
+			reason := missingRequiredEvidence(profile, measurement)
+			if reason == "" {
+				reason = "required handshake evidence was not measured"
+			}
+			result.Status = "measurement_unavailable"
+			result.Reason = reason
+		}
 	}
 	return result
 }

@@ -432,7 +432,7 @@ func scanOKFields(connectMS, tlsMS int64, attempts int) map[string]any {
 	return map[string]any{
 		"status": "ok", "attempts": attempts, "connect_ms": connectMS, "tls_ms": tlsMS,
 		"negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true,
-		"alpn": "h2", "alpn_h2": true, "cert_valid": true,
+		"alpn": "h2", "alpn_h2": true, "cert_valid": true, "cert_chain_bytes": 1200,
 	}
 }
 
