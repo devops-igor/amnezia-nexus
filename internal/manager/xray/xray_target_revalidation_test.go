@@ -695,7 +695,7 @@ func TestTargetFailureReasonNamesEachIncompatibility(t *testing.T) {
 		},
 		{
 			name:   "other non-compatible status",
-			result: scanner.ScanResult{Status: "rejected_geo_mismatch", NegotiationMeasured: true, TLS13: true, X25519: true, ALPNH2: true},
+			result: scanner.ScanResult{Status: "rejected_destination", NegotiationMeasured: true, TLS13: true, X25519: true, ALPNH2: true},
 			want:   "target is not compatible",
 		},
 	}
