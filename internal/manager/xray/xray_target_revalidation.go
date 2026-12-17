@@ -215,6 +215,15 @@ func compareTargetEvidence(target string, evidence *models.VLESSTargetScanEviden
 	return nil
 }
 
+// deploymentHostEvidenceScopes names the scan origins measured from the
+// deployment host: the native per-address observation path and the legacy
+// tunneled path existing evidence was recorded with. Any other origin is
+// refused, so panel-side or unlabelled measurements cannot stand in.
+var deploymentHostEvidenceScopes = map[string]struct{}{
+	scanner.ScopeDeploymentHost: {},
+	"ssh_tunneled_proximity":    {},
+}
+
 // validateTargetEvidence rejects evidence that cannot be compared: wrong
 // domain, an origin other than the deployment host, a malformed measurement
 // time, an address set that is missing or not IP addresses, or a scan result
@@ -229,7 +238,7 @@ func validateTargetEvidence(target string, evidence *models.VLESSTargetScanEvide
 	if !strings.EqualFold(evidenceDomain, target) {
 		return fmt.Errorf("scan evidence is for %q, not the selected target %q", evidence.Domain, target)
 	}
-	if evidence.Scope != "ssh_tunneled_proximity" {
+	if _, ok := deploymentHostEvidenceScopes[evidence.Scope]; !ok {
 		return errors.New("scan evidence was not measured from the deployment host")
 	}
 	if _, err := time.Parse(time.RFC3339, evidence.ScannedAt); err != nil {

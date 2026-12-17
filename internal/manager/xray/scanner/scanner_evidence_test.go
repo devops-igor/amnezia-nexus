@@ -3,36 +3,30 @@ package scanner
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
 )
 
-// TestScanSNIReportCarriesMeasurementEvidence pins the two fields the deployment
+// TestScanSNIReportCarriesMeasurementEvidence pins the fields the deployment
 // dialog needs to present scan evidence honestly: when the measurement was
-// taken, and how many probes back each candidate. Both travel on the wire, so
-// the test reads the marshalled report rather than only the Go struct.
+// taken, how many probes back each candidate and the native per-address
+// observation with its server-side origin, timestamp and separate durations.
 func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
-	server, rootCAs := startScannerTLSServer(t, scanFixtureDomain)
-
-	before := time.Now().UTC().Add(-time.Second)
-	report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
-		Concurrency: 1,
-		Timeout:     2 * time.Second,
-		Inventory:   testInventory(t, scanFixtureDomain, scanFixtureRejected),
-		LookupIP:    scanFixtureLookup,
-		GeoDB:       scanFixtureGeoDB(),
-		RootCAs:     rootCAs,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	deployment := &stubDeployment{
+		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
+			return deploymentOK(address, 4, 9), nil
 		},
-	})
+	}
+	before := time.Now().UTC().Add(-time.Second)
+	report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), stubScanOptions(t, deployment, scanFixtureDomain, scanFixtureRejected))
 	if err != nil {
 		t.Fatalf("ScanSNI: %v", err)
 	}
-
+	if report.Scope != ScopeDeploymentHost {
+		t.Fatalf("scope = %q, want %q", report.Scope, ScopeDeploymentHost)
+	}
 	if report.ScannedAt.IsZero() {
 		t.Fatal("ScannedAt must be recorded for a completed scan")
 	}
@@ -59,8 +53,17 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 	if !okRes.NegotiationMeasured {
 		t.Fatal("ok result must report measured negotiation")
 	}
-	if okRes.RTTMS == nil {
-		t.Fatal("ok result must carry the observed handshake duration")
+	if okRes.RTTMS == nil || *okRes.RTTMS != 13 {
+		t.Fatalf("ok result RTTMS = %v, want native connect+tls 13", okRes.RTTMS)
+	}
+	if len(okRes.Addresses) != 1 {
+		t.Fatalf("ok result Addresses = %+v, want one tested address", okRes.Addresses)
+	}
+	observation := okRes.Addresses[0]
+	if observation.Address != scanFixtureAddress.String() || observation.Origin != OriginDeploymentHost ||
+		observation.MeasuredAt.IsZero() || observation.ConnectMS == nil || *observation.ConnectMS != 4 ||
+		observation.TLSMS == nil || *observation.TLSMS != 9 {
+		t.Fatalf("address observation = %+v, want native server-side connect/tls observations", observation)
 	}
 
 	rejected, rejectedFound := byDomain[scanFixtureRejected]
@@ -70,34 +73,41 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 	if rejected.SampleCount != 0 {
 		t.Fatalf("rejected candidate SampleCount = %d, want 0 (never probed)", rejected.SampleCount)
 	}
-	if rejected.NegotiationMeasured {
-		t.Fatal("never-probed candidate must not claim measured negotiation")
-	}
-	if rejected.RTTMS != nil {
-		t.Fatal("never-probed candidate must not carry a duration")
+	if rejected.NegotiationMeasured || rejected.RTTMS != nil || len(rejected.Addresses) != 0 {
+		t.Fatalf("never-probed candidate carries measurement evidence: %+v", rejected)
 	}
 	if strings.TrimSpace(rejected.Reason) == "" {
 		t.Fatal("rejected candidate must carry its rejection reason")
 	}
 
-	// The JSON shape the API returns is what the dialog reads: a timestamp
-	// string, explicit negotiation presence, an observed duration and a
-	// per-candidate probe-attempt count, absent for a never-probed row.
 	raw, err := json.Marshal(report)
 	if err != nil {
 		t.Fatalf("marshal report: %v", err)
 	}
 	var decoded struct {
+		Scope     string `json:"scope"`
 		ScannedAt string `json:"scanned_at"`
 		Results   []struct {
 			Domain              string `json:"domain"`
 			SampleCount         *int   `json:"sample_count"`
 			NegotiationMeasured *bool  `json:"negotiation_measured"`
 			RTTMS               *int64 `json:"rtt_ms"`
+			Addresses           []struct {
+				Address    string `json:"address"`
+				Family     string `json:"family"`
+				Origin     string `json:"origin"`
+				MeasuredAt string `json:"measured_at"`
+				Status     string `json:"status"`
+				ConnectMS  *int64 `json:"connect_ms"`
+				TLSMS      *int64 `json:"tls_ms"`
+			} `json:"addresses"`
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("unmarshal report: %v", err)
+	}
+	if decoded.Scope != ScopeDeploymentHost {
+		t.Fatalf("json scope = %q, want %q", decoded.Scope, ScopeDeploymentHost)
 	}
 	if _, err := time.Parse(time.RFC3339, decoded.ScannedAt); err != nil {
 		t.Fatalf("scanned_at = %q, want RFC 3339: %v", decoded.ScannedAt, err)
@@ -114,6 +124,17 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 			if res.RTTMS == nil {
 				t.Fatalf("json rtt_ms for %s must be present for a completed handshake", res.Domain)
 			}
+			if len(res.Addresses) != 1 {
+				t.Fatalf("json addresses for %s = %+v, want one", res.Domain, res.Addresses)
+			}
+			addr := res.Addresses[0]
+			if addr.Address != scanFixtureAddress.String() || addr.Family != "ipv4" || addr.Origin != OriginDeploymentHost ||
+				addr.Status != "ok" || addr.ConnectMS == nil || *addr.ConnectMS != 4 || addr.TLSMS == nil || *addr.TLSMS != 9 {
+				t.Fatalf("json address observation = %+v", addr)
+			}
+			if _, err := time.Parse(time.RFC3339Nano, addr.MeasuredAt); err != nil {
+				t.Fatalf("json measured_at = %q, want RFC 3339: %v", addr.MeasuredAt, err)
+			}
 		case scanFixtureRejected:
 			if res.SampleCount != nil {
 				t.Fatalf("json sample_count for %s = %d, want omitted for a never-probed candidate", res.Domain, *res.SampleCount)
@@ -123,6 +144,9 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 			}
 			if res.RTTMS != nil {
 				t.Fatalf("json rtt_ms for %s = %d, want omitted for a never-probed candidate", res.Domain, *res.RTTMS)
+			}
+			if len(res.Addresses) != 0 {
+				t.Fatalf("json addresses for never-probed %s = %+v, want omitted", res.Domain, res.Addresses)
 			}
 		}
 	}

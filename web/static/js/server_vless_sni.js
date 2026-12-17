@@ -30,6 +30,11 @@ const VLESS_SNI_REJECTED_STATUS_BADGES = {
 function vlessSniResultClass(result) {
     const status = (result && typeof result.status === 'string') ? result.status : '';
     if (status === 'ok') return 'compatible';
+    // A partial observation retained good per-IP samples but did not establish
+    // the full resolved destination. It is visible diagnostic evidence only:
+    // never a compatible choice and never a conclusive rejection, even when
+    // its representative sample completed a negotiation.
+    if (status === 'partial_evidence') return 'inconclusive';
     if (VLESS_SNI_REJECTED_STATUSES.indexOf(status) !== -1) return 'rejected';
     // A completed negotiation is conclusive evidence unless the X25519 retry
     // was inconclusive; a dial, DNS, cancelled or unknown failure measured no
@@ -101,19 +106,25 @@ function vlessSniResultCounts(report) {
     return counts;
 }
 
-// Only a measurement taken from the deployment environment (through the SSH
-// tunnel) is selectable; panel-side, unmeasured and unknown origins are not.
+// Only a measurement taken from the deployment environment is selectable;
+// panel-side, unmeasured and unknown origins are not. The native scope is the
+// current server-side observation path; the older tunneled scope is kept for
+// reports produced before native measurement existed. Presentation and origin
+// labels are per scope: legacy tunneled evidence is never described as native.
 function vlessSniOrigin(report) {
     if (!report || report.provider_absent || report.not_measured) {
-        return { key: 'provider_absent', selectable: false };
+        return { key: 'provider_absent', scope: 'absent', selectable: false };
     }
     if (report.fallback_to_panel || report.scope === 'panel_side_proximity') {
-        return { key: 'panel', selectable: false };
+        return { key: 'panel', scope: 'panel', selectable: false };
+    }
+    if (report.scope === 'deployment_host_native') {
+        return { key: 'deployment_host', scope: 'native', selectable: true };
     }
     if (report.scope === 'ssh_tunneled_proximity') {
-        return { key: 'ssh_tunnel', selectable: true };
+        return { key: 'legacy_tunnel', scope: 'legacy', selectable: true };
     }
-    return { key: 'unknown', selectable: false };
+    return { key: 'unknown', scope: 'unknown', selectable: false };
 }
 
 function vlessSniIsFresh(report, nowMs) {
@@ -197,6 +208,30 @@ function vlessSniAppendText(parent, className, text) {
     return el;
 }
 
+// Per-address observations are native evidence; an observed 0 ms stays
+// distinct from a duration that was absent (never measured).
+function vlessSniDurationText(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        return value + ' ' + vlessSniLabel('vpn_unit_ms');
+    }
+    return vlessSniLabel('vpn_diag_not_measured');
+}
+
+function vlessSniAddressLine(observation) {
+    const address = String((observation && observation.address) || '');
+    if (!address) return '';
+    const family = String((observation && observation.family) || '');
+    const status = String((observation && observation.status) || '');
+    const parts = [address + (family ? ' (' + family + ')' : '')];
+    if (status) parts.push(status);
+    parts.push('connect ' + vlessSniDurationText(observation.connect_ms));
+    parts.push('tls ' + vlessSniDurationText(observation.tls_ms));
+    if (typeof observation.reason === 'string' && observation.reason !== '') {
+        parts.push(observation.reason);
+    }
+    return parts.join(' · ');
+}
+
 function vlessSniResultRow(result, selectable) {
     const domain = String((result && result.domain) || '');
     const status = String((result && result.status) || '');
@@ -259,6 +294,14 @@ function vlessSniResultRow(result, selectable) {
     if (compat) {
         vlessSniAppendText(li, 'sni-scan-item-meta', compat);
     }
+    const observations = (result && Array.isArray(result.addresses)) ? result.addresses : [];
+    observations.forEach(function(observation) {
+        const line = vlessSniAddressLine(observation);
+        if (!line) return;
+        const el = vlessSniAppendText(li, 'sni-scan-item-meta sni-scan-address', line);
+        el.dataset.address = String((observation && observation.address) || '');
+        el.dataset.status = String((observation && observation.status) || '');
+    });
     // The server's reason: the rejection reason for a rejected candidate, the
     // measurement failure for an inconclusive one, the geo filter's note for
     // an accepted one.
@@ -275,8 +318,12 @@ function vlessSniRenderMeta(metaEl, report) {
     const results = vlessSniResults(report);
     const origin = vlessSniOrigin(report);
     const hasMeasurement = !report.outcome || results.some(result => result && result.negotiation_measured === true);
-    if (origin.key === 'ssh_tunnel' && hasMeasurement) {
+    if (origin.key === 'deployment_host' && hasMeasurement) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_tunnel'));
+    } else if (origin.key === 'legacy_tunnel' && hasMeasurement) {
+        // Legacy tunneled evidence performed its TLS measurement on the panel
+        // through the tunnel; it keeps the truthful panel-origin label.
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_panel'));
     } else if (origin.key === 'panel') {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_panel'));
     } else if (origin.key === 'unknown') {
@@ -439,7 +486,7 @@ function vlessSniSelectedEvidence() {
     const input = vlessSniEl('installVlessSni');
     if (!input || String(input.value || '').trim() !== vlessSniSelected) return null;
     const result = vlessSniResults(vlessSniReport).find(function(r) {
-        return r && r.domain === vlessSniSelected && r.status === 'ok';
+        return r && r.domain === vlessSniSelected && vlessSniResultClass(r) === 'compatible';
     });
     if (!result) return null;
     return {

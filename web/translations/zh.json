@@ -1187,7 +1187,7 @@
   "sni_scan_status_compatible": "兼容",
   "sni_scan_status_rejected": "已拒绝",
   "sni_scan_status_inconclusive": "不确定",
-  "sni_scan_origin_tunnel": "通过 SSH 从部署主机测量；观测时长包含 SSH 传输开销，并非隔离的远程 RTT。",
+  "sni_scan_origin_tunnel": "在部署主机上原生测量；连接和 TLS 时长在此主机上观测，而不是在面板上。",
   "sni_scan_origin_panel": "从面板主机测量，而非部署主机；观测时长是面板主机测得的。",
   "sni_scan_origin_unknown": "测量来源未知；该证据不能用于选择。",
   "sni_scan_probes_row": "探测尝试次数：{count}",

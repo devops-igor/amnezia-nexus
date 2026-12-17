@@ -171,6 +171,17 @@ func newExchangeRouteFindings(rel string, fn *ast.FuncDecl) []string {
 		"internal/vpn/tunnel/health_canary_proxy.go:probeVLESSViaEgress:ProbeVLESSTrafficViaDialerTo": {},
 		"internal/vpn/tunnel/health_canary_proxy.go:probeVLESSViaEgress:ProbeVLESSTrafficViaDialer":   {},
 		"internal/manager/xray/xray.go:NewXrayManager:ProbeVLESSTraffic":                              {},
+		// openSession is the bounded open phase of the ungated RunSession
+		// path. It issues the new session on the reviewed transport parameter
+		// "client" (the guard's binding check still requires that exact
+		// parameter), and its late channel is closed by the caller-side
+		// cleanup path.
+		"internal/manager/ssh/exec.go:openSession:NewSession": {binding: "client"},
+		// SessionGate.openPreparedSession issues the admission session on the
+		// reviewed transport parameter "client". It holds the capacity token
+		// until peer-confirmed teardown and retires the generation instead of
+		// returning an unverified slot; the guard still checks the binding.
+		"internal/manager/ssh/exec_gate.go:openPreparedSession:NewSession": {binding: "client"},
 	}
 	watched := map[string]bool{"OpenChannel": true, "SendRequest": true, "SendGatedRequest": true, "NewSession": true, "ProbeVLESSTraffic": true, "ProbeVLESSTrafficWithTarget": true, "ProbeVLESSTrafficViaDialer": true, "ProbeVLESSTrafficViaDialerTo": true, "ProbeNaiveProxyTunnel": true, "EnsureReady": true, "qualifyProxyTraffic": true, "qualifyVLESS": true}
 

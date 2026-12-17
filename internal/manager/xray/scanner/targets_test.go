@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -127,60 +126,50 @@ func TestScanSNIAdmissionBeforeDial(t *testing.T) {
 		{"too many answers", slices.Repeat([]netip.Addr{scanFixtureAddress}, maxDNSAnswers+1), nil, "dns_failed", OutcomeFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var calls int
-			report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
-				Inventory: testInventory(t, scanFixtureDomain), Excluded: tc.excluded, GeoDB: scanFixtureGeoDB(),
-				LookupIP: func(context.Context, string, string) ([]netip.Addr, error) { return tc.ips, nil },
-				DialContext: func(context.Context, string, string) (net.Conn, error) {
-					calls++
-					return nil, errors.New("unexpected fixture dial")
+			deployment := &stubDeployment{
+				resolve: func(context.Context, string) (ResolveObservation, error) {
+					return answerObservation(tc.ips), nil
 				},
-			})
-			if err != nil || calls != 0 || report.Outcome != tc.outcome || len(report.Results) != 1 || report.Results[0].Status != tc.status || report.Results[0].SampleCount != 0 {
-				t.Fatalf("report=%+v error=%v candidate dial count=%d", report, err, calls)
+				measure: func(context.Context, string, netip.Addr, time.Duration) (AddressMeasurement, error) {
+					t.Fatal("unsafe or over-bound answer reached a measurement request")
+					return AddressMeasurement{}, nil
+				},
+			}
+			options := stubScanOptions(t, deployment, scanFixtureDomain)
+			options.Excluded = tc.excluded
+			report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), options)
+			if err != nil || deployment.measuredCount() != 0 || report.Outcome != tc.outcome || len(report.Results) != 1 ||
+				report.Results[0].Status != tc.status || report.Results[0].SampleCount != 0 {
+				t.Fatalf("report=%+v error=%v measurement calls=%d", report, err, deployment.measuredCount())
 			}
 		})
 	}
 }
 
-func TestGuardedDialRequiresAdmittedLiteralAndPort(t *testing.T) {
-	selected := netip.MustParseAddr("2600::1")
-	var calls int
-	fixtureError := errors.New("fixture reached")
-	fixture := func(context.Context, string, string) (net.Conn, error) { calls++; return nil, fixtureError }
-	dial := guardedDial(fixture, selected, nil)
-	for _, addr := range []string{"[2600::2]:443", "[2600::1]:8443", "[3001::1]:443", "candidate.example.test:443"} {
-		if _, err := dial(t.Context(), "tcp", addr); !errors.Is(err, errUnsafeDestination) {
-			t.Fatalf("unapproved dial address %s: %v", addr, err)
-		}
-	}
-	if calls != 0 {
-		t.Fatalf("unapproved dial reached boundary %d times", calls)
-	}
-	if _, err := dial(t.Context(), "tcp", "[2600::1]:443"); !errors.Is(err, fixtureError) || calls != 1 {
-		t.Fatalf("admitted IPv6 address did not reach boundary exactly once: %d, %v", calls, err)
-	}
-}
-
-func TestScanSNIAllocatedIPv6AdmitsExactNumericDial(t *testing.T) {
+func TestScanSNIAllocatedIPv6AdmitsExactNumericAddress(t *testing.T) {
 	allocated := netip.MustParseAddr("2600::9")
-	var dialed []string
-	report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
-		Inventory: testInventory(t, scanFixtureDomain), GeoDB: geodb.NewGeoDBFromRanges(nil),
-		LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
-			return []netip.Addr{allocated}, nil
+	var received []netip.Addr
+	deployment := &stubDeployment{
+		resolve: func(context.Context, string) (ResolveObservation, error) {
+			return answerObservation([]netip.Addr{allocated}), nil
 		},
-		DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
-			dialed = append(dialed, network+" "+address)
-			return nil, errors.New("fixture dial reached")
+		measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
+			received = append(received, address)
+			return deploymentConnectFailed(address, "tcp dial failed"), nil
 		},
-	})
+	}
+	options := stubScanOptions(t, deployment, scanFixtureDomain)
+	options.GeoDB = geodb.NewGeoDBFromRanges(nil)
+	report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), options)
 	if err != nil || report == nil || report.Outcome != OutcomeFailed || len(report.Results) != 1 {
 		t.Fatalf("allocated IPv6 report=%+v error=%v", report, err)
 	}
 	row := report.Results[0]
-	if row.Status != "tls_failed" || row.SampleCount != 1 || row.NegotiationMeasured || !slices.Equal(dialed, []string{"tcp [2600::9]:443"}) {
-		t.Fatalf("allocated IPv6 row=%+v dialed=%v", row, dialed)
+	if row.Status != "tls_failed" || row.SampleCount != 1 || row.NegotiationMeasured || !slices.Equal(received, []netip.Addr{allocated}) {
+		t.Fatalf("allocated IPv6 row=%+v measured=%v", row, received)
+	}
+	if len(row.Addresses) != 1 || row.Addresses[0].Address != allocated.String() || row.Addresses[0].ConnectMS != nil || row.Addresses[0].TLSMS != nil {
+		t.Fatalf("allocated IPv6 address observation = %+v, want literal address without fabricated durations", row.Addresses)
 	}
 }
 
@@ -193,18 +182,20 @@ func TestScanSNICancellationAndWorkerLimit(t *testing.T) {
 	for i := range MaxCandidates {
 		domains = append(domains, fmt.Sprintf("target-%d.example.test", i))
 	}
-	opts := ScannerOptions{
-		Concurrency: 2, Inventory: testInventory(t, domains...), GeoDB: scanFixtureGeoDB(),
-		LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
-			return []netip.Addr{scanFixtureAddress}, nil
+	deployment := &stubDeployment{
+		resolve: func(context.Context, string) (ResolveObservation, error) {
+			return answerObservation([]netip.Addr{scanFixtureAddress}), nil
 		},
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		measure: func(ctx context.Context, _ string, _ netip.Addr, _ time.Duration) (AddressMeasurement, error) {
 			active.Add(1)
 			defer active.Add(-1)
 			started <- struct{}{}
 			<-ctx.Done()
-			return nil, ctx.Err()
+			return AddressMeasurement{}, ctx.Err()
 		},
+	}
+	options := ScannerOptions{
+		Concurrency: 2, Inventory: testInventory(t, domains...), GeoDB: scanFixtureGeoDB(), Deployment: deployment,
 	}
 	type scanResult struct {
 		report *ScanReport
@@ -212,14 +203,14 @@ func TestScanSNICancellationAndWorkerLimit(t *testing.T) {
 	}
 	done := make(chan scanResult, 1)
 	go func() {
-		report, err := ScanSNI(ctx, netip.MustParseAddr("127.0.0.1"), opts)
+		report, err := ScanSNI(ctx, netip.MustParseAddr("127.0.0.1"), options)
 		done <- scanResult{report: report, err: err}
 	}()
-	for range opts.Concurrency {
+	for range options.Concurrency {
 		select {
 		case <-started:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for the bounded workers to enter their dial")
+			t.Fatal("timed out waiting for the bounded workers to enter their measurement")
 		}
 	}
 	cancel()
@@ -231,6 +222,11 @@ func TestScanSNICancellationAndWorkerLimit(t *testing.T) {
 		for _, row := range result.report.Results {
 			if row.Status == "ok" || strings.TrimSpace(row.Reason) == "" {
 				t.Fatalf("untruthful result after cancellation: %+v", row)
+			}
+			for _, address := range row.Addresses {
+				if address.Status == "ok" || address.ConnectMS != nil || address.TLSMS != nil {
+					t.Fatalf("canceled address record fabricated observation: %+v", address)
+				}
 			}
 		}
 	case <-time.After(2 * time.Second):

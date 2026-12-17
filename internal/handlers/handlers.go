@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -138,6 +139,9 @@ type Handlers struct {
 	// it so the seeded snapshot month and the freshness evaluation share one
 	// controlled clock instead of expiring against the wall clock.
 	sniCatalogNow func() time.Time
+	// scanPanelLookup overrides the panel resolver used for managed scan
+	// exclusions. Nil selects the system resolver.
+	scanPanelLookup func(context.Context, string, string) ([]netip.Addr, error)
 }
 
 // lockUser serializes credential admission and user disabling; the lock is shared

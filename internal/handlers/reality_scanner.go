@@ -6,11 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
@@ -21,6 +19,13 @@ import (
 const (
 	maxScanBody  = 12 * 1024 // Enough for MaxCandidates full-length DNS names.
 	scanDeadline = 60 * time.Second
+	// One SSH connection is guaranteed to support at least one session, so the
+	// scan serializes helper sessions and counts a session until its channel
+	// is closed. A peer's transient capacity refusal is retried briefly and,
+	// if it persists, reported for that candidate instead of aborting the scan.
+	maxDeploymentSessionsPerConnection = 1
+	deploymentSessionAttempts          = 3
+	deploymentSessionRetryDelay        = 50 * time.Millisecond
 )
 
 // No queue: bound concurrent scan requests across all servers in the panel.
@@ -83,6 +88,8 @@ func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r 
 		h.scanProviderAbsent(w, r, server.ID)
 	case readErr != nil:
 		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeFailed, "provider_observation_unavailable"))
+	case errors.Is(err, scanner.ErrDeploymentProbeUnavailable):
+		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeUnavailable, "server_measurement_unavailable"))
 	case err != nil:
 		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeFailed, "scan_failed"))
 	default:
@@ -160,50 +167,38 @@ func scanRequestOptions(req ScanRealitySNIRequest) (ScanRealitySNIRequest, []str
 }
 
 func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server, opts scanner.ScannerOptions) (*scanner.ScanReport, error) {
-	// This scan owns the connection. Whole-scan cancellation closes the
-	// transport, while one candidate's timeout only cancels its own attempt so
-	// the remaining candidates keep measuring on the same connection.
-	sshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	client, err := ssh.DialFromServer(sshCtx, server, h.db)
-	cancel()
-	if errors.Is(err, ssh.ErrProviderAbsent) {
-		return nil, err
-	}
-	if err != nil {
-		return scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), nil
-	}
-	var closeOnce sync.Once
-	closeTransport := func() { closeOnce.Do(func() { _ = client.Close() }) }
-	stop := context.AfterFunc(ctx, closeTransport)
-	var opener *scanChannelOpener
-	defer func() {
-		stop()
-		closeTransport()
-		if opener != nil {
-			opener.wait()
-		}
-	}()
-	raw := client.GetUnderlyingClient()
-	if raw == nil {
-		return scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), nil
-	}
-	opener = newScanChannelOpener(func(network, address string) (net.Conn, error) {
-		return raw.Dial(network, address)
-	})
-	endpoint, err := netip.ParseAddrPort(raw.RemoteAddr().String())
+	// This scan owns one serial connection generation. Whole-scan cancellation
+	// closes the current transport; one candidate's timeout cancels only its
+	// own helper invocation, with the capacity owner transferring the slot to
+	// bounded peer retirement before the next candidate is admitted. The
+	// helper source arrives on stdin and creates no temporary files.
+	lane, report, err := newScanSSHLane(ctx, h, server)
 	if err != nil {
 		return nil, err
 	}
-	opts.Excluded, err = h.scanExclusions(ctx, endpoint.Addr())
-	if err != nil {
-		return scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
+	if report != nil {
+		return report, nil
 	}
-	opts.DialContext = opener.dial
-	// Resolve candidates on the deployment host, like the tunnel and
-	// revalidation, unless a caller supplied its own lookup for this scan.
-	if opts.ResolveDomain == nil && opts.LookupIP == nil {
-		opts.ResolveDomain = scanner.ResolveOnHost(client)
-	}
+	defer lane.close()
+	stop := context.AfterFunc(ctx, lane.close)
+	defer stop()
+
+	lane.mu.Lock()
+	gen := lane.current
+	endpoint := gen.endpoint
+	excluded := append([]netip.Prefix(nil), gen.excluded...)
+	lane.mu.Unlock()
+
+	opts.Deployment = lane.deploymentProbe()
+	opts.AdmitCandidate = lane.admitCandidate
+	opts.Excluded = excluded
+	// The connection admits one helper session at a time; candidates are
+	// serialized to that single scan-owned lane. Admission completes the
+	// predecessor's settlement/replacement, managed exclusions and the next
+	// candidate's first accepted session before its budget starts. Resolution
+	// happens on the deployment host as part of the same native helper, so no
+	// panel-side resolver or tunnel dial is configured for this scan.
+	opts.Concurrency = maxDeploymentSessionsPerConnection
 	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
 }
 

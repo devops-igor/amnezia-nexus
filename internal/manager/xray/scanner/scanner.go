@@ -40,11 +40,9 @@ const (
 type ScanResult struct {
 	cause  error
 	Domain string `json:"domain"`
-	// ResolvedIPs is the sorted IPv4 and IPv6 address set the candidate
-	// resolved to in the environment that resolved it (the deployment host when
-	// the caller resolves there). Every address in this set is probed; it is
-	// the destination surface the deployed hostname can use, and is absent when
-	// resolution failed.
+	// ResolvedIPs is the sorted set returned by the resolving environment. The
+	// native scan samples at most four addresses from this set; the tunneled
+	// proof tests every admitted address. It is absent when resolution failed.
 	ResolvedIPs         []string `json:"resolved_ips,omitempty"`
 	Country             string   `json:"country,omitempty"`
 	ASN                 uint32   `json:"asn,omitempty"`
@@ -59,19 +57,24 @@ type ScanResult struct {
 	// completed negotiation; CurveInconclusive records that the first
 	// handshake was measured but the retry did not complete one. Generic peer
 	// alerts never set CurveIncompatible.
-	CurveIncompatible bool   `json:"curve_incompatible,omitempty"`
-	CurveInconclusive bool   `json:"curve_inconclusive,omitempty"`
-	PassedGeoFilter   bool   `json:"passed_geo_filter"`
-	ProximityScore    int    `json:"proximity_score,omitempty"`
-	SampleCount       int    `json:"sample_count,omitempty"`
-	Status            string `json:"status"` // "ok", "rejected_geo_mismatch", "tls_failed", "dns_failed", "rejected_destination", "canceled"
-	Reason            string `json:"reason,omitempty"`
+	CurveIncompatible   bool                 `json:"curve_incompatible,omitempty"`
+	CurveInconclusive   bool                 `json:"curve_inconclusive,omitempty"`
+	PassedGeoFilter     bool                 `json:"passed_geo_filter"`
+	ProximityScore      int                  `json:"proximity_score,omitempty"`
+	SampleCount         int                  `json:"sample_count,omitempty"`
+	Status              string               `json:"status"` // "ok", "partial_evidence", "rejected_geo_mismatch", "tls_failed", "dns_failed", "rejected_destination", "family_unsupported", "measurement_unavailable", "canceled"
+	Reason              string               `json:"reason,omitempty"`
+	Addresses           []AddressMeasurement `json:"addresses,omitempty"`
+	UnsupportedFamilies []string             `json:"unsupported_families,omitempty"`
 }
 
 // ScanReport encapsulates scan results against a target server.
 //
-// The SSH tunnel originates TCP on the managed host; TLS runs on the panel, so
-// observed durations include SSH transport overhead and are not native VPS RTTs.
+// ScopeDeploymentHost means DNS resolution, TCP connect and the TLS handshake
+// were observed on the deployment host itself; each AddressMeasurement carries
+// its own server-side timestamp and native connect/TLS durations. The tunneled
+// revalidation path reports its own scope and probes the resolved addresses
+// through the supplied transport.
 type ScanReport struct {
 	Outcome       Outcome      `json:"outcome"`
 	Reason        string       `json:"reason,omitempty"`
@@ -83,6 +86,17 @@ type ScanReport struct {
 	Results       []ScanResult `json:"results"`
 }
 
+// CandidateAdmission is the capacity owner's readiness answer for the next
+// native candidate: the session lane is reusable (or has been replaced and its
+// managed exclusions rebuilt) and a first session was accepted for this
+// candidate's resolve. Release runs when the candidate finishes, including on
+// early cancellation, before the next candidate is admitted.
+type CandidateAdmission struct {
+	Release             func()
+	Excluded            []netip.Prefix
+	UnsupportedFamilies []string
+}
+
 // ScannerOptions configures the worker pool and candidate selection.
 //
 //nolint:revive
@@ -91,9 +105,13 @@ type ScannerOptions struct {
 	Timeout     time.Duration
 	Inventory   TargetInventory
 	Excluded    []netip.Prefix
-	GeoDB       *geodb.GeoDB
-	RootCAs     *x509.CertPool
-	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// AdmitCandidate, when set, runs before a native deployment candidate's
+	// own timeout starts. Its exclusion snapshot replaces Excluded for that
+	// candidate and its UnsupportedFamilies are folded into admission.
+	AdmitCandidate func(ctx context.Context) (CandidateAdmission, error)
+	GeoDB          *geodb.GeoDB
+	RootCAs        *x509.CertPool
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 	// LookupIP defaults to the panel resolver; only TCP is tunneled in this scan.
 	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
 	// ResolveDomain resolves a candidate domain to addresses. When set it takes
@@ -106,6 +124,10 @@ type ScannerOptions struct {
 	// compatible target is measured by deployment DNS and TLS instead of being
 	// vetoed by a finder heuristic.
 	SkipGeoFilter bool
+	// Deployment is the one bounded server-side native measurement path. When
+	// set it is the measurement origin for the scan; nil leaves the tunneled
+	// path (used by target revalidation) in charge.
+	Deployment DeploymentProbe
 }
 
 // calculateProximityScore ranks candidate domains by locality, treating Anycast CDNs as graceful fallback.
@@ -130,10 +152,12 @@ func calculateProximityScore(serverCountry string, serverASN uint32, candCountry
 	}
 }
 
-// ScanSNI measures admitted candidates through the supplied SSH transport. No
-// transport means unavailable, never an implicit dial from the panel.
+// ScanSNI measures admitted candidates in the deployment environment. A
+// deployment probe measures natively on the deployment host; otherwise the
+// supplied SSH transport is used by target revalidation. Neither available
+// means unavailable, never an implicit dial from the panel.
 func ScanSNI(ctx context.Context, serverIP netip.Addr, opts ScannerOptions) (*ScanReport, error) {
-	if opts.Inventory.Empty() || opts.DialContext == nil {
+	if opts.Inventory.Empty() || (opts.Deployment == nil && opts.DialContext == nil) {
 		return &ScanReport{Outcome: OutcomeUnavailable, Results: []ScanResult{}}, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -150,9 +174,13 @@ func ScanSNI(ctx context.Context, serverIP netip.Addr, opts ScannerOptions) (*Sc
 	}
 	serverASN, serverCountry, _ := opts.GeoDB.Lookup(serverIP.AsSlice())
 	RankScanResults(results)
+	scope := "ssh_tunneled_proximity"
+	if opts.Deployment != nil {
+		scope = ScopeDeploymentHost
+	}
 	return &ScanReport{
 		Outcome:       scanOutcome(results),
-		Scope:         "ssh_tunneled_proximity",
+		Scope:         scope,
 		ScannedAt:     time.Now().UTC(),
 		ServerIP:      serverIP.String(),
 		ServerCountry: serverCountry,
@@ -184,6 +212,12 @@ func prepareScannerOptions(opts *ScannerOptions) error {
 	return nil
 }
 
+// scanAbortCause reports errors that stop the whole scan: provider refusal
+// and an unavailable deployment-host observation path.
+func scanAbortCause(err error) bool {
+	return errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ErrDeploymentProbeUnavailable)
+}
+
 func probeCandidates(ctx context.Context, serverIP netip.Addr, opts ScannerOptions) ([]ScanResult, error) {
 	domains := opts.Inventory.domains
 	jobs := make(chan string, len(domains))
@@ -201,7 +235,7 @@ func probeCandidates(ctx context.Context, serverIP netip.Addr, opts ScannerOptio
 			for domain := range jobs {
 				res := scanCandidateDomain(ctx, domain, serverIP, opts)
 				results <- res
-				if errors.Is(res.cause, ssh.ErrProviderAbsent) {
+				if scanAbortCause(res.cause) {
 					cancel()
 				}
 			}
@@ -212,8 +246,8 @@ func probeCandidates(ctx context.Context, serverIP netip.Addr, opts ScannerOptio
 
 	out := make([]ScanResult, 0, len(domains))
 	for res := range results {
-		if errors.Is(res.cause, ssh.ErrProviderAbsent) {
-			return nil, ssh.ErrProviderAbsent
+		if scanAbortCause(res.cause) {
+			return nil, res.cause
 		}
 		out = append(out, res)
 	}
@@ -221,26 +255,41 @@ func probeCandidates(ctx context.Context, serverIP netip.Addr, opts ScannerOptio
 }
 
 func scanOutcome(results []ScanResult) Outcome {
-	var compatible, conclusive int
-	for _, r := range results {
-		switch {
-		case r.Status == "ok":
-			compatible++
-			conclusive++
-		case r.NegotiationMeasured && !r.CurveInconclusive, r.Status == "rejected_geo_mismatch", r.Status == "rejected_destination":
-			conclusive++
-		}
-	}
+	counts := countScanOutcomes(results)
 	switch {
-	case conclusive == 0:
-		return OutcomeFailed
-	case compatible == len(results):
+	case len(results) > 0 && counts.compatible == len(results):
 		return OutcomeMeasured
-	case compatible == 0 && conclusive == len(results):
+	case len(results) > 0 && counts.compatible == 0 && counts.conclusive == len(results):
 		return OutcomeNoCompatibleTarget
+	case counts.partialEvidence > 0:
+		return OutcomePartial
+	case counts.conclusive == 0:
+		return OutcomeFailed
 	default:
 		return OutcomePartial
 	}
+}
+
+type scanOutcomeCounts struct {
+	compatible      int
+	conclusive      int
+	partialEvidence int
+}
+
+func countScanOutcomes(results []ScanResult) scanOutcomeCounts {
+	var counts scanOutcomeCounts
+	for _, r := range results {
+		switch {
+		case r.Status == "ok":
+			counts.compatible++
+			counts.conclusive++
+		case r.Status == "partial_evidence":
+			counts.partialEvidence++
+		case r.NegotiationMeasured && !r.CurveInconclusive, r.Status == "rejected_geo_mismatch", r.Status == "rejected_destination":
+			counts.conclusive++
+		}
+	}
+	return counts
 }
 
 // scanResultRTTMS reads the observed duration for ranking; an absent duration
@@ -285,7 +334,17 @@ func probeDuration(p ProbeResult) *int64 {
 	return &ms
 }
 
+// scanCandidateDomain dispatches to the measurement origin the options name:
+// a native deployment-host observation when a Deployment probe is supplied,
+// otherwise the tunneled SSH path target revalidation uses.
 func scanCandidateDomain(ctx context.Context, domain string, serverIP netip.Addr, opts ScannerOptions) ScanResult {
+	if opts.Deployment != nil {
+		return scanDeploymentCandidate(ctx, domain, serverIP, opts)
+	}
+	return scanTunneledCandidate(ctx, domain, serverIP, opts)
+}
+
+func scanTunneledCandidate(ctx context.Context, domain string, serverIP netip.Addr, opts ScannerOptions) ScanResult {
 	candidateCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
 	if err := candidateCtx.Err(); err != nil {
@@ -638,6 +697,10 @@ const hostResolverProbeCommand = "command -v host 2>/dev/null || command -v dig 
 // treating unknown coverage as complete. Scan evidence and revalidation use
 // one resolver so both describe what the deployment host resolves. Remote
 // stderr is never carried into an error.
+type hostCommandRunner interface {
+	RunCommand(ctx context.Context, cmd string) (stdout string, stderr string, exitCode int, err error)
+}
+
 func ResolveOnHost(client ssh.SSHClient) func(ctx context.Context, host string) ([]net.IP, error) {
 	var (
 		once    sync.Once
@@ -671,8 +734,8 @@ func ResolveOnHost(client ssh.SSHClient) func(ctx context.Context, host string) 
 // detectHostResolverTool selects the deployment-host DNS utility that can
 // report one address family's resolver status. A host with neither utility
 // cannot distinguish an empty family from a failed lookup, so it refuses.
-func detectHostResolverTool(ctx context.Context, client ssh.SSHClient) (hostResolverTool, error) {
-	out, _, code, err := client.RunCommand(ctx, hostResolverProbeCommand)
+func detectHostResolverTool(ctx context.Context, runner hostCommandRunner) (hostResolverTool, error) {
+	out, _, code, err := runner.RunCommand(ctx, hostResolverProbeCommand)
 	if err != nil {
 		return "", fmt.Errorf("probe deployment host resolver utilities: %w", err)
 	}
@@ -714,13 +777,13 @@ func hostFamilyLookupCommand(tool hostResolverTool, host string, family addressF
 // empty family is never inferred from a lookup that did not finish.
 func lookupAddressFamilyOnHost(
 	ctx context.Context,
-	client ssh.SSHClient,
+	runner hostCommandRunner,
 	tool hostResolverTool,
 	host string,
 	family addressFamily,
 ) ([]net.IP, error) {
 	cmd := hostFamilyLookupCommand(tool, host, family)
-	out, _, code, err := client.RunCommand(ctx, cmd)
+	out, _, code, err := runner.RunCommand(ctx, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s on deployment host: %s lookup failed: %w", host, family.description(), err)
 	}

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -24,7 +25,34 @@ var (
 	// license to retry or to compensate: the command may still be running, and
 	// only the caller that knows the remote effect can decide what to do.
 	ErrCommandOutcomeUnknown = errors.New("remote command outcome unknown")
+	// ErrSessionUnavailable reports that the peer refused a new session channel
+	// because its per-connection session capacity is currently exhausted. It is
+	// a transient capacity refusal, not a lost helper: the connection may still
+	// serve later sessions once an earlier one has closed.
+	ErrSessionUnavailable = errors.New("ssh session capacity temporarily unavailable")
 )
+
+// isSessionCapacityRefusal reports whether the peer explicitly rejected a
+// session channel for a capacity or transient channel reason.
+func isSessionCapacityRefusal(err error) bool {
+	var openErr *gossh.OpenChannelError
+	if !errors.As(err, &openErr) {
+		return false
+	}
+	return openErr.Reason == gossh.Prohibited ||
+		openErr.Reason == gossh.ResourceShortage ||
+		openErr.Reason == gossh.ConnectionFailed
+}
+
+// affirmativeChannelOpenRefusal reports whether the peer explicitly answered a
+// session OPEN with CHANNEL_OPEN_FAILURE. That answer proves the peer allocated
+// no channel for the attempt, so the connection generation keeps its capacity.
+// Any other open error (a dead transport, a closed mux, an unreadable reply)
+// leaves the channel allocation unknown and must not return the slot.
+func affirmativeChannelOpenRefusal(err error) bool {
+	var openErr *gossh.OpenChannelError
+	return errors.As(err, &openErr)
+}
 
 // CommandOutcomeUnknown reports whether a failed remote command left its
 // terminal result unread. Three shapes produce that: the dispatch phase failed
@@ -191,12 +219,119 @@ func awaitResult(ctx context.Context, resCh <-chan error) (error, bool) {
 	}
 }
 
-// closeAbandonedSession releases a session whose caller has gone. The signal and
-// the close both write to the SSH transport, and a write to a connection that
-// stopped draining blocks, so they run here rather than in the caller's path.
-func closeAbandonedSession(session *gossh.Session) {
+// abandonedSessionRetireGrace bounds how long the terminal cleanup of a
+// canceled command waits for the peer to retire the session after asking it
+// to stop. A peer that reports the command's terminal result has finished
+// with the session; a peer that reports nothing gets the terminal channel
+// close forced after this grace.
+const abandonedSessionRetireGrace = time.Second
+
+// abandonedSessionCloseGrace bounds the wait for the channel teardown after
+// the cleanup forces the terminal close. The canceled command's caller waits
+// for the cleanup for at most the sum of both graces.
+const abandonedSessionCloseGrace = 500 * time.Millisecond
+
+// retireAbandonedCommand takes over a started session whose caller stopped
+// waiting and owns its terminal cleanup. It asks the peer to stop the command
+// and waits for the peer to report the command's terminal result, which is
+// the peer's acknowledgment that it is done with the session. Only then is
+// the session slot returned, so a capacity-limited peer does not see the next
+// session while this one is still retiring. A peer that reports nothing gets
+// the terminal channel close forced after the retire grace, and the cleanup
+// still waits for the channel teardown that close triggers.
+func retireAbandonedCommand(session *gossh.Session, wait <-chan error) {
 	_ = session.Signal(gossh.SIGKILL)
+	retire := time.NewTimer(abandonedSessionRetireGrace)
+	defer retire.Stop()
+	select {
+	case <-wait:
+		return
+	case <-retire.C:
+	}
 	_ = session.Close()
+	teardown := time.NewTimer(abandonedSessionCloseGrace)
+	defer teardown.Stop()
+	select {
+	case <-wait:
+	case <-teardown.C:
+	}
+}
+
+// retireUnacknowledgedCommand takes over a session whose exec request was
+// still being written when the caller gave up. The in-flight Start call
+// answers whether a command actually started: a started command gets the same
+// terminal retirement as any other abandoned one, while an unstarted session
+// only needs its channel closed.
+func retireUnacknowledgedCommand(session *gossh.Session, start <-chan error) {
+	if startErr, settled := awaitStartOutcome(start, abandonedSessionRetireGrace); settled {
+		retireStartedWhenAccepted(session, startErr)
+		return
+	}
+	// The exec write never settled. Close the channel so a peer that accepted
+	// it learns the session is over; the start outcome settles once that close
+	// is processed.
+	_ = session.Close()
+	if startErr, settled := awaitStartOutcome(start, abandonedSessionCloseGrace); settled {
+		retireStartedWhenAccepted(session, startErr)
+	}
+}
+
+// awaitStartOutcome waits up to wait for an in-flight Start call to report
+// whether the command started.
+func awaitStartOutcome(start <-chan error, wait time.Duration) (error, bool) {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case startErr := <-start:
+		return startErr, true
+	case <-timer.C:
+		return nil, false
+	}
+}
+
+// retireStartedWhenAccepted retires a command whose Start outcome is known. A
+// rejected or failed start leaves no command to retire, so only the channel is
+// closed; an accepted start is retired like any abandoned started command.
+func retireStartedWhenAccepted(session *gossh.Session, startErr error) {
+	if startErr != nil {
+		_ = session.Close()
+		return
+	}
+	wait := make(chan error, 1)
+	go func() {
+		wait <- session.Wait()
+	}()
+	retireAbandonedCommand(session, wait)
+}
+
+// handOffSession starts the terminal cleanup for a canceled session on its
+// own goroutine: the cleanup writes to the SSH transport, and a write to a
+// connection that stopped draining blocks. An ungated caller returns without
+// waiting, so a caller already at its deadline (for example a remote-lock
+// release) does not add the retirement grace to its own latency.
+//
+// A caller that holds a session-gate slot waits for the cleanup, bounded, so
+// the serialized lane it shares with the next session only starts that
+// session's budget once the peer has retired this one. The cleanup owns the
+// slot in both cases: the release callback it carries returns the token only
+// after the peer has retired the session, so capacity is never handed back
+// while the peer still counts the session.
+func handOffSession(retire func(), gated bool) {
+	if !gated {
+		go retire()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		retire()
+	}()
+	timer := time.NewTimer(abandonedSessionRetireGrace + abandonedSessionCloseGrace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 // executeOnSession writes the command to a started session and reads its terminal
@@ -213,7 +348,7 @@ func closeAbandonedSession(session *gossh.Session) {
 // tells the operator the opposite of what is known and invites a retry beside a
 // command that may still be running, so those attempts carry
 // ErrCommandOutcomeUnknown.
-func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (int, error, bool) {
+func executeOnSession(ctx context.Context, session *gossh.Session, cmd string, release func(), gated bool) (int, error, bool) {
 	startCh := make(chan error, 1)
 	go func() {
 		startCh <- session.Start(cmd)
@@ -221,7 +356,10 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (
 
 	startErr, dispatched := awaitResult(ctx, startCh)
 	if !dispatched {
-		go closeAbandonedSession(session)
+		handOffSession(func() {
+			defer release()
+			retireUnacknowledgedCommand(session, startCh)
+		}, gated)
 		return -1, abandonedCommandResult(ctx.Err()), true
 	}
 	if startErr != nil {
@@ -238,7 +376,10 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (
 
 	runErr, settled := awaitResult(ctx, runCh)
 	if !settled {
-		go closeAbandonedSession(session)
+		handOffSession(func() {
+			defer release()
+			retireAbandonedCommand(session, runCh)
+		}, gated)
 		return -1, abandonedCommandResult(ctx.Err()), true
 	}
 
@@ -257,18 +398,43 @@ func executeOnSession(ctx context.Context, session *gossh.Session, cmd string) (
 // caller must not report it as a definite failure or treat it as a safe automatic
 // retry or compensation signal.
 func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader) (stdout string, stderr string, exitCode int, err error) {
+	return runSession(ctx, client, cmd, stdin, nil)
+}
+
+func releaseSlotFunc(release func()) func() {
+	if release == nil {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(release)
+	}
+}
+
+func runSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.Reader, release func()) (stdout string, stderr string, exitCode int, err error) {
+	releaseSlot := releaseSlotFunc(release)
+	gated := release != nil
 	if client == nil {
+		releaseSlot()
 		return "", "", -1, ErrNotConnected
 	}
-
 	if err := ctx.Err(); err != nil {
+		releaseSlot()
 		return "", "", -1, err
 	}
+	session, err := openSession(ctx, client, releaseSlot)
+	if err != nil {
+		return "", "", -1, err
+	}
+	return runOpenedSession(ctx, session, cmd, stdin, releaseSlot, gated)
+}
 
+func openSession(ctx context.Context, client *gossh.Client, release func()) (*gossh.Session, error) {
 	// The open phase is tracked apart too: NewSession writes to the SSH transport,
 	// which blocks while the connection stops draining, so it runs in its own
 	// goroutine. When the caller stops waiting first, the late session is handed
-	// to an owner that closes it instead of being dropped.
+	// to an owner that closes it instead of being dropped. The gate token is
+	// returned by that owner only after the session has been closed.
 	type sessionResult struct {
 		session *gossh.Session
 		err     error
@@ -279,30 +445,40 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		sessCh <- sessionResult{session: s, err: err}
 	}()
 
-	var session *gossh.Session
 	select {
 	case <-ctx.Done():
+		// The session was never started, so it has no command whose terminal
+		// result could be awaited: closing its channel is the last client
+		// step, and the handler releases the slot after that write.
 		go func() {
+			defer release()
 			res := <-sessCh
 			if res.session != nil {
 				_ = res.session.Close()
 			}
 		}()
-		return "", "", -1, ctx.Err()
+		return nil, ctx.Err()
 	case res := <-sessCh:
 		if res.err != nil {
-			return "", "", -1, fmt.Errorf("failed to open SSH session: %w", res.err)
+			release()
+			if isSessionCapacityRefusal(res.err) {
+				return nil, fmt.Errorf("%w: %w", ErrSessionUnavailable, res.err)
+			}
+			return nil, fmt.Errorf("failed to open SSH session: %w", res.err)
 		}
-		session = res.session
+		return res.session, nil
 	}
+}
 
+func runOpenedSession(ctx context.Context, session *gossh.Session, cmd string, stdin io.Reader, release func(), gated bool) (stdout string, stderr string, exitCode int, err error) {
 	// The session is closed here instead of from a deferred call so the
 	// cancellation path can hand it to a background owner without closing it
-	// twice.
+	// twice. The gate token is released after that close in either path.
 	abandoned := false
 	defer func() {
 		if !abandoned {
 			_ = session.Close()
+			release()
 		}
 	}()
 
@@ -319,6 +495,6 @@ func RunSession(ctx context.Context, client *gossh.Client, cmd string, stdin io.
 		}
 	}
 
-	exitCode, err, abandoned = executeOnSession(ctx, session, cmd)
+	exitCode, err, abandoned = executeOnSession(ctx, session, cmd, release, gated)
 	return strings.TrimSpace(stdoutBuf.String()), strings.TrimSpace(stderrBuf.String()), exitCode, err
 }

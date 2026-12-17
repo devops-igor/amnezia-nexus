@@ -2,411 +2,336 @@ package handlers
 
 import (
 	"context"
-	"crypto/x509"
-	"errors"
-	"io"
-	"net"
+	"encoding/json"
+	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"net/netip"
-	"sync/atomic"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
-	"github.com/devops-igor/amnezia-nexus/internal/models"
-	gossh "golang.org/x/crypto/ssh"
 )
 
-// The real handler-owned SSH transport sees exactly the synthetic DNS answer
-// and port 443. The fixture routes only that tuple to an owned loopback TLS
-// listener; it never resolves the hostname or connects to the advertised IP.
-func TestScanRealitySNIThroughSSH(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	h, db, _ := setupTestHandlers(t)
-	var httpRequests atomic.Int32
-	tlsPeer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		httpRequests.Add(1)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	tlsPeer.EnableHTTP2 = true
-	tlsPeer.StartTLS()
-	t.Cleanup(tlsPeer.Close)
-	roots := x509.NewCertPool()
-	roots.AddCert(tlsPeer.Certificate())
-	const approved = "example.com"
-	selected := netip.MustParseAddr("2600::9")
-	inventory, err := scanner.AdmitTargets([]string{approved}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-	sshAddr := netip.MustParseAddrPort(listener.Addr().String())
-	signer := newHandshakeSigner(t)
-	cfg := &gossh.ServerConfig{NoClientAuth: true}
-	cfg.AddHostKey(signer)
-	seen := make(chan netip.AddrPort, 1)
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		acceptRealityFixtureChannel(listener, cfg, netip.AddrPortFrom(selected, 443), tlsPeer.Listener.Addr().String(), seen)
-	}()
-	t.Cleanup(func() { _ = listener.Close(); <-exited })
-
-	server := &models.Server{Name: "scan-ssh-fixture", Host: sshAddr.Addr().String(), SSHPort: int(sshAddr.Port()), SSHUser: "fixture", SSHPass: "fixture-credential"}
-	server.ID, err = db.CreateServer(ctx, server)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.SaveKnownHostFingerprint(ctx, server.ID, gossh.FingerprintSHA256(signer.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	lookups := 0
-	report, err := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
-		Inventory: inventory, RootCAs: roots, GeoDB: geodb.NewGeoDBFromRanges(nil), Timeout: 2 * time.Second,
-		LookupIP: func(_ context.Context, network, name string) ([]netip.Addr, error) {
-			lookups++
-			if network != "ip" || name != approved+"." {
-				t.Errorf("unexpected lookup %q %q", network, name)
-			}
-			return []netip.Addr{selected}, nil
-		},
-	})
-	if err != nil || report.Outcome != scanner.OutcomeMeasured || report.Scope != "ssh_tunneled_proximity" || len(report.Results) != 1 || report.Results[0].Status != "ok" {
-		t.Fatalf("authorized tunneled measurement failed: report=%+v err=%v", report, err)
-	}
-	if lookups != 1 || len(seen) != 1 || (<-seen) != netip.AddrPortFrom(selected, 443) {
-		t.Fatal("SSH did not get the exact admitted address, without a second DNS lookup")
-	}
-	if requests := httpRequests.Load(); requests != 0 {
-		t.Fatalf("TLS-only scan made %d HTTP requests; redirects must not be reachable", requests)
-	}
-}
-
-// A controlled DNS answer inside the IANA-reserved 3000::/5 block must be
-// refused before any direct-tcpip channel open reaches the SSH peer.
-func TestScanRealitySNIRejectsReservedIPv6BeforeSSHChannel(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	h, db, _ := setupTestHandlers(t)
-	const approved = "reserved.example.test"
-	reserved := netip.MustParseAddr("3001::9")
-	inventory, err := scanner.AdmitTargets([]string{approved}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshAddr := netip.MustParseAddrPort(listener.Addr().String())
-	signer := newHandshakeSigner(t)
-	cfg := &gossh.ServerConfig{NoClientAuth: true}
-	cfg.AddHostKey(signer)
-	var channelOpens atomic.Int32
-	exited := serveRealitySSHFixture(listener, cfg, func(next gossh.NewChannel, _ realityChannelPacket) {
-		channelOpens.Add(1)
-		_ = next.Reject(gossh.Prohibited, "reserved destination must not be opened")
-	})
-	t.Cleanup(func() { _ = listener.Close(); <-exited })
-
-	server := &models.Server{Name: "scan-ssh-fixture", Host: sshAddr.Addr().String(), SSHPort: int(sshAddr.Port()), SSHUser: "fixture", SSHPass: "fixture-credential"}
-	server.ID, err = db.CreateServer(ctx, server)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.SaveKnownHostFingerprint(ctx, server.ID, gossh.FingerprintSHA256(signer.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	report, err := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
-		Inventory: inventory, GeoDB: geodb.NewGeoDBFromRanges(nil), Timeout: time.Second,
-		LookupIP: func(_ context.Context, network, name string) ([]netip.Addr, error) {
-			if network != "ip" || name != approved+"." {
-				t.Errorf("unexpected lookup %q %q", network, name)
-			}
-			return []netip.Addr{reserved}, nil
-		},
-	})
-	if err != nil || report == nil || report.Outcome != scanner.OutcomeNoCompatibleTarget || len(report.Results) != 1 ||
-		report.Results[0].Status != "rejected_destination" || report.Results[0].SampleCount != 0 {
-		t.Fatalf("reserved IPv6 answer was not refused: report=%+v err=%v", report, err)
-	}
-	if n := channelOpens.Load(); n != 0 {
-		t.Fatalf("reserved IPv6 answer caused %d SSH channel opens", n)
-	}
-}
-
-// A candidate whose channel open outlives its own deadline must not close the
-// scan-owned transport: the healthy next candidate still opens its own channel
-// and produces a selectable ok row.
-func TestScanRealitySNIStalledChannelKeepsHealthyCandidate(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-	h, db, _ := setupTestHandlers(t)
-	tlsPeer := httptest.NewUnstartedServer(http.NotFoundHandler())
-	tlsPeer.EnableHTTP2 = true
-	tlsPeer.StartTLS()
-	t.Cleanup(tlsPeer.Close)
-	roots := x509.NewCertPool()
-	roots.AddCert(tlsPeer.Certificate())
-	const slowDomain = "stalled.example.test"
-	const goodDomain = "example.com"
-	slowAddr := netip.MustParseAddr("2600::a")
-	goodAddr := netip.MustParseAddr("2600::b")
-	inventory, err := scanner.AdmitTargets([]string{slowDomain, goodDomain}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshAddr := netip.MustParseAddrPort(listener.Addr().String())
-	signer := newHandshakeSigner(t)
-	cfg := &gossh.ServerConfig{NoClientAuth: true}
-	cfg.AddHostKey(signer)
-	var slowOpens, goodOpens atomic.Int32
-	exited := serveRealitySSHFixture(listener, cfg, func(next gossh.NewChannel, packet realityChannelPacket) {
-		if packet.Port != 443 {
-			_ = next.Reject(gossh.Prohibited, "unexpected fixture port")
-			return
-		}
-		switch packet.Host {
-		case slowAddr.String():
-			slowOpens.Add(1)
-			// The peer never answers this channel open; it outlives the
-			// candidate deadline while the shared transport stays alive.
-		case goodAddr.String():
-			goodOpens.Add(1)
-			relayRealityFixtureChannel(next, tlsPeer.Listener.Addr().String())
-		default:
-			_ = next.Reject(gossh.Prohibited, "unexpected fixture host")
-		}
-	})
-	t.Cleanup(func() { _ = listener.Close(); <-exited })
-
-	server := &models.Server{Name: "scan-ssh-fixture", Host: sshAddr.Addr().String(), SSHPort: int(sshAddr.Port()), SSHUser: "fixture", SSHPass: "fixture-credential"}
-	server.ID, err = db.CreateServer(ctx, server)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.SaveKnownHostFingerprint(ctx, server.ID, gossh.FingerprintSHA256(signer.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	report, err := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
-		Inventory: inventory, Concurrency: 1, Timeout: 700 * time.Millisecond,
-		RootCAs: roots, GeoDB: geodb.NewGeoDBFromRanges(nil),
-		LookupIP: func(_ context.Context, network, name string) ([]netip.Addr, error) {
-			if network != "ip" {
-				t.Errorf("unexpected lookup family %q", network)
-			}
-			switch name {
-			case slowDomain + ".":
-				return []netip.Addr{slowAddr}, nil
-			case goodDomain + ".":
-				return []netip.Addr{goodAddr}, nil
-			default:
-				return nil, errors.New("unexpected fixture lookup")
-			}
-		},
-	})
-	if err != nil || report == nil {
-		t.Fatalf("stalled channel scan did not return a report: %v", err)
-	}
-	if report.Outcome != scanner.OutcomePartial || len(report.Results) != 2 {
-		t.Fatalf("outcome=%s results=%+v, want partial with two rows", report.Outcome, report.Results)
-	}
-	byDomain := map[string]scanner.ScanResult{}
+func scanResultForDomain(t *testing.T, report *scanner.ScanReport, domain string) scanner.ScanResult {
+	t.Helper()
 	for _, row := range report.Results {
-		byDomain[row.Domain] = row
+		if row.Domain == domain {
+			return row
+		}
 	}
-	healthy := byDomain[goodDomain]
-	if healthy.Status != "ok" || !healthy.NegotiationMeasured || healthy.SampleCount != 1 {
-		t.Fatalf("healthy candidate row = %+v, want one selectable ok measurement", healthy)
+	t.Fatalf("report has no result for %q: %+v", domain, report.Results)
+	return scanner.ScanResult{}
+}
+
+// The handler-owned SSH transport runs the bounded helper with the deployment
+// resolver's answer and measures the literal returned address. No direct-tcpip
+// channel or panel-side probe is opened.
+func TestScanRealitySNIServerSideMeasurement(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
+		switch scanExecMode(command) {
+		case "resolve":
+			if scanExecArg(command, 3) != "example.com" {
+				t.Errorf("resolve domain = %q", scanExecArg(command, 3))
+			}
+			return scanExecReply{stdout: scanResolveJSON(t, "2600::9")}
+		case "measure":
+			if scanExecArg(command, 3) != "example.com" || scanExecArg(command, 4) != "2600::9" || scanExecArg(command, 5) != "443" {
+				t.Errorf("measure command = %q, want example.com at literal 2600::9:443", command)
+			}
+			return scanExecReply{stdout: scanMeasureJSON(t, "2600::9", scanOKFields(5, 7, 1))}
+		default:
+			t.Errorf("unexpected helper command %q", command)
+			return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
+		}
+	})
+	server := registerScanSSHServer(t, db, sshAddr, signer)
+	inventory, err := scanner.AdmitTargets([]string{"example.com"}, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	stalled := byDomain[slowDomain]
-	if stalled.Status != "tls_failed" || stalled.SampleCount != 1 {
-		t.Fatalf("stalled candidate row = %+v, want one failed attempt", stalled)
+	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+		Inventory: inventory, GeoDB: geodb.NewGeoDBFromRanges(nil), Timeout: 2 * time.Second,
+	})
+	if err != nil || report == nil || report.Outcome != scanner.OutcomeMeasured || report.Scope != scanner.ScopeDeploymentHost {
+		t.Fatalf("report=%+v err=%v, want measured deployment-host scope", report, err)
 	}
-	if slowOpens.Load() != 1 || goodOpens.Load() != 1 {
-		t.Fatalf("channel opens slow=%d good=%d, want one each on the same transport", slowOpens.Load(), goodOpens.Load())
+	row := scanResultForDomain(t, report, "example.com")
+	if row.Status != "ok" || row.RTTMS == nil || *row.RTTMS != 12 || row.SampleCount != 1 || !row.NegotiationMeasured {
+		t.Fatalf("row = %+v", row)
+	}
+	if len(row.Addresses) != 1 {
+		t.Fatalf("addresses = %+v, want one tested address", row.Addresses)
+	}
+	address := row.Addresses[0]
+	if address.Address != "2600::9" || address.Family != "ipv6" || address.Origin != scanner.OriginDeploymentHost ||
+		address.Status != "ok" || address.MeasuredAt.IsZero() || address.ConnectMS == nil || *address.ConnectMS != 5 ||
+		address.TLSMS == nil || *address.TLSMS != 7 {
+		t.Fatalf("address observation = %+v", address)
+	}
+	if fixture.countMode("resolve") != 1 || fixture.countMode("measure") != 1 {
+		t.Fatalf("helper commands = %v, want one resolve and one measure", fixture.commandsSnapshot())
+	}
+	if fixture.sessionChannels.Load() != 2 || fixture.otherChannels.Load() != 0 {
+		t.Fatalf("SSH channels session=%d other=%d, want only exec sessions", fixture.sessionChannels.Load(), fixture.otherChannels.Load())
+	}
+	var measureCommand string
+	for _, command := range fixture.commandsSnapshot() {
+		if scanExecMode(command) == "measure" {
+			measureCommand = command
+		}
+	}
+	if script := fixture.scriptFor(measureCommand); !strings.Contains(script, "def measure(") || !strings.Contains(script, "family_unsupported") {
+		t.Fatalf("helper source was not delivered on exec stdin: %q", script[:min(len(script), 120)])
+	}
+	// The scan response keeps the existing result fields and adds native
+	// per-address evidence.
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	for _, fragment := range []string{
+		`"scope":"deployment_host_native"`, `"address":"2600::9"`, `"origin":"deployment_host"`,
+		`"connect_ms":5`, `"tls_ms":7`, `"measured_at":`,
+	} {
+		if !strings.Contains(string(raw), fragment) {
+			t.Fatalf("wire report missing %s: %s", fragment, raw)
+		}
 	}
 }
 
-// Whole-scan cancellation still closes the scan-owned transport and returns
-// promptly while a channel open is unanswered.
+func TestScanRealitySNIRejectsReservedIPv6BeforeMeasurement(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
+		if scanExecMode(command) == "resolve" {
+			return scanExecReply{stdout: scanResolveJSON(t, "3001::9")}
+		}
+		t.Errorf("unsafe resolved address reached helper mode %q", scanExecMode(command))
+		return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
+	})
+	server := registerScanSSHServer(t, db, sshAddr, signer)
+	inventory, err := scanner.AdmitTargets([]string{"reserved.example.test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+		Inventory: inventory, GeoDB: geodb.NewGeoDBFromRanges(nil), Timeout: 2 * time.Second,
+	})
+	if err != nil || report == nil || report.Outcome != scanner.OutcomeNoCompatibleTarget || len(report.Results) != 1 {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	row := report.Results[0]
+	if row.Status != "rejected_destination" || row.SampleCount != 0 || len(row.Addresses) != 0 {
+		t.Fatalf("reserved IPv6 row = %+v", row)
+	}
+	if fixture.countMode("measure") != 0 || fixture.countMode("resolve") != 1 || fixture.otherChannels.Load() != 0 {
+		t.Fatalf("commands=%v otherChannels=%d, want only the resolve exec", fixture.commandsSnapshot(), fixture.otherChannels.Load())
+	}
+}
+
+// A stalled helper session for one candidate must not close the shared SSH
+// transport: the healthy next candidate still measures on the same connection.
+func TestScanRealitySNIStalledExecKeepsHealthyCandidate(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	fixture, sshAddr, signer := startScanSSHExecFixture(t,
+		func(command string) bool {
+			return scanExecMode(command) == "measure" && strings.Contains(command, "slow.example.test")
+		},
+		func(command, _ string) scanExecReply {
+			switch scanExecMode(command) {
+			case "resolve":
+				if strings.Contains(command, "slow.example.test") {
+					return scanExecReply{stdout: scanResolveJSON(t, "2600::a")}
+				}
+				return scanExecReply{stdout: scanResolveJSON(t, "2600::b")}
+			case "measure":
+				return scanExecReply{stdout: scanMeasureJSON(t, "2600::b", scanOKFields(2, 3, 1))}
+			default:
+				return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
+			}
+		})
+	server := registerScanSSHServer(t, db, sshAddr, signer)
+	inventory, err := scanner.AdmitTargets([]string{"slow.example.test", "example.com"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+		Inventory: inventory, Concurrency: 1, Timeout: 700 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
+	})
+	if err != nil || report == nil || report.Outcome != scanner.OutcomePartial || len(report.Results) != 2 {
+		t.Fatalf("stalled exec report=%+v err=%v, want partial with two rows", report, err)
+	}
+	healthy := scanResultForDomain(t, report, "example.com")
+	if healthy.Status != "ok" || healthy.SampleCount != 1 || healthy.RTTMS == nil || *healthy.RTTMS != 5 {
+		t.Fatalf("healthy row = %+v, want one selectable ok measurement on the same transport", healthy)
+	}
+	stalled := scanResultForDomain(t, report, "slow.example.test")
+	if stalled.Status != "measurement_unavailable" || stalled.SampleCount != 1 || !strings.Contains(stalled.Reason, "timed out") {
+		t.Fatalf("stalled row = %+v, want explicit unavailable timeout", stalled)
+	}
+	if len(stalled.Addresses) != 1 || stalled.Addresses[0].Status != "unavailable" ||
+		stalled.Addresses[0].ConnectMS != nil || stalled.Addresses[0].TLSMS != nil {
+		t.Fatalf("stalled address = %+v, want explicit unavailable durations", stalled.Addresses)
+	}
+	if fixture.countMode("measure") != 2 || fixture.otherChannels.Load() != 0 {
+		t.Fatalf("commands=%v otherChannels=%d", fixture.commandsSnapshot(), fixture.otherChannels.Load())
+	}
+}
+
 func TestScanRealitySNICancelClosesStalledTransport(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	fixture, sshAddr, signer := startScanSSHExecFixture(t,
+		func(command string) bool {
+			return scanExecMode(command) == "measure"
+		},
+		func(command, _ string) scanExecReply {
+			if scanExecMode(command) == "resolve" {
+				return scanExecReply{stdout: scanResolveJSON(t, "2600::a")}
+			}
+			return scanExecReply{}
+		})
+	server := registerScanSSHServer(t, db, sshAddr, signer)
+	inventory, err := scanner.AdmitTargets([]string{"slow.example.test"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	h, db, _ := setupTestHandlers(t)
-	const slowDomain = "stalled.example.test"
-	slowAddr := netip.MustParseAddr("2600::a")
-	inventory, err := scanner.AdmitTargets([]string{slowDomain}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sshAddr := netip.MustParseAddrPort(listener.Addr().String())
-	signer := newHandshakeSigner(t)
-	cfg := &gossh.ServerConfig{NoClientAuth: true}
-	cfg.AddHostKey(signer)
-	opened := make(chan struct{}, 1)
-	exited := serveRealitySSHFixture(listener, cfg, func(gossh.NewChannel, realityChannelPacket) {
-		select {
-		case opened <- struct{}{}:
-		default:
-		}
-	})
-	t.Cleanup(func() { _ = listener.Close(); <-exited })
-
-	server := &models.Server{Name: "scan-ssh-fixture", Host: sshAddr.Addr().String(), SSHPort: int(sshAddr.Port()), SSHUser: "fixture", SSHPass: "fixture-credential"}
-	server.ID, err = db.CreateServer(ctx, server)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.SaveKnownHostFingerprint(ctx, server.ID, gossh.FingerprintSHA256(signer.PublicKey())); err != nil {
-		t.Fatal(err)
-	}
-	type scanResult struct {
+	type result struct {
 		report *scanner.ScanReport
 		err    error
 	}
-	done := make(chan scanResult, 1)
+	done := make(chan result, 1)
 	go func() {
 		report, err := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
-			Inventory: inventory, Concurrency: 1, Timeout: 10 * time.Second,
-			GeoDB: geodb.NewGeoDBFromRanges(nil),
-			LookupIP: func(context.Context, string, string) ([]netip.Addr, error) {
-				return []netip.Addr{slowAddr}, nil
-			},
+			Inventory: inventory, Concurrency: 1, Timeout: 10 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 		})
-		done <- scanResult{report: report, err: err}
+		done <- result{report: report, err: err}
 	}()
-	select {
-	case <-opened:
-	case <-time.After(3 * time.Second):
-		t.Fatal("SSH channel open never reached the fixture")
-	}
-	start := time.Now()
+	fixture.waitForCommand(t, "measure 'slow.example.test'")
+	started := time.Now()
 	cancel()
 	select {
 	case res := <-done:
-		if elapsed := time.Since(start); elapsed > 3*time.Second {
+		if elapsed := time.Since(started); elapsed > 3*time.Second {
 			t.Fatalf("canceled scan took %s to return", elapsed)
 		}
-		if res.err != nil || res.report == nil || res.report.Outcome != scanner.OutcomeFailed || len(res.report.Results) != 1 || res.report.Results[0].Status == "ok" {
+		if res.err != nil || res.report == nil || res.report.Outcome != scanner.OutcomeFailed || len(res.report.Results) != 1 {
 			t.Fatalf("canceled scan result = %+v err=%v", res.report, res.err)
+		}
+		row := res.report.Results[0]
+		if row.Status == "ok" || row.RTTMS != nil {
+			t.Fatalf("canceled row = %+v", row)
+		}
+		for _, address := range row.Addresses {
+			if address.Status == "ok" || address.ConnectMS != nil || address.TLSMS != nil {
+				t.Fatalf("canceled address fabricated observation: %+v", address)
+			}
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("canceled scan did not return promptly")
 	}
 	select {
-	case <-exited:
+	case <-fixture.closed:
 	case <-time.After(3 * time.Second):
 		t.Fatal("scan transport did not close after cancellation")
 	}
 }
 
-type realityChannelPacket struct {
-	Host       string
-	Port       uint32
-	OriginHost string
-	OriginPort uint32
-}
-
-func parseRealityChannelPacket(next gossh.NewChannel) (realityChannelPacket, bool) {
-	packet := realityChannelPacket{}
-	if next.ChannelType() != "direct-tcpip" || gossh.Unmarshal(next.ExtraData(), &packet) != nil {
-		return packet, false
-	}
-	return packet, true
-}
-
-// serveRealitySSHFixture accepts one SSH transport and hands each well-formed
-// direct-tcpip open to handle until the client closes the connection.
-func serveRealitySSHFixture(listener net.Listener, cfg *gossh.ServerConfig, handle func(gossh.NewChannel, realityChannelPacket)) <-chan struct{} {
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
-		serverConn, channels, requests, err := gossh.NewServerConn(conn, cfg)
-		if err != nil {
-			return
-		}
-		defer func() { _ = serverConn.Close() }()
-		go gossh.DiscardRequests(requests)
-		for next := range channels {
-			packet, ok := parseRealityChannelPacket(next)
-			if !ok {
-				_ = next.Reject(gossh.Prohibited, "unexpected fixture channel")
-				continue
+func TestScanRealitySNIHelperUnavailableIsExplicit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reply  scanExecReply
+		marker string
+	}{
+		{"helper missing", scanExecReply{stderr: "PRIVATE_MARKER_STDERR", exitCode: 127}, "PRIVATE_MARKER_STDERR"},
+		{"malformed output", scanExecReply{stdout: "not-json PRIVATE_MARKER_OUTPUT", exitCode: 0}, "PRIVATE_MARKER_OUTPUT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, db, cfg := setupTestHandlers(t)
+			cfg.RealityScanDomains = "example.com"
+			fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
+				return tc.reply
+			})
+			server := registerScanSSHServer(t, db, sshAddr, signer)
+			w := realityScanRequest(t, h, fmt.Sprint(server.ID), "", false)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d body=%s", w.Code, w.Body)
 			}
-			handle(next, packet)
+			var report scanner.ScanReport
+			if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil {
+				t.Fatalf("decode report: %v", err)
+			}
+			if report.Outcome != scanner.OutcomeUnavailable || report.Reason != "server_measurement_unavailable" ||
+				report.Scope != "" || len(report.Results) != 0 || !report.ScannedAt.IsZero() {
+				t.Fatalf("report = %+v body=%s, want explicit unavailable without measurement evidence", report, w.Body)
+			}
+			if strings.Contains(w.Body.String(), tc.marker) || strings.Contains(w.Body.String(), "fallback") || strings.Contains(w.Body.String(), "warning") {
+				t.Fatalf("unavailable response leaked helper detail or fallback: %s", w.Body)
+			}
+			if fixture.countMode("measure") != 0 || fixture.otherChannels.Load() != 0 {
+				t.Fatalf("commands=%v otherChannels=%d, want one failed resolve exec only", fixture.commandsSnapshot(), fixture.otherChannels.Load())
+			}
+		})
+	}
+}
+
+func TestScanRealitySNIMixedFamiliesAndIPv6Only(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
+		switch scanExecMode(command) {
+		case "resolve":
+			if strings.Contains(command, "mixed.example.test") {
+				return scanExecReply{stdout: scanResolveJSON(t, "2600::9", "11.0.0.1")}
+			}
+			return scanExecReply{stdout: scanResolveJSON(t, "2600::a")}
+		case "measure":
+			address := scanAddressFromMeasureCommand(command)
+			if address == "11.0.0.1" {
+				return scanExecReply{stdout: scanMeasureJSON(t, address, scanOKFields(2, 3, 1))}
+			}
+			return scanExecReply{stdout: scanMeasureJSON(t, address, scanFamilyUnsupportedFields())}
+		default:
+			return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
 		}
-	}()
-	return exited
-}
-
-func relayRealityFixtureChannel(next gossh.NewChannel, upstream string) {
-	channel, reqs, err := next.Accept()
+	})
+	server := registerScanSSHServer(t, db, sshAddr, signer)
+	inventory, err := scanner.AdmitTargets([]string{"mixed.example.test", "v6only.example.test"}, nil)
 	if err != nil {
-		return
+		t.Fatal(err)
 	}
-	defer func() { _ = channel.Close() }()
-	go gossh.DiscardRequests(reqs)
-	peer, err := net.DialTimeout("tcp", upstream, time.Second)
+	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+		Inventory: inventory, Concurrency: 1, Timeout: 2 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
+	})
+	if err != nil || report == nil || len(report.Results) != 2 {
+		t.Fatalf("mixed family report=%+v err=%v", report, err)
+	}
+	mixed := scanResultForDomain(t, report, "mixed.example.test")
+	if mixed.Status != "partial_evidence" || mixed.RTTMS == nil || *mixed.RTTMS != 5 || len(mixed.Addresses) != 2 ||
+		!strings.Contains(mixed.Reason, "1 of 2 resolved addresses") {
+		t.Fatalf("mixed row = %+v, want partial destination evidence retaining the IPv4 observation", mixed)
+	}
+	if mixed.Addresses[0].Status != "family_unsupported" || mixed.Addresses[1].Status != "ok" ||
+		len(mixed.UnsupportedFamilies) != 1 || mixed.UnsupportedFamilies[0] != "ipv6" {
+		t.Fatalf("mixed addresses=%+v unsupported=%v", mixed.Addresses, mixed.UnsupportedFamilies)
+	}
+	v6Only := scanResultForDomain(t, report, "v6only.example.test")
+	if v6Only.Status != "family_unsupported" || !strings.Contains(v6Only.Reason, "IPv6 is not available") ||
+		v6Only.RTTMS != nil || v6Only.SampleCount != 1 || len(v6Only.Addresses) != 1 {
+		t.Fatalf("IPv6-only row = %+v", v6Only)
+	}
+	if v6Only.Addresses[0].Status != "family_unsupported" || v6Only.Addresses[0].ConnectMS != nil || v6Only.Addresses[0].TLSMS != nil {
+		t.Fatalf("IPv6-only address = %+v", v6Only.Addresses)
+	}
+	if fixture.countMode("measure") != 3 {
+		t.Fatalf("measure commands = %d, want 3 bounded address measurements", fixture.countMode("measure"))
+	}
+	wire, err := json.Marshal(report)
 	if err != nil {
-		return
+		t.Fatalf("marshal report: %v", err)
 	}
-	_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = io.Copy(peer, channel)
-		_ = peer.Close()
-	}()
-	_, _ = io.Copy(channel, peer)
-	_ = channel.Close()
-	_ = peer.Close()
-	<-done
-}
-
-func acceptRealityFixtureChannel(listener net.Listener, cfg *gossh.ServerConfig, want netip.AddrPort, upstream string, seen chan<- netip.AddrPort) {
-	conn, err := listener.Accept()
-	if err != nil {
-		return
+	if !strings.Contains(string(wire), `"addresses":[`) || !strings.Contains(string(wire), `"unsupported_families":["ipv6"]`) {
+		t.Fatalf("wire report missing address evidence: %s", wire)
 	}
-	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	server, channels, requests, err := gossh.NewServerConn(conn, cfg)
-	if err != nil {
-		return
-	}
-	defer func() { _ = server.Close() }()
-	go gossh.DiscardRequests(requests)
-	newChannel, ok := <-channels
-	if !ok {
-		return
-	}
-	packet, ok := parseRealityChannelPacket(newChannel)
-	if !ok || packet.Host != want.Addr().String() || packet.Port != uint32(want.Port()) {
-		_ = newChannel.Reject(gossh.Prohibited, "unexpected fixture destination")
-		return
-	}
-	seen <- want
-	relayRealityFixtureChannel(newChannel, upstream)
 }

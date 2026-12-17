@@ -1187,7 +1187,7 @@
   "sni_scan_status_compatible": "Compatible",
   "sni_scan_status_rejected": "Rejete",
   "sni_scan_status_inconclusive": "Non concluant",
-  "sni_scan_origin_tunnel": "Mesure depuis l hote de deploiement via SSH ; la duree observee inclut la surcharge du transport SSH, ce n est pas un RTT distant isole.",
+  "sni_scan_origin_tunnel": "Mesure native sur l hote de deploiement ; les durees de connexion et TLS y sont observees, pas sur le panneau.",
   "sni_scan_origin_panel": "Mesure depuis l hote du panneau, pas depuis l hote de deploiement ; la duree observee est mesuree depuis l hote du panneau.",
   "sni_scan_origin_unknown": "Origine de la mesure inconnue ; ces donnees ne peuvent pas servir a la selection.",
   "sni_scan_probes_row": "Tentatives de sonde : {count}",

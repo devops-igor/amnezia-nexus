@@ -149,6 +149,16 @@ func TestRevalidateSelectedTarget_CompatibleEvidenceAndChangedAddressSet(t *test
 		}
 	})
 
+	t.Run("native deployment-host scan evidence passes the real scan probe", func(t *testing.T) {
+		dialAddr, rootCAs := revalidationTLSServer(t, domain, nil)
+		env := controlledRevalidationEnv([]net.IP{net.ParseIP("11.0.0.1")}, dialAddr, rootCAs)
+		evidence := compatibleTargetEvidence(domain, []string{"11.0.0.1"})
+		evidence.Scope = "deployment_host_native"
+		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), evidence, env); err != nil {
+			t.Fatalf("revalidateSelectedTarget with native evidence: %v", err)
+		}
+	})
+
 	t.Run("a different resolved address set fails with the change named", func(t *testing.T) {
 		dialAddr, rootCAs := revalidationTLSServer(t, domain, nil)
 		env := controlledRevalidationEnv([]net.IP{net.ParseIP("11.0.0.2")}, dialAddr, rootCAs)
