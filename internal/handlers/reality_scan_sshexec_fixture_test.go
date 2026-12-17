@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -50,7 +51,20 @@ type scanSSHExecFixture struct {
 	// rejecting the channel. It is keyed by connection id and the 1-based
 	// session OPEN count on that connection.
 	loseOpenResponse func(connID, open int) (time.Duration, bool)
+	// refuseOpen, when set, rejects the selected session OPENs with a capacity
+	// refusal, keyed the same way. Tests use it to target a specific admission
+	// attempt after the scan-start capability observation.
+	refuseOpen func(connID, open int) bool
+	// capabilityReply answers the scan-start capability observation. Nil uses
+	// the default observed reply, so the real preflight handler path runs for
+	// every scan fixture and tests can override the reply per scenario.
+	capabilityReply func(command, stdin string) scanExecReply
 }
+
+// scanCapabilityReplyDefault is an observed Ubuntu 24.04-shaped capability
+// reply: Python 3.12 linked to OpenSSL 3.0, no native chain API, no hybrid
+// offer, the existing CLI openssl available, host present and dig absent.
+const scanCapabilityReplyDefault = `{"dig_available":false,"host_available":true,"native_chain_api":false,"offers_hybrid_group":false,"openssl_cli_available":true,"openssl_cli_flags":"supported","openssl_cli_legacy_group":"offered","openssl_cli_modern_pq_group":"not_offered","openssl_cli_version":"3.0.13","python3_version":"3.12.3","python_openssl_version":"3.0.13","python_probe":"ok","status":"observed"}`
 
 type scanFixtureConnection struct {
 	id        int
@@ -150,7 +164,7 @@ func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerCon
 			_ = conn.Close()
 			break
 		}
-		if !f.admitSession(state) {
+		if f.takeOpenRefusal(state.id, openIndex) || !f.admitSession(state) {
 			_ = next.Reject(gossh.Prohibited, "session capacity reached")
 			continue
 		}
@@ -193,7 +207,15 @@ func (f *scanSSHExecFixture) serveSession(state *scanFixtureConnection, next gos
 		}
 		stdin, _ := io.ReadAll(channel)
 		f.recordScript(command, string(stdin))
-		reply := handle(command, string(stdin))
+		var reply scanExecReply
+		if command == scanner.HostCapabilityCommand {
+			reply = scanExecReply{stdout: scanCapabilityReplyDefault}
+			if handler := f.capabilityHandler(); handler != nil {
+				reply = handler(command, string(stdin))
+			}
+		} else {
+			reply = handle(command, string(stdin))
+		}
 		if reply.stdout != "" {
 			_, _ = io.WriteString(channel, reply.stdout)
 		}
@@ -262,6 +284,40 @@ func (f *scanSSHExecFixture) takeOpenDrop(connID, open int) (time.Duration, bool
 	return match(connID, open)
 }
 
+func (f *scanSSHExecFixture) takeOpenRefusal(connID, open int) bool {
+	f.mu.Lock()
+	match := f.refuseOpen
+	f.mu.Unlock()
+	if match == nil {
+		return false
+	}
+	if !match(connID, open) {
+		return false
+	}
+	f.mu.Lock()
+	f.refusedSessions++
+	f.mu.Unlock()
+	return true
+}
+
+func (f *scanSSHExecFixture) refuseSessionOpens(match func(connID, open int) bool) {
+	f.mu.Lock()
+	f.refuseOpen = match
+	f.mu.Unlock()
+}
+
+func (f *scanSSHExecFixture) setCapabilityHandler(handler func(command, stdin string) scanExecReply) {
+	f.mu.Lock()
+	f.capabilityReply = handler
+	f.mu.Unlock()
+}
+
+func (f *scanSSHExecFixture) capabilityHandler() func(command, stdin string) scanExecReply {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.capabilityReply
+}
+
 func (f *scanSSHExecFixture) refuseNextSession() {
 	f.mu.Lock()
 	f.refuseNextSessions++
@@ -294,7 +350,45 @@ func (f *scanSSHExecFixture) connectionCount() int {
 func (f *scanSSHExecFixture) commandsForConnection(id int) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]string(nil), f.commandsByConn[id]...)
+	return helperCommands(f.commandsByConn[id])
+}
+
+// helperCommands excludes the scan-start capability observation so existing
+// resolve/measure ordering assertions keep their original meaning. Dedicated
+// capability tests assert capabilityCommands directly.
+func helperCommands(commands []string) []string {
+	filtered := make([]string, 0, len(commands))
+	for _, command := range commands {
+		if command == scanner.HostCapabilityCommand {
+			continue
+		}
+		filtered = append(filtered, command)
+	}
+	return filtered
+}
+
+func (f *scanSSHExecFixture) capabilityCommands() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var capability []string
+	for _, command := range f.commands {
+		if command == scanner.HostCapabilityCommand {
+			capability = append(capability, command)
+		}
+	}
+	return capability
+}
+
+func (f *scanSSHExecFixture) capabilityCommandsForConnection(id int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var capability []string
+	for _, command := range f.commandsByConn[id] {
+		if command == scanner.HostCapabilityCommand {
+			capability = append(capability, command)
+		}
+	}
+	return capability
 }
 
 func (f *scanSSHExecFixture) waitConnectionClosed(t *testing.T, id int) {
@@ -321,7 +415,7 @@ func (f *scanSSHExecFixture) recordScript(command, stdin string) {
 func (f *scanSSHExecFixture) commandsSnapshot() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]string(nil), f.commands...)
+	return helperCommands(f.commands)
 }
 
 func (f *scanSSHExecFixture) scriptFor(command string) string {
@@ -356,6 +450,9 @@ func (f *scanSSHExecFixture) waitForCommand(t *testing.T, fragment string) {
 }
 
 func scanExecMode(command string) string {
+	if command == scanner.HostCapabilityCommand {
+		return "capability"
+	}
 	fields := strings.Fields(command)
 	if len(fields) < 3 || fields[0] != "python3" || fields[1] != "-" {
 		return ""

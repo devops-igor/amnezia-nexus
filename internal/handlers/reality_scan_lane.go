@@ -89,11 +89,43 @@ func newScanSSHLane(ctx context.Context, h *Handlers, server *models.Server) (*s
 }
 
 func (l *scanSSHLane) deploymentProbe() scanner.DeploymentProbe {
-	return scanner.NewSSHDeploymentProbe(func(ctx context.Context, command, script string) (string, string, int, error) {
+	probe := scanner.NewSSHDeploymentProbe(func(ctx context.Context, command, script string) (string, string, int, error) {
 		return l.execCurrent(ctx, command, script)
 	}).WithHostCommandRunner(func(ctx context.Context, command string) (string, string, int, error) {
 		return l.runShellCurrent(ctx, command)
 	})
+	return scanLaneDeploymentProbe{probe: probe, lane: l}
+}
+
+// scanLaneDeploymentProbe binds the capability observation to the session
+// generation the scan started on while keeping every probe call on the same
+// lane exec path, login and PATH the measurement helper uses.
+type scanLaneDeploymentProbe struct {
+	probe *scanner.SSHDeploymentProbe
+	lane  *scanSSHLane
+}
+
+func (p scanLaneDeploymentProbe) Resolve(ctx context.Context, domain string) (scanner.ResolveObservation, error) {
+	return p.probe.Resolve(ctx, domain)
+}
+
+func (p scanLaneDeploymentProbe) Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration, profile string) (scanner.AddressMeasurement, error) {
+	return p.probe.Measure(ctx, domain, address, timeout, profile)
+}
+
+func (p scanLaneDeploymentProbe) ObserveCapabilities(ctx context.Context) (scanner.HostCapabilityObservation, error) {
+	observation, err := p.probe.ObserveCapabilities(ctx)
+	observation.TransportGeneration = p.lane.currentGenerationLabel()
+	return observation, err
+}
+
+func (l *scanSSHLane) currentGenerationLabel() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.current == nil {
+		return ""
+	}
+	return fmt.Sprint(l.current.id)
 }
 
 func (l *scanSSHLane) generationProbe(gen *scanSSHGeneration) scanner.DeploymentProbe {
@@ -248,7 +280,12 @@ func (l *scanSSHLane) installAdmission(ctx context.Context, gen *scanSSHGenerati
 	unsupported := append([]string(nil), gen.unsupported...)
 	l.mu.Unlock()
 	release := func() { l.releaseCandidate(gen) }
-	return scanner.CandidateAdmission{Release: release, Excluded: excluded, UnsupportedFamilies: unsupported}, nil
+	return scanner.CandidateAdmission{
+		Release:             release,
+		Excluded:            excluded,
+		UnsupportedFamilies: unsupported,
+		TransportGeneration: fmt.Sprint(gen.id),
+	}, nil
 }
 
 func classifyAdmissionOpenFailure(ctx context.Context, err error) error {
