@@ -28,7 +28,7 @@ const (
 	// PinnedAWGImageRevision is the image build revision published under the
 	// pinned AmneziaWG source version. It changes only when the image is
 	// rebuilt from the same source.
-	PinnedAWGImageRevision = "1"
+	PinnedAWGImageRevision = "2"
 
 	// PinnedAWGBaseImage is the versioned multiarch (amd64 and arm64) base
 	// image used to build AWG backends. It is derived from the pinned source

@@ -29,7 +29,7 @@ from typing import Callable, Optional
 
 # Pinned multiarch AmneziaWG client image; must equal the base image the panel
 # derives in internal/version/version.go (tests/test_e2e_dev_host.py enforces it).
-PRIMARY_CLIENT_IMAGE = "devopsigor/amneziawg:v3.1.20261116-1"
+PRIMARY_CLIENT_IMAGE = "devopsigor/amneziawg:v3.1.20261116-2"
 FALLBACK_CLIENT_IMAGE = "devopsigor/amneziawg:ci-test"
 
 # Budget for one `docker run --rm ... awg --version` on the DEV host.
