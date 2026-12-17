@@ -3,13 +3,16 @@ package scanner
 import (
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // startClientAuthPeer starts a TLS 1.3 loopback peer presenting one chain and
@@ -35,6 +38,69 @@ func startClientAuthPeer(t *testing.T, certificate tls.Certificate, auth tls.Cli
 	return peer, &total
 }
 
+// clientAuthPeerResult reports what the loopback peer observed for the one
+// accepted TLS connection.
+type clientAuthPeerResult struct {
+	err       error
+	alpn      string
+	peerCerts int
+}
+
+// startOpenClientAuthPeer starts a TLS 1.3 loopback peer that requests an
+// optional client certificate, disables session tickets and keeps every
+// accepted connection open and unread, so the host client's post-handshake
+// shutdown sees a silent open peer instead of a server-initiated close.
+func startOpenClientAuthPeer(t *testing.T, certificate tls.Certificate) (string, *atomic.Int32, <-chan clientAuthPeerResult) {
+	t.Helper()
+	var total atomic.Int32
+	peer, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		NextProtos:             []string{"h2", "http/1.1"},
+		CurvePreferences:       []tls.CurveID{tls.X25519},
+		ClientAuth:             tls.RequestClientCert,
+		Certificates:           []tls.Certificate{certificate},
+		SessionTicketsDisabled: true,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			total.Add(1)
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("listen open client-auth peer: %v", err)
+	}
+	results := make(chan clientAuthPeerResult, 4)
+	var mu sync.Mutex
+	var held []net.Conn
+	t.Cleanup(func() {
+		_ = peer.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	})
+	go func() {
+		for {
+			raw, err := peer.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, raw)
+			mu.Unlock()
+			go func(conn *tls.Conn) {
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				handshakeErr := conn.Handshake()
+				state := conn.ConnectionState()
+				results <- clientAuthPeerResult{err: handshakeErr, alpn: state.NegotiatedProtocol, peerCerts: len(state.PeerCertificates)}
+				// Keep the connection open and unread: no ticket, no close_notify
+				// and no application data.
+			}(raw.(*tls.Conn))
+		}
+	}()
+	return peer.Addr().String(), &total, results
+}
+
 // TestHelperPython312OptionalClientCertificateRequestMeasuresOwnChain drives
 // the shipped helper, JSON decoder and ScanSNI row with the real host openssl
 // client against a TLS 1.3 peer that requests but does not require a client
@@ -47,6 +113,36 @@ func TestHelperPython312OptionalClientCertificateRequestMeasuresOwnChain(t *test
 	t.Run("optional client certificate request keeps the deciding exchange", func(t *testing.T) {
 		peer, total := startClientAuthPeer(t, short, tls.RequestClientCert)
 		measurement := measurePeer(t, python312StackPrefix, EngineProfileLegacy, peer.Listener.Addr().String(), caFile)
+		if measurement.Status != "ok" || measurement.Failure != "" ||
+			measurement.CertChainBytes == nil || *measurement.CertChainBytes != shortBytes {
+			t.Fatalf("measurement = %+v, want ok with the deciding exchange's own %d-byte DER", measurement, shortBytes)
+		}
+		if !measurement.NegotiationMeasured || !measurement.TLS13 || !measurement.ALPNH2 || measurement.ALPN != "h2" ||
+			!measurement.X25519 || measurement.Curve != "X25519" || !measurement.CertValid || measurement.Attempts != 1 ||
+			measurement.ConnectMS == nil || measurement.TLSMS == nil {
+			t.Fatalf("evidence = %+v, want verified TLS 1.3 h2 X25519 with timings in one deciding exchange", measurement)
+		}
+		if total.Load() != 1 {
+			t.Fatalf("peer saw %d handshakes, want only the one deciding exchange", total.Load())
+		}
+		row, report := python312Row(t, EngineProfileLegacy, measurement)
+		if row.Status != "ok" || row.Compatibility != CompatibilityCompatible || report.Outcome != OutcomeMeasured ||
+			row.CertChainBytes == nil || *row.CertChainBytes != shortBytes {
+			t.Fatalf("row = %+v outcome = %s, want a measured compatible row with the deciding exchange's DER", row, report.Outcome)
+		}
+	})
+	t.Run("optional client certificate request without session tickets keeps the deciding exchange", func(t *testing.T) {
+		addr, total, results := startOpenClientAuthPeer(t, short)
+		measurement := measurePeer(t, python312StackPrefix, EngineProfileLegacy, addr, caFile)
+		var peerState clientAuthPeerResult
+		select {
+		case peerState = <-results:
+		case <-time.After(5 * time.Second):
+			t.Fatal("fixture: the host client never completed a handshake with the open no-ticket peer")
+		}
+		if peerState.err != nil || peerState.alpn != "h2" || peerState.peerCerts != 0 {
+			t.Fatalf("fixture peer did not accept an h2 handshake with an empty client Certificate: %+v", peerState)
+		}
 		if measurement.Status != "ok" || measurement.Failure != "" ||
 			measurement.CertChainBytes == nil || *measurement.CertChainBytes != shortBytes {
 			t.Fatalf("measurement = %+v, want ok with the deciding exchange's own %d-byte DER", measurement, shortBytes)
@@ -81,6 +177,49 @@ func TestHelperPython312OptionalClientCertificateRequestMeasuresOwnChain(t *test
 			t.Fatalf("row = %+v outcome = %s, want a non-compatible unmeasured row for a mandatory client certificate", row, report.Outcome)
 		}
 	})
+}
+
+// TestHelperPython312UnsettledOptionalFrameIsRejected keeps the zero-exit
+// requirement: a complete valid optional client-certificate first frame from
+// a child that never exits is killed at the exchange deadline and contributes
+// no negotiation, chain or timing observation.
+func TestHelperPython312UnsettledOptionalFrameIsRejected(t *testing.T) {
+	requireHostOpenssl(t)
+	short, _, caFile, _, _ := generateDifferingChainCerts(t, scanFixtureDomain)
+	legacyOffer := syntheticClientHello(scanFixtureDomain, []uint16{0x001d}, []string{"h2", "http/1.1"}, []uint16{0x0304})
+	validEE := opensslH2EncryptedExtensions()
+	plainSummary := opensslSummaryFrame(short.Certificate[0], "ALPN protocol: h2", scanFixtureDomain,
+		"Peer Temp Key: X25519, 253 bits", "Verify return code: 0 (ok)")
+	optionalSummary := insertRequestedSignatureDetails(t, plainSummary,
+		"Requested Signature Algorithms: rsa_pss_rsae_sha256:ecdsa_secp256r1_sha256:ed25519",
+		"Shared Requested Signature Algorithms: rsa_pss_rsae_sha256:ecdsa_secp256r1_sha256:ed25519")
+	output := opensslOptionalClientCertTrace(legacyOffer, validEE, []byte{0, 0, 0, 0}) + optionalSummary
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "openssl.out")
+	if err := os.WriteFile(outPath, []byte(output), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(dir, "openssl")
+	// Prints a complete valid frame and then never exits: only a killed child
+	// remains when the exchange deadline is reached.
+	script := fmt.Sprintf("#!/bin/sh\ncat %q\nexec sleep 30\n", outPath)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	peer, total, _ := startSequencePeer(t, func(int, bool) tls.Certificate { return short })
+	measurement := measurePeer(t, python312StackPrefix, EngineProfileLegacy, peer.Listener.Addr().String(), caFile, wrapperPathEnv(dir))
+	if measurement.Status != "tls_failed" || measurement.Failure != "tls_timeout" ||
+		measurement.CertChainBytes != nil || measurement.Attempts != 1 {
+		t.Fatalf("measurement = %+v, want a killed child's complete frame rejected as bounded tls_timeout", measurement)
+	}
+	if total.Load() != 0 {
+		t.Fatalf("peer saw %d fallback handshakes, want none after the killed CLI exchange", total.Load())
+	}
+	row, report := python312Row(t, EngineProfileLegacy, measurement)
+	if row.Status == "ok" || row.Compatibility == CompatibilityCompatible ||
+		report.Outcome == OutcomeMeasured || row.CertChainBytes != nil {
+		t.Fatalf("row = %+v outcome = %s, want no measurement from a killed child", row, report.Outcome)
+	}
 }
 
 // insertRequestedSignatureDetails places the two source-shaped diagnostic

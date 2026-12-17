@@ -12,6 +12,13 @@ const deploymentProbeCLIAdapterSource = `
 # that does not complete within this bound stays unproven, never an ALPN
 # verdict; later output is drained and discarded under the same deadline.
 RETAINED_PREFIX_BYTES = 2 * 1024 * 1024
+# OpenSSL s_client drains the peer stream for up to 500 ms after it
+# half-closes the connection (shutdown(SHUT_WR) followed by a 500 ms select in
+# apps/s_client.c). Closing stdin this long before the exchange deadline leaves
+# that documented drain plus process-exit margin, so an accepting idle peer
+# still reaches a genuine zero exit; a ticket or server record closes stdin
+# earlier as before.
+STDIN_SETTLEMENT_RESERVE_SECONDS = 1.0
 ALPN_SELECTION_BYTES = tuple(protocol.encode("ascii") for protocol in OFFERED_ALPN_PROTOCOLS)
 ALPN_RENDERED_LINES = {protocol: "ALPN protocol: " + protocol for protocol in OFFERED_ALPN_PROTOCOLS}
 ALPN_RENDERED_LINES[""] = "No ALPN negotiated"
@@ -561,6 +568,9 @@ def run_openssl_stream(argv, budget):
     # CertificateRequest, the client keeps waiting for the server's next
     # record (a fatal alert when the peer required a client certificate, or a
     # ticket when it accepted the empty response) before the pipe is closed.
+    # Without such a record, stdin is closed with at least
+    # STDIN_SETTLEMENT_RESERVE_SECONDS left so the client can finish its
+    # bounded TCP drain and exit zero rather than being killed at the deadline.
     try:
         master, slave = pty.openpty()
     except OSError:
@@ -608,7 +618,7 @@ def run_openssl_stream(argv, budget):
             if not ready:
                 if process.poll() is not None:
                     break
-                if frame_end_seen and cert_request_seen and not stdin_closed and time.monotonic() >= deadline - 0.25:
+                if frame_end_seen and cert_request_seen and not stdin_closed and time.monotonic() >= deadline - STDIN_SETTLEMENT_RESERVE_SECONDS:
                     close_stdin()
                 continue
             try:
