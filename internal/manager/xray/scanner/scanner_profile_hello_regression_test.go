@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -73,6 +75,135 @@ func TestProfileHelloALPNSelectsModernDecidingHandshake(t *testing.T) {
 				t.Errorf("modern hybrid-offer peer selected http/1.1; reported status=%s class=%s ALPN=%q attempts=%d",
 					row.Status, row.Compatibility, row.ALPN, row.SampleCount)
 			}
+		}
+	})
+}
+
+// helloOffersHybridGroup reports whether a ClientHello carries the modern_pq
+// hybrid key-exchange group.
+func helloOffersHybridGroup(hello *tls.ClientHelloInfo) bool {
+	for _, curve := range hello.SupportedCurves {
+		if curve == tls.X25519MLKEM768 {
+			return true
+		}
+	}
+	return false
+}
+
+// alpnByOfferedGroup answers a fixed ALPN per ClientHello group offer: a
+// classical-only offer gets classicalALPN and an offer carrying the hybrid
+// group gets hybridALPN.
+func alpnByOfferedGroup(config *tls.Config, classicalALPN, hybridALPN string) {
+	base := config.Clone()
+	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		selected := base.Clone()
+		selected.GetConfigForClient = nil
+		selected.CurvePreferences = []tls.CurveID{tls.X25519}
+		selected.NextProtos = []string{classicalALPN}
+		if helloOffersHybridGroup(hello) {
+			selected.NextProtos = []string{hybridALPN}
+		}
+		return selected, nil
+	}
+}
+
+// scanScriptDeploymentProfile runs the shipped deployment helper through the
+// scanner against a fresh loopback peer configured by configure.
+func scanScriptDeploymentProfile(t *testing.T, profile string, configure func(*tls.Config)) ScanResult {
+	t.Helper()
+	peer, ca := startScriptPeer(t, scanFixtureDomain, configure)
+	deployment := &scriptDeployment{
+		addresses: []netip.Addr{scanFixtureAddress},
+		probe:     scriptProbeForListener(t, peer.Listener.Addr().String(), scanFixtureDomain, ca),
+	}
+	options := stubScanOptions(t, deployment, scanFixtureDomain)
+	options.EngineProfile = profile
+	report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), options)
+	if err != nil || report == nil || len(report.Results) != 1 {
+		t.Fatalf("report=%v err=%v", report, err)
+	}
+	return report.Results[0]
+}
+
+// TestProfileHelloClassicalALPNDoesNotSettleModern covers the inverse ALPN
+// polarity of TestProfileHelloALPNSelectsModernDecidingHandshake: a peer that
+// answers http/1.1 to the classical X25519 offer but h2 to the hybrid offer is
+// still modern_pq-compatible in both probe origins, while the legacy profile
+// rejects on the classical ALPN.
+func TestProfileHelloClassicalALPNDoesNotSettleModern(t *testing.T) {
+	configure := func(config *tls.Config) { alpnByOfferedGroup(config, "http/1.1", "h2") }
+	t.Run("tunneled", func(t *testing.T) {
+		peer, roots := tunneledPeer(t, configure)
+		legacy := scanTunneledProbe(t, peer, roots, EngineProfileLegacy)
+		if legacy.Compatibility != CompatibilityProtocolIncompatible || legacy.ALPN != "http/1.1" {
+			t.Fatalf("legacy control = %s/%s ALPN=%q, want the classical ALPN rejection", legacy.Status, legacy.Compatibility, legacy.ALPN)
+		}
+		modern := scanTunneledProbe(t, peer, roots, EngineProfileModernPQ)
+		if modern.Compatibility != CompatibilityCompatible || modern.ALPN != "h2" || modern.SampleCount != 2 {
+			t.Fatalf("modern = %s/%s ALPN=%q attempts=%d, want compatible after the hybrid-offer h2 decision even though the classical offer got http/1.1",
+				modern.Status, modern.Compatibility, modern.ALPN, modern.SampleCount)
+		}
+	})
+	t.Run("deployment_helper", func(t *testing.T) {
+		legacy := scanScriptDeploymentProfile(t, EngineProfileLegacy, configure)
+		if legacy.Compatibility != CompatibilityProtocolIncompatible || legacy.ALPN != "http/1.1" {
+			t.Fatalf("legacy control = %s/%s ALPN=%q, want the classical ALPN rejection", legacy.Status, legacy.Compatibility, legacy.ALPN)
+		}
+		modern := scanScriptDeploymentProfile(t, EngineProfileModernPQ, configure)
+		if modern.Compatibility != CompatibilityCompatible || modern.ALPN != "h2" || modern.SampleCount != 2 {
+			t.Fatalf("modern native = %s/%s ALPN=%q attempts=%d, want compatible from the hybrid-offer h2 decision",
+				modern.Status, modern.Compatibility, modern.ALPN, modern.SampleCount)
+		}
+	})
+}
+
+// TestOpenSSLGroupPolicyWithoutHybridIsUnknownCapability proves the helper
+// requires the hybrid group in the effective context's ClientHello, not only a
+// new OpenSSL version: under a supported system_default group policy that
+// omits the hybrid group the peer sees no hybrid offer and modern_pq reports
+// unknown capability, while the default policy and legacy stay positive.
+func TestOpenSSLGroupPolicyWithoutHybridIsUnknownCapability(t *testing.T) {
+	var hybridOffers atomic.Int32
+	configure := func(config *tls.Config) {
+		alpnByOfferedGroup(config, "h2", "http/1.1")
+		selectALPN := config.GetConfigForClient
+		config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if helloOffersHybridGroup(hello) {
+				hybridOffers.Add(1)
+			}
+			return selectALPN(hello)
+		}
+	}
+	t.Run("default_policy", func(t *testing.T) {
+		before := hybridOffers.Load()
+		modern := scanScriptDeploymentProfile(t, EngineProfileModernPQ, configure)
+		if hybridOffers.Load() == before {
+			t.Fatal("fixture: the default policy sent no hybrid-offering ClientHello")
+		}
+		if modern.Compatibility != CompatibilityProtocolIncompatible || modern.ALPN != "http/1.1" || modern.SampleCount != 2 {
+			t.Fatalf("default modern control = %s/%s ALPN=%q attempts=%d, want the hybrid-offer http/1.1 rejection",
+				modern.Status, modern.Compatibility, modern.ALPN, modern.SampleCount)
+		}
+	})
+	t.Run("system_default_groups_without_hybrid", func(t *testing.T) {
+		const policy = "openssl_conf = fixture_init\n[fixture_init]\nssl_conf = fixture_ssl\n[fixture_ssl]\nsystem_default = fixture_defaults\n[fixture_defaults]\nGroups = X25519:prime256v1\n"
+		path := filepath.Join(t.TempDir(), "openssl.cnf")
+		if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OPENSSL_CONF", path)
+		legacy := scanScriptDeploymentProfile(t, EngineProfileLegacy, configure)
+		if legacy.Compatibility != CompatibilityCompatible || legacy.ALPN != "h2" {
+			t.Fatalf("configured legacy control = %s/%s ALPN=%q, want the compatible classical gate", legacy.Status, legacy.Compatibility, legacy.ALPN)
+		}
+		before := hybridOffers.Load()
+		modern := scanScriptDeploymentProfile(t, EngineProfileModernPQ, configure)
+		if hybridOffers.Load() != before {
+			t.Fatal("fixture misconfigured: the peer saw a hybrid offer despite the group policy")
+		}
+		if modern.Compatibility != CompatibilityUnknownCapability || modern.NegotiationMeasured || modern.Compatibility.Rejected() {
+			t.Fatalf("configured modern = %s/%s ALPN=%q attempts=%d negotiated=%t, want unknown capability without a negotiation",
+				modern.Status, modern.Compatibility, modern.ALPN, modern.SampleCount, modern.NegotiationMeasured)
 		}
 	})
 }

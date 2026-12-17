@@ -182,12 +182,25 @@ class _FakeTLSSock:
     def close(self):
         pass
 
+class _FakeBioStream:
+    def __init__(self, outgoing):
+        self._outgoing = outgoing
+    def do_handshake(self):
+        # Minimal ClientHello advertising the hybrid group, so the helper can
+        # observe the offer of the effective context without a socket.
+        self._outgoing.write(bytes.fromhex(
+            "16030100390100003503030000000000000000000000000000000000"
+            "00000000000000000000000000000000000213010100000a000a0006000411ec001d"
+        ))
+
 class _FakeContext:
     minimum_version = None
     def set_alpn_protocols(self, protocols):
         pass
     def set_ecdh_curve(self, curve):
         pass
+    def wrap_bio(self, incoming, outgoing, server_hostname=None):
+        return _FakeBioStream(outgoing)
     def wrap_socket(self, sock, server_hostname=None):
         attempt = _wrap_index[0]
         _wrap_index[0] += 1

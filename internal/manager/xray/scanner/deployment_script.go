@@ -21,6 +21,7 @@ DEFAULT_PORT = 443
 DEFAULT_TIMEOUT_MS = 5000
 MAX_TIMEOUT_MS = 30000
 HELPER_LIFESPAN_GRACE_MS = 200
+HYBRID_GROUP_ID = 0x11EC
 PROFILES = ("legacy", "modern_pq")
 # Report bound for a presented certificate chain's DER sum. It is far above
 # both profile budgets so an over-budget chain stays positive evidence.
@@ -180,13 +181,101 @@ def certificate_chain_bytes(tls_sock):
     return total or None
 
 
-def host_offers_hybrid_group():
-    # Python's ssl module cannot name or enumerate TLS groups. OpenSSL 3.5
-    # added ML-KEM and puts X25519MLKEM768 in its default client group list;
-    # an older stack can only send classical groups, so the profile-shaped
-    # modern_pq hello cannot be established and its result stays unknown.
+def build_tls_context(min_version, curve):
+    context = ssl.create_default_context()
+    context.minimum_version = min_version
+    context.set_alpn_protocols(["h2", "http/1.1"])
+    if curve:
+        context.set_ecdh_curve(curve)
+    return context
+
+
+def client_hello_supported_groups(data):
+    # The record layer carries one handshake stream; the first handshake
+    # message is the ClientHello and extension 10 lists the offered groups.
+    handshake = bytearray()
+    offset = 0
+    while offset + 5 <= len(data):
+        record_type = data[offset]
+        length = int.from_bytes(data[offset + 3:offset + 5], "big")
+        if offset + 5 + length > len(data):
+            break
+        if record_type == 22:
+            handshake += data[offset + 5:offset + 5 + length]
+            if len(handshake) >= 4:
+                if len(handshake) >= 4 + int.from_bytes(handshake[1:4], "big"):
+                    break
+        offset += 5 + length
+    if len(handshake) < 4 or handshake[0] != 1:
+        return None
+    body = handshake[4:4 + int.from_bytes(handshake[1:4], "big")]
+    if len(body) < 35:
+        return None
+    position = 34
+    position += 1 + body[position]
+    if position + 2 > len(body):
+        return None
+    position += 2 + int.from_bytes(body[position:position + 2], "big")
+    if position >= len(body):
+        return None
+    position += 1 + body[position]
+    if position + 2 > len(body):
+        return None
+    extensions_length = int.from_bytes(body[position:position + 2], "big")
+    position += 2
+    end = min(len(body), position + extensions_length)
+    while position + 4 <= end:
+        extension_type = int.from_bytes(body[position:position + 2], "big")
+        extension_length = int.from_bytes(body[position + 2:position + 4], "big")
+        position += 4
+        extension = body[position:position + extension_length]
+        position += extension_length
+        if extension_type == 10 and len(extension) >= 2:
+            groups_length = int.from_bytes(extension[:2], "big")
+            groups = []
+            index = 2
+            limit = min(len(extension), 2 + groups_length)
+            while index + 2 <= limit:
+                groups.append(int.from_bytes(extension[index:index + 2], "big"))
+                index += 2
+            return groups
+    return None
+
+
+def client_hello_groups(context, host):
+    # Ask this exact context which groups it puts in its ClientHello, through
+    # in-memory BIOs: no socket, no file and no network traffic. No peer
+    # answers, so the expected outcome is the handshake waiting for input.
+    incoming = ssl.MemoryBIO()
+    outgoing = ssl.MemoryBIO()
+    try:
+        stream = context.wrap_bio(incoming, outgoing, server_hostname=host)
+        try:
+            stream.do_handshake()
+        except (ssl.SSLError, ValueError):
+            pass
+        data = outgoing.read()
+    except (ssl.SSLError, ValueError, AttributeError):
+        return None
+    return client_hello_supported_groups(data)
+
+
+def host_offers_hybrid_group(host):
+    # Python's ssl module cannot name or enumerate TLS groups, and the
+    # effective OpenSSL configuration (for example a system_default Groups
+    # policy) can drop the hybrid group from the default client list even on
+    # OpenSSL 3.5+. The version is only a necessary precondition: observe the
+    # ClientHello the effective context builds and require the hybrid group
+    # on the wire. Without that proof modern_pq stays unknown capability.
     info = getattr(ssl, "OPENSSL_VERSION_INFO", None)
-    return isinstance(info, tuple) and info[:2] >= (3, 5)
+    if not (isinstance(info, tuple) and info[:2] >= (3, 5)):
+        return False
+    try:
+        context = build_tls_context(ssl.TLSVersion.TLSv1_3, None)
+    except (ssl.SSLError, ValueError, AttributeError):
+        return False
+    groups = client_hello_groups(context, host)
+    return groups is not None and HYBRID_GROUP_ID in groups
 
 
 def connect_and_handshake(host, address, family, port, deadline, curve, min_version):
@@ -221,11 +310,7 @@ def connect_and_handshake(host, address, family, port, deadline, curve, min_vers
             return outcome
         sock.settimeout(remaining)
         try:
-            context = ssl.create_default_context()
-            context.minimum_version = min_version
-            context.set_alpn_protocols(["h2", "http/1.1"])
-            if curve:
-                context.set_ecdh_curve(curve)
+            context = build_tls_context(min_version, curve)
         except (ssl.SSLError, ValueError, AttributeError):
             outcome["failure"] = "tls_unavailable"
             return outcome
@@ -481,7 +566,7 @@ def measure(host, address_text, port_text, profile, timeout_text):
     # deciding attempt's own ALPN, TLS version, certificate and presented chain
     # are the recorded evidence, and an alert/timeout/reset on it stays
     # transport evidence rather than a protocol rejection.
-    if not host_offers_hybrid_group():
+    if not host_offers_hybrid_group(host):
         emit(
             record_failure(
                 reply,

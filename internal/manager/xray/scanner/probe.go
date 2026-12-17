@@ -242,10 +242,15 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 // legacy profile is decided by that gate. modern_pq is decided by the
 // profile-shaped hybrid-offer handshake that follows it: the gate is only a
 // precondition, so the deciding attempt's TLS version, curve, ALPN and chain
-// are the recorded evidence.
+// are the recorded evidence. A completed gate's ALPN selection is never the
+// modern verdict, because a peer may select ALPN per ClientHello. A completed
+// TLS 1.2 or curve rejection is still settled by the classical offer itself.
 func probeWithProfileHello(ctx context.Context, domain string, exchange probeExchange, profile string, gate probeAttempt, attempts int) ProbeResult {
 	result := probeNegotiatedResult(domain, profile, gate, attempts)
-	if result.Failure != "" || profile != EngineProfileModernPQ {
+	if profile != EngineProfileModernPQ {
+		return result
+	}
+	if result.Failure != "" && result.Failure != "alpn_mismatch" {
 		return result
 	}
 	return probeModernProfileHello(ctx, domain, exchange, attempts)
