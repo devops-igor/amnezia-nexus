@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -334,23 +335,131 @@ func hexBlockDump(data []byte) string {
 	return out.String()
 }
 
-func cannedOpensslSummary(certDER []byte, clientHello []byte, peername string, groupLine string, verifyLine string) string {
+// syntheticTLSHandshake wraps one handshake body in its 4-byte header.
+func syntheticTLSHandshake(msgType byte, body []byte) []byte {
+	message := []byte{msgType, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
+	return append(message, body...)
+}
+
+// syntheticTLSExtension renders one TLS extension with its 4-byte header.
+func syntheticTLSExtension(kind int, data []byte) []byte {
+	extension := appendUint16(nil, kind)
+	extension = appendUint16(extension, len(data))
+	return append(extension, data...)
+}
+
+// syntheticALPNProtocols renders an ALPN protocol_name_list body.
+func syntheticALPNProtocols(protocols ...string) []byte {
+	entries := []byte{}
+	for _, protocol := range protocols {
+		entries = append(entries, byte(len(protocol)))
+		entries = append(entries, protocol...)
+	}
+	data := appendUint16(nil, len(entries))
+	return append(data, entries...)
+}
+
+// syntheticServerHello builds a TLS 1.3 ServerHello with the supplied random
+// (the distinguished HelloRetryRequest random selects the HRR shape).
+func syntheticServerHello(random []byte) []byte {
+	body := []byte{0x03, 0x03}
+	body = append(body, random...)
+	body = append(body, 0)
+	body = append(body, 0x13, 0x01)
+	body = append(body, 0)
+	extensions := syntheticTLSExtension(43, []byte{0x03, 0x04})
+	body = appendUint16(body, len(extensions))
+	body = append(body, extensions...)
+	return syntheticTLSHandshake(2, body)
+}
+
+// syntheticEncryptedExtensions builds a TLS 1.3 EncryptedExtensions message
+// carrying exactly the supplied extensions.
+func syntheticEncryptedExtensions(extensions ...[]byte) []byte {
+	var joined []byte
+	for _, extension := range extensions {
+		joined = append(joined, extension...)
+	}
+	body := appendUint16(nil, len(joined))
+	body = append(body, joined...)
+	return syntheticTLSHandshake(8, body)
+}
+
+// syntheticFinished builds a Finished handshake message with 32 bytes of
+// deterministic verify data.
+func syntheticFinished() []byte {
+	return syntheticTLSHandshake(20, bytes.Repeat([]byte{0xa5}, 32))
+}
+
+// opensslMsgBlock renders one -msg block with its length-exact hex dump.
+func opensslMsgBlock(header string, payload []byte) string {
+	return header + "\n" + hexBlockDump(payload)
+}
+
+// opensslHandshakeTrace renders a complete ordered TLS 1.3 -msg trace for one
+// connection: the optional outgoing ClientHello, the server ServerHello and
+// EncryptedExtensions, then the server and client Finished messages, with the
+// record wrappers a real OpenSSL client prints around them.
+func opensslHandshakeTrace(clientHello []byte, encryptedExtensions []byte) string {
 	var out strings.Builder
 	out.WriteString("CONNECTED(00000003)\n")
 	if clientHello != nil {
-		out.WriteString(fmt.Sprintf(">>> TLS 1.3, Handshake [length %04x], ClientHello\n", len(clientHello)))
-		out.WriteString(hexBlockDump(clientHello))
+		out.WriteString(opensslMsgBlock(">>> TLS 1.0, RecordHeader [length 0005]", []byte{0x16, 0x03, 0x01, 0x00, 0xf1}))
+		out.WriteString(opensslMsgBlock(fmt.Sprintf(">>> TLS 1.3, Handshake [length %04x], ClientHello", len(clientHello)), clientHello))
 	}
-	out.WriteString("---\nCertificate chain\n 0 s:CN=fixture.test\n")
+	serverHello := syntheticServerHello(bytes.Repeat([]byte{0x5a}, 32))
+	out.WriteString(opensslMsgBlock("<<< TLS 1.2, RecordHeader [length 0005]", []byte{0x16, 0x03, 0x03, 0x00, 0x7a}))
+	out.WriteString(opensslMsgBlock(fmt.Sprintf("<<< TLS 1.3, Handshake [length %04x], ServerHello", len(serverHello)), serverHello))
+	out.WriteString(opensslMsgBlock("<<< TLS 1.2, RecordHeader [length 0005]", []byte{0x14, 0x03, 0x03, 0x00, 0x01}))
+	out.WriteString(opensslMsgBlock("<<< TLS 1.3, ChangeCipherSpec [length 0001]", []byte{0x01}))
+	out.WriteString(opensslMsgBlock("<<< TLS 1.2, RecordHeader [length 0005]", []byte{0x17, 0x03, 0x03, 0x00, 0x20}))
+	out.WriteString(opensslMsgBlock("<<< TLS 1.3, InnerContent [length 0001]", []byte{0x16}))
+	out.WriteString(opensslMsgBlock(fmt.Sprintf("<<< TLS 1.3, Handshake [length %04x], EncryptedExtensions", len(encryptedExtensions)), encryptedExtensions))
+	finished := syntheticFinished()
+	out.WriteString(opensslMsgBlock("<<< TLS 1.2, RecordHeader [length 0005]", []byte{0x17, 0x03, 0x03, 0x00, 0x60}))
+	out.WriteString(opensslMsgBlock("<<< TLS 1.3, InnerContent [length 0001]", []byte{0x16}))
+	out.WriteString(opensslMsgBlock(fmt.Sprintf("<<< TLS 1.3, Handshake [length %04x], Finished", len(finished)), finished))
+	out.WriteString(opensslMsgBlock(">>> TLS 1.2, RecordHeader [length 0005]", []byte{0x14, 0x03, 0x03, 0x00, 0x01}))
+	out.WriteString(opensslMsgBlock(">>> TLS 1.3, ChangeCipherSpec [length 0001]", []byte{0x01}))
+	out.WriteString(opensslMsgBlock(">>> TLS 1.2, RecordHeader [length 0005]", []byte{0x17, 0x03, 0x03, 0x00, 0x45}))
+	out.WriteString(opensslMsgBlock(">>> TLS 1.3, InnerContent [length 0001]", []byte{0x16}))
+	out.WriteString(opensslMsgBlock(fmt.Sprintf(">>> TLS 1.3, Handshake [length %04x], Finished", len(finished)), finished))
+	return out.String()
+}
+
+// opensslSummaryFrame renders one ordered OpenSSL 3.x summary frame. alpnLine
+// is written verbatim where the single ALPN outcome line belongs (empty omits
+// it); an empty peername omits the Verified peername line.
+func opensslSummaryFrame(certDER []byte, alpnLine, peername, groupLine, verifyLine string) string {
+	var out strings.Builder
+	out.WriteString("---\nCertificate chain\n")
+	out.WriteString(" 0 s:CN=fixture.test\n   i:CN=fixture.test\n")
+	out.WriteString("   a:PKEY: EC, (prime256v1); sigalg: ecdsa-with-SHA256\n")
+	out.WriteString("   v:NotBefore: Jan 1 00:00:00 2026 GMT; NotAfter: Jan 2 00:00:00 2026 GMT\n")
 	out.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}))
-	out.WriteString("---\nServer certificate\nsubject=CN=fixture.test\n---\n")
-	out.WriteString(groupLine + "\n---\nSSL handshake has read 672 bytes and written 365 bytes\nVerification: OK\n")
+	out.WriteString("---\nServer certificate\nsubject=CN=fixture.test\nissuer=CN=fixture.test\n---\n")
+	out.WriteString("No client certificate CA names sent\nPeer signing digest: SHA256\nPeer signature type: ecdsa_secp256r1_sha256\n")
+	if groupLine != "" {
+		out.WriteString(groupLine + "\n")
+	}
+	out.WriteString("---\nSSL handshake has read 672 bytes and written 365 bytes\nVerification: OK\n")
 	if peername != "" {
 		out.WriteString("Verified peername: " + peername + "\n")
 	}
-	out.WriteString("---\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nALPN protocol: h2\n")
-	out.WriteString(verifyLine + "\n---\nDONE\n")
+	out.WriteString("---\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nProtocol: TLSv1.3\nServer public key is 256 bit\n")
+	out.WriteString("This TLS version forbids renegotiation.\nCompression: NONE\nExpansion: NONE\n")
+	if alpnLine != "" {
+		out.WriteString(alpnLine + "\n")
+	}
+	out.WriteString("Early data was not sent\n")
+	out.WriteString(verifyLine + "\n---\n")
 	return out.String()
+}
+
+// opensslH2EncryptedExtensions is a complete valid EncryptedExtensions whose
+// single ALPN extension selects h2.
+func opensslH2EncryptedExtensions() []byte {
+	return syntheticEncryptedExtensions(syntheticTLSExtension(16, syntheticALPNProtocols("h2")))
 }
 
 // TestHelperPython312LegacyDecidingExchangeMeasuresOwnChain drives the
@@ -376,7 +485,7 @@ func TestHelperPython312LegacyDecidingExchangeMeasuresOwnChain(t *testing.T) {
 		t.Fatalf("timing = connect %v tls %v, want both observed from the deciding exchange", measurement.ConnectMS, measurement.TLSMS)
 	}
 	wantArgv := []string{"s_client", "-msg", "-connect", host + ":" + port, "-servername", scanFixtureDomain,
-		"-verify_hostname", scanFixtureDomain, "-verify_return_error", "-showcerts",
+		"-verify_hostname", scanFixtureDomain, "-verify_return_error", "-showcerts", "-nameopt", "RFC2253",
 		"-alpn", "h2,http/1.1", "-tls1_3", "-groups", "X25519"}
 	if got := strings.Join(readRecordedArgv(t, argvFile), " "); got != strings.Join(wantArgv, " ") {
 		t.Fatalf("openssl argv = %q, want %q", got, strings.Join(wantArgv, " "))
@@ -409,7 +518,7 @@ func TestHelperPython312ModernDecidingExchangeMeasuresOwnChain(t *testing.T) {
 		t.Fatalf("measurement evidence = %+v, want TLS 1.3 h2 with the allowed unobserved group descriptor", measurement)
 	}
 	wantArgv := []string{"s_client", "-msg", "-connect", host + ":" + port, "-servername", scanFixtureDomain,
-		"-verify_hostname", scanFixtureDomain, "-verify_return_error", "-showcerts",
+		"-verify_hostname", scanFixtureDomain, "-verify_return_error", "-showcerts", "-nameopt", "RFC2253",
 		"-alpn", "h2,http/1.1", "-tls1_3", "-groups", "X25519MLKEM768:X25519"}
 	if got := strings.Join(readRecordedArgv(t, argvFile), " "); got != strings.Join(wantArgv, " ") {
 		t.Fatalf("openssl argv = %q, want %q", got, strings.Join(wantArgv, " "))
@@ -608,7 +717,8 @@ func TestHelperPython312TextWithoutOfferProofIsRejected(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			outPath := filepath.Join(dir, "openssl.out")
-			output := cannedOpensslSummary(short.Certificate[0], tc.offer, tc.peername, tc.group, tc.verify)
+			output := opensslHandshakeTrace(tc.offer, opensslH2EncryptedExtensions()) +
+				opensslSummaryFrame(short.Certificate[0], "ALPN protocol: h2", tc.peername, tc.group, tc.verify)
 			if err := os.WriteFile(outPath, []byte(output), 0o600); err != nil {
 				t.Fatal(err)
 			}

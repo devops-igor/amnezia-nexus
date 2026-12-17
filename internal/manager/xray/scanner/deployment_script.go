@@ -7,12 +7,15 @@ package scanner
 // deciding profile-shaped exchange and measures its own presented chain; the
 // helper source is delivered on standard input, so no temporary script file
 // is created on the host.
-const deploymentProbeSource = `import base64
+const deploymentProbeSource = deploymentProbeCoreSource + deploymentProbeCLIAdapterSource + deploymentProbeTailSource
+
+const deploymentProbeCoreSource = `import base64
 import errno
 import ipaddress
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -31,6 +34,8 @@ HELPER_LIFESPAN_GRACE_MS = 200
 X25519_GROUP_ID = 0x001D
 HYBRID_GROUP_ID = 0x11EC
 PROFILES = ("legacy", "modern_pq")
+# ALPN offer built into both the Python TLS context and the host openssl client.
+OFFERED_ALPN_PROTOCOLS = ("h2", "http/1.1")
 # Effective ClientHello offer per profile, compared with the ClientHello the
 # host client actually sent: classical X25519 only, or hybrid plus fallback.
 OPENSSL_PROFILE_OFFERS = {
@@ -209,178 +214,14 @@ def has_native_chain_api():
     # Python 3.13+ exposes the presented chain on its own TLS socket. Older
     # stacks cannot, so only the host client exchange can measure the chain.
     return hasattr(ssl.SSLSocket, "get_unverified_chain")
+`
 
-
-def run_openssl_stream(argv, budget):
-    # Run the host openssl client with stdout on a pseudo-terminal so its line
-    # output streams with an observed timestamp for each line. The child is
-    # killed and reaped at the budget; no output is read past it.
-    try:
-        master, slave = pty.openpty()
-    except OSError:
-        return False, None, False, []
-    start = time.monotonic()
-    deadline = start + budget
-    try:
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, close_fds=True)
-    except OSError:
-        os.close(master)
-        os.close(slave)
-        return False, None, False, []
-    os.close(slave)
-    lines = []
-    pending = b""
-    timed_out = False
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
-            try:
-                ready, _, _ = select.select([master], [], [], min(remaining, 0.05))
-            except OSError:
-                break
-            if not ready:
-                if process.poll() is not None: break
-                continue
-            try:
-                chunk = os.read(master, 4096)
-            except OSError:
-                break
-            if not chunk: break
-            pending += chunk
-            while b"\n" in pending:
-                raw, pending = pending.split(b"\n", 1)
-                lines.append((time.monotonic() - start, raw.rstrip(b"\r").decode("utf-8", "replace")))
-        if pending:
-            lines.append((time.monotonic() - start, pending.rstrip(b"\r").decode("utf-8", "replace")))
-    finally:
-        if process.poll() is None:
-            try:
-                process.kill()
-            except OSError:
-                pass
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        os.close(master)
-    connected = any(text.startswith("CONNECTED(") for _, text in lines)
-    return (connected, None, True, lines) if timed_out else (connected, process.returncode, False, lines)
-
-
-def parse_openssl_exchange(lines, host, profile):
-    # One host openssl client exchange supplies every field of the deciding
-    # observation: the effective ClientHello offer from -msg output, the
-    # verifier's TLS 1.3 / hostname / ALPN result and the chain DER total of
-    # that exchange. Any observed ALPN outcome settles it; unproven is no measurement.
-    spec = OPENSSL_PROFILE_OFFERS[profile]
-    connected_at = handshake_at = None
-    tls13 = verified = peername = False
-    alpn = group = client_hello = pem = collecting = None
-    expected = chain_total = 0
-    hexdigits = "0123456789abcdefABCDEF"
-    for stamp, raw in lines:
-        text = raw.strip()
-        if pem is not None:
-            if text == "-----END CERTIFICATE-----":
-                try:
-                    der = base64.b64decode("".join(pem), validate=True)
-                except ValueError:
-                    return None
-                pem = None
-                if not der:
-                    return None
-                chain_total += len(der)
-            else:
-                pem.append(text)
-            continue
-        if collecting is not None:
-            tokens = text.split()
-            if tokens and all(len(token) == 2 and all(c in hexdigits for c in token) for token in tokens):
-                collecting.extend(int(token, 16) for token in tokens)
-                if len(collecting) >= expected:
-                    client_hello = bytes(collecting[:expected])
-                    collecting = None
-                continue
-            collecting = None
-        if text == "-----BEGIN CERTIFICATE-----":
-            pem = []
-        elif text.startswith("CONNECTED(") and connected_at is None:
-            connected_at = stamp
-        elif text.startswith(">>>") and text.endswith("ClientHello") and client_hello is None:
-            at = text.find("Handshake [length ")
-            try:
-                expected = int(text[at + len("Handshake [length "):].split("]", 1)[0], 16) if at >= 0 else 0
-            except ValueError:
-                expected = 0
-            if expected > 0:
-                collecting = bytearray()
-        elif text.startswith("SSL handshake has read ") and handshake_at is None:
-            handshake_at = stamp
-        elif text.startswith("New, TLSv1.3,"):
-            tls13 = True
-        elif text == "No ALPN negotiated" or text.startswith("ALPN protocol:"):
-            alpn = "" if text == "No ALPN negotiated" else (text.split(":", 1)[1].strip() or None)
-        elif text.startswith("Verify return code:"):
-            verified = text == "Verify return code: 0 (ok)"
-        elif text.startswith("Verified peername:"):
-            # Matched certificate name the verifier reported, not the requested name.
-            peername = bool(text.split(":", 1)[1].strip())
-        elif text.startswith(("Server Temp Key:", "Peer Temp Key:")):
-            group = text.split(":", 1)[1].split(",", 1)[0].strip()
-        elif text.startswith("Negotiated TLS1.3 group:"):
-            group = text.split(":", 1)[1].strip()
-    # Every field above is proven by the same exchange; otherwise no measurement.
-    if pem is not None or collecting is not None or client_hello is None:
-        return None
-    offer = parse_client_hello(client_hello)
-    if offer is None or offer["groups"] != spec["groups"] or offer["versions"] != [0x0304]:
-        return None
-    if offer["alpn"] != ["h2", "http/1.1"] or offer["server_name"] != host:
-        return None
-    if not (verified and peername and tls13) or alpn is None:
-        return None
-    if (profile == "legacy" and group != "X25519") or chain_total <= 0 or connected_at is None or handshake_at is None:
-        return None
-    return {"connected": True,
-            "connect_ms": max(0, int(round(connected_at * 1000))),
-            "tls_ms": max(0, int(round((handshake_at - connected_at) * 1000))),
-            "version": "TLSv1.3", "alpn": alpn, "cert_valid": True,
-            "cert_chain_bytes": min(chain_total, MAX_CERT_CHAIN_BYTES)}
-
-
-def openssl_profile_exchange(host, address, port, deadline, profile):
-    # One deciding exchange through the host openssl client when the Python
-    # stack cannot report its presented chain (below 3.13): fixed argv, no
-    # shell, read-only; the client verifies chain and hostname itself and the
-    # exchange is bounded by the remaining helper deadline. Returns
-    # (attempted, timed_out, connect_ms, result); attempted is true only after
-    # the client reached a TCP connection, so a client that cannot even
-    # configure the profile offer is not counted as a failed exchange.
-    spec = OPENSSL_PROFILE_OFFERS.get(profile)
-    executable = shutil.which("openssl")
-    budget = deadline - time.monotonic() - 0.05
-    if not executable or spec is None or not host or host.startswith("-") or budget <= 0.05:
-        return False, False, None, None
-    target = "[%s]:%d" % (address, port) if ":" in address else "%s:%d" % (address, port)
-    argv = [executable, "s_client", "-msg", "-connect", target, "-servername", host,
-            "-verify_hostname", host, "-verify_return_error", "-showcerts",
-            "-alpn", "h2,http/1.1", "-tls1_3", "-groups", spec["argv"]]
-    connected, returncode, timed_out, lines = run_openssl_stream(argv, budget)
-    if not connected:
-        return False, timed_out, None, None
-    connect_ms = next((max(0, int(round(stamp * 1000))) for stamp, text in lines if text.startswith("CONNECTED(")), None)
-    if timed_out or returncode != 0:
-        return True, timed_out, connect_ms, None
-    return True, False, connect_ms, parse_openssl_exchange(lines, host, profile)
-
+const deploymentProbeTailSource = `
 
 def build_tls_context(min_version, curve):
     context = ssl.create_default_context()
     context.minimum_version = min_version
-    context.set_alpn_protocols(["h2", "http/1.1"])
+    context.set_alpn_protocols(list(OFFERED_ALPN_PROTOCOLS))
     if curve:
         context.set_ecdh_curve(curve)
     return context
@@ -566,7 +407,23 @@ def connect_and_handshake(host, address, family, port, deadline, curve, min_vers
         try:
             outcome["tls_ms"] = elapsed_ms(handshake_start)
             outcome["version"] = tls_sock.version() or ""
-            outcome["alpn"] = tls_sock.selected_alpn_protocol() or ""
+            if has_native_chain_api():
+                outcome["alpn"] = tls_sock.selected_alpn_protocol() or ""
+            else:
+                # The public ALPN accessor is checked against the same offer:
+                # honest no-ALPN (None) settles no ALPN, an unoffered value or
+                # decode error is unproven and never an affirmative outcome.
+                try:
+                    selected = tls_sock.selected_alpn_protocol()
+                except (ssl.SSLError, ValueError):
+                    outcome["alpn_unproven"] = True
+                else:
+                    if selected is None:
+                        outcome["alpn"] = ""
+                    elif selected in OFFERED_ALPN_PROTOCOLS:
+                        outcome["alpn"] = selected
+                    else:
+                        outcome["alpn_unproven"] = True
             try:
                 outcome["cert_valid"] = bool(tls_sock.getpeercert())
             except (ssl.SSLError, ValueError):
@@ -655,6 +512,13 @@ def settle_handshake(reply, result, curve, attempts, profile):
     record_observations(reply, result, curve, attempts)
     if not reply["tls13"]:
         reply.update({"status": "tls_failed", "failure": "tls_version"})
+    elif result.get("alpn_unproven"):
+        # An unoffered ALPN value or decode error proves no selection: the
+        # completed handshake keeps its version, certificate and curve
+        # evidence, but the ALPN outcome itself stays unproven.
+        reply["alpn"] = ""
+        reply["alpn_h2"] = False
+        reply.update({"status": "tls_failed", "failure": "tls_unavailable"})
     elif not reply["alpn_h2"]:
         reply.update({"status": "tls_failed", "failure": "alpn_mismatch"})
     elif missing_required_evidence(reply, profile):
@@ -718,7 +582,11 @@ def record_curve_attribution(reply, result, attempts, baseline):
         reply["connect_ms"] = result.get("connect_ms", reply.get("connect_ms", 0))
     if result.get("connected") and result.get("version") == "TLSv1.3" and "tls_ms" in result:
         record_observations(reply, result, "P-256", attempts)
-        if reply["alpn_h2"]:
+        if result.get("alpn_unproven"):
+            reply["alpn"] = ""
+            reply["alpn_h2"] = False
+            reply.update({"status": "tls_failed", "failure": "tls_unavailable"})
+        elif reply["alpn_h2"]:
             reply.update({"status": "tls_failed", "failure": "curve_incompatible"})
         else:
             reply.update({"status": "tls_failed", "failure": "alpn_mismatch"})
