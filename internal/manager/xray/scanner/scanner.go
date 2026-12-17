@@ -126,10 +126,11 @@ var failureCompatibility = map[string]Compatibility{
 // Presence is explicit: NegotiationMeasured says whether a TLS handshake
 // completed, and only then are TLS13/X25519/ALPN/ALPNH2 observations (including
 // an observed false). RTTMS is a pointer so an observed 0 ms stays distinct from
-// a duration that was not measured. SampleCount is the number of probe attempts
-// actually performed for this candidate (a TCP dial and handshake each, plus the
-// X25519-only retry when one happened); it is absent when the candidate was
-// never probed.
+// a duration that was not measured. SampleCount sums the attempt counts of the
+// candidate's observations: the Go probe and the Python helper count each dial
+// attempt, while below Python 3.13 the host openssl-client exchange counts one
+// only after it reached a TCP connection (a pre-connect group refusal is zero).
+// It is absent when the candidate was never probed.
 type ScanResult struct {
 	cause  error
 	Domain string `json:"domain"`

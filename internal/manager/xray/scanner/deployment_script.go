@@ -272,13 +272,13 @@ def run_openssl_stream(argv, budget):
 
 def parse_openssl_exchange(lines, host, profile):
     # One host openssl client exchange supplies every field of the deciding
-    # observation: the effective ClientHello offer from its own -msg output,
-    # the verified TLS 1.3 / ALPN h2 / group result and the chain DER total it
-    # presented on that same connection. Anything unproven is no measurement.
+    # observation: the effective ClientHello offer from -msg output, the
+    # verifier's TLS 1.3 / hostname / ALPN result and the chain DER total of
+    # that exchange. Any observed ALPN outcome settles it; unproven is no measurement.
     spec = OPENSSL_PROFILE_OFFERS[profile]
     connected_at = handshake_at = None
-    tls13 = alpn_h2 = verified = peername = False
-    group = client_hello = pem = collecting = None
+    tls13 = verified = peername = False
+    alpn = group = client_hello = pem = collecting = None
     expected = chain_total = 0
     hexdigits = "0123456789abcdefABCDEF"
     for stamp, raw in lines:
@@ -321,12 +321,13 @@ def parse_openssl_exchange(lines, host, profile):
             handshake_at = stamp
         elif text.startswith("New, TLSv1.3,"):
             tls13 = True
-        elif text == "ALPN protocol: h2":
-            alpn_h2 = True
+        elif text == "No ALPN negotiated" or text.startswith("ALPN protocol:"):
+            alpn = "" if text == "No ALPN negotiated" else (text.split(":", 1)[1].strip() or None)
         elif text.startswith("Verify return code:"):
             verified = text == "Verify return code: 0 (ok)"
         elif text.startswith("Verified peername:"):
-            peername = text.split(":", 1)[1].strip() == host
+            # Matched certificate name the verifier reported, not the requested name.
+            peername = bool(text.split(":", 1)[1].strip())
         elif text.startswith(("Server Temp Key:", "Peer Temp Key:")):
             group = text.split(":", 1)[1].split(",", 1)[0].strip()
         elif text.startswith("Negotiated TLS1.3 group:"):
@@ -339,14 +340,14 @@ def parse_openssl_exchange(lines, host, profile):
         return None
     if offer["alpn"] != ["h2", "http/1.1"] or offer["server_name"] != host:
         return None
-    if not (verified and peername and tls13 and alpn_h2):
+    if not (verified and peername and tls13) or alpn is None:
         return None
     if (profile == "legacy" and group != "X25519") or chain_total <= 0 or connected_at is None or handshake_at is None:
         return None
     return {"connected": True,
             "connect_ms": max(0, int(round(connected_at * 1000))),
             "tls_ms": max(0, int(round((handshake_at - connected_at) * 1000))),
-            "version": "TLSv1.3", "alpn": "h2", "cert_valid": True,
+            "version": "TLSv1.3", "alpn": alpn, "cert_valid": True,
             "cert_chain_bytes": min(chain_total, MAX_CERT_CHAIN_BYTES)}
 
 
