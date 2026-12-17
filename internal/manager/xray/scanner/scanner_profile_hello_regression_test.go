@@ -440,6 +440,8 @@ func TestCertificateChainBytesPreservesOverLimitEvidence(t *testing.T) {
 	const hugePresentedChain = `import socket as _socket
 import ssl as _ssl
 import time as _time
+if not hasattr(_ssl.SSLSocket, "get_unverified_chain"):
+    _ssl.SSLSocket.get_unverified_chain = lambda self: []
 _clock_now = [0.0]
 _time.monotonic = lambda: _clock_now[0]
 class _FakeSock:

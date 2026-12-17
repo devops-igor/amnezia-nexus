@@ -2,37 +2,79 @@ package scanner
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 // python312StackPrefix hides the Python 3.13 SSLSocket.get_unverified_chain
 // API from the host interpreter, so the shipped helper exercises its Python
-// below 3.13 chain-measurement path against a real loopback TLS peer.
+// below 3.13 deciding-exchange path against a real loopback TLS peer.
 const python312StackPrefix = `import ssl as _ssl
 if hasattr(_ssl.SSLSocket, "get_unverified_chain"):
     delattr(_ssl.SSLSocket, "get_unverified_chain")
 `
 
 // python312NoOpensslPrefix is the Python below 3.13 host shape without the
-// fallback mechanism: no chain API and no openssl client on PATH.
+// host openssl client: no chain API and no client on PATH.
 const python312NoOpensslPrefix = python312StackPrefix + `import shutil as _shutil
 _shutil.which = lambda name: None
 `
 
-func requireHostOpenssl(t *testing.T) {
+func requireHostOpenssl(t *testing.T) string {
 	t.Helper()
-	if _, err := exec.LookPath("openssl"); err != nil {
-		t.Fatalf("fixture prerequisite: host openssl client is required to exercise the Python < 3.13 chain fallback: %v", err)
+	path, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Fatalf("fixture prerequisite: host openssl client is required to exercise the Python < 3.13 deciding exchange: %v", err)
 	}
+	return path
+}
+
+// hostOpensslSupportsHybrid reports whether the host openssl client can offer
+// the modern_pq hybrid group (OpenSSL 3.5+). Older clients fail closed.
+func hostOpensslSupportsHybrid(t *testing.T) bool {
+	t.Helper()
+	realOpenssl := requireHostOpenssl(t)
+	out, err := exec.Command(realOpenssl, "version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("read openssl version: %v (%s)", err, out)
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) < 2 {
+		t.Fatalf("unexpected openssl version output %q", out)
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(fields[1], "%d.%d", &major, &minor); err != nil {
+		t.Fatalf("parse openssl version %q: %v", fields[1], err)
+	}
+	return major > 3 || (major == 3 && minor >= 5)
+}
+
+func requireHostHybridOpenssl(t *testing.T) string {
+	t.Helper()
+	realOpenssl := requireHostOpenssl(t)
+	if !hostOpensslSupportsHybrid(t) {
+		t.Fatalf("fixture prerequisite: host openssl %s cannot offer the modern_pq hybrid group", realOpenssl)
+	}
+	return realOpenssl
 }
 
 func runMeasureHelper(t *testing.T, prefix, address, port, profile, caFile string, admitted netip.Addr, extraEnv ...string) AddressMeasurement {
@@ -59,286 +101,657 @@ func scriptPeerAddress(t *testing.T, peerAddr string) (string, string) {
 	return host, port
 }
 
-// TestHelperPython312FallbackMatchesPrimaryChainBytes proves the Python below
-// 3.13 chain path measures the same presented chain bytes as the Python 3.13+
-// path for both profiles: the deciding handshake has no get_unverified_chain()
-// and the shipped helper obtains the presented chain from the host openssl
-// client over a profile-shaped verified handshake. The attempt count, group
-// evidence, ALPN and compatibility outcome must match the primary path.
-func TestHelperPython312FallbackMatchesPrimaryChainBytes(t *testing.T) {
-	requireHostOpenssl(t)
-	realOpenssl, err := exec.LookPath("openssl")
-	if err != nil {
-		t.Fatalf("resolve host openssl client: %v", err)
-	}
-	peer, caFile := startScriptPeer(t, scanFixtureDomain, nil)
-	host, port := scriptPeerAddress(t, peer.Listener.Addr().String())
-	leafDER := peer.TLS.Certificates[0].Certificate[0]
-	wantChain := len(leafDER)
+func measurePeer(t *testing.T, prefix, profile, peerAddr, caFile string, extraEnv ...string) AddressMeasurement {
+	t.Helper()
+	host, port := scriptPeerAddress(t, peerAddr)
+	return runMeasureHelper(t, prefix, host, port, profile, caFile, scanFixtureAddress, extraEnv...)
+}
 
-	for _, profile := range []string{EngineProfileLegacy, EngineProfileModernPQ} {
-		t.Run(profile, func(t *testing.T) {
-			primary := runMeasureHelper(t, "", host, port, profile, caFile, netip.MustParseAddr(host))
-			if primary.Status != "ok" || primary.CertChainBytes == nil || *primary.CertChainBytes != wantChain {
-				t.Fatalf("Python 3.13+ primary measurement = %+v, want ok with the %d-byte presented leaf", primary, wantChain)
+func python312Row(t *testing.T, profile string, measurement AddressMeasurement) (ScanResult, *ScanReport) {
+	t.Helper()
+	options := stubScanOptions(t, &stubDeployment{
+		resolve: func(context.Context, string) (ResolveObservation, error) {
+			return answerObservation([]netip.Addr{scanFixtureAddress}), nil
+		},
+		measure: func(context.Context, string, netip.Addr, time.Duration) (AddressMeasurement, error) {
+			return measurement, nil
+		},
+	}, scanFixtureDomain)
+	options.EngineProfile = profile
+	report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), options)
+	if err != nil || report == nil || len(report.Results) != 1 {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	return report.Results[0], report
+}
+
+func requireInconclusiveRow(t *testing.T, profile string, measurement AddressMeasurement) ScanResult {
+	t.Helper()
+	if measurement.CertChainBytes != nil {
+		t.Fatalf("measurement = %+v, want no chain size attributed", measurement)
+	}
+	if measurement.Status != "tls_failed" || measurement.Failure != "tls_unavailable" {
+		t.Fatalf("measurement = %+v, want tls_failed/tls_unavailable", measurement)
+	}
+	if !strings.Contains(measurement.Reason, "certificate chain") {
+		t.Fatalf("reason = %q, want the unmeasured certificate chain named", measurement.Reason)
+	}
+	row, report := python312Row(t, profile, measurement)
+	if row.Status == "ok" || row.Compatibility != CompatibilityUnknownCapability ||
+		row.Compatibility.Rejected() || row.Compatibility == CompatibilityCompatible {
+		t.Fatalf("row = %+v, want inconclusive unknown capability (never compatible or rejected)", row)
+	}
+	if report.Outcome == OutcomeMeasured || report.Outcome == OutcomeNoCompatibleTarget {
+		t.Fatalf("outcome = %s, want an incomplete scan rather than a compatibility verdict", report.Outcome)
+	}
+	if row.EngineProfile != profile {
+		t.Fatalf("row engine_profile = %q, want %q", row.EngineProfile, profile)
+	}
+	return row
+}
+
+// generateDifferingChainCerts issues two valid server certificates for domain
+// from one CA: a short leaf and a padded leaf larger than the modern_pq
+// mirrored-handshake budget, so a peer can present different chains to
+// different exchanges under the same trust store and hostname.
+func generateDifferingChainCerts(t *testing.T, domain string) (short, large tls.Certificate, caFile string, shortBytes, largeBytes int) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Differing Chain CA"},
+		NotBefore:             time.Now().Add(-1 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+	}
+	caBytes, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caBytes)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	issue := func(serial int64, names []string) tls.Certificate {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate leaf key: %v", err)
+		}
+		leafBytes, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+			SerialNumber:          big.NewInt(serial),
+			Subject:               pkix.Name{CommonName: domain},
+			DNSNames:              names,
+			NotBefore:             time.Now().Add(-1 * time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			BasicConstraintsValid: true,
+		}, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("create leaf cert: %v", err)
+		}
+		return tls.Certificate{Certificate: [][]byte{leafBytes}, PrivateKey: key}
+	}
+	short = issue(2, []string{domain})
+	names := []string{domain}
+	for index := 0; index < 700; index++ {
+		names = append(names, fmt.Sprintf("padding-host-%03d.example.test", index))
+	}
+	large = issue(3, names)
+	shortBytes = len(short.Certificate[0])
+	largeBytes = len(large.Certificate[0])
+	if shortBytes >= legacyMaxChainBytes || largeBytes <= modernPQMaxChainBytes {
+		t.Fatalf("fixture chains = short %d, large %d; want short < %d and large > %d", shortBytes, largeBytes, legacyMaxChainBytes, modernPQMaxChainBytes)
+	}
+	return short, large, writeTestCAFile(t, caBytes), shortBytes, largeBytes
+}
+
+func startSequencePeer(t *testing.T, selectCert func(handshake int, hybrid bool) tls.Certificate) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	var total, hybridCount atomic.Int32
+	peer := httptest.NewUnstartedServer(http.NotFoundHandler())
+	peer.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		NextProtos: []string{"h2", "http/1.1"},
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			hybrid := helloOffersHybridGroup(hello)
+			handshake := int(total.Add(1))
+			if hybrid {
+				hybridCount.Add(1)
 			}
-			wrapperDir := t.TempDir()
-			argvPath := filepath.Join(wrapperDir, "openssl.argv")
-			wrapper := filepath.Join(wrapperDir, "openssl")
-			script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\nexec %q \"$@\"\n", argvPath, realOpenssl)
+			selected := selectCert(handshake, hybrid)
+			return &selected, nil
+		},
+	}
+	peer.StartTLS()
+	t.Cleanup(peer.Close)
+	return peer, &total, &hybridCount
+}
+
+// writeOpensslWrapper puts an openssl executable on PATH that records the
+// helper's argv and then execs the real client, optionally replacing the
+// effective -groups offer to model a host client with a different policy.
+func writeOpensslWrapper(t *testing.T, realOpenssl, groupsOverride string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	argvFile := filepath.Join(dir, "openssl.argv")
+	wrapper := filepath.Join(dir, "openssl")
+	groupsLine := "groups = None"
+	if groupsOverride != "" {
+		groupsLine = fmt.Sprintf("groups = %q", groupsOverride)
+	}
+	script := fmt.Sprintf("#!/usr/bin/env python3\nimport os, sys\nargv = sys.argv[1:]\nopen(%q, \"w\").write(\"\\n\".join(argv) + \"\\n\")\n%s\nif groups is not None:\n    for i, a in enumerate(argv):\n        if a == \"-groups\" and i + 1 < len(argv):\n            argv[i + 1] = groups\nos.execv(%q, [%q] + argv)\n", argvFile, groupsLine, realOpenssl, realOpenssl)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, argvFile
+}
+
+func wrapperPathEnv(dir string) string {
+	return "PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")
+}
+
+func readRecordedArgv(t *testing.T, argvFile string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(argvFile)
+	if err != nil {
+		t.Fatalf("read recorded openssl argv: %v", err)
+	}
+	return strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+}
+
+func appendUint16(dst []byte, value int) []byte {
+	return append(dst, byte(value>>8), byte(value))
+}
+
+// syntheticClientHello builds a TLS ClientHello handshake message (type 1)
+// with the given offer fields, so a stub host-client output can be checked for
+// complete offer proof independently of any live peer.
+func syntheticClientHello(domain string, groups []uint16, alpn []string, versions []uint16) []byte {
+	extensions := func(kind int, body []byte) []byte {
+		return append(appendUint16(appendUint16(nil, kind), len(body)), body...)
+	}
+	host := []byte(domain)
+	sni := appendUint16(nil, 1+2+len(host))
+	sni = append(sni, 0)
+	sni = appendUint16(sni, len(host))
+	sni = append(sni, host...)
+	groupBody := appendUint16(nil, 2*len(groups))
+	for _, group := range groups {
+		groupBody = appendUint16(groupBody, int(group))
+	}
+	var alpnBody []byte
+	entries := []byte{}
+	for _, protocol := range alpn {
+		entries = append(entries, byte(len(protocol)))
+		entries = append(entries, protocol...)
+	}
+	alpnBody = appendUint16(alpnBody, len(entries))
+	alpnBody = append(alpnBody, entries...)
+	versionBody := []byte{byte(2 * len(versions))}
+	for _, version := range versions {
+		versionBody = appendUint16(versionBody, int(version))
+	}
+	ext := []byte{}
+	ext = append(ext, extensions(0, sni)...)
+	ext = append(ext, extensions(10, groupBody)...)
+	ext = append(ext, extensions(16, alpnBody)...)
+	ext = append(ext, extensions(43, versionBody)...)
+	body := []byte{0x03, 0x03}
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0)
+	body = appendUint16(body, 2)
+	body = append(body, 0x13, 0x01)
+	body = append(body, 0, byte(len(ext)>>8), byte(len(ext)))
+	body = append(body, ext...)
+	total := 4 + len(body)
+	message := []byte{1, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
+	message = append(message, body...)
+	if len(message) != total {
+		panic("synthetic ClientHello length mismatch")
+	}
+	return message
+}
+
+func hexBlockDump(data []byte) string {
+	var out strings.Builder
+	for offset := 0; offset < len(data); offset += 16 {
+		end := offset + 16
+		if end > len(data) {
+			end = len(data)
+		}
+		tokens := make([]string, 0, end-offset)
+		for _, value := range data[offset:end] {
+			tokens = append(tokens, fmt.Sprintf("%02x", value))
+		}
+		out.WriteString("    " + strings.Join(tokens, " ") + "\n")
+	}
+	return out.String()
+}
+
+func cannedOpensslSummary(certDER []byte, clientHello []byte, peername string, groupLine string, verifyLine string) string {
+	var out strings.Builder
+	out.WriteString("CONNECTED(00000003)\n")
+	if clientHello != nil {
+		out.WriteString(fmt.Sprintf(">>> TLS 1.3, Handshake [length %04x], ClientHello\n", len(clientHello)))
+		out.WriteString(hexBlockDump(clientHello))
+	}
+	out.WriteString("---\nCertificate chain\n 0 s:CN=fixture.test\n")
+	out.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}))
+	out.WriteString("---\nServer certificate\nsubject=CN=fixture.test\n---\n")
+	out.WriteString(groupLine + "\n---\nSSL handshake has read 672 bytes and written 365 bytes\nVerification: OK\n")
+	if peername != "" {
+		out.WriteString("Verified peername: " + peername + "\n")
+	}
+	out.WriteString("---\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nALPN protocol: h2\n")
+	out.WriteString(verifyLine + "\n---\nDONE\n")
+	return out.String()
+}
+
+// TestHelperPython312LegacyDecidingExchangeMeasuresOwnChain drives the
+// shipped helper with the chain API hidden: the host openssl client performs
+// the single legacy deciding exchange, its exact argv is pinned, and its own
+// presented chain, negotiation evidence, timing and single-attempt count
+// reach a compatible and selectable row.
+func TestHelperPython312LegacyDecidingExchangeMeasuresOwnChain(t *testing.T) {
+	realOpenssl := requireHostOpenssl(t)
+	short, _, caFile, shortBytes, _ := generateDifferingChainCerts(t, scanFixtureDomain)
+	peer, total, _ := startSequencePeer(t, func(int, bool) tls.Certificate { return short })
+	host, port := scriptPeerAddress(t, peer.Listener.Addr().String())
+	wrapperDir, argvFile := writeOpensslWrapper(t, realOpenssl, "")
+	measurement := measurePeer(t, python312StackPrefix, EngineProfileLegacy, peer.Listener.Addr().String(), caFile, wrapperPathEnv(wrapperDir))
+	if measurement.Status != "ok" || measurement.CertChainBytes == nil || *measurement.CertChainBytes != shortBytes {
+		t.Fatalf("measurement = %+v, want ok with its own %d-byte presented chain", measurement, shortBytes)
+	}
+	if !measurement.NegotiationMeasured || !measurement.TLS13 || !measurement.ALPNH2 || measurement.ALPN != "h2" ||
+		measurement.Curve != "X25519" || !measurement.X25519 || !measurement.CertValid || measurement.Attempts != 1 {
+		t.Fatalf("measurement evidence = %+v, want TLS 1.3 h2 X25519 verified in one deciding exchange", measurement)
+	}
+	if measurement.ConnectMS == nil || measurement.TLSMS == nil || *measurement.ConnectMS < 0 || *measurement.TLSMS < 0 {
+		t.Fatalf("timing = connect %v tls %v, want both observed from the deciding exchange", measurement.ConnectMS, measurement.TLSMS)
+	}
+	wantArgv := []string{"s_client", "-msg", "-connect", host + ":" + port, "-servername", scanFixtureDomain,
+		"-verify_hostname", scanFixtureDomain, "-verify_return_error", "-showcerts",
+		"-alpn", "h2,http/1.1", "-tls1_3", "-groups", "X25519"}
+	if got := strings.Join(readRecordedArgv(t, argvFile), " "); got != strings.Join(wantArgv, " ") {
+		t.Fatalf("openssl argv = %q, want %q", got, strings.Join(wantArgv, " "))
+	}
+	if total.Load() != 1 {
+		t.Fatalf("peer saw %d handshakes, want exactly the one deciding exchange", total.Load())
+	}
+	row, report := python312Row(t, EngineProfileLegacy, measurement)
+	if row.Status != "ok" || row.Compatibility != CompatibilityCompatible || report.Outcome != OutcomeMeasured {
+		t.Fatalf("row = %+v outcome = %s, want a measured compatible row", row, report.Outcome)
+	}
+}
+
+// TestHelperPython312ModernDecidingExchangeMeasuresOwnChain covers the
+// modern_pq single deciding exchange: the peer sees the hybrid-offering
+// ClientHello, the same exchange presents the measured chain, and the row is
+// compatible with the allowed unobserved-group descriptor.
+func TestHelperPython312ModernDecidingExchangeMeasuresOwnChain(t *testing.T) {
+	realOpenssl := requireHostHybridOpenssl(t)
+	short, _, caFile, shortBytes, _ := generateDifferingChainCerts(t, scanFixtureDomain)
+	peer, total, hybridCount := startSequencePeer(t, func(int, bool) tls.Certificate { return short })
+	host, port := scriptPeerAddress(t, peer.Listener.Addr().String())
+	wrapperDir, argvFile := writeOpensslWrapper(t, realOpenssl, "")
+	measurement := measurePeer(t, python312StackPrefix, EngineProfileModernPQ, peer.Listener.Addr().String(), caFile, wrapperPathEnv(wrapperDir))
+	if measurement.Status != "ok" || measurement.CertChainBytes == nil || *measurement.CertChainBytes != shortBytes {
+		t.Fatalf("measurement = %+v, want ok with its own %d-byte presented chain", measurement, shortBytes)
+	}
+	if !measurement.NegotiationMeasured || !measurement.TLS13 || !measurement.ALPNH2 || !measurement.GroupUnobserved ||
+		measurement.Curve != "" || measurement.X25519 || measurement.Attempts != 1 {
+		t.Fatalf("measurement evidence = %+v, want TLS 1.3 h2 with the allowed unobserved group descriptor", measurement)
+	}
+	wantArgv := []string{"s_client", "-msg", "-connect", host + ":" + port, "-servername", scanFixtureDomain,
+		"-verify_hostname", scanFixtureDomain, "-verify_return_error", "-showcerts",
+		"-alpn", "h2,http/1.1", "-tls1_3", "-groups", "X25519MLKEM768:X25519"}
+	if got := strings.Join(readRecordedArgv(t, argvFile), " "); got != strings.Join(wantArgv, " ") {
+		t.Fatalf("openssl argv = %q, want %q", got, strings.Join(wantArgv, " "))
+	}
+	if total.Load() != 1 || hybridCount.Load() != 1 {
+		t.Fatalf("peer saw %d handshakes (%d hybrid offers), want one hybrid-offering deciding exchange", total.Load(), hybridCount.Load())
+	}
+	row, report := python312Row(t, EngineProfileModernPQ, measurement)
+	if row.Status != "ok" || row.Compatibility != CompatibilityCompatible || report.Outcome != OutcomeMeasured {
+		t.Fatalf("row = %+v outcome = %s, want a measured compatible row", row, report.Outcome)
+	}
+}
+
+// TestHelperPython312DifferingChainDecidesFromOwnExchange proves chain length
+// stays attributable to the deciding exchange in both directions: a long
+// deciding chain is rejected and cannot be rescued by a later short chain,
+// while a short deciding chain stays compatible even when a later exchange
+// would present an over-budget chain. The peer asserts exactly one handshake,
+// so no second exchange's chain can be promoted into the observation.
+func TestHelperPython312DifferingChainDecidesFromOwnExchange(t *testing.T) {
+	requireHostOpenssl(t)
+	short, large, caFile, shortBytes, largeBytes := generateDifferingChainCerts(t, scanFixtureDomain)
+	t.Run("over-budget deciding chain is rejected without a second exchange", func(t *testing.T) {
+		peer, total, _ := startSequencePeer(t, func(handshake int, _ bool) tls.Certificate {
+			if handshake == 1 {
+				return large
+			}
+			return short
+		})
+		measurement := measurePeer(t, python312StackPrefix, EngineProfileLegacy, peer.Listener.Addr().String(), caFile)
+		if measurement.Status != "ok" || measurement.CertChainBytes == nil || *measurement.CertChainBytes != largeBytes {
+			t.Fatalf("measurement = %+v, want ok with its own %d-byte deciding chain", measurement, largeBytes)
+		}
+		if total.Load() != 1 {
+			t.Fatalf("peer saw %d handshakes, want only the deciding exchange (later short chain must not be measured)", total.Load())
+		}
+		row, report := python312Row(t, EngineProfileLegacy, measurement)
+		if row.Compatibility != CompatibilityProtocolIncompatible || !row.Compatibility.Rejected() ||
+			!strings.Contains(row.Reason, "exceeds") || report.Outcome == OutcomeMeasured {
+			t.Fatalf("row = %+v outcome = %s, want the over-budget deciding chain conclusively rejected", row, report.Outcome)
+		}
+	})
+	t.Run("short deciding chain stays compatible despite a later over-budget chain", func(t *testing.T) {
+		peer, total, _ := startSequencePeer(t, func(handshake int, _ bool) tls.Certificate {
+			if handshake == 1 {
+				return short
+			}
+			return large
+		})
+		measurement := measurePeer(t, python312StackPrefix, EngineProfileLegacy, peer.Listener.Addr().String(), caFile)
+		if measurement.Status != "ok" || measurement.CertChainBytes == nil || *measurement.CertChainBytes != shortBytes {
+			t.Fatalf("measurement = %+v, want ok with its own %d-byte deciding chain", measurement, shortBytes)
+		}
+		if total.Load() != 1 {
+			t.Fatalf("peer saw %d handshakes, want only the deciding exchange", total.Load())
+		}
+		row, report := python312Row(t, EngineProfileLegacy, measurement)
+		if row.Status != "ok" || row.Compatibility != CompatibilityCompatible || report.Outcome != OutcomeMeasured {
+			t.Fatalf("row = %+v outcome = %s, want a measured compatible row", row, report.Outcome)
+		}
+	})
+}
+
+// TestHelperPython312ModernDifferingChainDecidesFromOwnExchange proves the
+// same attribution for modern_pq, including the old failure mode where the
+// deciding hybrid exchange saw an over-budget chain and a later classical
+// exchange saw a short one.
+func TestHelperPython312ModernDifferingChainDecidesFromOwnExchange(t *testing.T) {
+	requireHostHybridOpenssl(t)
+	short, large, caFile, shortBytes, largeBytes := generateDifferingChainCerts(t, scanFixtureDomain)
+	t.Run("over-budget deciding hybrid exchange is rejected", func(t *testing.T) {
+		var hybrids atomic.Int32
+		peer, total, hybridCount := startSequencePeer(t, func(_ int, hybrid bool) tls.Certificate {
+			if hybrid && hybrids.Add(1) == 1 {
+				return large
+			}
+			return short
+		})
+		measurement := measurePeer(t, python312StackPrefix, EngineProfileModernPQ, peer.Listener.Addr().String(), caFile)
+		if measurement.Status != "ok" || measurement.CertChainBytes == nil || *measurement.CertChainBytes != largeBytes {
+			t.Fatalf("measurement = %+v, want ok with its own %d-byte deciding chain", measurement, largeBytes)
+		}
+		if total.Load() != 1 || hybridCount.Load() != 1 {
+			t.Fatalf("peer saw %d handshakes (%d hybrid offers), want only the one deciding exchange", total.Load(), hybridCount.Load())
+		}
+		row, report := python312Row(t, EngineProfileModernPQ, measurement)
+		if row.Compatibility != CompatibilityProtocolIncompatible || !row.Compatibility.Rejected() ||
+			!strings.Contains(row.Reason, "exceeds") || report.Outcome == OutcomeMeasured {
+			t.Fatalf("row = %+v outcome = %s, want the over-budget deciding chain conclusively rejected", row, report.Outcome)
+		}
+	})
+	t.Run("short deciding hybrid exchange stays compatible", func(t *testing.T) {
+		var hybrids atomic.Int32
+		peer, total, _ := startSequencePeer(t, func(_ int, hybrid bool) tls.Certificate {
+			if hybrid && hybrids.Add(1) == 1 {
+				return short
+			}
+			return large
+		})
+		measurement := measurePeer(t, python312StackPrefix, EngineProfileModernPQ, peer.Listener.Addr().String(), caFile)
+		if measurement.Status != "ok" || measurement.CertChainBytes == nil || *measurement.CertChainBytes != shortBytes {
+			t.Fatalf("measurement = %+v, want ok with its own %d-byte deciding chain", measurement, shortBytes)
+		}
+		if total.Load() != 1 {
+			t.Fatalf("peer saw %d handshakes, want only the deciding exchange", total.Load())
+		}
+		row, report := python312Row(t, EngineProfileModernPQ, measurement)
+		if row.Status != "ok" || row.Compatibility != CompatibilityCompatible || report.Outcome != OutcomeMeasured {
+			t.Fatalf("row = %+v outcome = %s, want a measured compatible row", row, report.Outcome)
+		}
+	})
+}
+
+// TestHelperPython312DifferingOfferIsRejected models a host client whose
+// effective ClientHello offer differs from the profile shape: TLS 1.3, ALPN
+// h2, verification and a chain all succeed, but the offered groups do not
+// match, so the exchange supplies no measurement and the row stays
+// inconclusive even when the deciding Python exchange later sees a chain.
+func TestHelperPython312DifferingOfferIsRejected(t *testing.T) {
+	realOpenssl := requireHostOpenssl(t)
+	short, large, caFile, shortBytes, _ := generateDifferingChainCerts(t, scanFixtureDomain)
+	t.Run("legacy client offering an extra group", func(t *testing.T) {
+		peer, total, _ := startSequencePeer(t, func(handshake int, _ bool) tls.Certificate {
+			if handshake == 1 {
+				return short
+			}
+			return large
+		})
+		wrapperDir, argvFile := writeOpensslWrapper(t, realOpenssl, "X25519:prime256v1")
+		measurement := measurePeer(t, python312StackPrefix, EngineProfileLegacy, peer.Listener.Addr().String(), caFile, wrapperPathEnv(wrapperDir))
+		recorded := strings.Join(readRecordedArgv(t, argvFile), " ")
+		if !strings.Contains(recorded, "-groups X25519") || !strings.Contains(recorded, "-msg") {
+			t.Fatalf("recorded argv = %q, want the helper's requested -msg and -groups X25519", recorded)
+		}
+		if total.Load() != 2 {
+			t.Fatalf("peer saw %d handshakes, want the rejected host-client exchange plus the deciding Python exchange", total.Load())
+		}
+		if measurement.NegotiationMeasured && measurement.CertChainBytes != nil && *measurement.CertChainBytes == shortBytes {
+			t.Fatalf("measurement = %+v, want no chain from the differing-offer client", measurement)
+		}
+		requireInconclusiveRow(t, EngineProfileLegacy, measurement)
+	})
+	t.Run("modern_pq client offering only the classical group", func(t *testing.T) {
+		peer, total, _ := startSequencePeer(t, func(int, bool) tls.Certificate { return short })
+		wrapperDir, argvFile := writeOpensslWrapper(t, realOpenssl, "X25519")
+		measurement := measurePeer(t, python312StackPrefix, EngineProfileModernPQ, peer.Listener.Addr().String(), caFile, wrapperPathEnv(wrapperDir))
+		recorded := strings.Join(readRecordedArgv(t, argvFile), " ")
+		if !strings.Contains(recorded, "-groups X25519MLKEM768:X25519") || !strings.Contains(recorded, "-msg") {
+			t.Fatalf("recorded argv = %q, want the helper's requested hybrid offer and -msg", recorded)
+		}
+		if total.Load() < 1 {
+			t.Fatal("fixture: the host client never reached the peer")
+		}
+		requireInconclusiveRow(t, EngineProfileModernPQ, measurement)
+	})
+}
+
+// TestHelperPython312TextWithoutOfferProofIsRejected proves TLS 1.3 / ALPN /
+// verification summary text alone does not prove the effective offer: only a
+// complete host-client exchange whose own ClientHello offer matches the
+// profile, whose verification pinned hostname and return code, and whose exit
+// code is zero contributes a chain measurement. Any gap leaves the row
+// inconclusive.
+func TestHelperPython312TextWithoutOfferProofIsRejected(t *testing.T) {
+	requireHostOpenssl(t)
+	short, _, caFile, shortBytes, _ := generateDifferingChainCerts(t, scanFixtureDomain)
+	peer, _, _ := startSequencePeer(t, func(int, bool) tls.Certificate { return short })
+	legacyOffer := syntheticClientHello(scanFixtureDomain, []uint16{0x001d}, []string{"h2", "http/1.1"}, []uint16{0x0304})
+	hybridOffer := syntheticClientHello(scanFixtureDomain, []uint16{0x11ec, 0x001d}, []string{"h2", "http/1.1"}, []uint16{0x0304})
+	otherName := syntheticClientHello("other.example.test", []uint16{0x001d}, []string{"h2", "http/1.1"}, []uint16{0x0304})
+	noH2 := syntheticClientHello(scanFixtureDomain, []uint16{0x001d}, []string{"http/1.1"}, []uint16{0x0304})
+	noTLS13 := syntheticClientHello(scanFixtureDomain, []uint16{0x001d}, []string{"h2", "http/1.1"}, []uint16{0x0303})
+	const validGroup = "Peer Temp Key: X25519, 253 bits"
+	const okVerify = "Verify return code: 0 (ok)"
+	cases := []struct {
+		name     string
+		profile  string
+		offer    []byte
+		peername string
+		group    string
+		verify   string
+		exitCode int
+	}{
+		{name: "verified summary without a ClientHello offer", profile: EngineProfileLegacy, offer: nil, peername: scanFixtureDomain, group: validGroup, verify: okVerify},
+		{name: "missing verified peername", profile: EngineProfileLegacy, offer: legacyOffer, peername: "", group: validGroup, verify: okVerify},
+		{name: "nonzero verification code", profile: EngineProfileLegacy, offer: legacyOffer, peername: scanFixtureDomain, group: validGroup, verify: "Verify return code: 20 (unable to get local issuer certificate)"},
+		{name: "nonzero exit with a complete offer", profile: EngineProfileLegacy, offer: legacyOffer, peername: scanFixtureDomain, group: validGroup, verify: okVerify, exitCode: 1},
+		{name: "legacy deciding exchange offering the hybrid group", profile: EngineProfileLegacy, offer: hybridOffer, peername: scanFixtureDomain, group: validGroup, verify: okVerify},
+		{name: "modern_pq deciding exchange offering only the classical group", profile: EngineProfileModernPQ, offer: legacyOffer, peername: scanFixtureDomain, group: validGroup, verify: okVerify},
+		{name: "offer naming another server", profile: EngineProfileLegacy, offer: otherName, peername: scanFixtureDomain, group: validGroup, verify: okVerify},
+		{name: "offer without h2", profile: EngineProfileLegacy, offer: noH2, peername: scanFixtureDomain, group: validGroup, verify: okVerify},
+		{name: "offer without TLS 1.3", profile: EngineProfileLegacy, offer: noTLS13, peername: scanFixtureDomain, group: validGroup, verify: okVerify},
+		{name: "legacy exchange naming another negotiated group", profile: EngineProfileLegacy, offer: legacyOffer, peername: scanFixtureDomain, group: "Peer Temp Key: P-256, 128 bits", verify: okVerify},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			outPath := filepath.Join(dir, "openssl.out")
+			output := cannedOpensslSummary(short.Certificate[0], tc.offer, tc.peername, tc.group, tc.verify)
+			if err := os.WriteFile(outPath, []byte(output), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			argvFile := filepath.Join(dir, "openssl.argv")
+			wrapper := filepath.Join(dir, "openssl")
+			script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\ncat %q\nexit %d\n", argvFile, outPath, tc.exitCode)
 			if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			pathEnv := "PATH=" + wrapperDir + string(os.PathListSeparator) + os.Getenv("PATH")
-			fallback := runMeasureHelper(t, python312StackPrefix, host, port, profile, caFile, netip.MustParseAddr(host), pathEnv)
-			if fallback.Status != "ok" {
-				t.Fatalf("Python < 3.13 fallback measurement = %+v, want ok", fallback)
+			measurement := measurePeer(t, python312StackPrefix, tc.profile, peer.Listener.Addr().String(), caFile, wrapperPathEnv(dir))
+			if got := strings.Join(readRecordedArgv(t, argvFile), " "); !strings.Contains(got, "-msg") || !strings.Contains(got, "-groups") {
+				t.Fatalf("recorded argv = %q, want the single deciding exchange arguments", got)
 			}
-			wantArgv := []string{
-				"s_client", "-connect", host + ":" + port,
-				"-servername", scanFixtureDomain,
-				"-verify_hostname", scanFixtureDomain,
-				"-verify_return_error", "-showcerts",
-				"-alpn", "h2,http/1.1", "-tls1_3",
+			if measurement.CertChainBytes != nil && *measurement.CertChainBytes == shortBytes {
+				t.Fatalf("measurement = %+v, want the unproven %d-byte summary chain rejected", measurement, shortBytes)
 			}
-			if profile == EngineProfileLegacy {
-				wantArgv = append(wantArgv, "-groups", "X25519")
-			}
-			rawArgv, err := os.ReadFile(argvPath)
-			if err != nil {
-				t.Fatalf("read recorded openssl argv: %v", err)
-			}
-			gotArgv := strings.Split(strings.TrimSuffix(string(rawArgv), "\n"), "\n")
-			if strings.Join(gotArgv, "\x00") != strings.Join(wantArgv, "\x00") {
-				t.Fatalf("openssl fallback argv = %v, want %v", gotArgv, wantArgv)
-			}
-			if fallback.CertChainBytes == nil || *fallback.CertChainBytes != *primary.CertChainBytes {
-				t.Fatalf("fallback chain bytes = %s, want the primary %d presented bytes", derefInt(fallback.CertChainBytes), *primary.CertChainBytes)
-			}
-			if fallback.CertChainBytes == nil || *fallback.CertChainBytes != wantChain {
-				t.Fatalf("fallback chain bytes = %s, want %d", derefInt(fallback.CertChainBytes), wantChain)
-			}
-			if !fallback.NegotiationMeasured || !fallback.TLS13 || !fallback.ALPNH2 || fallback.ALPN != "h2" || !fallback.CertValid {
-				t.Fatalf("fallback negotiation evidence = %+v, want the deciding handshake's TLS 1.3 h2 evidence retained", fallback)
-			}
-			if fallback.Attempts != primary.Attempts {
-				t.Fatalf("fallback attempts = %d, want the primary %d", fallback.Attempts, primary.Attempts)
-			}
-			if fallback.Curve != primary.Curve || fallback.X25519 != primary.X25519 || fallback.GroupUnobserved != primary.GroupUnobserved {
-				t.Fatalf("fallback group evidence = %+v, want the primary curve/x25519/group_unobserved evidence", fallback)
-			}
-			if profile == EngineProfileLegacy && fallback.Curve != "X25519" {
-				t.Fatalf("legacy fallback curve = %q, want X25519", fallback.Curve)
-			}
-			if profile == EngineProfileModernPQ && !fallback.GroupUnobserved {
-				t.Fatalf("modern_pq fallback group evidence = %+v, want the allowed unobserved group descriptor", fallback)
-			}
-			if class := deriveCompatibility(profile, fallback.Status, []AddressMeasurement{fallback}); class != CompatibilityCompatible {
-				t.Fatalf("fallback compatibility = %q, want compatible", class)
-			}
+			requireInconclusiveRow(t, tc.profile, measurement)
 		})
 	}
 }
 
-// TestHelperPython312FallbackOverLimitChainKeepsBudgetPerProfile drives the
-// fallback against a peer whose presented leaf lands between the legacy and
-// modern_pq budgets: the measured chain still rejects the legacy profile as a
-// conclusive over-budget rejection and stays compatible for modern_pq.
-func TestHelperPython312FallbackOverLimitChainKeepsBudgetPerProfile(t *testing.T) {
-	requireHostOpenssl(t)
-	peer, caFile := startLargeChainPeer(t, scanFixtureDomain)
-	host, port := scriptPeerAddress(t, peer.Listener.Addr().String())
-	presented := len(peer.TLS.Certificates[0].Certificate[0])
-	if presented <= legacyMaxChainBytes || presented >= modernPQMaxChainBytes {
-		t.Fatalf("fixture presented leaf = %d bytes, want strictly between %d and %d", presented, legacyMaxChainBytes, modernPQMaxChainBytes)
-	}
-	for _, tc := range []struct {
-		profile string
-		want    Compatibility
-	}{
-		{profile: EngineProfileLegacy, want: CompatibilityProtocolIncompatible},
-		{profile: EngineProfileModernPQ, want: CompatibilityCompatible},
-	} {
-		t.Run(tc.profile, func(t *testing.T) {
-			primary := runMeasureHelper(t, "", host, port, tc.profile, caFile, netip.MustParseAddr(host))
-			if primary.Status != "ok" || primary.CertChainBytes == nil || *primary.CertChainBytes != presented {
-				t.Fatalf("Python 3.13+ primary measurement = %+v, want ok with the %d-byte presented leaf", primary, presented)
-			}
-			fallback := runMeasureHelper(t, python312StackPrefix, host, port, tc.profile, caFile, netip.MustParseAddr(host))
-			if fallback.Status != "ok" || fallback.CertChainBytes == nil || *fallback.CertChainBytes != presented {
-				t.Fatalf("Python < 3.13 fallback measurement = %+v, want ok with the %d-byte presented leaf", fallback, presented)
-			}
-			if class := deriveCompatibility(tc.profile, fallback.Status, []AddressMeasurement{fallback}); class != tc.want {
-				t.Fatalf("fallback compatibility = %q, want %q", class, tc.want)
-			}
-		})
-	}
-}
-
-// TestHelperPython312FallbackMissingMechanismStaysInconclusive proves the
-// fallback fails closed when the host has neither the chain API nor the
-// openssl client: no chain size is reported, the completed negotiation is
-// retained, the row stays inconclusive (never compatible or selectable) and
-// the reason names the unmeasured certificate chain.
-func TestHelperPython312FallbackMissingMechanismStaysInconclusive(t *testing.T) {
+// TestHelperPython312MissingMechanismStaysInconclusive keeps the fail-closed
+// host shape: no chain API and no openssl client on PATH leaves the chain
+// unmeasured, the completed Python negotiation retained, and the row
+// inconclusive for both profiles.
+func TestHelperPython312MissingMechanismStaysInconclusive(t *testing.T) {
 	peer, caFile := startScriptPeer(t, scanFixtureDomain, nil)
 	host, port := scriptPeerAddress(t, peer.Listener.Addr().String())
 	for _, profile := range []string{EngineProfileLegacy, EngineProfileModernPQ} {
 		t.Run(profile, func(t *testing.T) {
 			measurement := runMeasureHelper(t, python312NoOpensslPrefix, host, port, profile, caFile, scanFixtureAddress)
 			if measurement.CertChainBytes != nil {
-				t.Fatalf("measurement = %+v, want no chain size without the fallback mechanism", measurement)
+				t.Fatalf("measurement = %+v, want no chain size without the client", measurement)
 			}
 			if measurement.Status != "tls_failed" || measurement.Failure != "tls_unavailable" ||
 				!measurement.NegotiationMeasured || !measurement.TLS13 || !measurement.ALPNH2 {
 				t.Fatalf("measurement = %+v, want inconclusive tls_unavailable with the completed negotiation recorded", measurement)
 			}
-			if !strings.Contains(measurement.Reason, "certificate chain") {
-				t.Fatalf("reason = %q, want the unmeasured certificate chain named", measurement.Reason)
+			if profile == EngineProfileModernPQ && !measurement.GroupUnobserved {
+				t.Fatalf("modern_pq measurement = %+v, want the allowed unobserved group descriptor", measurement)
 			}
-			class := deriveCompatibility(profile, measurement.Status, []AddressMeasurement{measurement})
-			if class != CompatibilityUnknownCapability || class.Rejected() || class == CompatibilityCompatible {
-				t.Fatalf("class = %q, want unknown capability (inconclusive, never compatible or rejected)", class)
-			}
-			options := stubScanOptions(t, &stubDeployment{
-				resolve: func(context.Context, string) (ResolveObservation, error) {
-					return answerObservation([]netip.Addr{scanFixtureAddress}), nil
-				},
-				measure: func(context.Context, string, netip.Addr, time.Duration) (AddressMeasurement, error) {
-					return measurement, nil
-				},
-			}, scanFixtureDomain)
-			options.EngineProfile = profile
-			report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), options)
-			if err != nil || report == nil || len(report.Results) != 1 {
-				t.Fatalf("report=%+v err=%v", report, err)
-			}
-			row := report.Results[0]
-			if row.Status == "ok" || row.Compatibility != CompatibilityUnknownCapability ||
-				row.Compatibility.Rejected() || report.Outcome == OutcomeMeasured || report.Outcome == OutcomeNoCompatibleTarget {
-				t.Fatalf("row = %+v outcome = %s, want a non-selectable inconclusive row", row, report.Outcome)
-			}
+			requireInconclusiveRow(t, profile, measurement)
 		})
 	}
 }
 
-type opensslSample struct {
-	protocol string
-	alpn     string
-	verify   string
-	certs    [][]byte
-}
-
-func opensslSampleOutput(sample opensslSample) string {
-	var out strings.Builder
-	out.WriteString("CONNECTED(00000003)\n---\nCertificate chain\n")
-	for index, der := range sample.certs {
-		out.WriteString(fmt.Sprintf(" %d s:CN=fixture.test\n", index))
-		out.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+// TestHelperPython312ClientExchangeTimeoutStaysBounded keeps the host-client
+// deciding exchange inside the helper deadline: a silent TLS peer is killed
+// at the budget, the reply is a bounded tls_timeout transport observation with
+// no chain or negotiation claim, and no compatibility verdict is produced.
+func TestHelperPython312ClientExchangeTimeoutStaysBounded(t *testing.T) {
+	requireHostOpenssl(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen silent peer: %v", err)
 	}
-	if sample.protocol != "" {
-		out.WriteString(fmt.Sprintf("New, %s, Cipher is TLS_AES_256_GCM_SHA384\n", sample.protocol))
-	}
-	if sample.alpn != "" {
-		out.WriteString("ALPN protocol: " + sample.alpn + "\n")
-	}
-	if sample.verify != "" {
-		out.WriteString(sample.verify + "\n")
-	}
-	out.WriteString("---\n")
-	return out.String()
-}
-
-// TestHelperPython312FallbackRequiresVerifiedProfileShapedHandshake drives the
-// fallback against a stub openssl client that returns a presented chain inside
-// output which is not a verified TLS 1.3 h2 handshake. None of those outputs
-// may be accepted as chain evidence; only the verified profile-shaped output
-// is measured.
-func TestHelperPython312FallbackRequiresVerifiedProfileShapedHandshake(t *testing.T) {
-	peer, caFile := startScriptPeer(t, scanFixtureDomain, nil)
-	host, port := scriptPeerAddress(t, peer.Listener.Addr().String())
-	certificate, _, caDER := generateTestCertificateDetails(t, scanFixtureDomain)
-	leafDER := certificate.Certificate[0]
-	chainDER := len(leafDER) + len(caDER)
-	certs := [][]byte{leafDER, caDER}
-
-	runStub := func(t *testing.T, output string, exitCode int) AddressMeasurement {
-		t.Helper()
-		dir := t.TempDir()
-		outPath := filepath.Join(dir, "openssl.out")
-		if err := os.WriteFile(outPath, []byte(output), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		stubPath := filepath.Join(dir, "openssl")
-		script := fmt.Sprintf("#!/bin/sh\ncat %q\nexit %d\n", outPath, exitCode)
-		if err := os.WriteFile(stubPath, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		prefix := python312StackPrefix + fmt.Sprintf("import shutil as _shutil\n_shutil.which = lambda name: %q\n", stubPath)
-		return runMeasureHelper(t, prefix, host, port, EngineProfileLegacy, caFile, netip.MustParseAddr(host))
-	}
-
-	for _, tc := range []struct {
-		name      string
-		sample    opensslSample
-		exitCode  int
-		wantChain bool
-	}{
-		{
-			name:      "verified TLS 1.3 h2 chain is measured",
-			sample:    opensslSample{protocol: "TLSv1.3", alpn: "h2", verify: "Verify return code: 0 (ok)", certs: certs},
-			wantChain: true,
-		},
-		{
-			name:   "hostname mismatch verification failure is not measured",
-			sample: opensslSample{protocol: "TLSv1.3", alpn: "h2", verify: "Verify return code: 62 (hostname mismatch)", certs: certs},
-		},
-		{
-			name:   "untrusted chain verification failure is not measured",
-			sample: opensslSample{protocol: "TLSv1.3", alpn: "h2", verify: "Verify return code: 20 (unable to get local issuer certificate)", certs: certs},
-		},
-		{
-			name:   "missing verification line is not measured",
-			sample: opensslSample{protocol: "TLSv1.3", alpn: "h2", certs: certs},
-		},
-		{
-			name:   "wrong ALPN is not measured",
-			sample: opensslSample{protocol: "TLSv1.3", alpn: "http/1.1", verify: "Verify return code: 0 (ok)", certs: certs},
-		},
-		{
-			name:   "TLS 1.2 protocol is not measured",
-			sample: opensslSample{protocol: "TLSv1.2", alpn: "h2", verify: "Verify return code: 0 (ok)", certs: certs},
-		},
-		{
-			name:     "nonzero openssl exit is not measured",
-			sample:   opensslSample{protocol: "TLSv1.3", alpn: "h2", verify: "Verify return code: 0 (ok)", certs: certs},
-			exitCode: 1,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			measurement := runStub(t, opensslSampleOutput(tc.sample), tc.exitCode)
-			if tc.wantChain {
-				if measurement.Status != "ok" || measurement.CertChainBytes == nil || *measurement.CertChainBytes != chainDER {
-					t.Fatalf("measurement = %+v, want ok with the %d-byte presented chain", measurement, chainDER)
-				}
-				if class := deriveCompatibility(EngineProfileLegacy, measurement.Status, []AddressMeasurement{measurement}); class != CompatibilityCompatible {
-					t.Fatalf("compatibility = %q, want compatible", class)
-				}
+	var mu sync.Mutex
+	var held []net.Conn
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
 				return
 			}
-			if measurement.CertChainBytes != nil {
-				t.Fatalf("measurement = %+v, want no chain size from unverified or wrong-profile openssl output", measurement)
-			}
-			if measurement.Status != "tls_failed" || measurement.Failure != "tls_unavailable" || !measurement.NegotiationMeasured {
-				t.Fatalf("measurement = %+v, want inconclusive tls_unavailable with the deciding negotiation retained", measurement)
-			}
-			if !strings.Contains(measurement.Reason, "certificate chain") {
-				t.Fatalf("reason = %q, want the unmeasured certificate chain named", measurement.Reason)
-			}
-			class := deriveCompatibility(EngineProfileLegacy, measurement.Status, []AddressMeasurement{measurement})
-			if class != CompatibilityUnknownCapability || class.Rejected() || class == CompatibilityCompatible {
-				t.Fatalf("compatibility = %q, want unknown capability (never compatible or rejected)", class)
-			}
-		})
+			mu.Lock()
+			held = append(held, conn)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		listener.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range held {
+			conn.Close()
+		}
+	})
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
 	}
+	start := time.Now()
+	raw, code := runDeploymentScriptSource(t, python312StackPrefix+deploymentProbeSource,
+		[]string{"measure", scanFixtureDomain, host, port, EngineProfileLegacy, "700"}, nil, "")
+	elapsed := time.Since(start)
+	if code != 0 {
+		t.Fatalf("helper exit=%d stdout=%q", code, raw)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("silent-peer deciding exchange took %s, want it bounded near the 700 ms budget", elapsed)
+	}
+	measurement, err := parseMeasureReply([]byte(strings.TrimSpace(raw)), scanFixtureAddress)
+	if err != nil {
+		t.Fatalf("parse helper reply: %v (%s)", err, raw)
+	}
+	if measurement.Status != "tls_failed" || measurement.Failure != "tls_timeout" ||
+		measurement.CertChainBytes != nil || measurement.NegotiationMeasured ||
+		measurement.ConnectMS == nil || measurement.TLSMS != nil || measurement.TLS13 || measurement.ALPNH2 {
+		t.Fatalf("measurement = %+v, want a bounded tls_timeout transport observation without chain or negotiation", measurement)
+	}
+	class := deriveCompatibility(EngineProfileLegacy, measurement.Status, []AddressMeasurement{measurement})
+	if class != CompatibilityTransportFailure || class == CompatibilityCompatible {
+		t.Fatalf("class = %q, want transport failure (never compatible)", class)
+	}
+	row, _ := python312Row(t, EngineProfileLegacy, measurement)
+	if row.Status == "ok" || row.Compatibility == CompatibilityCompatible || row.CertChainBytes != nil {
+		t.Fatalf("row = %+v, want a non-compatible row without a chain", row)
+	}
+}
+
+// TestHelperPython312OverLimitChainKeepsBudgetPerProfile runs the deciding
+// host-client exchange against a leaf between the two profile budgets:
+// legacy rejects the measured over-budget chain conclusively, while a
+// hybrid-capable host client measures it for modern_pq.
+func TestHelperPython312OverLimitChainKeepsBudgetPerProfile(t *testing.T) {
+	requireHostOpenssl(t)
+	peer, caFile := startLargeChainPeer(t, scanFixtureDomain)
+	presented := len(peer.TLS.Certificates[0].Certificate[0])
+	if presented <= legacyMaxChainBytes || presented >= modernPQMaxChainBytes {
+		t.Fatalf("fixture presented leaf = %d bytes, want strictly between %d and %d", presented, legacyMaxChainBytes, modernPQMaxChainBytes)
+	}
+	measurement := measurePeer(t, python312StackPrefix, EngineProfileLegacy, peer.Listener.Addr().String(), caFile)
+	if measurement.Status != "ok" || measurement.CertChainBytes == nil || *measurement.CertChainBytes != presented {
+		t.Fatalf("legacy measurement = %+v, want ok with the %d-byte presented leaf", measurement, presented)
+	}
+	row, _ := python312Row(t, EngineProfileLegacy, measurement)
+	if row.Compatibility != CompatibilityProtocolIncompatible || !row.Compatibility.Rejected() {
+		t.Fatalf("legacy row = %+v, want the over-budget chain conclusively rejected", row)
+	}
+	if hostOpensslSupportsHybrid(t) {
+		modern := measurePeer(t, python312StackPrefix, EngineProfileModernPQ, peer.Listener.Addr().String(), caFile)
+		if modern.Status != "ok" || modern.CertChainBytes == nil || *modern.CertChainBytes != presented {
+			t.Fatalf("modern measurement = %+v, want ok with the %d-byte presented leaf", modern, presented)
+		}
+		modernRow, report := python312Row(t, EngineProfileModernPQ, modern)
+		if modernRow.Status != "ok" || modernRow.Compatibility != CompatibilityCompatible || report.Outcome != OutcomeMeasured {
+			t.Fatalf("modern row = %+v outcome = %s, want a compatible row under the 17 KiB budget", modernRow, report.Outcome)
+		}
+		return
+	}
+	modern := measurePeer(t, python312StackPrefix, EngineProfileModernPQ, peer.Listener.Addr().String(), caFile)
+	if modern.Status != "tls_failed" || modern.Failure != "tls_unavailable" || modern.CertChainBytes != nil {
+		t.Fatalf("modern measurement without a hybrid-capable host client = %+v, want fail-closed tls_unavailable without a chain", modern)
+	}
+	requireInconclusiveRow(t, EngineProfileModernPQ, modern)
 }

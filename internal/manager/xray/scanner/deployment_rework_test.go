@@ -151,6 +151,8 @@ func TestDeploymentHelperNoRouteKeepsHealthyIPv4Evidence(t *testing.T) {
 const retryTimingPrefix = `import socket as _socket
 import ssl as _ssl
 import time as _time
+if not hasattr(_ssl.SSLSocket, "get_unverified_chain"):
+    _ssl.SSLSocket.get_unverified_chain = lambda self: []
 
 class _Clock:
     now = 0.0

@@ -1,18 +1,19 @@
 package scanner
 
 // deploymentProbeSource is the bounded, read-only helper executed inside the
-// deployment environment through SSH exec. It performs only DNS resolution,
-// TCP connect and a TLS handshake; it writes no files, starts no service and
-// downloads nothing. A Python stack below 3.13 has no SSLSocket
-// get_unverified_chain(), so the deciding handshake measures the presented
-// certificate chain through the host's openssl s_client with fixed arguments
-// and fails closed when that client is absent. The helper source is delivered
-// on standard input, so no temporary script file is created on the host.
+// deployment environment through SSH exec: DNS resolution, TCP connect and a
+// TLS handshake only; it writes no files, starts no service and downloads
+// nothing. Below Python 3.13 the host's openssl client performs the single
+// deciding profile-shaped exchange and measures its own presented chain; the
+// helper source is delivered on standard input, so no temporary script file
+// is created on the host.
 const deploymentProbeSource = `import base64
 import errno
 import ipaddress
 import json
 import os
+import pty
+import select
 import shutil
 import signal
 import socket
@@ -27,8 +28,15 @@ DEFAULT_PORT = 443
 DEFAULT_TIMEOUT_MS = 5000
 MAX_TIMEOUT_MS = 30000
 HELPER_LIFESPAN_GRACE_MS = 200
+X25519_GROUP_ID = 0x001D
 HYBRID_GROUP_ID = 0x11EC
 PROFILES = ("legacy", "modern_pq")
+# Effective ClientHello offer per profile, compared with the ClientHello the
+# host client actually sent: classical X25519 only, or hybrid plus fallback.
+OPENSSL_PROFILE_OFFERS = {
+    "legacy": {"groups": [X25519_GROUP_ID], "argv": "X25519"},
+    "modern_pq": {"groups": [HYBRID_GROUP_ID, X25519_GROUP_ID], "argv": "X25519MLKEM768:X25519"},
+}
 # Per-profile criteria a completed deciding handshake must carry before this
 # helper reports status "ok". Both profiles mirror the presented chain inside a
 # bounded handshake buffer, so both require its measured size. The accepted
@@ -176,11 +184,8 @@ def cert_failure_kind(exc):
 def certificate_chain_bytes(tls_sock):
     # The presented chain's DER length (what the peer sent), absent when this
     # host stack cannot report it. get_verified_chain() is the verifier's
-    # rebuilt trust chain, not the presented chain, so it is not used as the
-    # budget measurement. get_unverified_chain() exists only from Python 3.13;
-    # the deciding handshake falls back to the host's openssl client when it
-    # is absent, and an absent measurement stays missing required evidence so
-    # the completed handshake is reported inconclusive, never ok.
+    # rebuilt trust chain, not the presented chain; an absent measurement
+    # stays missing required evidence, never ok.
     try:
         chain = tls_sock.get_unverified_chain()
     except (AttributeError, ssl.SSLError, ValueError):
@@ -200,101 +205,175 @@ def certificate_chain_bytes(tls_sock):
     return total or None
 
 
-def parse_openssl_chain_output(output):
-    # Parse openssl s_client -showcerts stdout. Only output of a verified,
-    # profile-shaped handshake contributes a presented chain: TLS 1.3, ALPN
-    # h2 and a successful chain and hostname verification (the invocation
-    # requires both and passes -verify_return_error). Anything else is no
-    # measurement: a rejected or unverified chain must never be reported.
-    lines = output.decode("ascii", "replace").splitlines()
-    verified = False
-    alpn_h2 = False
-    tls13 = False
-    total = 0
-    index = 0
-    while index < len(lines):
-        line = lines[index].strip()
-        index += 1
-        if line.startswith("Verify return code:"):
-            if line != "Verify return code: 0 (ok)":
-                return None
-            verified = True
-        elif line == "ALPN protocol: h2":
-            alpn_h2 = True
-        elif line.startswith("New, TLSv1.3,"):
-            tls13 = True
-        elif line == "-----BEGIN CERTIFICATE-----":
-            body = []
-            while index < len(lines) and lines[index].strip() != "-----END CERTIFICATE-----":
-                body.append(lines[index].strip())
-                index += 1
-            if index >= len(lines):
-                return None
-            index += 1
-            try:
-                der = base64.b64decode("".join(body), validate=True)
-            except ValueError:
-                return None
-            if not der:
-                return None
-            total += len(der)
-    if not (verified and alpn_h2 and tls13) or total <= 0:
-        return None
-    if total > MAX_CERT_CHAIN_BYTES:
-        return MAX_CERT_CHAIN_BYTES
-    return total
+def has_native_chain_api():
+    # Python 3.13+ exposes the presented chain on its own TLS socket. Older
+    # stacks cannot, so only the host client exchange can measure the chain.
+    return hasattr(ssl.SSLSocket, "get_unverified_chain")
 
 
-def openssl_certificate_chain_bytes(host, address, port, deadline, curve):
-    # Python below 3.13 has no SSLSocket.get_unverified_chain(). Measure the
-    # chain the peer presents to a handshake shaped like the deciding one:
-    # same endpoint, SNI, ALPN offer, TLS 1.3 minimum and group constraint.
-    # The host's own openssl client is used as it stands; nothing is installed
-    # and no system configuration is changed. The tool must be present at
-    # probe time and verify the chain and hostname itself, and its handshake
-    # must select TLS 1.3 and ALPN h2 (parse_openssl_chain_output); otherwise
-    # no chain size is reported and the required evidence stays missing. The
-    # reply's connect/tls durations remain the deciding Python handshake's.
-    if curve not in ("X25519", None) or not host or host.startswith("-"):
-        return None
-    executable = shutil.which("openssl")
-    if not executable:
-        return None
-    budget = deadline - time.monotonic() - 0.05
-    if budget <= 0.05:
-        return None
-    target = "[%s]:%d" % (address, port) if ":" in address else "%s:%d" % (address, port)
-    argv = [
-        executable,
-        "s_client",
-        "-connect",
-        target,
-        "-servername",
-        host,
-        "-verify_hostname",
-        host,
-        "-verify_return_error",
-        "-showcerts",
-        "-alpn",
-        "h2,http/1.1",
-        "-tls1_3",
-    ]
-    if curve:
-        argv += ["-groups", curve]
+def run_openssl_stream(argv, budget):
+    # Run the host openssl client with stdout on a pseudo-terminal so its line
+    # output streams with an observed timestamp for each line. The child is
+    # killed and reaped at the budget; no output is read past it.
     try:
-        completed = subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=budget,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        master, slave = pty.openpty()
+    except OSError:
+        return False, None, False, []
+    start = time.monotonic()
+    deadline = start + budget
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, close_fds=True)
+    except OSError:
+        os.close(master)
+        os.close(slave)
+        return False, None, False, []
+    os.close(slave)
+    lines = []
+    pending = b""
+    timed_out = False
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                ready, _, _ = select.select([master], [], [], min(remaining, 0.05))
+            except OSError:
+                break
+            if not ready:
+                if process.poll() is not None: break
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk: break
+            pending += chunk
+            while b"\n" in pending:
+                raw, pending = pending.split(b"\n", 1)
+                lines.append((time.monotonic() - start, raw.rstrip(b"\r").decode("utf-8", "replace")))
+        if pending:
+            lines.append((time.monotonic() - start, pending.rstrip(b"\r").decode("utf-8", "replace")))
+    finally:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        os.close(master)
+    connected = any(text.startswith("CONNECTED(") for _, text in lines)
+    return (connected, None, True, lines) if timed_out else (connected, process.returncode, False, lines)
+
+
+def parse_openssl_exchange(lines, host, profile):
+    # One host openssl client exchange supplies every field of the deciding
+    # observation: the effective ClientHello offer from its own -msg output,
+    # the verified TLS 1.3 / ALPN h2 / group result and the chain DER total it
+    # presented on that same connection. Anything unproven is no measurement.
+    spec = OPENSSL_PROFILE_OFFERS[profile]
+    connected_at = handshake_at = None
+    tls13 = alpn_h2 = verified = peername = False
+    group = client_hello = pem = collecting = None
+    expected = chain_total = 0
+    hexdigits = "0123456789abcdefABCDEF"
+    for stamp, raw in lines:
+        text = raw.strip()
+        if pem is not None:
+            if text == "-----END CERTIFICATE-----":
+                try:
+                    der = base64.b64decode("".join(pem), validate=True)
+                except ValueError:
+                    return None
+                pem = None
+                if not der:
+                    return None
+                chain_total += len(der)
+            else:
+                pem.append(text)
+            continue
+        if collecting is not None:
+            tokens = text.split()
+            if tokens and all(len(token) == 2 and all(c in hexdigits for c in token) for token in tokens):
+                collecting.extend(int(token, 16) for token in tokens)
+                if len(collecting) >= expected:
+                    client_hello = bytes(collecting[:expected])
+                    collecting = None
+                continue
+            collecting = None
+        if text == "-----BEGIN CERTIFICATE-----":
+            pem = []
+        elif text.startswith("CONNECTED(") and connected_at is None:
+            connected_at = stamp
+        elif text.startswith(">>>") and text.endswith("ClientHello") and client_hello is None:
+            at = text.find("Handshake [length ")
+            try:
+                expected = int(text[at + len("Handshake [length "):].split("]", 1)[0], 16) if at >= 0 else 0
+            except ValueError:
+                expected = 0
+            if expected > 0:
+                collecting = bytearray()
+        elif text.startswith("SSL handshake has read ") and handshake_at is None:
+            handshake_at = stamp
+        elif text.startswith("New, TLSv1.3,"):
+            tls13 = True
+        elif text == "ALPN protocol: h2":
+            alpn_h2 = True
+        elif text.startswith("Verify return code:"):
+            verified = text == "Verify return code: 0 (ok)"
+        elif text.startswith("Verified peername:"):
+            peername = text.split(":", 1)[1].strip() == host
+        elif text.startswith(("Server Temp Key:", "Peer Temp Key:")):
+            group = text.split(":", 1)[1].split(",", 1)[0].strip()
+        elif text.startswith("Negotiated TLS1.3 group:"):
+            group = text.split(":", 1)[1].strip()
+    # Every field above is proven by the same exchange; otherwise no measurement.
+    if pem is not None or collecting is not None or client_hello is None:
         return None
-    if completed.returncode != 0:
+    offer = parse_client_hello(client_hello)
+    if offer is None or offer["groups"] != spec["groups"] or offer["versions"] != [0x0304]:
         return None
-    return parse_openssl_chain_output(completed.stdout)
+    if offer["alpn"] != ["h2", "http/1.1"] or offer["server_name"] != host:
+        return None
+    if not (verified and peername and tls13 and alpn_h2):
+        return None
+    if (profile == "legacy" and group != "X25519") or chain_total <= 0 or connected_at is None or handshake_at is None:
+        return None
+    return {"connected": True,
+            "connect_ms": max(0, int(round(connected_at * 1000))),
+            "tls_ms": max(0, int(round((handshake_at - connected_at) * 1000))),
+            "version": "TLSv1.3", "alpn": "h2", "cert_valid": True,
+            "cert_chain_bytes": min(chain_total, MAX_CERT_CHAIN_BYTES)}
+
+
+def openssl_profile_exchange(host, address, port, deadline, profile):
+    # One deciding exchange through the host openssl client when the Python
+    # stack cannot report its presented chain (below 3.13): fixed argv, no
+    # shell, read-only; the client verifies chain and hostname itself and the
+    # exchange is bounded by the remaining helper deadline. Returns
+    # (attempted, timed_out, connect_ms, result); attempted is true only after
+    # the client reached a TCP connection, so a client that cannot even
+    # configure the profile offer is not counted as a failed exchange.
+    spec = OPENSSL_PROFILE_OFFERS.get(profile)
+    executable = shutil.which("openssl")
+    budget = deadline - time.monotonic() - 0.05
+    if not executable or spec is None or not host or host.startswith("-") or budget <= 0.05:
+        return False, False, None, None
+    target = "[%s]:%d" % (address, port) if ":" in address else "%s:%d" % (address, port)
+    argv = [executable, "s_client", "-msg", "-connect", target, "-servername", host,
+            "-verify_hostname", host, "-verify_return_error", "-showcerts",
+            "-alpn", "h2,http/1.1", "-tls1_3", "-groups", spec["argv"]]
+    connected, returncode, timed_out, lines = run_openssl_stream(argv, budget)
+    if not connected:
+        return False, timed_out, None, None
+    connect_ms = next((max(0, int(round(stamp * 1000))) for stamp, text in lines if text.startswith("CONNECTED(")), None)
+    if timed_out or returncode != 0:
+        return True, timed_out, connect_ms, None
+    return True, False, connect_ms, parse_openssl_exchange(lines, host, profile)
 
 
 def build_tls_context(min_version, curve):
@@ -306,66 +385,86 @@ def build_tls_context(min_version, curve):
     return context
 
 
-def client_hello_supported_groups(data):
-    # The record layer carries one handshake stream; the first handshake
-    # message is the ClientHello and extension 10 lists the offered groups.
-    handshake = bytearray()
-    offset = 0
-    while offset + 5 <= len(data):
-        record_type = data[offset]
-        length = int.from_bytes(data[offset + 3:offset + 5], "big")
-        if offset + 5 + length > len(data):
-            break
-        if record_type == 22:
-            handshake += data[offset + 5:offset + 5 + length]
-            if len(handshake) >= 4:
-                if len(handshake) >= 4 + int.from_bytes(handshake[1:4], "big"):
-                    break
-        offset += 5 + length
-    if len(handshake) < 4 or handshake[0] != 1:
-        return None
+def parse_client_hello(handshake):
+    # Parse one TLS ClientHello handshake message into the offer fields the
+    # profile comparison needs: offered groups, supported versions, ALPN list
+    # and SNI name. Missing or malformed fields stay None.
+    if len(handshake) < 4 or handshake[0] != 1: return None
     body = handshake[4:4 + int.from_bytes(handshake[1:4], "big")]
-    if len(body) < 35:
+    if len(body) < 35: return None
+    offer = {"groups": None, "alpn": None, "versions": None, "server_name": None}
+    cipher_end = 35 + body[34]
+    if cipher_end + 2 > len(body): return None
+    compressed = cipher_end + 2 + int.from_bytes(body[cipher_end:cipher_end + 2], "big")
+    if compressed >= len(body):
         return None
-    position = 34
-    position += 1 + body[position]
+    position = compressed + 1 + body[compressed]
     if position + 2 > len(body):
         return None
-    position += 2 + int.from_bytes(body[position:position + 2], "big")
-    if position >= len(body):
-        return None
-    position += 1 + body[position]
-    if position + 2 > len(body):
-        return None
-    extensions_length = int.from_bytes(body[position:position + 2], "big")
+    end = min(len(body), position + 2 + int.from_bytes(body[position:position + 2], "big"))
     position += 2
-    end = min(len(body), position + extensions_length)
     while position + 4 <= end:
-        extension_type = int.from_bytes(body[position:position + 2], "big")
-        extension_length = int.from_bytes(body[position + 2:position + 4], "big")
-        position += 4
-        extension = body[position:position + extension_length]
-        position += extension_length
-        if extension_type == 10 and len(extension) >= 2:
-            groups_length = int.from_bytes(extension[:2], "big")
-            groups = []
+        kind = int.from_bytes(body[position:position + 2], "big")
+        size = int.from_bytes(body[position + 2:position + 4], "big")
+        extension = body[position + 4:position + 4 + size]
+        position += 4 + size
+        if len(extension) != size:
+            return None
+        if kind == 10 and len(extension) >= 2:
+            total = int.from_bytes(extension[:2], "big")
+            if total % 2 or 2 + total > len(extension):
+                return None
+            offer["groups"] = [int.from_bytes(extension[i:i + 2], "big") for i in range(2, 2 + total, 2)]
+        elif kind == 43 and len(extension) >= 2:
+            total = extension[0]
+            if total % 2 or 1 + total > len(extension):
+                return None
+            offer["versions"] = [int.from_bytes(extension[i:i + 2], "big") for i in range(1, 1 + total, 2)]
+        elif kind == 16 and len(extension) >= 2:
+            total = int.from_bytes(extension[:2], "big")
+            if 2 + total > len(extension):
+                return None
+            protocols = []
             index = 2
-            limit = min(len(extension), 2 + groups_length)
-            while index + 2 <= limit:
-                groups.append(int.from_bytes(extension[index:index + 2], "big"))
-                index += 2
-            return groups
-    return None
+            while index < 2 + total:
+                length = extension[index]
+                index += 1
+                if length == 0 or index + length > 2 + total:
+                    return None
+                try:
+                    protocols.append(extension[index:index + length].decode("ascii"))
+                except UnicodeDecodeError:
+                    return None
+                index += length
+            offer["alpn"] = protocols
+        elif kind == 0 and len(extension) >= 2:
+            total = int.from_bytes(extension[:2], "big")
+            if 2 + total > len(extension):
+                return None
+            index = 2
+            while index + 3 <= 2 + total:
+                name_kind = extension[index]
+                length = int.from_bytes(extension[index + 1:index + 3], "big")
+                index += 3
+                if index + length > 2 + total:
+                    return None
+                if name_kind == 0:
+                    try:
+                        offer["server_name"] = extension[index:index + length].decode("ascii")
+                    except UnicodeDecodeError:
+                        return None
+                    break
+                index += length
+    return offer
 
 
 def client_hello_groups(context, host):
     # Ask this exact context which groups it puts in its ClientHello, through
     # in-memory BIOs: no socket, no file and no network traffic. No peer
     # answers, so the expected outcome is the handshake waiting for input.
-    incoming = ssl.MemoryBIO()
     outgoing = ssl.MemoryBIO()
     try:
-        stream = context.wrap_bio(incoming, outgoing, server_hostname=host)
+        stream = context.wrap_bio(ssl.MemoryBIO(), outgoing, server_hostname=host)
         try:
             stream.do_handshake()
         except (ssl.SSLError, ValueError):
@@ -373,7 +472,19 @@ def client_hello_groups(context, host):
         data = outgoing.read()
     except (ssl.SSLError, ValueError, AttributeError):
         return None
-    return client_hello_supported_groups(data)
+    handshake = bytearray()
+    offset = 0
+    while offset + 5 <= len(data):
+        length = int.from_bytes(data[offset + 3:offset + 5], "big")
+        if offset + 5 + length > len(data):
+            break
+        if data[offset] == 22:
+            handshake += data[offset + 5:offset + 5 + length]
+            if len(handshake) >= 4 and len(handshake) >= 4 + int.from_bytes(handshake[1:4], "big"):
+                break
+        offset += 5 + length
+    offer = parse_client_hello(bytes(handshake))
+    return None if offer is None else offer["groups"]
 
 
 def host_offers_hybrid_group(host):
@@ -394,7 +505,7 @@ def host_offers_hybrid_group(host):
     return groups is not None and HYBRID_GROUP_ID in groups
 
 
-def connect_and_handshake(host, address, family, port, deadline, curve, min_version, chain_fallback=False):
+def connect_and_handshake(host, address, family, port, deadline, curve, min_version):
     outcome = {"connected": False}
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
@@ -465,12 +576,6 @@ def connect_and_handshake(host, address, family, port, deadline, curve, min_vers
                 tls_sock.close()
             except OSError:
                 pass
-        if chain_bytes is None and chain_fallback:
-            # Only the deciding profile-shaped handshake may take its
-            # presented chain from the host's openssl client (Python below
-            # 3.13); the completed Python handshake above is still the sole
-            # source of the negotiation evidence and timing.
-            chain_bytes = openssl_certificate_chain_bytes(host, address, port, deadline, curve)
         if chain_bytes:
             outcome["cert_chain_bytes"] = chain_bytes
         return outcome
@@ -654,13 +759,26 @@ def measure(host, address_text, port_text, profile, timeout_text):
         emit(reply)
         return 0
 
+    # Below Python 3.13 the host client runs the one deciding profile-shaped
+    # exchange; when it cannot evidence it, the chain stays unmeasured below.
+    attempts = 0
+    if not has_native_chain_api():
+        attempted, timed_out, connect_ms, measured = openssl_profile_exchange(host, str(ip), port, deadline, profile)
+        attempts += 1 if attempted else 0
+        if measured is not None:
+            reply["connect_ms"] = measured["connect_ms"]
+            curve = "X25519" if profile == "legacy" else None
+            emit(settle_handshake(reply, measured, curve, attempts, profile))
+            return 0
+        if timed_out and connect_ms is not None:
+            reply["connect_ms"] = connect_ms
+            emit(record_failure(reply, {"failure": "tls_timeout", "connected": True, "connect_ms": connect_ms}, attempts))
+            return 0
+
     # The gate offer is the classical X25519 group both profiles accept; it is
     # the one group this host stack can name explicitly.
-    attempts = 1
-    gate = connect_and_handshake(
-        host, str(ip), family, port, deadline, "X25519", ssl.TLSVersion.TLSv1_3,
-        chain_fallback=profile == "legacy",
-    )
+    attempts += 1
+    gate = connect_and_handshake(host, str(ip), family, port, deadline, "X25519", ssl.TLSVersion.TLSv1_3)
     if not gate.get("connected"):
         emit(record_failure(reply, gate, attempts))
         return 0
@@ -719,10 +837,7 @@ def measure(host, address_text, port_text, profile, timeout_text):
         )
         return 0
     attempts += 1
-    hybrid = connect_and_handshake(
-        host, str(ip), family, port, deadline, None, ssl.TLSVersion.TLSv1_3,
-        chain_fallback=True,
-    )
+    hybrid = connect_and_handshake(host, str(ip), family, port, deadline, None, ssl.TLSVersion.TLSv1_3)
     if not hybrid.get("connected"):
         emit(record_failure(reply, hybrid, attempts, retry=True))
         return 0

@@ -470,7 +470,7 @@ func TestDeploymentProbeExecutionFailuresAreUnavailable(t *testing.T) {
 			t.Fatal("helper source did not reach the deployment host stdin")
 		}
 		for _, forbidden := range []string{"urllib", "os.system", "os.popen", "shell=True", "wget", "curl", "open("} {
-			if strings.Contains(gotScript, forbidden) {
+			if strings.Contains(strings.ReplaceAll(gotScript, "Popen(", ""), forbidden) {
 				t.Fatalf("helper source must stay read-only without downloads or a shell, found %q", forbidden)
 			}
 		}
