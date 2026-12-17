@@ -21,6 +21,8 @@ DEFAULT_PORT = 443
 DEFAULT_TIMEOUT_MS = 5000
 MAX_TIMEOUT_MS = 30000
 HELPER_LIFESPAN_GRACE_MS = 200
+PROFILES = ("legacy", "modern_pq")
+MAX_CERT_CHAIN_BYTES = 65536
 FAMILY_UNSUPPORTED_ERRNOS = {
     errno.EAFNOSUPPORT,
     errno.EPROTONOSUPPORT,
@@ -130,7 +132,49 @@ def elapsed_ms(start):
     return max(0, int(round((time.monotonic() - start) * 1000)))
 
 
-def connect_and_handshake(host, address, family, port, deadline, curve):
+def cert_failure_kind(exc):
+    # A closed vocabulary for the verifier's own message; an unrecognized
+    # message records no kind instead of guessing one.
+    message = (getattr(exc, "verify_message", "") or "").lower()
+    if "expired" in message:
+        return "expired"
+    if "hostname mismatch" in message or "ip address mismatch" in message:
+        return "hostname"
+    for marker in (
+        "self-signed",
+        "self signed",
+        "unable to get local issuer",
+        "unable to get issuer certificate",
+        "unable to verify the first certificate",
+        "unknown ca",
+        "certificate signature failure",
+    ):
+        if marker in message:
+            return "untrusted"
+    return ""
+
+
+def certificate_chain_bytes(tls_sock):
+    # The verified chain's DER length, bounded; absent when the host stack
+    # cannot report it or it exceeds the bound.
+    try:
+        chain = tls_sock.get_verified_chain()
+    except (AttributeError, ssl.SSLError, ValueError):
+        return None
+    if not chain:
+        return None
+    total = 0
+    for certificate in chain:
+        try:
+            total += len(certificate)
+        except TypeError:
+            return None
+        if total > MAX_CERT_CHAIN_BYTES:
+            return None
+    return total or None
+
+
+def connect_and_handshake(host, address, family, port, deadline, curve, min_version):
     outcome = {"connected": False}
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
@@ -163,7 +207,7 @@ def connect_and_handshake(host, address, family, port, deadline, curve):
         sock.settimeout(remaining)
         try:
             context = ssl.create_default_context()
-            context.minimum_version = ssl.TLSVersion.TLSv1_3
+            context.minimum_version = min_version
             context.set_alpn_protocols(["h2", "http/1.1"])
             if curve:
                 context.set_ecdh_curve(curve)
@@ -175,8 +219,11 @@ def connect_and_handshake(host, address, family, port, deadline, curve):
         try:
             tls_sock = context.wrap_socket(sock, server_hostname=host)
             sock = None
-        except ssl.SSLCertVerificationError:
+        except ssl.SSLCertVerificationError as exc:
             outcome["failure"] = "cert_verification_failed"
+            kind = cert_failure_kind(exc)
+            if kind:
+                outcome["cert_failure_kind"] = kind
             return outcome
         except ssl.SSLError:
             outcome["failure"] = "tls_alert"
@@ -195,6 +242,9 @@ def connect_and_handshake(host, address, family, port, deadline, curve):
                 outcome["cert_valid"] = bool(tls_sock.getpeercert())
             except (ssl.SSLError, ValueError):
                 outcome["cert_valid"] = False
+            chain_bytes = certificate_chain_bytes(tls_sock)
+            if chain_bytes:
+                outcome["cert_chain_bytes"] = chain_bytes
         finally:
             try:
                 tls_sock.close()
@@ -232,8 +282,95 @@ def base_reply(family, attempts):
     }
 
 
-def measure(host, address_text, port_text, timeout_text):
-    if not host or len(host) > 253:
+def record_observations(reply, result, curve, attempts):
+    version = result.get("version", "")
+    alpn = (result.get("alpn") or "")[:32]
+    reply.update(
+        {
+            "attempts": attempts,
+            "negotiation_measured": True,
+            "tls13": version == "TLSv1.3",
+            "cert_valid": bool(result.get("cert_valid")),
+            "alpn": alpn,
+            "alpn_h2": alpn == "h2",
+            "x25519": curve == "X25519",
+        }
+    )
+    if curve:
+        reply["curve"] = curve
+    if "tls_ms" in result:
+        reply["tls_ms"] = result["tls_ms"]
+    if "cert_chain_bytes" in result:
+        reply["cert_chain_bytes"] = result["cert_chain_bytes"]
+
+
+def settle_handshake(reply, result, curve, attempts):
+    record_observations(reply, result, curve, attempts)
+    if not reply["tls13"]:
+        reply.update({"status": "tls_failed", "failure": "tls_version"})
+    elif not reply["alpn_h2"]:
+        reply.update({"status": "tls_failed", "failure": "alpn_mismatch"})
+    else:
+        reply["status"] = "ok"
+    return reply
+
+
+def retry_failure_token(failure):
+    mapping = {
+        "connect_timeout": "retry_connect_timeout",
+        "connect_failed": "retry_connect_failed",
+        "family_unsupported": "retry_connect_failed",
+        "tls_timeout": "retry_tls_timeout",
+    }
+    return mapping.get(failure, "tls_handshake_failed")
+
+
+def record_failure(reply, result, attempts, retry=False):
+    failure = result.get("failure", "tls_handshake_failed")
+    reply["attempts"] = attempts
+    if failure == "cert_verification_failed":
+        reply.update({"status": "tls_failed", "failure": "cert_verification_failed"})
+        if result.get("cert_failure_kind"):
+            reply["cert_failure_kind"] = result["cert_failure_kind"]
+    elif failure == "family_unsupported":
+        if retry:
+            reply.update({"status": "tls_failed", "failure": "retry_connect_failed"})
+        else:
+            reply.update({"status": "family_unsupported", "failure": "family_unsupported"})
+    elif failure in ("connect_timeout", "connect_failed"):
+        reply.update({"status": "connect_failed", "failure": retry_failure_token(failure) if retry else failure})
+    elif retry:
+        reply.update({"status": "tls_failed", "failure": retry_failure_token(failure)})
+    else:
+        reply.update({"status": "tls_failed", "failure": failure_token(failure)})
+    return reply
+
+
+def record_curve_attribution(reply, result, attempts, baseline):
+    # The X25519-only offer did not negotiate. A prime256v1-only attribution
+    # handshake decides between a conclusive P-256 rejection and an
+    # inconclusive retry; baseline carries the last completed negotiation,
+    # if any, so an inconclusive retry still reports the evidence it observed.
+    reply["attempts"] = attempts
+    if result.get("connected"):
+        reply["connect_ms"] = result.get("connect_ms", reply.get("connect_ms", 0))
+    if result.get("connected") and result.get("version") == "TLSv1.3" and "tls_ms" in result:
+        record_observations(reply, result, "P-256", attempts)
+        if reply["alpn_h2"]:
+            reply.update({"status": "tls_failed", "failure": "curve_incompatible"})
+        else:
+            reply.update({"status": "tls_failed", "failure": "alpn_mismatch"})
+        return reply
+    if baseline is not None and "tls_ms" in baseline:
+        record_observations(reply, baseline, None, attempts)
+        reply.update({"status": "tls_failed", "failure": "x25519_retry_inconclusive", "curve_inconclusive": True})
+        return reply
+    reply.update({"status": "tls_failed", "failure": "tls_handshake_failed"})
+    return reply
+
+
+def measure(host, address_text, port_text, profile, timeout_text):
+    if not host or len(host) > 253 or profile not in PROFILES:
         emit({"status": "invalid_request"})
         return 2
     try:
@@ -261,94 +398,72 @@ def measure(host, address_text, port_text, timeout_text):
         emit(reply)
         return 0
 
-    first = connect_and_handshake(host, str(ip), family, port, deadline, "X25519")
-    if not first.get("connected"):
-        reply["attempts"] = 1
-        if first.get("failure") == "family_unsupported":
-            reply.update({"status": "family_unsupported", "failure": "family_unsupported"})
-        else:
-            reply.update({"status": "connect_failed", "failure": failure_token(first.get("failure"))})
-        emit(reply)
+    # The gate offer is the classical X25519 group both profiles accept; it is
+    # the one group this host stack can name explicitly.
+    attempts = 1
+    gate = connect_and_handshake(host, str(ip), family, port, deadline, "X25519", ssl.TLSVersion.TLSv1_3)
+    if not gate.get("connected"):
+        emit(record_failure(reply, gate, attempts))
         return 0
-    reply["connect_ms"] = first.get("connect_ms", 0)
-    reply["attempts"] = 1
+    reply["connect_ms"] = gate.get("connect_ms", 0)
 
-    if "tls_ms" in first:
-        reply["tls_ms"] = first["tls_ms"]
-        version = first.get("version", "")
-        alpn = (first.get("alpn") or "")[:32]
-        reply.update(
-            {
-                "negotiation_measured": True,
-                "tls13": version == "TLSv1.3",
-                "cert_valid": bool(first.get("cert_valid")),
-                "alpn": alpn,
-                "alpn_h2": alpn == "h2",
-                "x25519": True,
-                "curve": "X25519",
-            }
-        )
-        if version != "TLSv1.3":
-            reply.update({"status": "tls_failed", "failure": "tls_version"})
-        elif alpn != "h2":
-            reply.update({"status": "tls_failed", "failure": "alpn_mismatch"})
-        else:
-            reply["status"] = "ok"
-        emit(reply)
-        return 0
-
-    first_failure = first.get("failure", "tls_handshake_failed")
-    if first_failure != "tls_alert":
-        reply.update({"status": "tls_failed", "failure": failure_token(first_failure)})
-        emit(reply)
-        return 0
-
-    second = connect_and_handshake(host, str(ip), family, port, deadline, None)
-    reply["attempts"] = 2
-    if "connect_ms" in second:
-        reply["connect_ms"] = second["connect_ms"]
-    else:
-        reply.pop("connect_ms", None)
-    if not second.get("connected") or "tls_ms" not in second:
-        failure = second.get("failure")
-        if failure == "connect_timeout":
-            reply.update({"status": "tls_failed", "failure": "retry_connect_timeout"})
-        elif failure == "tls_timeout":
-            reply.update({"status": "tls_failed", "failure": "retry_tls_timeout"})
-        elif failure in ("connect_failed", "family_unsupported"):
-            reply.update({"status": "tls_failed", "failure": "retry_connect_failed"})
-        elif failure == "cert_verification_failed":
-            reply.update({"status": "tls_failed", "failure": "cert_verification_failed"})
-        else:
-            reply.update({"status": "tls_failed", "failure": "tls_handshake_failed"})
-        emit(reply)
+    if "tls_ms" not in gate:
+        if gate.get("failure") in ("cert_verification_failed", "tls_unavailable", "tls_timeout"):
+            emit(record_failure(reply, gate, attempts))
+            return 0
+        # Attribution 1: TLS 1.2-allowed with the stack's default group list
+        # (this stack cannot combine a TLS 1.2 offer with a single named
+        # group). A target that negotiates TLS 1.2 is a conclusive protocol
+        # incompatibility, not an unattributed alert.
+        attempts += 1
+        relaxed = connect_and_handshake(host, str(ip), family, port, deadline, None, ssl.TLSVersion.TLSv1_2)
+        if not relaxed.get("connected"):
+            emit(record_failure(reply, relaxed, attempts, retry=True))
+            return 0
+        reply["connect_ms"] = relaxed.get("connect_ms", reply.get("connect_ms", 0))
+        if "tls_ms" in relaxed and relaxed.get("version") != "TLSv1.3":
+            emit(settle_handshake(reply, relaxed, None, attempts))
+            return 0
+        if "tls_ms" not in relaxed and relaxed.get("failure") in (
+            "cert_verification_failed",
+            "tls_unavailable",
+            "tls_timeout",
+        ):
+            emit(record_failure(reply, relaxed, attempts, retry=True))
+            return 0
+        # A completed handshake with the default group list does not prove
+        # which group was negotiated, so the gate outcome is still open.
+        baseline = relaxed if "tls_ms" in relaxed else None
+        attempts += 1
+        p256 = connect_and_handshake(host, str(ip), family, port, deadline, "prime256v1", ssl.TLSVersion.TLSv1_3)
+        emit(record_curve_attribution(reply, p256, attempts, baseline))
         return 0
 
-    reply["tls_ms"] = second["tls_ms"]
-    version = second.get("version", "")
-    alpn = (second.get("alpn") or "")[:32]
-    reply.update(
-        {
-            "negotiation_measured": True,
-            "tls13": version == "TLSv1.3",
-            "cert_valid": bool(second.get("cert_valid")),
-            "alpn": alpn,
-            "alpn_h2": alpn == "h2",
-            "x25519": False,
-        }
-    )
-    if version != "TLSv1.3":
-        reply.update({"status": "tls_failed", "failure": "tls_version"})
-    elif alpn != "h2":
-        reply.update({"status": "tls_failed", "failure": "alpn_mismatch"})
-    else:
-        reply.update(
-            {
-                "status": "tls_failed",
-                "failure": "x25519_retry_inconclusive",
-                "curve_inconclusive": True,
-            }
-        )
+    if profile == "legacy":
+        emit(settle_handshake(reply, gate, "X25519", attempts))
+        return 0
+
+    # modern_pq: the classical gate completed. The profile's REALITY client
+    # also sends a hello carrying the hybrid group, so one bounded
+    # hybrid-offering attempt must be tolerated as well. Python cannot name
+    # X25519MLKEM768, so the stack's default group list stands in for it.
+    attempts += 1
+    hybrid = connect_and_handshake(host, str(ip), family, port, deadline, None, ssl.TLSVersion.TLSv1_3)
+    if not hybrid.get("connected"):
+        emit(record_failure(reply, hybrid, attempts, retry=True))
+        return 0
+    if "tls_ms" in hybrid:
+        # Tolerated. The accepted gate negotiation is the reported evidence;
+        # which group the hybrid hello negotiated is not observable here.
+        emit(settle_handshake(reply, gate, "X25519", attempts))
+        return 0
+    if hybrid.get("failure") in ("cert_verification_failed", "tls_unavailable", "tls_timeout"):
+        emit(record_failure(reply, hybrid, attempts, retry=True))
+        return 0
+    # A completed classical handshake followed by a rejected hybrid-offering
+    # hello attributes the rejection to the hello shape modern_pq sends.
+    settle_handshake(reply, gate, "X25519", attempts)
+    reply.update({"status": "tls_failed", "failure": "hybrid_hello_rejected", "attempts": attempts})
     emit(reply)
     return 0
 
@@ -373,8 +488,8 @@ def work(argv):
             emit({"status": "invalid_request"})
             return 2
         return resolve(argv[2])
-    if mode == "measure" and len(argv) == 6:
-        return measure(argv[2], argv[3], argv[4], argv[5])
+    if mode == "measure" and len(argv) == 7:
+        return measure(argv[2], argv[3], argv[4], argv[5], argv[6])
     emit({"status": "invalid_request"})
     return 2
 
@@ -482,8 +597,8 @@ def main(argv):
     mode = argv[1]
     if mode == "resolve" and len(argv) == 4:
         timeout_ms = parse_timeout(argv[3])
-    elif mode == "measure" and len(argv) == 6:
-        timeout_ms = parse_timeout(argv[5])
+    elif mode == "measure" and len(argv) == 7:
+        timeout_ms = parse_timeout(argv[6])
     else:
         emit({"status": "invalid_request"})
         return 2

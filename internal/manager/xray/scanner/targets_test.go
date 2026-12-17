@@ -17,6 +17,9 @@ import (
 const (
 	scanFixtureDomain   = "measured.example.test"
 	scanFixtureRejected = "rejected.example.test"
+	// scanFixtureUnresolved fails resolution: it is never probed, which is the
+	// deployment-path outcome for a candidate no measurement covers.
+	scanFixtureUnresolved = "unresolved.example.test"
 )
 
 // Synthetic addresses exercise the real gate but never go to a real dialer.

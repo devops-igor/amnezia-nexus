@@ -195,10 +195,10 @@ func TestDeploymentProbeRunEdgeCases(t *testing.T) {
 		timeoutArgs = append(timeoutArgs, strings.Trim(fields[len(fields)-1], "'"))
 		return `{"status":"family_unsupported","family":"ipv4","measured_at":"2026-01-02T03:04:05Z","failure":"family_unsupported"}`, "", 0, nil
 	})
-	if _, err := timeoutProbe.Measure(context.Background(), scanFixtureDomain, address, 0); err != nil {
+	if _, err := timeoutProbe.Measure(context.Background(), scanFixtureDomain, address, 0, EngineProfileLegacy); err != nil {
 		t.Fatalf("default timeout measure: %v", err)
 	}
-	if _, err := timeoutProbe.Measure(context.Background(), scanFixtureDomain, address, 500*time.Microsecond); err != nil {
+	if _, err := timeoutProbe.Measure(context.Background(), scanFixtureDomain, address, 500*time.Microsecond, EngineProfileLegacy); err != nil {
 		t.Fatalf("sub-millisecond timeout measure: %v", err)
 	}
 	if len(timeoutArgs) != 2 || timeoutArgs[0] != "5000" || timeoutArgs[1] != "1" {

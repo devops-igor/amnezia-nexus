@@ -119,9 +119,11 @@ func TestVlessSniScanDialogProbeCountsArePerRow(t *testing.T) {
         okResult('retried.example.net', { sample_count: 2 }),
         okResult('single.example.net', { sample_count: 1 }),
         {
-            domain: 'geo-rejected.example.net',
-            status: 'rejected_geo_mismatch',
-            reason: 'server country=US (AS714), candidate country=NL (AS12345), non-CDN ASN',
+            // A pre-probe destination refusal; geography is descriptive
+            // metadata and never rejects a candidate.
+            domain: 'destination-rejected.example.net',
+            status: 'rejected_destination',
+            reason: 'destination address is not permitted',
         },
     ]);
     pendingImpl = function() { return Promise.resolve(jsonResponse(200, report)); };
@@ -135,7 +137,7 @@ func TestVlessSniScanDialogProbeCountsArePerRow(t *testing.T) {
 
     const retried = rowFor('retried.example.net');
     const single = rowFor('single.example.net');
-    const geo = rowFor('geo-rejected.example.net');
+    const geo = rowFor('destination-rejected.example.net');
     assert(retried.textContent.indexOf('Probe attempts: 2') !== -1,
         'a retried candidate must show its own two probe attempts');
     assert.strictEqual(retried.textContent.indexOf('Probe attempts: 1'), -1,
@@ -194,7 +196,7 @@ func (d *webScanDeployment) Resolve(context.Context, string) (scanner.ResolveObs
 	return observation, nil
 }
 
-func (d *webScanDeployment) Measure(_ context.Context, _ string, address netip.Addr, _ time.Duration) (scanner.AddressMeasurement, error) {
+func (d *webScanDeployment) Measure(_ context.Context, _ string, address netip.Addr, _ time.Duration, _ string) (scanner.AddressMeasurement, error) {
 	return d.measure(address)
 }
 
@@ -433,7 +435,6 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
 			ALPN:                "h2",
 			ALPNH2:              true,
 			NegotiationMeasured: true,
-			PassedGeoFilter:     true,
 			SampleCount:         1,
 			Reason:              "country match (US)",
 		}},

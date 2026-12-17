@@ -89,10 +89,9 @@ func evaluateCandidate(ctx, parent context.Context, domain string, serverIP neti
 		return *rejected
 	}
 	resolvedIPs := addrStrings(canonicalAddrSet(addresses))
-	geo, geoRejected, passed := geoCheckedCandidate(domain, serverIP, addresses, resolvedIPs, unsupported, opts)
-	if !passed {
-		return geoRejected
-	}
+	// Country and ASN are descriptive metadata for the representative address;
+	// they never veto a candidate that satisfies the profile's requirements.
+	geo := candidateGeoMetadata(serverIP, geoRepresentative(addresses), opts.GeoDB)
 	return measuredCandidate(ctx, parent, domain, addresses, resolvedIPs, geo, unsupported, opts)
 }
 
@@ -134,24 +133,6 @@ func admittedCandidateAddresses(domain string, observation ResolveObservation, e
 	}
 }
 
-func geoCheckedCandidate(domain string, serverIP netip.Addr, addresses []netip.Addr, resolvedIPs []string, unsupported []string, opts ScannerOptions) (candidateGeo, ScanResult, bool) {
-	geoAddress := geoRepresentative(addresses)
-	passed, serverCountry, candCountry, serverASN, candASN, reason := opts.GeoDB.ValidateGeoProximity(serverIP.AsSlice(), geoAddress.AsSlice())
-	geo := candidateGeo{serverCountry: serverCountry, candCountry: candCountry, serverASN: serverASN, candASN: candASN, reason: reason}
-	if passed {
-		return geo, ScanResult{}, true
-	}
-	return geo, ScanResult{
-		Domain:              domain,
-		ResolvedIPs:         resolvedIPs,
-		Country:             candCountry,
-		ASN:                 candASN,
-		Status:              "rejected_geo_mismatch",
-		Reason:              reason,
-		UnsupportedFamilies: unsupported,
-	}, false
-}
-
 func measuredCandidate(ctx, parent context.Context, domain string, addresses []netip.Addr, resolvedIPs []string, geo candidateGeo, unsupported []string, opts ScannerOptions) ScanResult {
 	tested := testedCandidateAddresses(addresses)
 	measurements, cause, rejected, canceled := measureDeploymentAddresses(ctx, parent, domain, tested, opts)
@@ -162,11 +143,11 @@ func measuredCandidate(ctx, parent context.Context, domain string, addresses []n
 		return ScanResult{Domain: domain, Status: "rejected_destination", Reason: errUnsafeDestination.Error()}
 	}
 	if canceled {
-		result := canceledCandidateResult(domain, measurements, unsupported)
+		result := canceledCandidateResult(domain, measurements, unsupported, opts.EngineProfile)
 		result.ResolvedIPs = resolvedIPs
 		return result
 	}
-	result := aggregateCandidate(domain, geo.serverCountry, geo.candCountry, geo.serverASN, geo.candASN, geo.reason, measurements, addresses, unsupported)
+	result := aggregateCandidate(domain, geo, measurements, addresses, unsupported, opts.EngineProfile)
 	result.ResolvedIPs = resolvedIPs
 	return result
 }
@@ -208,14 +189,15 @@ func firstAddressOfFamily(addresses []netip.Addr, matches func(netip.Addr) bool)
 	return netip.Addr{}
 }
 
-func canceledCandidateResult(domain string, measurements []AddressMeasurement, unsupported []string) ScanResult {
+func canceledCandidateResult(domain string, measurements []AddressMeasurement, unsupported []string, profile string) ScanResult {
 	return ScanResult{
 		Domain:              domain,
 		Status:              "canceled",
+		Compatibility:       CompatibilityUnknownCapability,
+		EngineProfile:       profile,
 		Reason:              "measurement canceled",
 		Addresses:           measurements,
 		SampleCount:         countAttempts(measurements),
-		PassedGeoFilter:     true,
 		UnsupportedFamilies: unsupported,
 	}
 }
@@ -290,7 +272,7 @@ func measureDeploymentAddresses(ctx, parent context.Context, domain string, addr
 		if !ok {
 			return interruptedMeasurements(measurements, address, "unavailable", "deployment-host measurement timed out", false)
 		}
-		measurement, err := opts.Deployment.Measure(ctx, domain, address, timeout)
+		measurement, err := opts.Deployment.Measure(ctx, domain, address, timeout, opts.EngineProfile)
 		if err != nil {
 			return handleMeasurementError(measurements, ctx, parent, address, err)
 		}
@@ -363,26 +345,27 @@ func countAttempts(measurements []AddressMeasurement) int {
 	return total
 }
 
-func aggregateCandidate(domain, serverCountry, candCountry string, serverASN, candASN uint32, geoReason string, measurements []AddressMeasurement, resolved []netip.Addr, resolverUnsupported []string) ScanResult {
+func aggregateCandidate(domain string, geo candidateGeo, measurements []AddressMeasurement, resolved []netip.Addr, resolverUnsupported []string, profile string) ScanResult {
 	unsupported := mergeUnsupportedFamilies(resolverUnsupported, measurements)
 	result := ScanResult{
 		Domain:              domain,
-		Country:             candCountry,
-		ASN:                 candASN,
+		Country:             geo.candCountry,
+		ASN:                 geo.candASN,
 		SampleCount:         countAttempts(measurements),
-		PassedGeoFilter:     true,
 		Addresses:           measurements,
 		UnsupportedFamilies: unsupported,
+		EngineProfile:       profile,
 	}
-	classification := classifyMeasurements(measurements, unsupported, resolved)
+	classification := classifyMeasurements(profile, measurements, unsupported, resolved)
 	result.Status = classification.status
 	result.Reason = classification.reason
 	if classification.hasRepresentative {
 		applyRepresentative(&result, classification.representative)
 	}
+	result.Compatibility = deriveCompatibility(profile, result.Status, measurements)
 	if result.Status == "ok" {
-		result.Reason = geoReason
-		result.ProximityScore = calculateProximityScore(serverCountry, serverASN, candCountry, candASN)
+		result.Reason = geo.reason
+		result.ProximityScore = calculateProximityScore(geo.serverCountry, geo.serverASN, geo.candCountry, geo.candASN)
 	}
 	return result
 }
@@ -405,7 +388,10 @@ var failureStatusRules = []failureStatusRule{
 	{matches: []string{"canceled"}, status: "canceled"},
 }
 
-func classifyMeasurements(measurements []AddressMeasurement, unsupported []string, resolved []netip.Addr) measurementClassification {
+func classifyMeasurements(profile string, measurements []AddressMeasurement, unsupported []string, resolved []netip.Addr) measurementClassification {
+	if classification, ok := classifyChainLimitIncompatibility(profile, measurements); ok {
+		return classification
+	}
 	_, fastest, hasOK := summarizeOKMeasurements(measurements)
 	if hasOK {
 		// A positive observation is only overridden by a proved
@@ -611,7 +597,11 @@ func applyRepresentative(result *ScanResult, representative AddressMeasurement) 
 	result.ALPN = representative.ALPN
 	result.ALPNH2 = representative.ALPNH2
 	result.NegotiationMeasured = representative.NegotiationMeasured
+	result.CurveIncompatible = representative.Failure == "curve_incompatible"
 	result.CurveInconclusive = representative.CurveInconclusive
+	result.CertFailureKind = representative.CertFailureKind
+	result.CertChainBytes = representative.CertChainBytes
+	result.PQCapable = representative.PQCapable
 	if representative.NegotiationMeasured {
 		if total, ok := totalDuration(representative); ok {
 			result.RTTMS = &total
@@ -632,4 +622,163 @@ func mergeUnsupportedFamilies(resolver []string, measurements []AddressMeasureme
 		}
 	}
 	return merged
+}
+
+// Largest certificate chain the profile's REALITY server can mirror: the
+// pinned handshake byte budget of each profile. A target whose chain exceeds
+// it is incompatible even though TLS 1.3, ALPN and the key exchange negotiated.
+const (
+	legacyMaxChainBytes   = 8 * 1024
+	modernPQMaxChainBytes = 17 * 1024
+)
+
+func profileChainLimit(profile string) int {
+	if profile == EngineProfileModernPQ {
+		return modernPQMaxChainBytes
+	}
+	return legacyMaxChainBytes
+}
+
+func exceedsProfileChainLimit(profile string, chainBytes *int) bool {
+	return chainBytes != nil && *chainBytes > profileChainLimit(profile)
+}
+
+func chainLimitReason(profile string, chainBytes *int) string {
+	size := 0
+	if chainBytes != nil {
+		size = *chainBytes
+	}
+	return fmt.Sprintf("certificate chain %d bytes exceeds the %d-byte mirrored handshake budget of the %s profile",
+		size, profileChainLimit(profile), profile)
+}
+
+// classifyChainLimitIncompatibility reports a measurable target whose chain
+// exceeds the profile's mirrored-handshake budget. The negotiation completed,
+// so this is a conclusive protocol incompatibility, not incomplete evidence.
+func classifyChainLimitIncompatibility(profile string, measurements []AddressMeasurement) (measurementClassification, bool) {
+	for _, measurement := range measurements {
+		if measurement.Status != "ok" || !exceedsProfileChainLimit(profile, measurement.CertChainBytes) {
+			continue
+		}
+		return measurementClassification{
+			status:            "tls_failed",
+			reason:            chainLimitReason(profile, measurement.CertChainBytes),
+			representative:    measurement,
+			hasRepresentative: true,
+		}, true
+	}
+	return measurementClassification{}, false
+}
+
+// deriveCompatibility maps one candidate's validated observations to the
+// single compatibility vocabulary. It is the only place the class is decided:
+// the deployment-host measurements and the tunneled probe result are both
+// normalized into AddressMeasurement first, so the class, the summary counts
+// and the selection gate cannot disagree about a candidate.
+//
+// Precedence: a completed negotiation that proved a profile requirement
+// missing, or an affirmative certificate rejection, is conclusive; a handshake
+// that could not be exchanged is a transport failure; evidence that attributed
+// nothing is unknown capability. A positive sample is compatible only when the
+// whole destination was validated and every address stays within the profile's
+// handshake budget.
+func deriveCompatibility(profile, status string, measurements []AddressMeasurement) Compatibility {
+	switch status {
+	case "ok":
+		for _, measurement := range measurements {
+			if class := measurementCompatibility(profile, measurement); class != CompatibilityCompatible {
+				return class
+			}
+		}
+		return CompatibilityCompatible
+	case "tls_failed", "connect_failed":
+		return compatibilityFromMeasurements(profile, measurements)
+	case "partial_evidence", "family_unsupported", "measurement_unavailable", "canceled":
+		return CompatibilityUnknownCapability
+	case "dns_failed", "rejected_destination":
+		// Destination and resolution outcomes are owned outside the
+		// compatibility vocabulary; they are not folded into this enum.
+		return ""
+	default:
+		return CompatibilityUnknownCapability
+	}
+}
+
+// compatibilityFromMeasurements keeps the strongest observed class across a
+// candidate's addresses: a conclusive rejection outranks a transport failure,
+// which outranks evidence that attributed nothing.
+func compatibilityFromMeasurements(profile string, measurements []AddressMeasurement) Compatibility {
+	strongest := CompatibilityUnknownCapability
+	for _, measurement := range measurements {
+		class := measurementCompatibility(profile, measurement)
+		if compatibilityRank(class) > compatibilityRank(strongest) {
+			strongest = class
+		}
+	}
+	return strongest
+}
+
+func compatibilityRank(class Compatibility) int {
+	switch class {
+	case CompatibilityProtocolIncompatible, CompatibilityCertificateFailure:
+		return 3
+	case CompatibilityTransportFailure:
+		return 2
+	case CompatibilityUnknownCapability:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func measurementCompatibility(profile string, measurement AddressMeasurement) Compatibility {
+	switch measurement.Status {
+	case "ok":
+		if exceedsProfileChainLimit(profile, measurement.CertChainBytes) {
+			return CompatibilityProtocolIncompatible
+		}
+		return CompatibilityCompatible
+	case "connect_failed":
+		return CompatibilityTransportFailure
+	case "tls_failed":
+		if class, ok := failureCompatibility[measurement.Failure]; ok {
+			return class
+		}
+		if measurement.NegotiationMeasured && !measurement.CurveInconclusive {
+			return CompatibilityProtocolIncompatible
+		}
+		return CompatibilityUnknownCapability
+	default:
+		return CompatibilityUnknownCapability
+	}
+}
+
+// probeMeasurement converts one tunneled probe observation into the same
+// per-address evidence shape a deployment-host measurement produces, so both
+// origins reach deriveCompatibility through one representation.
+func probeMeasurement(domain string, probe ProbeResult) AddressMeasurement {
+	status := "tls_failed"
+	switch {
+	case probe.Failure == "" && probe.Negotiated:
+		status = "ok"
+	case probe.Failure == "connect_timeout" || probe.Failure == "connect_failed":
+		status = "connect_failed"
+	}
+	return AddressMeasurement{
+		Address:             domain,
+		Status:              status,
+		Failure:             probe.Failure,
+		TLS13:               probe.TLS13,
+		Curve:               probe.Curve,
+		X25519:              probe.X25519,
+		ALPN:                probe.ALPN,
+		ALPNH2:              probe.ALPN == "h2",
+		NegotiationMeasured: probe.Negotiated,
+		CertValid:           probe.CertValid,
+		CertFailureKind:     probe.CertFailureKind,
+		CertChainBytes:      probe.CertChainBytes,
+		PQCapable:           probe.PQCapable,
+		CurveInconclusive:   probe.CurveInconclusive,
+		Attempts:            probe.Attempts,
+	}
 }

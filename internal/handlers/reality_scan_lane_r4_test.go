@@ -408,8 +408,8 @@ func TestScanRealitySNILaneRetirementAndAdmission(t *testing.T) {
 			scanExecMode(second[1]) != "measure" || scanAddressFromMeasureCommand(second[1]) != "11.0.0.5" {
 			t.Fatalf("replacement generation commands = %v, want only B resolve and measure", fixture.commandsSnapshot())
 		}
-		if budget, err := strconv.Atoi(scanExecArg(second[1], 6)); err != nil || budget < 500 || budget > 550 {
-			t.Fatalf("healthy B measure budget = %q ms (%v), want a fresh candidate budget near 550 ms", scanExecArg(second[1], 6), err)
+		if budget, err := strconv.Atoi(scanExecArg(second[1], 7)); err != nil || budget < 500 || budget > 550 {
+			t.Fatalf("healthy B measure budget = %q ms (%v), want a fresh candidate budget near 550 ms", scanExecArg(second[1], 7), err)
 		}
 		fixture.waitConnectionClosed(t, 1)
 	})

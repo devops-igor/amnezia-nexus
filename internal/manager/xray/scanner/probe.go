@@ -9,27 +9,31 @@ import (
 	"net"
 	"strconv"
 	"time"
-
-	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
 
 // ProbeOptions configures the TLS probe behavior.
 type ProbeOptions struct {
-	Timeout          time.Duration
-	RootCAs          *x509.CertPool
-	Dialer           *net.Dialer
-	TargetIP         net.IP
-	Port             int
-	CurvePreferences []tls.CurveID
-	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
+	Timeout     time.Duration
+	RootCAs     *x509.CertPool
+	Dialer      *net.Dialer
+	TargetIP    net.IP
+	Port        int
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// EngineProfile selects the key-exchange groups and hello shape the probe
+	// offers: the classical X25519 gate for both profiles, plus one bounded
+	// hybrid-offering hello for modern_pq. An empty profile means the default
+	// (legacy) profile; an unknown profile is refused.
+	EngineProfile string
 }
 
 // ProbeResult contains TLS handshake, curve, and ALPN verification details.
 //
 // Attempts counts the TCP dial/TLS handshake attempts actually performed for
-// this probe, including the X25519-only retry after a non-X25519 negotiation.
-// Negotiated records whether a TLS handshake completed: only then are TLS13,
-// X25519, ALPN and the handshake duration observations rather than zero values.
+// this probe, including the bounded attribution attempts after a failed
+// handshake. Negotiated records whether a TLS handshake completed: only then
+// are TLS13, X25519, ALPN and the handshake duration observations rather than
+// zero values. Failure uses the same closed vocabulary a deployment-host
+// measurement reports, and is absent on a compatible observation.
 type ProbeResult struct {
 	Domain     string        `json:"domain"`
 	RTT        time.Duration `json:"rtt"`
@@ -43,41 +47,63 @@ type ProbeResult struct {
 	Error      string        `json:"error,omitempty"`
 	Attempts   int           `json:"attempts,omitempty"`
 	Negotiated bool          `json:"negotiated,omitempty"`
-	// CurveIncompatible is a conclusive X25519 rejection measured by a
-	// completed negotiation: the peer selected another curve, including when
-	// an X25519-only retry completed without X25519. A peer alert or transport
-	// failure never proves curve incompatibility because its meaning is
-	// generic; those outcomes are reported as CurveInconclusive instead.
+	Failure    string        `json:"failure,omitempty"`
+	// CertFailureKind splits an affirmative certificate rejection where the
+	// verifier reported a reason this package classifies.
+	CertFailureKind string `json:"cert_failure_kind,omitempty"`
+	// CertChainBytes is the presented certificate chain's DER length, absent
+	// when the handshake presented no certificate.
+	CertChainBytes *int `json:"cert_chain_bytes,omitempty"`
+	// PQCapable records whether a hybrid-offering probe negotiated the
+	// post-quantum group; it is descriptive evidence, never a gate. It is
+	// absent when the probe never offered the hybrid group.
+	PQCapable *bool `json:"pq_capable,omitempty"`
+	// CurveIncompatible is a conclusive rejection measured by a completed
+	// negotiation: the peer selected a group the profile cannot mirror,
+	// including when an X25519-only offer failed and a P-256-restricted
+	// attribution handshake completed. A peer alert alone never proves curve
+	// incompatibility because its meaning is generic; those outcomes are
+	// reported as CurveInconclusive instead.
 	CurveIncompatible bool `json:"curve_incompatible,omitempty"`
-	// CurveInconclusive means the first handshake was observed but the retry
-	// did not complete a negotiation, so X25519 support is unknown. Negotiated
-	// remains true for the first-handshake observation.
+	// CurveInconclusive means a completed negotiation observed that X25519 was
+	// not negotiated but the bounded attribution could not decide the cause.
+	// Negotiated remains true for the completed observation.
 	CurveInconclusive bool `json:"curve_inconclusive,omitempty"`
 	cause             error
 	handshakeErr      error
 }
 
-// ProbeTLSH2 performs a TLS 1.3 handshake with curve inspection asserting X25519 key exchange
-// and ALPN "h2" negotiation.
-// When opts.TargetIP is specified, the probe connects directly to net.JoinHostPort(candIP.String(), "443")
-// while setting tls.Config.ServerName to domain. This ensures that the TLS handshake probes the exact IP
-// that passed geo proximity checks rather than re-resolving the domain.
-func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResult {
+// probeAttempt is one dial-and-handshake attempt's raw observation.
+type probeAttempt struct {
+	negotiated   bool
+	rtt          time.Duration
+	state        tls.ConnectionState
+	dialErr      error
+	handshakeErr error
+}
+
+// probeExchange is the endpoint and dial configuration one probe uses.
+type probeExchange struct {
+	targetAddr string
+	serverName string
+	timeout    time.Duration
+	dial       func(ctx context.Context, network, addr string) (net.Conn, error)
+	rootCAs    *x509.CertPool
+}
+
+func newProbeExchange(domain string, opts ProbeOptions) probeExchange {
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-
 	dialer := opts.Dialer
 	if dialer == nil {
 		dialer = &net.Dialer{Timeout: timeout}
 	}
-
 	portStr := "443"
 	if opts.Port > 0 {
 		portStr = strconv.Itoa(opts.Port)
 	}
-
 	targetAddr := net.JoinHostPort(domain, portStr)
 	serverName := domain
 	if len(opts.TargetIP) > 0 {
@@ -89,183 +115,289 @@ func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResu
 		targetAddr = net.JoinHostPort(h, p)
 		serverName = h
 	}
-
-	candCtx, candCancel := context.WithTimeout(ctx, timeout)
-	defer candCancel()
-
-	start := time.Now()
-	dialContext := dialer.DialContext
+	dial := dialer.DialContext
 	if opts.DialContext != nil {
-		dialContext = opts.DialContext
+		dial = opts.DialContext
 	}
-	rawConn, err := dialContext(candCtx, "tcp", targetAddr)
+	return probeExchange{targetAddr: targetAddr, serverName: serverName, timeout: timeout, dial: dial, rootCAs: opts.RootCAs}
+}
+
+func (e probeExchange) attempt(ctx context.Context, prefs []tls.CurveID, minVersion uint16) probeAttempt {
+	start := time.Now()
+	rawConn, err := e.dial(ctx, "tcp", e.targetAddr)
 	if err != nil {
-		return ProbeResult{
-			Domain:   domain,
-			Error:    fmt.Sprintf("tcp dial failed: %v", err),
-			cause:    err,
-			Attempts: 1,
-		}
+		return probeAttempt{dialErr: err}
 	}
 	defer func() {
 		_ = rawConn.Close()
 	}()
-
-	curvePrefs := opts.CurvePreferences
-	if len(curvePrefs) == 0 {
-		curvePrefs = []tls.CurveID{tls.X25519, tls.CurveP256}
-	}
-
+	// #nosec G402 -- MinVersion is the probe's gate minimum (TLS 1.3) or the
+	// single bounded TLS 1.2 attribution attempt that runs only after a TLS 1.3
+	// handshake failed.
 	tlsCfg := &tls.Config{
-		ServerName:       serverName,
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: curvePrefs,
+		ServerName:       e.serverName,
+		MinVersion:       minVersion,
+		CurvePreferences: prefs,
 		NextProtos:       []string{"h2", "http/1.1"},
-		RootCAs:          opts.RootCAs,
+		RootCAs:          e.rootCAs,
 	}
-
 	tlsConn := tls.Client(rawConn, tlsCfg)
-	if err := tlsConn.HandshakeContext(candCtx); err != nil {
-		return ProbeResult{
-			Domain:       domain,
-			Error:        fmt.Sprintf("tls handshake failed: %v", err),
-			Attempts:     1,
-			handshakeErr: err,
-		}
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return probeAttempt{handshakeErr: err, rtt: time.Since(start)}
 	}
+	return probeAttempt{negotiated: true, rtt: time.Since(start), state: tlsConn.ConnectionState()}
+}
 
-	rtt := time.Since(start)
-	cs := tlsConn.ConnectionState()
-	curveName := cs.CurveID.String()
-	isX25519 := cs.CurveID == tls.X25519
-
-	if cs.Version != tls.VersionTLS13 {
-		return ProbeResult{
-			Domain:     domain,
-			RTT:        rtt,
-			RTTMS:      rtt.Milliseconds(),
-			TLS13:      false,
-			Curve:      curveName,
-			X25519:     isX25519,
-			ALPN:       cs.NegotiatedProtocol,
-			Error:      fmt.Sprintf("unsupported TLS version 0x%04x (requires TLS 1.3)", cs.Version),
-			Attempts:   1,
-			Negotiated: true,
-		}
+// ProbeTLSH2 performs a TLS handshake with profile-aware key-exchange
+// inspection asserting TLS 1.3 and ALPN "h2" negotiation.
+//
+// When opts.TargetIP is specified, the probe connects directly to
+// net.JoinHostPort(candIP.String(), "443") while setting tls.Config.ServerName
+// to domain, so the handshake probes the exact admitted address rather than
+// re-resolving the name.
+//
+// The gate offers the classical X25519 group both profiles accept. For
+// modern_pq one bounded hybrid-offering hello then confirms the profile's
+// hello shape is tolerated and records the descriptive post-quantum
+// observation. A generic peer alert is never attributed on its own: one
+// bounded TLS 1.2-allowed attempt distinguishes a target that negotiates
+// TLS 1.2, and one bounded P-256-restricted attempt distinguishes a P-256-only
+// target.
+func ProbeTLSH2(ctx context.Context, domain string, opts ProbeOptions) ProbeResult {
+	profile, ok := normalizeEngineProfile(opts.EngineProfile)
+	if !ok {
+		return ProbeResult{Domain: domain, Error: "unsupported engine profile", Failure: "tls_unavailable", Attempts: 1}
 	}
+	exchange := newProbeExchange(domain, opts)
+	candCtx, cancel := context.WithTimeout(ctx, exchange.timeout)
+	defer cancel()
 
-	// Curve inspection: REALITY strictly requires X25519 key exchange support.
-	// Reject candidates that negotiate NIST CurveP256 or any other non-X25519 curve.
-	if !isX25519 {
-		attempts := 1
-		inconclusive := false
-		retryFailure := ""
-		// If the server selected a non-X25519 curve (e.g. CurveP256 due to server curve preference),
-		// verify whether it actually supports X25519 when offered exclusively.
-		if len(opts.CurvePreferences) == 0 {
-			// Release the first stream before the retry so each scan worker
-			// holds at most one channel at a time.
-			_ = rawConn.Close()
-			retryOpts := opts
-			retryOpts.CurvePreferences = []tls.CurveID{tls.X25519}
-			retryRes := ProbeTLSH2(candCtx, domain, retryOpts)
-			attempts += retryRes.Attempts
-			if errors.Is(retryRes.cause, ssh.ErrProviderAbsent) {
-				retryRes.Attempts = attempts
-				return retryRes
-			}
-			if retryRes.Negotiated {
-				// The X25519-only retry completed a handshake, so its own
-				// measured result is the evidence, including a measured ALPN
-				// rejection. A completed negotiation is never replaced by a
-				// curve claim from the first handshake.
-				retryRes.Attempts = attempts
-				return retryRes
-			}
-			// Without a completed negotiation the retry decided nothing about
-			// X25519 support: peer alerts with generic meaning (remote error,
-			// internal_error, handshake failure) and transport failures cannot
-			// be attributed to curve rejection.
-			inconclusive = true
-			retryFailure = safeRetryFailure(retryRes)
-		}
-
-		errMsg := fmt.Sprintf("negotiated unsupported curve %v (requires X25519)", cs.CurveID)
-		if cs.CurveID == tls.CurveP256 {
-			errMsg = "negotiated NIST CurveP256 without X25519 support"
-		}
-		if inconclusive {
-			errMsg = fmt.Sprintf("negotiated %s; X25519 retry inconclusive: %s", curveName, retryFailure)
-			if cs.CurveID == tls.CurveP256 {
-				errMsg = fmt.Sprintf("negotiated NIST CurveP256; X25519 retry inconclusive: %s", retryFailure)
-			}
-		}
-		return ProbeResult{
-			Domain:            domain,
-			RTT:               rtt,
-			RTTMS:             rtt.Milliseconds(),
-			TLS13:             true,
-			Curve:             curveName,
-			X25519:            false,
-			ALPN:              cs.NegotiatedProtocol,
-			Error:             errMsg,
-			Attempts:          attempts,
-			Negotiated:        true,
-			CurveIncompatible: !inconclusive,
-			CurveInconclusive: inconclusive,
-		}
+	attempts := 1
+	gate := exchange.attempt(candCtx, []tls.CurveID{tls.X25519}, tls.VersionTLS13)
+	if gate.dialErr != nil {
+		return probeDialFailure(domain, gate, attempts)
 	}
-
-	// Enforce ALPN h2 negotiation
-	if cs.NegotiatedProtocol != "h2" {
-		return ProbeResult{
-			Domain:     domain,
-			RTT:        rtt,
-			RTTMS:      rtt.Milliseconds(),
-			TLS13:      true,
-			Curve:      curveName,
-			X25519:     true,
-			ALPN:       cs.NegotiatedProtocol,
-			Error:      fmt.Sprintf("negotiated ALPN %q instead of h2", cs.NegotiatedProtocol),
-			Attempts:   1,
-			Negotiated: true,
-		}
+	if !gate.negotiated {
+		return probeUnattributedFailure(candCtx, domain, exchange, profile, gate, attempts)
 	}
+	return probeWithProfileHello(candCtx, domain, exchange, profile, gate, attempts)
+}
 
-	certValid := len(cs.VerifiedChains) > 0
-	issuer := ""
-	if certValid && len(cs.PeerCertificates) > 0 {
-		issuer = cs.PeerCertificates[0].Issuer.CommonName
+// probeWithProfileHello classifies a completed classical gate handshake. The
+// modern_pq client hello also carries the hybrid group, so one bounded
+// hybrid-offering attempt must be tolerated as well; a peer that completes
+// the classical gate and then rejects that hello is incompatible with
+// modern_pq by attribution.
+func probeWithProfileHello(ctx context.Context, domain string, exchange probeExchange, profile string, gate probeAttempt, attempts int) ProbeResult {
+	result := probeNegotiatedResult(domain, profile, gate, attempts)
+	if result.Failure != "" || profile != EngineProfileModernPQ {
+		return result
 	}
+	attempts++
+	hybrid := exchange.attempt(ctx, []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, tls.VersionTLS13)
+	if hybrid.dialErr != nil {
+		return probeDialFailure(domain, hybrid, attempts)
+	}
+	if !hybrid.negotiated {
+		result.Attempts = attempts
+		result.Failure = "hybrid_hello_rejected"
+		result.Error = "target rejects the profile's hybrid-offering TLS hello"
+		return result
+	}
+	pqCapable := hybrid.state.CurveID == tls.X25519MLKEM768
+	result.PQCapable = &pqCapable
+	result.Attempts = attempts
+	return result
+}
 
+// probeDialFailure reports an observation that never reached a handshake.
+func probeDialFailure(domain string, attempt probeAttempt, attempts int) ProbeResult {
+	failure := "connect_failed"
+	if errors.Is(attempt.dialErr, context.DeadlineExceeded) {
+		failure = "connect_timeout"
+	}
 	return ProbeResult{
-		Domain:     domain,
-		RTT:        rtt,
-		RTTMS:      rtt.Milliseconds(),
-		TLS13:      true,
-		Curve:      curveName,
-		X25519:     true,
-		ALPN:       cs.NegotiatedProtocol,
-		CertValid:  certValid,
-		Issuer:     issuer,
-		Attempts:   1,
-		Negotiated: true,
+		Domain:   domain,
+		Error:    fmt.Sprintf("tcp dial failed: %v", attempt.dialErr),
+		Failure:  failure,
+		cause:    attempt.dialErr,
+		Attempts: attempts,
 	}
 }
 
-// safeRetryFailure names the retry's failure without exposing peer addresses
-// or raw transport errors.
-func safeRetryFailure(retry ProbeResult) string {
-	switch {
-	case errors.Is(retry.cause, context.DeadlineExceeded):
-		return "tcp dial timed out"
-	case retry.cause != nil:
-		return "tcp dial failed"
-	case errors.Is(retry.handshakeErr, context.DeadlineExceeded):
-		return "tls handshake timed out"
-	case retry.handshakeErr != nil:
-		return "tls handshake failed"
-	default:
-		return "no X25519 negotiation"
+// probeHandshakeFailure maps a handshake that did not complete to the shared
+// failure vocabulary: an affirmative certificate rejection, a handshake
+// timeout, or an unattributed generic failure.
+func probeHandshakeFailure(domain string, attempt probeAttempt, attempts int) ProbeResult {
+	failure := "tls_handshake_failed"
+	kind := ""
+	if errors.Is(attempt.handshakeErr, context.DeadlineExceeded) {
+		failure = "tls_timeout"
+	} else if classified, ok := classifyCertificateFailure(attempt.handshakeErr); ok {
+		failure = "cert_verification_failed"
+		kind = classified
 	}
+	return ProbeResult{
+		Domain:          domain,
+		RTT:             attempt.rtt,
+		RTTMS:           attempt.rtt.Milliseconds(),
+		Error:           fmt.Sprintf("tls handshake failed: %v", attempt.handshakeErr),
+		Attempts:        attempts,
+		Failure:         failure,
+		CertFailureKind: kind,
+		handshakeErr:    attempt.handshakeErr,
+	}
+}
+
+// probeUnattributedFailure handles a first handshake that exchanged nothing. A
+// certificate rejection or a timeout is reported as observed; a generic alert
+// is attributed by one bounded TLS 1.2-allowed attempt (a TLS 1.2-max target)
+// and then one bounded P-256-restricted attempt (a P-256-only target).
+// Whatever neither attempt attributes stays an unattributed transport
+// failure, never a rejection.
+func probeUnattributedFailure(ctx context.Context, domain string, exchange probeExchange, profile string, first probeAttempt, attempts int) ProbeResult {
+	firstFailure := probeHandshakeFailure(domain, first, attempts)
+	if firstFailure.Failure != "tls_handshake_failed" {
+		return firstFailure
+	}
+	relaxedAttempts := attempts + 1
+	relaxed := exchange.attempt(ctx, []tls.CurveID{tls.X25519}, tls.VersionTLS12)
+	if relaxed.dialErr != nil {
+		return probeDialFailure(domain, relaxed, relaxedAttempts)
+	}
+	if relaxed.negotiated {
+		return probeWithProfileHello(ctx, domain, exchange, profile, relaxed, relaxedAttempts)
+	}
+	relaxedFailure := probeHandshakeFailure(domain, relaxed, relaxedAttempts)
+	if relaxedFailure.Failure != "tls_handshake_failed" {
+		return relaxedFailure
+	}
+	p256Attempts := relaxedAttempts + 1
+	p256 := exchange.attempt(ctx, []tls.CurveID{tls.CurveP256}, tls.VersionTLS13)
+	if p256.dialErr != nil {
+		return probeDialFailure(domain, p256, p256Attempts)
+	}
+	if p256.negotiated {
+		return probeNegotiatedResult(domain, profile, p256, p256Attempts)
+	}
+	return probeHandshakeFailure(domain, p256, p256Attempts)
+}
+
+// probeNegotiatedResult classifies a completed handshake: TLS version first,
+// then the key-exchange group the profile can mirror, then ALPN "h2".
+func probeNegotiatedResult(domain, profile string, attempt probeAttempt, attempts int) ProbeResult {
+	cs := attempt.state
+	group := cs.CurveID
+	result := ProbeResult{
+		Domain:         domain,
+		RTT:            attempt.rtt,
+		RTTMS:          attempt.rtt.Milliseconds(),
+		TLS13:          cs.Version == tls.VersionTLS13,
+		Curve:          curveName(group),
+		X25519:         group == tls.X25519,
+		ALPN:           cs.NegotiatedProtocol,
+		Attempts:       attempts,
+		Negotiated:     true,
+		CertChainBytes: certificateChainBytes(cs.PeerCertificates),
+	}
+	if cs.Version != tls.VersionTLS13 {
+		result.Failure = "tls_version"
+		result.Error = fmt.Sprintf("unsupported TLS version 0x%04x (requires TLS 1.3)", cs.Version)
+		return result
+	}
+	if !profileAcceptsCurve(profile, group) {
+		result.Failure = "curve_incompatible"
+		result.CurveIncompatible = true
+		result.Error = fmt.Sprintf("negotiated unsupported curve %v (requires X25519)", group)
+		if group == tls.CurveP256 {
+			result.Error = "negotiated NIST CurveP256 without X25519 support"
+		}
+		return result
+	}
+	if cs.NegotiatedProtocol != "h2" {
+		result.Failure = "alpn_mismatch"
+		result.Error = fmt.Sprintf("negotiated ALPN %q instead of h2", cs.NegotiatedProtocol)
+		return result
+	}
+	result.CertValid = len(cs.VerifiedChains) > 0
+	if result.CertValid && len(cs.PeerCertificates) > 0 {
+		result.Issuer = cs.PeerCertificates[0].Issuer.CommonName
+	}
+	return result
+}
+
+// profileAcceptsCurve reports whether the profile's REALITY mirror can
+// complete a handshake with the negotiated group: both profiles accept
+// classical X25519, and modern_pq also accepts the hybrid group.
+func profileAcceptsCurve(profile string, id tls.CurveID) bool {
+	switch id {
+	case tls.X25519:
+		return true
+	case tls.X25519MLKEM768:
+		return profile == EngineProfileModernPQ
+	default:
+		return false
+	}
+}
+
+// curveName is the wire name of a negotiated key-exchange group.
+func curveName(id tls.CurveID) string {
+	switch id {
+	case 0:
+		return ""
+	case tls.X25519:
+		return "X25519"
+	case tls.X25519MLKEM768:
+		return "X25519MLKEM768"
+	case tls.CurveP256:
+		return "P-256"
+	default:
+		return id.String()
+	}
+}
+
+// classifyCertificateFailure splits an affirmative certificate rejection into
+// the verifier's hostname, untrusted-chain or expired reason. The second
+// return reports that the failure is a certificate rejection even when no
+// reason was classified.
+func classifyCertificateFailure(err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	var hostnameErr x509.HostnameError
+	if errors.As(err, &hostnameErr) {
+		return certFailureHostname, true
+	}
+	var invalidErr x509.CertificateInvalidError
+	if errors.As(err, &invalidErr) {
+		if invalidErr.Reason == x509.Expired {
+			return certFailureExpired, true
+		}
+		return certFailureUntrusted, true
+	}
+	var authorityErr x509.UnknownAuthorityError
+	if errors.As(err, &authorityErr) {
+		return certFailureUntrusted, true
+	}
+	var verifyErr *tls.CertificateVerificationError
+	if errors.As(err, &verifyErr) {
+		return "", true
+	}
+	return "", false
+}
+
+// certificateChainBytes is the presented chain's DER length, bounded; absent
+// when no certificate was presented.
+func certificateChainBytes(certs []*x509.Certificate) *int {
+	if len(certs) == 0 {
+		return nil
+	}
+	total := 0
+	for _, cert := range certs {
+		total += len(cert.Raw)
+		if total > maxCertChainBytes {
+			return nil
+		}
+	}
+	return &total
 }

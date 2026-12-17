@@ -12,22 +12,36 @@ const VLESS_SNI_FRESHNESS_MS = 10 * 60 * 1000;
 
 // Candidate compatibility classes as data. One classification decides each
 // row's badge label, the summary counts and whether the candidate can be
-// selected; it mirrors the scanner's outcome rule so a failure that measured
-// no negotiation is inconclusive rather than a confirmed rejection.
+// selected; it mirrors the scanner's single compatibility vocabulary, so a
+// class the scanner never derives cannot be invented here.
 const VLESS_SNI_RESULT_CLASSES = {
     compatible: { labelKey: 'sni_scan_status_compatible', badge: 'badge-success' },
     rejected: { labelKey: 'sni_scan_status_rejected', badge: 'badge-danger' },
     inconclusive: { labelKey: 'sni_scan_status_inconclusive', badge: 'badge-warn' },
 };
+// Compatibility classes as data: each class names the outcome bucket it
+// belongs to (badge and counts) and the label that says what it means.
+const VLESS_SNI_COMPATIBILITY_CLASSES = {
+    compatible: { resultClass: 'compatible', labelKey: 'sni_scan_status_compatible' },
+    protocol_incompatible: { resultClass: 'rejected', labelKey: 'sni_scan_class_protocol_incompatible' },
+    certificate_failure: { resultClass: 'rejected', labelKey: 'sni_scan_class_certificate_failure' },
+    transport_failure: { resultClass: 'inconclusive', labelKey: 'sni_scan_class_transport_failure' },
+    unknown_capability: { resultClass: 'inconclusive', labelKey: 'sni_scan_class_unknown_capability' },
+};
 // Statuses whose rejection is established without a measured TLS negotiation.
-const VLESS_SNI_REJECTED_STATUSES = ['rejected_geo_mismatch', 'rejected_destination'];
+// Geography is descriptive metadata, never a rejection, so no geo status is
+// listed here.
+const VLESS_SNI_REJECTED_STATUSES = ['rejected_destination'];
 // Rejections confirmed before probing keep their existing lighter severity.
 const VLESS_SNI_REJECTED_STATUS_BADGES = {
-    rejected_geo_mismatch: 'badge-warn',
     rejected_destination: 'badge-warn',
 };
 
 function vlessSniResultClass(result) {
+    const compatibility = (result && typeof result.compatibility === 'string') ? result.compatibility : '';
+    if (compatibility !== '' && Object.prototype.hasOwnProperty.call(VLESS_SNI_COMPATIBILITY_CLASSES, compatibility)) {
+        return VLESS_SNI_COMPATIBILITY_CLASSES[compatibility].resultClass;
+    }
     const status = (result && typeof result.status === 'string') ? result.status : '';
     if (status === 'ok') return 'compatible';
     // A partial observation retained good per-IP samples but did not establish
@@ -43,6 +57,36 @@ function vlessSniResultClass(result) {
         return 'rejected';
     }
     return 'inconclusive';
+}
+
+// The class line names the compatibility class the scanner derived, with the
+// certificate failure kind beside it where one was reported.
+function vlessSniCompatibilityText(result) {
+    const compatibility = (result && typeof result.compatibility === 'string') ? result.compatibility : '';
+    if (compatibility === '' || !Object.prototype.hasOwnProperty.call(VLESS_SNI_COMPATIBILITY_CLASSES, compatibility)) {
+        return '';
+    }
+    let label = vlessSniLabel(VLESS_SNI_COMPATIBILITY_CLASSES[compatibility].labelKey);
+    if (compatibility === 'certificate_failure') {
+        const kind = vlessSniCertFailureKindText(result.cert_failure_kind);
+        if (kind) label = label + ' (' + kind + ')';
+    }
+    return vlessSniLabel('sni_scan_class_label', { value: label });
+}
+
+// Certificate failure kinds as data: the verifier reason the scanner recorded
+// beside a certificate_failure class and the label that names it.
+const VLESS_SNI_CERT_FAILURE_KIND_KEYS = {
+    hostname: 'sni_scan_cert_kind_hostname',
+    untrusted: 'sni_scan_cert_kind_untrusted',
+    expired: 'sni_scan_cert_kind_expired',
+};
+
+function vlessSniCertFailureKindText(kind) {
+    if (typeof kind !== 'string' || !Object.prototype.hasOwnProperty.call(VLESS_SNI_CERT_FAILURE_KIND_KEYS, kind)) {
+        return '';
+    }
+    return vlessSniLabel(VLESS_SNI_CERT_FAILURE_KIND_KEYS[kind]);
 }
 
 // Dialog states as data: each names the label that says what it means, and
@@ -200,6 +244,23 @@ function vlessSniCompatDetails(result) {
     return parts.join(' · ');
 }
 
+// Descriptive measurements the scan recorded for a candidate: the negotiated
+// post-quantum group and the certificate chain length. Absent evidence is not
+// rendered as a negative claim.
+function vlessSniEvidenceAttributes(result) {
+    if (!result) return '';
+    const parts = [];
+    if (result.pq_capable === true) {
+        parts.push(vlessSniLabel('sni_scan_pq_capable'));
+    } else if (result.pq_capable === false) {
+        parts.push(vlessSniLabel('sni_scan_pq_not_capable'));
+    }
+    if (typeof result.cert_chain_bytes === 'number' && Number.isFinite(result.cert_chain_bytes) && result.cert_chain_bytes > 0) {
+        parts.push(vlessSniLabel('sni_scan_cert_chain', { bytes: result.cert_chain_bytes }));
+    }
+    return parts.join(' · ');
+}
+
 function vlessSniAppendText(parent, className, text) {
     const el = document.createElement('div');
     el.className = className;
@@ -294,6 +355,14 @@ function vlessSniResultRow(result, selectable) {
     if (compat) {
         vlessSniAppendText(li, 'sni-scan-item-meta', compat);
     }
+    const classText = vlessSniCompatibilityText(result);
+    if (classText) {
+        vlessSniAppendText(li, 'sni-scan-item-meta sni-scan-class', classText);
+    }
+    const attributes = vlessSniEvidenceAttributes(result);
+    if (attributes) {
+        vlessSniAppendText(li, 'sni-scan-item-meta sni-scan-attributes', attributes);
+    }
     const observations = (result && Array.isArray(result.addresses)) ? result.addresses : [];
     observations.forEach(function(observation) {
         const line = vlessSniAddressLine(observation);
@@ -353,6 +422,9 @@ function vlessSniRenderMeta(metaEl, report) {
     }
     if (report.server_country || report.server_asn) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_geo_note'));
+    }
+    if (typeof report.engine_profile === 'string' && report.engine_profile !== '') {
+        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_profile_label', { value: report.engine_profile }));
     }
     if (report.warning) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('vpn_fwd_warning') + ': ' + report.warning);
@@ -489,7 +561,8 @@ function vlessSniSelectedEvidence() {
         return r && r.domain === vlessSniSelected && vlessSniResultClass(r) === 'compatible';
     });
     if (!result) return null;
-    return {
+    const reportProfile = (typeof vlessSniReport.engine_profile === 'string') ? vlessSniReport.engine_profile : '';
+    const evidence = {
         domain: result.domain,
         resolved_ips: Array.isArray(result.resolved_ips) ? result.resolved_ips.slice() : [],
         scanned_at: vlessSniReport.scanned_at || '',
@@ -499,7 +572,17 @@ function vlessSniSelectedEvidence() {
         x25519: result.x25519 === true,
         alpn_h2: result.alpn_h2 === true,
         negotiation_measured: result.negotiation_measured === true,
+        compatibility: (typeof result.compatibility === 'string') ? result.compatibility : '',
+        engine_profile: (typeof result.engine_profile === 'string' && result.engine_profile !== '')
+            ? result.engine_profile : reportProfile,
     };
+    if (typeof result.cert_chain_bytes === 'number' && Number.isFinite(result.cert_chain_bytes) && result.cert_chain_bytes > 0) {
+        evidence.cert_chain_bytes = result.cert_chain_bytes;
+    }
+    if (result.pq_capable === true || result.pq_capable === false) {
+        evidence.pq_capable = result.pq_capable;
+    }
+    return evidence;
 }
 
 // Retire any in-flight scan: advancing the sequence makes its answer inert and

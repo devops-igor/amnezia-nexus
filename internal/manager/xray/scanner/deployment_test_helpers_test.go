@@ -17,6 +17,9 @@ type stubDeployment struct {
 	measure  func(ctx context.Context, domain string, address netip.Addr, timeout time.Duration) (AddressMeasurement, error)
 	resolved []string
 	measured []netip.Addr
+	// measuredProfiles records the engine profile each measurement request
+	// named, so a test can assert which profile the scan validated with.
+	measuredProfiles []string
 }
 
 func answerObservation(addresses []netip.Addr, unsupported ...string) ResolveObservation {
@@ -60,14 +63,21 @@ func (d *stubDeployment) Resolve(ctx context.Context, domain string) (ResolveObs
 	}
 }
 
-func (d *stubDeployment) Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration) (AddressMeasurement, error) {
+func (d *stubDeployment) Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration, profile string) (AddressMeasurement, error) {
 	d.mu.Lock()
 	d.measured = append(d.measured, address)
+	d.measuredProfiles = append(d.measuredProfiles, profile)
 	d.mu.Unlock()
 	if d.measure != nil {
 		return d.measure(ctx, domain, address, timeout)
 	}
 	return deploymentOK(address, 2, 3), nil
+}
+
+func (d *stubDeployment) measuredProfilesSeen() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.measuredProfiles...)
 }
 
 func (d *stubDeployment) measuredAddresses() []netip.Addr {

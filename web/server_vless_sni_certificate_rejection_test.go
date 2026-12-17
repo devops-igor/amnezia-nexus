@@ -15,8 +15,9 @@ import (
 
 // The native producer's positive address plus an affirmative certificate
 // verification rejection reaches the shipped selection controller as a failed
-// row with the certificate reason, never as incomplete partial coverage. The
-// rejection offers no Select, implicit consent or install payload.
+// row carrying the certificate_failure class and the certificate reason, never
+// as incomplete partial coverage. The rejection offers no Select, implicit
+// consent or install payload.
 func TestVlessSniCertificateRejectionPresentationAndPreflight(t *testing.T) {
 	probe := scanner.NewSSHDeploymentProbe(func(_ context.Context, command, _ string) (string, string, int, error) {
 		if strings.HasPrefix(command, "python3 - resolve ") {
@@ -45,13 +46,14 @@ func TestVlessSniCertificateRejectionPresentationAndPreflight(t *testing.T) {
 	if err != nil {
 		t.Fatalf("native ScanSNI: %v", err)
 	}
-	if len(report.Results) != 1 || report.Outcome != scanner.OutcomeFailed {
-		t.Fatalf("producer report=%+v, want one failed row for the certificate rejection", report)
+	if len(report.Results) != 1 || report.Outcome != scanner.OutcomeNoCompatibleTarget {
+		t.Fatalf("producer report=%+v, want one conclusively rejected row for the certificate rejection", report)
 	}
 	row := report.Results[0]
 	if row.Status != "tls_failed" || row.Reason != "tls handshake failed: certificate verification failed" ||
-		row.NegotiationMeasured || row.RTTMS != nil || len(row.Addresses) != 2 {
-		t.Fatalf("producer row=%+v, want tls_failed with the certificate reason and no fabricated negotiation", row)
+		row.NegotiationMeasured || row.RTTMS != nil || len(row.Addresses) != 2 ||
+		row.Compatibility != scanner.CompatibilityCertificateFailure {
+		t.Fatalf("producer row=%+v, want tls_failed with the certificate_failure class and no fabricated negotiation", row)
 	}
 	raw, err := json.Marshal(report)
 	if err != nil {
@@ -80,7 +82,9 @@ func TestVlessSniCertificateRejectionPresentationAndPreflight(t *testing.T) {
     const row = rowFor('certificate.example.test');
     assert(row, 'the rejected row must remain visible');
     assert.strictEqual(row.dataset.status, 'tls_failed', 'the row keeps the failed tls status');
-    assert.strictEqual(row.dataset.resultClass, 'inconclusive', 'the row remains unselectable diagnostic evidence');
+    assert.strictEqual(row.dataset.resultClass, 'rejected', 'the affirmative certificate rejection is a conclusive rejection class');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Rejected', 'the rejected row carries the rejected badge');
+    assert(row.textContent.indexOf('Certificate failure') !== -1, 'the row names the certificate_failure class');
     assert(row.textContent.indexOf('certificate verification failed') !== -1, 'the certificate reason must be shown');
     assert(row.textContent.indexOf('incomplete destination evidence') === -1, 'the certificate rejection must not be described as incomplete coverage');
     assert(row.textContent.indexOf('11.0.0.3') !== -1 && row.textContent.indexOf('11.0.0.4') !== -1, 'both resolved addresses must remain listed');

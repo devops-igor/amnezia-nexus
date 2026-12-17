@@ -96,10 +96,12 @@ func TestScanSNICompatibleSampleAndInconclusiveAddressIsPartialEvidence(t *testi
 }
 
 // An affirmative certificate verification rejection beside a positively
-// compatible address keeps the certificate rejection as the row verdict. The
-// observation comes from the shipped Python helper against loopback TLS
-// peers: the untrusted certificate is a definitive rejection, not absent
-// evidence, and the sibling success must not demote it to partial coverage.
+// compatible address keeps the certificate rejection as the row verdict and is
+// a conclusive rejection of the candidate: the scan therefore has no
+// compatible target, exactly like an observed negotiation incompatibility. The
+// observation comes from the shipped Python helper against loopback TLS peers:
+// the untrusted certificate is a definitive rejection, not absent evidence,
+// and the sibling success must not demote it to partial coverage.
 func TestScanSNICompatibleSampleAndCertificateRejectionStaysFailed(t *testing.T) {
 	domain := scanFixtureDomain
 	good, trust := startScriptPeer(t, domain, nil)
@@ -143,11 +145,15 @@ func TestScanSNICompatibleSampleAndCertificateRejectionStaysFailed(t *testing.T)
 		!strings.Contains(rejected.Reason, "certificate verification failed") {
 		t.Fatalf("rejected observation=%+v, want the helper's affirmative certificate rejection without fabricated negotiation", rejected)
 	}
-	if report.Outcome != OutcomeFailed {
-		t.Fatalf("outcome=%s, want failed for the affirmative certificate rejection", report.Outcome)
+	if report.Outcome != OutcomeNoCompatibleTarget {
+		t.Fatalf("outcome=%s, want no-compatible-target for the affirmative certificate rejection", report.Outcome)
 	}
 	if row.Status != "tls_failed" || row.Reason != "tls handshake failed: certificate verification failed" {
 		t.Fatalf("row=%+v, want tls_failed with the certificate reason as the row verdict", row)
+	}
+	if row.Compatibility != CompatibilityCertificateFailure || rejected.CertFailureKind != certFailureUntrusted {
+		t.Fatalf("row compatibility=%q kind=%q, want the certificate_failure class with its untrusted kind",
+			row.Compatibility, rejected.CertFailureKind)
 	}
 	if row.NegotiationMeasured || row.RTTMS != nil {
 		t.Fatalf("row negotiation=%t rtt=%v, want no fabricated negotiation or timing on a pre-negotiation rejection", row.NegotiationMeasured, row.RTTMS)

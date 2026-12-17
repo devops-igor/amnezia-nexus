@@ -52,22 +52,18 @@ func runDeploymentScriptSource(t *testing.T, source string, args []string, env [
 
 func localScriptExec(host, port, domain, caFile string) DeploymentExecFunc {
 	return func(ctx context.Context, command, script string) (string, string, int, error) {
-		timeoutMS := "2000"
-		if fields := strings.Fields(command); len(fields) > 0 {
-			if candidate := strings.Trim(fields[len(fields)-1], "'"); candidate != "" {
-				allDigits := true
-				for _, char := range candidate {
-					if char < '0' || char > '9' {
-						allDigits = false
-						break
-					}
-				}
-				if allDigits {
-					timeoutMS = candidate
-				}
+		args := []string{"-"}
+		if fields := strings.Fields(command); len(fields) > 4 {
+			// python3 - measure <domain> <address> <port> <profile> <timeout>
+			for _, field := range fields[2:] {
+				args = append(args, strings.Trim(field, "'"))
 			}
+			args[3] = host
+			args[4] = port
+		} else {
+			args = append(args, "measure", domain, host, port, "legacy", "2000")
 		}
-		cmd := exec.CommandContext(ctx, "python3", "-", "measure", domain, host, port, timeoutMS)
+		cmd := exec.CommandContext(ctx, "python3", args...)
 		cmd.Stdin = strings.NewReader(script)
 		cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+caFile)
 		var stdout, stderr bytes.Buffer
@@ -117,7 +113,7 @@ func TestDeploymentProbeScriptMeasuresNativeDurations(t *testing.T) {
 	peer, caFile := startScriptPeer(t, domain, nil)
 	probe := scriptProbeForListener(t, peer.Listener.Addr().String(), domain, caFile)
 	before := time.Now().UTC().Add(-2 * time.Second)
-	measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 2*time.Second)
+	measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 2*time.Second, EngineProfileLegacy)
 	if err != nil {
 		t.Fatalf("Measure: %v", err)
 	}
@@ -134,6 +130,12 @@ func TestDeploymentProbeScriptMeasuresNativeDurations(t *testing.T) {
 	if !measurement.NegotiationMeasured || !measurement.TLS13 || !measurement.X25519 || measurement.Curve != "X25519" ||
 		measurement.ALPN != "h2" || !measurement.ALPNH2 || !measurement.CertValid || measurement.Attempts != 1 {
 		t.Fatalf("TLS observations = %+v", measurement)
+	}
+	if measurement.CertChainBytes == nil || *measurement.CertChainBytes <= 0 {
+		t.Fatalf("certificate chain length = %v, want the presented chain's DER length", measurement.CertChainBytes)
+	}
+	if measurement.CertFailureKind != "" || measurement.PQCapable != nil {
+		t.Fatalf("successful observation carries failure or PQ evidence: %+v", measurement)
 	}
 	fields, err := json.Marshal(measurement)
 	if err != nil {
@@ -153,29 +155,56 @@ func TestDeploymentProbeScriptMeasuresNativeDurations(t *testing.T) {
 	}
 }
 
-func TestDeploymentProbeScriptP256OnlyIsInconclusive(t *testing.T) {
+// A P-256-only peer rejects the X25519-only offer. One bounded
+// prime256v1-restricted attribution handshake then proves the peer's only
+// accepted group, which is a conclusive protocol incompatibility: no
+// unattributed claim ("without X25519 support" from an alert alone) is made.
+func TestDeploymentProbeScriptP256OnlyIsConclusive(t *testing.T) {
 	domain := scanFixtureDomain
 	peer, caFile := startScriptPeer(t, domain, func(config *tls.Config) {
 		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
 	})
 	probe := scriptProbeForListener(t, peer.Listener.Addr().String(), domain, caFile)
-	measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 2*time.Second)
+	measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 4*time.Second, EngineProfileLegacy)
 	if err != nil {
 		t.Fatalf("Measure: %v", err)
 	}
 	if measurement.Status != "tls_failed" || !measurement.NegotiationMeasured || !measurement.TLS13 ||
-		measurement.X25519 || measurement.Curve != "" || measurement.ALPN != "h2" || !measurement.ALPNH2 ||
-		!measurement.CurveInconclusive || measurement.Attempts != 2 {
-		t.Fatalf("P-256-only measurement = %+v, want two attempts and an inconclusive X25519 retry", measurement)
+		measurement.X25519 || measurement.Curve != "P-256" || measurement.ALPN != "h2" || !measurement.ALPNH2 ||
+		measurement.CurveInconclusive || measurement.Failure != "curve_incompatible" || measurement.Attempts != 3 {
+		t.Fatalf("P-256-only measurement = %+v, want a conclusive P-256 attribution after three attempts", measurement)
 	}
-	if !strings.Contains(measurement.Reason, "X25519 retry inconclusive") {
-		t.Fatalf("reason = %q, want the inconclusive retry reason", measurement.Reason)
-	}
-	if strings.Contains(measurement.Reason, "without X25519 support") {
-		t.Fatalf("reason = %q must not claim definitive lack of X25519 support from a generic alert", measurement.Reason)
+	if !strings.Contains(measurement.Reason, "without X25519 support") {
+		t.Fatalf("reason = %q, want the attributed P-256 mismatch", measurement.Reason)
 	}
 	if measurement.ConnectMS == nil || measurement.TLSMS == nil {
 		t.Fatalf("completed negotiation durations = connect %v tls %v", measurement.ConnectMS, measurement.TLSMS)
+	}
+	if measurement.CertChainBytes == nil || *measurement.CertChainBytes <= 0 {
+		t.Fatalf("attribution chain length = %v, want the negotiated chain", measurement.CertChainBytes)
+	}
+}
+
+// A legacy-profile scan of a P-256-only peer is a conclusive rejection under
+// the profile gate, and the same peer is refused under modern_pq: the gate
+// offers only the groups the profile accepts.
+func TestDeploymentProbeScriptP256OnlyIsConclusiveUnderBothProfiles(t *testing.T) {
+	domain := scanFixtureDomain
+	peer, caFile := startScriptPeer(t, domain, func(config *tls.Config) {
+		config.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	})
+	probe := scriptProbeForListener(t, peer.Listener.Addr().String(), domain, caFile)
+	for _, profile := range []string{EngineProfileLegacy, EngineProfileModernPQ} {
+		t.Run(profile, func(t *testing.T) {
+			measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 5*time.Second, profile)
+			if err != nil {
+				t.Fatalf("Measure: %v", err)
+			}
+			if measurement.Failure != "curve_incompatible" || measurement.Status != "tls_failed" ||
+				measurement.X25519 || measurement.CurveInconclusive || measurement.Curve != "P-256" {
+				t.Fatalf("P-256-only measurement under %s = %+v, want a conclusive curve rejection", profile, measurement)
+			}
+		})
 	}
 }
 
@@ -185,12 +214,13 @@ func TestDeploymentProbeScriptEnforcesALPN(t *testing.T) {
 		config.NextProtos = []string{"http/1.1"}
 	})
 	probe := scriptProbeForListener(t, peer.Listener.Addr().String(), domain, caFile)
-	measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 2*time.Second)
+	measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 2*time.Second, EngineProfileLegacy)
 	if err != nil {
 		t.Fatalf("Measure: %v", err)
 	}
 	if measurement.Status != "tls_failed" || !measurement.NegotiationMeasured || !measurement.X25519 ||
-		measurement.Curve != "X25519" || measurement.ALPN != "http/1.1" || measurement.ALPNH2 || measurement.CurveInconclusive {
+		measurement.Curve != "X25519" || measurement.ALPN != "http/1.1" || measurement.ALPNH2 || measurement.CurveInconclusive ||
+		measurement.Failure != "alpn_mismatch" {
 		t.Fatalf("wrong-ALPN measurement = %+v", measurement)
 	}
 	if measurement.Reason != `negotiated ALPN "http/1.1" instead of h2` {
@@ -203,16 +233,41 @@ func TestDeploymentProbeScriptRejectsUntrustedCertificate(t *testing.T) {
 	peer, _ := startScriptPeer(t, domain, nil)
 	_, _, otherCA := generateTestCertificateCAFile(t, "other.example.test")
 	probe := scriptProbeForListener(t, peer.Listener.Addr().String(), domain, otherCA)
-	measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 2*time.Second)
+	measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 2*time.Second, EngineProfileLegacy)
 	if err != nil {
 		t.Fatalf("Measure: %v", err)
 	}
 	if measurement.Status != "tls_failed" || measurement.NegotiationMeasured || measurement.TLSMS != nil ||
-		measurement.ConnectMS == nil || measurement.CertValid || measurement.Attempts != 1 {
+		measurement.ConnectMS == nil || measurement.CertValid || measurement.Attempts != 1 ||
+		measurement.Failure != "cert_verification_failed" || measurement.CertFailureKind != certFailureUntrusted {
 		t.Fatalf("untrusted certificate measurement = %+v", measurement)
 	}
 	if !strings.Contains(measurement.Reason, "certificate verification failed") {
 		t.Fatalf("reason = %q, want certificate verification failure", measurement.Reason)
+	}
+}
+
+// A certificate for another hostname is its own failure kind, carrying the
+// same single certificate_failure class and the verifier's reason.
+func TestDeploymentProbeScriptSplitsWrongHostnameCertificate(t *testing.T) {
+	domain := scanFixtureDomain
+	certificate, _, caFile := generateTestCertificateCAFile(t, "other.example.test")
+	peer := httptest.NewUnstartedServer(http.NotFoundHandler())
+	peer.TLS = &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		NextProtos:   []string{"h2", "http/1.1"},
+		MinVersion:   tls.VersionTLS13,
+	}
+	peer.StartTLS()
+	t.Cleanup(peer.Close)
+	probe := scriptProbeForListener(t, peer.Listener.Addr().String(), domain, caFile)
+	measurement, err := probe.Measure(t.Context(), domain, scanFixtureAddress, 2*time.Second, EngineProfileLegacy)
+	if err != nil {
+		t.Fatalf("Measure: %v", err)
+	}
+	if measurement.Status != "tls_failed" || measurement.Failure != "cert_verification_failed" ||
+		measurement.CertFailureKind != certFailureHostname || measurement.NegotiationMeasured {
+		t.Fatalf("wrong-hostname measurement = %+v, want a hostname certificate failure", measurement)
 	}
 }
 
@@ -239,7 +294,7 @@ func TestDeploymentProbeScriptHandshakeTimeout(t *testing.T) {
 	host, port, _ := net.SplitHostPort(listener.Addr().String())
 	probe := NewSSHDeploymentProbe(localScriptExec(host, port, scanFixtureDomain, ""))
 	start := time.Now()
-	measurement, err := probe.Measure(t.Context(), scanFixtureDomain, scanFixtureAddress, 150*time.Millisecond)
+	measurement, err := probe.Measure(t.Context(), scanFixtureDomain, scanFixtureAddress, 150*time.Millisecond, EngineProfileLegacy)
 	if err != nil {
 		t.Fatalf("Measure: %v", err)
 	}
@@ -289,9 +344,23 @@ func TestDeploymentProbeResolveLocalhostAndCleanDirectory(t *testing.T) {
 }
 
 func TestDeploymentProbeRejectsHostnameAddress(t *testing.T) {
-	stdout, code := runDeploymentScript(t, []string{"measure", scanFixtureDomain, "not-an-ip", "443", "500"}, nil, "")
+	stdout, code := runDeploymentScript(t, []string{"measure", scanFixtureDomain, "not-an-ip", "443", "legacy", "500"}, nil, "")
 	if code != 2 || !strings.Contains(stdout, `"status":"invalid_request"`) {
 		t.Fatalf("hostname address exit=%d stdout=%q, want invalid_request", code, stdout)
+	}
+}
+
+func TestDeploymentProbeRejectsUnknownEngineProfile(t *testing.T) {
+	stdout, code := runDeploymentScript(t, []string{"measure", scanFixtureDomain, "11.0.0.1", "443", "mystery_profile", "500"}, nil, "")
+	if code != 2 || !strings.Contains(stdout, `"status":"invalid_request"`) {
+		t.Fatalf("unknown profile exit=%d stdout=%q, want invalid_request", code, stdout)
+	}
+	probe := NewSSHDeploymentProbe(func(context.Context, string, string) (string, string, int, error) {
+		t.Fatal("an unknown profile must not execute the helper")
+		return "", "", 0, nil
+	})
+	if _, err := probe.Measure(context.Background(), scanFixtureDomain, scanFixtureAddress, time.Second, "mystery_profile"); !errors.Is(err, ErrDeploymentProbeUnavailable) {
+		t.Fatalf("unknown profile measure error = %v, want unavailable", err)
 	}
 }
 
@@ -413,11 +482,11 @@ func TestDeploymentProbeMeasureRejectsInvalidAddress(t *testing.T) {
 		t.Fatal("invalid address must not execute the helper")
 		return "", "", 0, nil
 	})
-	if _, err := probe.Measure(context.Background(), scanFixtureDomain, netip.Addr{}, time.Second); !errors.Is(err, ErrDeploymentProbeUnavailable) {
+	if _, err := probe.Measure(context.Background(), scanFixtureDomain, netip.Addr{}, time.Second, EngineProfileLegacy); !errors.Is(err, ErrDeploymentProbeUnavailable) {
 		t.Fatalf("measure invalid address error = %v, want unavailable", err)
 	}
 	zoned := netip.MustParseAddr("fe80::1%eth0")
-	if _, err := probe.Measure(context.Background(), scanFixtureDomain, zoned, time.Second); !errors.Is(err, ErrDeploymentProbeUnavailable) {
+	if _, err := probe.Measure(context.Background(), scanFixtureDomain, zoned, time.Second, EngineProfileLegacy); !errors.Is(err, ErrDeploymentProbeUnavailable) {
 		t.Fatalf("measure zoned address error = %v, want unavailable", err)
 	}
 }
@@ -433,6 +502,6 @@ func (d *scriptDeployment) Resolve(context.Context, string) (ResolveObservation,
 	return answerObservation(d.addresses), nil
 }
 
-func (d *scriptDeployment) Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration) (AddressMeasurement, error) {
-	return d.probe.Measure(ctx, domain, address, timeout)
+func (d *scriptDeployment) Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration, profile string) (AddressMeasurement, error) {
+	return d.probe.Measure(ctx, domain, address, timeout, profile)
 }

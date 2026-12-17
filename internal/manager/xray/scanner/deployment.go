@@ -190,16 +190,28 @@ type AddressMeasurement struct {
 	ALPNH2              bool      `json:"alpn_h2"`
 	NegotiationMeasured bool      `json:"negotiation_measured"`
 	CertValid           bool      `json:"cert_valid"`
-	CurveInconclusive   bool      `json:"curve_inconclusive,omitempty"`
-	Attempts            int       `json:"attempts,omitempty"`
-	Reason              string    `json:"reason,omitempty"`
+	// CertFailureKind splits an affirmative certificate rejection into the
+	// verifier's hostname, untrusted-chain or expired reason where the host
+	// stack reports one; absent when it reported no recognizable kind.
+	CertFailureKind string `json:"cert_failure_kind,omitempty"`
+	// CertChainBytes is the verified certificate chain's DER length, absent
+	// when the host stack could not report it.
+	CertChainBytes    *int   `json:"cert_chain_bytes,omitempty"`
+	PQCapable         *bool  `json:"pq_capable,omitempty"`
+	CurveInconclusive bool   `json:"curve_inconclusive,omitempty"`
+	Attempts          int    `json:"attempts,omitempty"`
+	Reason            string `json:"reason,omitempty"`
 }
 
 // DeploymentProbe performs bounded DNS and TLS observations inside the
 // deployment environment over the existing trusted SSH execution path.
 type DeploymentProbe interface {
 	Resolve(ctx context.Context, domain string) (ResolveObservation, error)
-	Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration) (AddressMeasurement, error)
+	// Measure handshakes with one admitted address under the named engine
+	// profile. The profile decides the probe's hello shape and is recorded in
+	// the resulting evidence; an empty profile means the default profile, and
+	// an unknown profile is refused rather than approximated.
+	Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration, profile string) (AddressMeasurement, error)
 }
 
 // DeploymentExecFunc runs one bounded helper command on the deployment host
@@ -367,10 +379,15 @@ func resolveTimeoutMS(ctx context.Context) int64 {
 
 // Measure asks the deployment host to connect and handshake with one already
 // validated numeric address. The address is never passed as a hostname, so a
-// DNS change between resolution and connect cannot redirect the probe.
-func (p *SSHDeploymentProbe) Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration) (AddressMeasurement, error) {
+// DNS change between resolution and connect cannot redirect the probe. The
+// engine profile selects the probe's hello shape and is refused when unknown.
+func (p *SSHDeploymentProbe) Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration, profile string) (AddressMeasurement, error) {
 	if !address.IsValid() || address.Zone() != "" {
 		return AddressMeasurement{}, fmt.Errorf("%w: measurement requires a zone-free numeric address", ErrDeploymentProbeUnavailable)
+	}
+	resolvedProfile, ok := normalizeEngineProfile(profile)
+	if !ok {
+		return AddressMeasurement{}, fmt.Errorf("%w: unsupported engine profile", ErrDeploymentProbeUnavailable)
 	}
 	timeoutMS := timeout.Milliseconds()
 	if timeout > 0 && timeoutMS < 1 {
@@ -382,7 +399,7 @@ func (p *SSHDeploymentProbe) Measure(ctx context.Context, domain string, address
 	if timeoutMS > MaxTimeoutSec*1000 {
 		timeoutMS = MaxTimeoutSec * 1000
 	}
-	raw, err := p.run(ctx, "measure", domain, address.String(), "443", strconv.FormatInt(timeoutMS, 10))
+	raw, err := p.run(ctx, "measure", domain, address.String(), "443", resolvedProfile, strconv.FormatInt(timeoutMS, 10))
 	if err != nil {
 		return AddressMeasurement{}, err
 	}

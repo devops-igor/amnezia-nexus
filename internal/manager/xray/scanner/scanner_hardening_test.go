@@ -43,7 +43,6 @@ func TestScanSNI_PrioritizedRankingGeoAlignedOverAnycastCDN(t *testing.T) {
 		ALPN:                "h2",
 		ALPNH2:              true,
 		NegotiationMeasured: true,
-		PassedGeoFilter:     true,
 		ProximityScore:      calculateProximityScore("SE", 42708, "SE", 42708),
 		Status:              "ok",
 	}
@@ -59,7 +58,6 @@ func TestScanSNI_PrioritizedRankingGeoAlignedOverAnycastCDN(t *testing.T) {
 		ALPN:                "h2",
 		ALPNH2:              true,
 		NegotiationMeasured: true,
-		PassedGeoFilter:     true,
 		ProximityScore:      calculateProximityScore("SE", 42708, "US", 13335),
 		Status:              "ok",
 	}

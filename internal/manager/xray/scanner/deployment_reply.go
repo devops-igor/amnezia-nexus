@@ -41,6 +41,8 @@ type deploymentMeasureReply struct {
 	ALPN                string `json:"alpn,omitempty"`
 	ALPNH2              bool   `json:"alpn_h2,omitempty"`
 	CertValid           bool   `json:"cert_valid,omitempty"`
+	CertFailureKind     string `json:"cert_failure_kind,omitempty"`
+	CertChainBytes      *int   `json:"cert_chain_bytes,omitempty"`
 	CurveInconclusive   bool   `json:"curve_inconclusive,omitempty"`
 	Failure             string `json:"failure,omitempty"`
 }
@@ -279,6 +281,8 @@ func buildAddressMeasurement(reply deploymentMeasureReply, address netip.Addr, a
 		ALPNH2:              reply.ALPNH2,
 		NegotiationMeasured: reply.NegotiationMeasured,
 		CertValid:           reply.CertValid,
+		CertFailureKind:     reply.CertFailureKind,
+		CertChainBytes:      reply.CertChainBytes,
 		CurveInconclusive:   reply.CurveInconclusive,
 		Attempts:            reply.Attempts,
 	}
@@ -309,7 +313,17 @@ func validOKMeasurement(reply deploymentMeasureReply, alpn string) bool {
 	if !validOKFlags(reply) {
 		return false
 	}
+	if reply.CertFailureKind != "" || !validCertChainBytes(reply.CertChainBytes) {
+		return false
+	}
 	return reply.X25519 && reply.Curve == "X25519" && alpn == "h2" && reply.ALPNH2
+}
+
+// noCertObservation rejects certificate evidence on an outcome that observed
+// no certificate: only a negotiation or a certificate verification failure may
+// carry a chain length or a failure kind.
+func noCertObservation(reply deploymentMeasureReply) bool {
+	return reply.CertFailureKind == "" && reply.CertChainBytes == nil
 }
 
 func validOKFlags(reply deploymentMeasureReply) bool {
@@ -346,24 +360,93 @@ func validTLSFailureShape(reply deploymentMeasureReply) bool {
 	if reply.NegotiationMeasured != (reply.TLSMS != nil) {
 		return false
 	}
+	return validCurveEvidence(reply) && validCertificateEvidence(reply)
+}
+
+// validCurveEvidence keeps the named key-exchange group consistent with the
+// classical X25519 observation it stands beside.
+func validCurveEvidence(reply deploymentMeasureReply) bool {
 	if reply.X25519 && reply.Curve != "X25519" {
 		return false
 	}
-	return reply.Curve == "" || reply.Curve == "X25519"
+	_, known := knownCurveNames[reply.Curve]
+	return known
+}
+
+// validCertificateEvidence bounds the certificate observations: a failure kind
+// belongs to a certificate verification failure only, the chain length is
+// bounded, and neither appears on an observation that completed no handshake.
+func validCertificateEvidence(reply deploymentMeasureReply) bool {
+	if reply.CertFailureKind != "" &&
+		(reply.Failure != "cert_verification_failed" || !validCertFailureKind(reply.CertFailureKind)) {
+		return false
+	}
+	if !validCertChainBytes(reply.CertChainBytes) {
+		return false
+	}
+	return reply.CertChainBytes == nil || reply.NegotiationMeasured
+}
+
+// tlsFailureVerdictRules holds the per-token consistency rules of a failed
+// measurement that completed a negotiation. A token absent from the table
+// carries no further shape constraint.
+var tlsFailureVerdictRules = map[string]func(reply deploymentMeasureReply, alpn string) bool{
+	"x25519_retry_inconclusive": func(deploymentMeasureReply, string) bool { return false },
+	"alpn_mismatch": func(reply deploymentMeasureReply, alpn string) bool {
+		return reply.NegotiationMeasured && reply.TLS13 && alpn != "h2" && !reply.ALPNH2
+	},
+	"tls_version": func(reply deploymentMeasureReply, _ string) bool {
+		return reply.NegotiationMeasured && !reply.TLS13
+	},
+	"curve_incompatible": func(reply deploymentMeasureReply, _ string) bool {
+		return reply.NegotiationMeasured && reply.TLS13 && !reply.X25519 && reply.Curve == "P-256" && reply.ALPNH2
+	},
+	"hybrid_hello_rejected": func(reply deploymentMeasureReply, _ string) bool {
+		return reply.NegotiationMeasured && reply.TLS13 && reply.X25519 && reply.Curve == "X25519" && reply.ALPNH2
+	},
 }
 
 func validTLSFailureVerdict(reply deploymentMeasureReply, alpn string) bool {
 	if reply.CurveInconclusive {
 		return reply.Failure == "x25519_retry_inconclusive" && reply.NegotiationMeasured && !reply.X25519
 	}
-	switch reply.Failure {
-	case "x25519_retry_inconclusive":
-		return false
-	case "alpn_mismatch":
-		return reply.NegotiationMeasured && alpn != "h2" && !reply.ALPNH2
-	default:
+	rule, ok := tlsFailureVerdictRules[reply.Failure]
+	if !ok {
 		return true
 	}
+	return rule(reply, alpn)
+}
+
+// knownCurveNames is the closed set of key-exchange groups a measurement reply
+// may name. A group outside it is an unexpected reply, never evidence.
+var knownCurveNames = map[string]struct{}{
+	"":               {},
+	"X25519":         {},
+	"X25519MLKEM768": {},
+	"P-256":          {},
+}
+
+// Certificate failure kinds: the verifier reasons the helper classifies. The
+// vocabulary is closed; an absent kind is valid because a host stack may
+// report a message the helper does not recognize.
+const (
+	certFailureHostname  = "hostname"
+	certFailureUntrusted = "untrusted"
+	certFailureExpired   = "expired"
+	maxCertChainBytes    = 65536
+)
+
+func validCertFailureKind(kind string) bool {
+	switch kind {
+	case certFailureHostname, certFailureUntrusted, certFailureExpired:
+		return true
+	default:
+		return false
+	}
+}
+
+func validCertChainBytes(bytes *int) bool {
+	return bytes == nil || (*bytes > 0 && *bytes <= maxCertChainBytes)
 }
 
 var tlsFailureTokens = []string{
@@ -373,6 +456,8 @@ var tlsFailureTokens = []string{
 	"tls_unavailable",
 	"tls_version",
 	"alpn_mismatch",
+	"curve_incompatible",
+	"hybrid_hello_rejected",
 	"x25519_retry_inconclusive",
 	"retry_connect_timeout",
 	"retry_connect_failed",
@@ -383,6 +468,9 @@ func validConnectFailedMeasurement(reply deploymentMeasureReply) bool {
 	if reply.Attempts < 1 || reply.ConnectMS != nil || reply.TLSMS != nil || reply.NegotiationMeasured {
 		return false
 	}
+	if !noCertObservation(reply) {
+		return false
+	}
 	return reply.Failure == "connect_timeout" || reply.Failure == "connect_failed"
 }
 
@@ -390,11 +478,17 @@ func validFamilyUnsupportedMeasurement(reply deploymentMeasureReply) bool {
 	// Attempts 0 means the family socket could not be created; attempts 1
 	// means one connect attempt observed a family-level unreachability error
 	// such as ENETUNREACH. Larger counts or durations are not this outcome.
+	if !noCertObservation(reply) {
+		return false
+	}
 	return (reply.Attempts == 0 || reply.Attempts == 1) && reply.ConnectMS == nil && reply.TLSMS == nil &&
 		!reply.NegotiationMeasured && (reply.Failure == "" || reply.Failure == "family_unsupported")
 }
 
 func validUnavailableMeasurement(reply deploymentMeasureReply) bool {
+	if !noCertObservation(reply) {
+		return false
+	}
 	return reply.Attempts >= 1 && reply.ConnectMS == nil && reply.TLSMS == nil &&
 		!reply.NegotiationMeasured && (reply.Failure == "" || reply.Failure == "timeout")
 }
@@ -422,6 +516,8 @@ var fixedFailureReasons = map[string]string{
 	"cert_verification_failed":  "tls handshake failed: certificate verification failed",
 	"tls_unavailable":           "deployment host cannot perform TLS 1.3 observations",
 	"tls_version":               "unsupported TLS version (requires TLS 1.3)",
+	"curve_incompatible":        "negotiated P-256 without X25519 support",
+	"hybrid_hello_rejected":     "target rejects the profile's hybrid-offering TLS hello",
 	"x25519_retry_inconclusive": "X25519 retry inconclusive: tls handshake failed",
 	"retry_connect_timeout":     "X25519 retry inconclusive: tcp dial timed out",
 	"retry_connect_failed":      "X25519 retry inconclusive: tcp dial failed",

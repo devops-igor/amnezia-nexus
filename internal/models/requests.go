@@ -234,6 +234,15 @@ type VLESSTargetScanEvidence struct {
 	X25519              bool     `json:"x25519"`
 	ALPNH2              bool     `json:"alpn_h2"`
 	NegotiationMeasured bool     `json:"negotiation_measured"`
+	// Compatibility is the class the scan derived for this target and
+	// EngineProfile names the engine profile it was validated for; revalidation
+	// re-runs with that same profile.
+	Compatibility string `json:"compatibility,omitempty"`
+	EngineProfile string `json:"engine_profile,omitempty"`
+	// CertChainBytes and PQCapable are the scan's descriptive measurements;
+	// neither is required for the compatibility predicates.
+	CertChainBytes int   `json:"cert_chain_bytes,omitempty"`
+	PQCapable      *bool `json:"pq_capable,omitempty"`
 }
 
 // VLESSInstallOptions defines installation parameters specific to VLESS+REALITY.

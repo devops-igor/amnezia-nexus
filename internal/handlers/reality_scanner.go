@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn"
 )
 
 const (
@@ -65,6 +67,7 @@ func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r 
 	if !ok {
 		return
 	}
+	opts.EngineProfile = scanEngineProfile(server)
 	if opts.Inventory.Empty() {
 		h.writeScanReport(w, r, server.ID, scanReport(scanner.OutcomeUnavailable, "no_authorized_targets"))
 		return
@@ -211,6 +214,18 @@ func scanConfigList(setting string) []string {
 		values[i] = strings.TrimSpace(values[i])
 	}
 	return values
+}
+
+// scanEngineProfile resolves the server's configured engine profile into the
+// profile name the scan validates. The deployment default applies when the
+// server records none.
+func scanEngineProfile(server *models.Server) string {
+	raw := vpn.ResolveServerEngineProfile(server, models.ProtocolVLESS)
+	info, err := xray.ResolveEngineProfile(raw)
+	if err != nil {
+		return string(xray.DefaultEngineProfile)
+	}
+	return string(info.Name)
 }
 
 func scanReport(outcome scanner.Outcome, reason string) *scanner.ScanReport {

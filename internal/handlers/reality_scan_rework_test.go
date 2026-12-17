@@ -97,7 +97,7 @@ func (s *scanDeploymentStub) Resolve(ctx context.Context, domain string) (scanne
 	return scanner.ResolveObservation{}, errors.New("unexpected resolve")
 }
 
-func (s *scanDeploymentStub) Measure(context.Context, string, netip.Addr, time.Duration) (scanner.AddressMeasurement, error) {
+func (s *scanDeploymentStub) Measure(context.Context, string, netip.Addr, time.Duration, string) (scanner.AddressMeasurement, error) {
 	return scanner.AddressMeasurement{}, scanner.ErrDeploymentProbeUnavailable
 }
 

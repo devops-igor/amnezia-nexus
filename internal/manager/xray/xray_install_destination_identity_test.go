@@ -273,8 +273,14 @@ func TestXrayInstall_ManagedDestinationMatchesAbsoluteProvenIdentity(t *testing.
 					if n := mock.uploadCount(); n != 1 {
 						t.Fatalf("uploads = %d, want the single admitted configuration upload", n)
 					}
-					if got := strings.Join(dialed(), ","); got != exactIP+":443" {
-						t.Fatalf("dialed = %q, want only the exact proved endpoint %s:443", got, exactIP)
+					// The modern_pq profile spends one extra bounded probe on the
+					// same admitted endpoint; every dial must still target exactly
+					// the proved endpoint.
+					if got := uniqueSorted(dialed()); strings.Join(got, ",") != exactIP+":443" {
+						t.Fatalf("dialed = %q, want only the exact proved endpoint %s:443", dialed(), exactIP)
+					}
+					if len(dialed()) > 2 {
+						t.Fatalf("dialed %d times, want at most two bounded probes of the proved endpoint", len(dialed()))
 					}
 					assertOnlyAbsoluteIdentityQueries(t, mock.issuedDNSCommands(), domain, expanded)
 					uploaded := assertUploadedAbsoluteDestination(t, mock, domain)
