@@ -58,12 +58,28 @@ def test_inventory_accepts_list_and_wrapped_shapes(payload) -> None:
 def test_install_payloads_match_the_documented_fixture() -> None:
     vless = provisioning.install_payload("vless")
     assert vless["port"] == "443"
-    assert vless["vless_options"]["server_name"] == "gateway.icloud.com"
+    assert vless["vless_options"]["server_name"] == provisioning.VLESS_SNI_TARGET
     assert vless["vless_options"]["flow"] == "xtls-rprx-vision"
 
     naive = provisioning.install_payload("naive")
     assert naive["port"] == "9443"
     assert naive["naive_options"]["domain"] == "proxy.example.com"
+
+
+def test_vless_fixture_target_is_the_verified_a_only_host() -> None:
+    """The provisioned SNI target is an externally verified A-only TLS 1.3 host.
+
+    The install preflight re-resolves and re-probes the selected target from
+    the deployment host and refuses the whole target when any resolved address
+    fails TCP/TLS, so a dual-stack name cannot be installed from a host without
+    IPv6 egress. Pinning the literal forces the A/AAAA answers and the
+    TLS 1.3/X25519/h2 profile to be re-verified from the deployment host
+    before the fixture target moves, instead of the constant drifting back to
+    a name that answers with an unreachable family.
+    """
+    assert provisioning.VLESS_SNI_TARGET == "github.com"
+    vless = provisioning.install_payload("vless")
+    assert vless["vless_options"]["server_name"] == "github.com"
 
 
 def test_unknown_protocol_is_rejected() -> None:

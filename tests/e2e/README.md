@@ -104,6 +104,25 @@ The diagnostics module uses the existing lifecycle fixture for read-only dashboa
 
 ---
 
+## Protocol fixture targets
+
+The multi-protocol fixture installs VLESS with the SNI target named by
+`VLESS_SNI_TARGET` in `tests/e2e/provisioning.py`. That name has to pass the
+fail-closed install preflight on the deployment host: the panel re-resolves the
+target there and probes every resolved address, and one unreachable address
+refuses the whole target (`409 target_revalidation_failed`). `gateway.icloud.com`
+stays the UI prefill, but it is dual-stack, so a host without IPv6 egress can
+never provision it.
+
+The provisioned target therefore resolves to reachable addresses only:
+`github.com` publishes no AAAA record and serves TLS 1.3 over X25519 with ALPN
+h2, the REALITY profile the preflight requires. Moving the constant needs the
+same evidence from the deployment host (`dig A`, `dig AAAA` and an
+`openssl s_client` check for TLS 1.3/h2), not just a new hostname. There is no
+environment override: every runner provisions the same target.
+
+---
+
 ## Test Files & Suite Overview
 
 | File | Tests | What it covers |
