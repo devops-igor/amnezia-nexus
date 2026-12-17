@@ -16,6 +16,13 @@ ALPN_SELECTION_BYTES = tuple(protocol.encode("ascii") for protocol in OFFERED_AL
 ALPN_RENDERED_LINES = {protocol: "ALPN protocol: " + protocol for protocol in OFFERED_ALPN_PROTOCOLS}
 ALPN_RENDERED_LINES[""] = "No ALPN negotiated"
 HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+# TLS 1.3 empty client Certificate body: zero-length request context followed by
+# a zero-length certificate list. This is the only client Certificate the fixed
+# s_client exchange (which holds no credential) may send.
+EMPTY_CLIENT_CERTIFICATE_BODY = b"\x00\x00\x00\x00"
+REQUESTED_SIGALGS_PREFIX = "Requested Signature Algorithms: "
+SHARED_REQUESTED_SIGALGS_PREFIX = "Shared Requested Signature Algorithms: "
+SERVER_FATAL_ALERT = re.compile(r"^<<< TLS [0-9]+\.[0-9]+, Alert \[length 0002\], fatal .+$")
 CONNECTED_LINE = re.compile(r"^CONNECTED\([0-9a-fA-F]{8}\)$")
 MSG_HEADER = re.compile(r"^(>>>|<<<) TLS [0-9]+\.[0-9]+, ([A-Za-z]+) \[length ([0-9a-f]+)\](?:, (.+))?$")
 HEX_LINE = re.compile(r"^    (?:[0-9a-fA-F]{2})(?: [0-9a-fA-F]{2})*$")
@@ -206,9 +213,12 @@ def skip_ticket_record(lines, index):
 
 
 def parse_openssl_trace(lines, host, profile):
-    # Validate the first exchange's -msg trace and return (frame_index, alpn)
-    # where frame_index is the opening "---" of the first summary frame and
-    # alpn is the EncryptedExtensions selection bytes or None for no ALPN.
+    # Validate the first exchange's -msg trace and return (frame_index, alpn,
+    # client_certificate_requested) where frame_index is the opening "---" of
+    # the first summary frame, alpn is the EncryptedExtensions selection bytes
+    # or None for no ALPN, and client_certificate_requested records whether
+    # the server asked for a client certificate. Only the empty client
+    # Certificate response to that request is accepted as non-evidence.
     spec = OPENSSL_PROFILE_OFFERS[profile]
     if not lines or CONNECTED_LINE.match(lines[0][1]) is None:
         return None
@@ -217,6 +227,8 @@ def parse_openssl_trace(lines, host, profile):
     hrr_used = False
     ee_alpn = None
     ticket_traced = False
+    client_cert_requested = False
+    client_cert_sent = False
     while index < len(lines):
         text = lines[index][1]
         if text == "---":
@@ -226,7 +238,7 @@ def parse_openssl_trace(lines, host, profile):
             if following == "Certificate chain":
                 if stage != 7:
                     return None
-                return index, ee_alpn
+                return index, ee_alpn, client_cert_requested
             if following == "Post-Handshake New Session Ticket arrived:":
                 if stage != 7 or not ticket_traced:
                     return None
@@ -280,6 +292,10 @@ def parse_openssl_trace(lines, host, profile):
                 if direction == "<<<" and stage == 5:
                     stage = 6
                 elif direction == ">>>" and stage == 6:
+                    # A received CertificateRequest requires the client
+                    # Certificate response (empty here) before client Finished.
+                    if client_cert_requested and not client_cert_sent:
+                        return None
                     stage = 7
                 else:
                     return None
@@ -287,7 +303,19 @@ def parse_openssl_trace(lines, host, profile):
                 if direction != "<<<" or stage != 7:
                     return None
                 ticket_traced = True
-            elif detail in ("Certificate", "CertificateRequest", "CertificateVerify"):
+            elif detail == "CertificateRequest":
+                if direction != "<<<" or stage != 5 or client_cert_requested:
+                    return None
+                client_cert_requested = True
+            elif detail == "Certificate":
+                if direction == "<<<" and stage == 5:
+                    pass
+                elif (direction == ">>>" and stage == 6 and client_cert_requested
+                      and not client_cert_sent and body == EMPTY_CLIENT_CERTIFICATE_BODY):
+                    client_cert_sent = True
+                else:
+                    return None
+            elif detail == "CertificateVerify":
                 if direction != "<<<" or stage != 5:
                     return None
             elif stage != 7:
@@ -297,11 +325,14 @@ def parse_openssl_trace(lines, host, profile):
     return None
 
 
-def parse_openssl_summary(lines, frame_index, ee_alpn, profile):
+def parse_openssl_summary(lines, frame_index, ee_alpn, profile, client_cert_requested):
     # Parse the first complete summary frame in order: chain entries with one
     # complete PEM each, server certificate and key details, handshake read
     # and verification lines, then the exact rendered ALPN line matching the
     # trace selection. Returns (handshake_stamp, chain_total, alpn) or None.
+    # The requested-signature-algorithm detail lines are accepted as
+    # non-evidence only in their own section and order, and only when the same
+    # exchange's trace recorded the incoming CertificateRequest.
     count = len(lines)
     index = frame_index + 1
     if index >= count or lines[index][1] != "Certificate chain":
@@ -374,6 +405,27 @@ def parse_openssl_summary(lines, frame_index, ee_alpn, profile):
         key = None
         if line == "No client certificate CA names sent":
             key = "client_ca"
+        elif line.startswith(REQUESTED_SIGALGS_PREFIX):
+            # OpenSSL prints these two detail lines in this order after the CA
+            # names line and before the peer signature and group lines, only
+            # when the handshake carried an incoming CertificateRequest.
+            if not client_cert_requested or "client_ca" not in seen_details:
+                return None
+            if seen_details & {"shared_requested_sigalgs", "signing_digest", "signature_type", "temp_key", "negotiated_group"}:
+                return None
+            tail = line[len(REQUESTED_SIGALGS_PREFIX):]
+            if not tail or any(ord(char) < 0x21 or ord(char) > 0x7e for char in tail):
+                return None
+            key = "requested_sigalgs"
+        elif line.startswith(SHARED_REQUESTED_SIGALGS_PREFIX):
+            if not client_cert_requested or "requested_sigalgs" not in seen_details:
+                return None
+            if seen_details & {"signing_digest", "signature_type", "temp_key", "negotiated_group"}:
+                return None
+            tail = line[len(SHARED_REQUESTED_SIGALGS_PREFIX):]
+            if not tail or any(ord(char) < 0x21 or ord(char) > 0x7e for char in tail):
+                return None
+            key = "shared_requested_sigalgs"
         elif line.startswith("Peer signing digest: ") and len(line) > len("Peer signing digest: "):
             key = "signing_digest"
         elif line.startswith("Peer signature type: ") and len(line) > len("Peer signature type: "):
@@ -401,6 +453,10 @@ def parse_openssl_summary(lines, frame_index, ee_alpn, profile):
         seen_details.add(key)
         index += 1
     if index >= count:
+        return None
+    if client_cert_requested and "requested_sigalgs" not in seen_details:
+        # A traced CertificateRequest always renders the requested signature
+        # algorithm detail in this section; its absence is not a complete frame.
         return None
     index += 1
     if index >= count or HANDSHAKE_READ_LINE.match(lines[index][1]) is None:
@@ -471,12 +527,18 @@ def parse_openssl_exchange(lines, host, profile):
     # One host openssl client exchange supplies every field of the deciding
     # observation only after the first complete summary frame is corroborated
     # by the same exchange's trace; any gap is no measurement, and later output
-    # is never interpreted.
+    # is never interpreted as evidence. A fatal alert received from the peer
+    # anywhere in the drained exchange disqualifies the measurement: a TLS 1.3
+    # server which required a client certificate sends certificate_required
+    # only after the client's Finished, so the first frame can already be
+    # complete when that rejection arrives.
+    if any(SERVER_FATAL_ALERT.match(text) is not None for _, text in lines):
+        return None
     trace = parse_openssl_trace(lines, host, profile)
     if trace is None:
         return None
-    frame_index, ee_alpn = trace
-    summary = parse_openssl_summary(lines, frame_index, ee_alpn, profile)
+    frame_index, ee_alpn, client_cert_requested = trace
+    summary = parse_openssl_summary(lines, frame_index, ee_alpn, profile, client_cert_requested)
     if summary is None:
         return None
     handshake_stamp, chain_total, alpn = summary
@@ -493,6 +555,12 @@ def run_openssl_stream(argv, budget):
     # output streams with an observed timestamp for each line; stderr stays
     # separate. The child is killed and reaped at the budget, the retained
     # prefix is bounded, and only complete lines are kept as evidence.
+    # stdin stays open until the summary frame completes: closing it on EOF
+    # would let the client exit before reading a TLS 1.3 server's
+    # post-handshake reaction. When the trace recorded an incoming
+    # CertificateRequest, the client keeps waiting for the server's next
+    # record (a fatal alert when the peer required a client certificate, or a
+    # ticket when it accepted the empty response) before the pipe is closed.
     try:
         master, slave = pty.openpty()
     except OSError:
@@ -500,7 +568,7 @@ def run_openssl_stream(argv, budget):
     start = time.monotonic()
     deadline = start + budget
     try:
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.DEVNULL, close_fds=True)
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=slave, stderr=subprocess.DEVNULL, close_fds=True)
     except OSError:
         os.close(master)
         os.close(slave)
@@ -511,6 +579,22 @@ def run_openssl_stream(argv, budget):
     retained = 0
     capped = False
     timed_out = False
+    stdin_closed = False
+    cert_request_seen = False
+    ticket_seen = False
+    frame_end_seen = False
+    last_text = None
+
+    def close_stdin():
+        nonlocal stdin_closed
+        if stdin_closed:
+            return
+        stdin_closed = True
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+
     try:
         while True:
             remaining = deadline - time.monotonic()
@@ -524,6 +608,8 @@ def run_openssl_stream(argv, budget):
             if not ready:
                 if process.poll() is not None:
                     break
+                if frame_end_seen and cert_request_seen and not stdin_closed and time.monotonic() >= deadline - 0.25:
+                    close_stdin()
                 continue
             try:
                 chunk = os.read(master, 4096)
@@ -544,11 +630,24 @@ def run_openssl_stream(argv, budget):
                     pending = b""
                     break
                 retained += len(raw) + 1
-                lines.append((stamp, raw.decode("utf-8", "replace")))
+                text = raw.decode("utf-8", "replace")
+                lines.append((stamp, text))
+                if text.startswith("<<< ") and text.endswith(", CertificateRequest"):
+                    cert_request_seen = True
+                if text.startswith("<<< ") and text.endswith(", NewSessionTicket"):
+                    ticket_seen = True
+                if last_text is not None and last_text.startswith("Verify return code: ") and text == "---":
+                    frame_end_seen = True
+                    if not cert_request_seen or ticket_seen:
+                        close_stdin()
+                elif frame_end_seen and cert_request_seen and not stdin_closed and text.startswith("<<< "):
+                    close_stdin()
+                last_text = text
             if not capped and retained + len(pending) > RETAINED_PREFIX_BYTES:
                 capped = True
                 pending = b""
     finally:
+        close_stdin()
         if process.poll() is None:
             try:
                 process.kill()

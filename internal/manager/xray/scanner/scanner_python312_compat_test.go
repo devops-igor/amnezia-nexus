@@ -396,34 +396,69 @@ func opensslMsgBlock(header string, payload []byte) string {
 	return header + "\n" + hexBlockDump(payload)
 }
 
+// syntheticCertificateRequest builds a TLS 1.3 CertificateRequest carrying a
+// signature_algorithms extension, the shape a server sends when it solicits an
+// optional client certificate.
+func syntheticCertificateRequest() []byte {
+	return syntheticTLSHandshake(13, []byte{0x00, 0x00, 0x08, 0x00, 0x0d, 0x00, 0x04, 0x04, 0x03, 0x08, 0x04})
+}
+
+// opensslHandshakeMsg renders one direction-tagged Handshake -msg block.
+func opensslHandshakeMsg(direction, detail string, message []byte) string {
+	return opensslMsgBlock(fmt.Sprintf("%s TLS 1.3, Handshake [length %04x], %s", direction, len(message), detail), message)
+}
+
 // opensslHandshakeTrace renders a complete ordered TLS 1.3 -msg trace for one
 // connection: the optional outgoing ClientHello, the server ServerHello and
 // EncryptedExtensions, then the server and client Finished messages, with the
 // record wrappers a real OpenSSL client prints around them.
 func opensslHandshakeTrace(clientHello []byte, encryptedExtensions []byte) string {
+	return opensslHandshakeTraceWithClientCert(clientHello, encryptedExtensions, false, nil)
+}
+
+// opensslOptionalClientCertTrace renders the same trace for a server that sent
+// a CertificateRequest and a client that answered with the supplied client
+// Certificate body (nil omits the client Certificate message).
+func opensslOptionalClientCertTrace(clientHello []byte, encryptedExtensions []byte, clientCertBody []byte) string {
+	return opensslHandshakeTraceWithClientCert(clientHello, encryptedExtensions, true, clientCertBody)
+}
+
+func opensslHandshakeTraceWithClientCert(clientHello []byte, encryptedExtensions []byte, requestClientCert bool, clientCertBody []byte) string {
 	var out strings.Builder
 	out.WriteString("CONNECTED(00000003)\n")
 	if clientHello != nil {
 		out.WriteString(opensslMsgBlock(">>> TLS 1.0, RecordHeader [length 0005]", []byte{0x16, 0x03, 0x01, 0x00, 0xf1}))
-		out.WriteString(opensslMsgBlock(fmt.Sprintf(">>> TLS 1.3, Handshake [length %04x], ClientHello", len(clientHello)), clientHello))
+		out.WriteString(opensslHandshakeMsg(">>>", "ClientHello", clientHello))
 	}
 	serverHello := syntheticServerHello(bytes.Repeat([]byte{0x5a}, 32))
 	out.WriteString(opensslMsgBlock("<<< TLS 1.2, RecordHeader [length 0005]", []byte{0x16, 0x03, 0x03, 0x00, 0x7a}))
-	out.WriteString(opensslMsgBlock(fmt.Sprintf("<<< TLS 1.3, Handshake [length %04x], ServerHello", len(serverHello)), serverHello))
+	out.WriteString(opensslHandshakeMsg("<<<", "ServerHello", serverHello))
 	out.WriteString(opensslMsgBlock("<<< TLS 1.2, RecordHeader [length 0005]", []byte{0x14, 0x03, 0x03, 0x00, 0x01}))
 	out.WriteString(opensslMsgBlock("<<< TLS 1.3, ChangeCipherSpec [length 0001]", []byte{0x01}))
 	out.WriteString(opensslMsgBlock("<<< TLS 1.2, RecordHeader [length 0005]", []byte{0x17, 0x03, 0x03, 0x00, 0x20}))
 	out.WriteString(opensslMsgBlock("<<< TLS 1.3, InnerContent [length 0001]", []byte{0x16}))
-	out.WriteString(opensslMsgBlock(fmt.Sprintf("<<< TLS 1.3, Handshake [length %04x], EncryptedExtensions", len(encryptedExtensions)), encryptedExtensions))
+	out.WriteString(opensslHandshakeMsg("<<<", "EncryptedExtensions", encryptedExtensions))
+	if requestClientCert {
+		out.WriteString(opensslMsgBlock("<<< TLS 1.2, RecordHeader [length 0005]", []byte{0x17, 0x03, 0x03, 0x00, 0x60}))
+		out.WriteString(opensslMsgBlock("<<< TLS 1.3, InnerContent [length 0001]", []byte{0x16}))
+		out.WriteString(opensslHandshakeMsg("<<<", "CertificateRequest", syntheticCertificateRequest()))
+	}
 	finished := syntheticFinished()
 	out.WriteString(opensslMsgBlock("<<< TLS 1.2, RecordHeader [length 0005]", []byte{0x17, 0x03, 0x03, 0x00, 0x60}))
 	out.WriteString(opensslMsgBlock("<<< TLS 1.3, InnerContent [length 0001]", []byte{0x16}))
-	out.WriteString(opensslMsgBlock(fmt.Sprintf("<<< TLS 1.3, Handshake [length %04x], Finished", len(finished)), finished))
+	out.WriteString(opensslHandshakeMsg("<<<", "Finished", finished))
 	out.WriteString(opensslMsgBlock(">>> TLS 1.2, RecordHeader [length 0005]", []byte{0x14, 0x03, 0x03, 0x00, 0x01}))
 	out.WriteString(opensslMsgBlock(">>> TLS 1.3, ChangeCipherSpec [length 0001]", []byte{0x01}))
 	out.WriteString(opensslMsgBlock(">>> TLS 1.2, RecordHeader [length 0005]", []byte{0x17, 0x03, 0x03, 0x00, 0x45}))
 	out.WriteString(opensslMsgBlock(">>> TLS 1.3, InnerContent [length 0001]", []byte{0x16}))
-	out.WriteString(opensslMsgBlock(fmt.Sprintf(">>> TLS 1.3, Handshake [length %04x], Finished", len(finished)), finished))
+	if clientCertBody != nil {
+		out.WriteString(opensslMsgBlock(">>> TLS 1.2, RecordHeader [length 0005]", []byte{0x17, 0x03, 0x03, 0x00, 0x30}))
+		out.WriteString(opensslMsgBlock(">>> TLS 1.3, InnerContent [length 0001]", []byte{0x16}))
+		out.WriteString(opensslHandshakeMsg(">>>", "Certificate", syntheticTLSHandshake(11, clientCertBody)))
+	}
+	out.WriteString(opensslMsgBlock(">>> TLS 1.2, RecordHeader [length 0005]", []byte{0x17, 0x03, 0x03, 0x00, 0x45}))
+	out.WriteString(opensslMsgBlock(">>> TLS 1.3, InnerContent [length 0001]", []byte{0x16}))
+	out.WriteString(opensslHandshakeMsg(">>>", "Finished", finished))
 	return out.String()
 }
 
