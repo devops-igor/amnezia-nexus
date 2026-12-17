@@ -237,7 +237,7 @@ function vlessSniCompatDetails(result) {
     }
     const parts = [
         'TLS 1.3 ' + (result.tls13 ? '✓' : '✗'),
-        'X25519 ' + (result.x25519 ? '✓' : '✗'),
+        'X25519 ' + (result.x25519 ? '✓' : (result.group_unobserved === true ? '—' : '✗')),
         'ALPN ' + (result.alpn ? result.alpn : '—') + (result.alpn_h2 ? ' ✓' : ' ✗'),
     ];
     if (result.curve) parts.push('curve ' + result.curve);
@@ -581,6 +581,9 @@ function vlessSniSelectedEvidence() {
     }
     if (result.pq_capable === true || result.pq_capable === false) {
         evidence.pq_capable = result.pq_capable;
+    }
+    if (result.group_unobserved === true) {
+        evidence.group_unobserved = true;
     }
     return evidence;
 }

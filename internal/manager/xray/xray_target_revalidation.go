@@ -316,16 +316,33 @@ func findScanResult(report *scanner.ScanReport, target string) *scanner.ScanResu
 
 // evidenceCompatible keeps the evidence predicate: an ok status whose
 // negotiation measured TLS 1.3, ALPN h2 and an accepted key-exchange group.
-// The group is classical X25519, accepted by both profiles, or the hybrid
-// group the modern_pq profile also accepts.
+// The group is classical X25519, accepted by both profiles; the hybrid group
+// the modern_pq profile also accepts; or, for a modern_pq deployment-host
+// measurement, an explicitly recorded unobserved group (the host stack's
+// default group list cannot name the hybrid offer's choice).
 func evidenceCompatible(evidence *models.VLESSTargetScanEvidence) bool {
-	return evidence.Status == "ok" && evidence.NegotiationMeasured &&
-		evidence.TLS13 && (evidence.X25519 || pqCapable(evidence.PQCapable)) && evidence.ALPNH2
+	if evidence == nil {
+		return false
+	}
+	return evidence.Status == "ok" && evidence.NegotiationMeasured && evidence.TLS13 && evidence.ALPNH2 &&
+		acceptedGroup(evidence.EngineProfile, evidence.X25519, evidence.PQCapable, evidence.GroupUnobserved)
 }
 
 func targetResultCompatible(result *scanner.ScanResult) bool {
+	if result == nil {
+		return false
+	}
 	return result.Status == "ok" && result.NegotiationMeasured && result.TLS13 &&
-		(result.X25519 || pqCapable(result.PQCapable)) && result.ALPNH2 && result.ALPN == "h2"
+		result.ALPNH2 && result.ALPN == "h2" &&
+		acceptedGroup(result.EngineProfile, result.X25519, result.PQCapable, result.GroupUnobserved)
+}
+
+// acceptedGroup is the one accepted-key-exchange decision shared by the
+// evidence and fresh-observation predicates: classical X25519, the modern
+// hybrid group, or an explicit unobserved group recorded for modern_pq.
+func acceptedGroup(profile string, x25519 bool, pq *bool, unobserved bool) bool {
+	return x25519 || pqCapable(pq) ||
+		(unobserved && profile == scanner.EngineProfileModernPQ)
 }
 
 // pqCapable reports the descriptive hybrid-group observation when a probe

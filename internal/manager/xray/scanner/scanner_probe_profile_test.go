@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -119,7 +120,7 @@ func expiredCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
 // hello, the TLS 1.2 and P-256 attributions, ALPN and the certificate failure
 // kinds.
 func TestTunneledProbeProfileAwareFixtures(t *testing.T) {
-	t.Run("classical X25519 target is compatible for both profiles", func(t *testing.T) {
+	t.Run("default TLS 1.3 target is compatible for both profiles", func(t *testing.T) {
 		peer, pool := tunneledPeer(t, nil)
 		legacy := scanTunneledProbe(t, peer, pool, EngineProfileLegacy)
 		if legacy.Status != "ok" || legacy.Compatibility != CompatibilityCompatible ||
@@ -127,15 +128,35 @@ func TestTunneledProbeProfileAwareFixtures(t *testing.T) {
 			t.Fatalf("legacy row = %+v, want a compatible classical observation without a PQ claim", legacy)
 		}
 		modern := scanTunneledProbe(t, peer, pool, EngineProfileModernPQ)
+		// The deciding handshake is the hybrid offer, and this peer negotiates
+		// the hybrid group on it: the recorded evidence is that attempt's.
 		if modern.Status != "ok" || modern.Compatibility != CompatibilityCompatible ||
-			!modern.X25519 || modern.SampleCount != 2 {
-			t.Fatalf("modern_pq row = %+v, want a compatible gate plus one hybrid hello probe", modern)
+			modern.SampleCount != 2 || modern.X25519 || modern.Curve != "X25519MLKEM768" {
+			t.Fatalf("modern_pq row = %+v, want the deciding hybrid-offer negotiation recorded", modern)
 		}
 		if modern.PQCapable == nil || !*modern.PQCapable {
 			t.Fatalf("modern_pq pq_capable = %v, want the negotiated hybrid group recorded", modern.PQCapable)
 		}
 		if modern.CertChainBytes == nil || *modern.CertChainBytes <= 0 {
 			t.Fatalf("modern_pq chain bytes = %v, want the presented chain length", modern.CertChainBytes)
+		}
+	})
+
+	t.Run("classical-only responder tolerates the hybrid offer", func(t *testing.T) {
+		peer, pool := tunneledPeer(t, func(config *tls.Config) {
+			config.CurvePreferences = []tls.CurveID{tls.X25519}
+		})
+		legacy := scanTunneledProbe(t, peer, pool, EngineProfileLegacy)
+		if legacy.Status != "ok" || legacy.Compatibility != CompatibilityCompatible {
+			t.Fatalf("legacy row = %+v, want compatible", legacy)
+		}
+		modern := scanTunneledProbe(t, peer, pool, EngineProfileModernPQ)
+		if modern.Status != "ok" || modern.Compatibility != CompatibilityCompatible ||
+			!modern.X25519 || modern.Curve != "X25519" || modern.SampleCount != 2 {
+			t.Fatalf("modern_pq row against a classical-only responder = %+v, want a compatible X25519 decision", modern)
+		}
+		if modern.PQCapable == nil || *modern.PQCapable {
+			t.Fatalf("modern_pq pq_capable = %v, want the negotiated classical fallback recorded as not PQ", modern.PQCapable)
 		}
 	})
 
@@ -172,7 +193,7 @@ func TestTunneledProbeProfileAwareFixtures(t *testing.T) {
 		}
 	})
 
-	t.Run("hybrid-hello rejection is a modern_pq profile difference", func(t *testing.T) {
+	t.Run("generic refusal of the hybrid-offer hello stays transport evidence", func(t *testing.T) {
 		peer, pool := tunneledPeer(t, func(config *tls.Config) {
 			base := config.Clone()
 			config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
@@ -192,9 +213,14 @@ func TestTunneledProbeProfileAwareFixtures(t *testing.T) {
 			t.Fatalf("legacy row = %+v, want compatible against the hybrid-rejecting peer", legacy)
 		}
 		modern := scanTunneledProbe(t, peer, pool, EngineProfileModernPQ)
-		if modern.Status != "tls_failed" || modern.Compatibility != CompatibilityProtocolIncompatible ||
-			modern.SampleCount != 2 {
-			t.Fatalf("modern_pq row = %+v, want the rejected hybrid hello attributed as incompatible", modern)
+		// A generic alert after a completed classical gate is incomplete
+		// evidence, never an affirmative protocol rejection.
+		if modern.Status != "tls_failed" || modern.Compatibility != CompatibilityTransportFailure ||
+			modern.Compatibility.Rejected() || modern.NegotiationMeasured || modern.SampleCount != 2 {
+			t.Fatalf("modern_pq row = %+v, want an incomplete transport failure", modern)
+		}
+		if modern.ALPN != "" || modern.ALPNH2 || !strings.Contains(modern.Reason, "tls handshake failed") {
+			t.Fatalf("modern_pq row fabricated gate evidence: %+v", modern)
 		}
 	})
 

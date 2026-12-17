@@ -240,9 +240,12 @@ type VLESSTargetScanEvidence struct {
 	Compatibility string `json:"compatibility,omitempty"`
 	EngineProfile string `json:"engine_profile,omitempty"`
 	// CertChainBytes and PQCapable are the scan's descriptive measurements;
-	// neither is required for the compatibility predicates.
-	CertChainBytes int   `json:"cert_chain_bytes,omitempty"`
-	PQCapable      *bool `json:"pq_capable,omitempty"`
+	// neither is required for the compatibility predicates. GroupUnobserved
+	// records a modern_pq deployment-host negotiation whose accepted group the
+	// host stack could not name.
+	CertChainBytes  int   `json:"cert_chain_bytes,omitempty"`
+	PQCapable       *bool `json:"pq_capable,omitempty"`
+	GroupUnobserved bool  `json:"group_unobserved,omitempty"`
 }
 
 // VLESSInstallOptions defines installation parameters specific to VLESS+REALITY.

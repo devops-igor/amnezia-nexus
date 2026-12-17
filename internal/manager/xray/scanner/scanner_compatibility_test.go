@@ -79,7 +79,7 @@ func TestDeriveCompatibilityVocabulary(t *testing.T) {
 		{name: "tls 1.2 negotiation is protocol incompatible", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{negotiated("tls_version")}, want: CompatibilityProtocolIncompatible},
 		{name: "wrong alpn is protocol incompatible", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{negotiated("alpn_mismatch")}, want: CompatibilityProtocolIncompatible},
 		{name: "disallowed group is protocol incompatible", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{negotiated("curve_incompatible")}, want: CompatibilityProtocolIncompatible},
-		{name: "rejected hybrid hello is protocol incompatible", profile: EngineProfileModernPQ, status: "tls_failed", measurements: []AddressMeasurement{negotiated("hybrid_hello_rejected")}, want: CompatibilityProtocolIncompatible},
+		{name: "generic refusal of the hybrid-offer hello is transport failure", profile: EngineProfileModernPQ, status: "tls_failed", measurements: []AddressMeasurement{failed("tls_handshake_failed")}, want: CompatibilityTransportFailure},
 		{name: "certificate rejection is certificate failure", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{failed("cert_verification_failed")}, want: CompatibilityCertificateFailure},
 		{name: "handshake timeout is transport failure", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{failed("tls_timeout")}, want: CompatibilityTransportFailure},
 		{name: "generic peer alert is transport failure", profile: EngineProfileLegacy, status: "tls_failed", measurements: []AddressMeasurement{failed("tls_handshake_failed")}, want: CompatibilityTransportFailure},
@@ -166,17 +166,17 @@ func largeChainCertificate(t *testing.T, domain string) (tls.Certificate, *x509.
 	if err != nil {
 		t.Fatalf("create leaf cert: %v", err)
 	}
-	// The verified chain is the leaf plus the trusted root; the fixture must
-	// land inside the window between the two profile budgets.
-	chainBytes := len(leafBytes) + len(caBytes)
-	if chainBytes <= legacyMaxChainBytes || chainBytes >= modernPQMaxChainBytes {
-		t.Fatalf("large chain fixture = %d bytes (leaf %d + ca %d), want strictly between %d and %d",
-			chainBytes, len(leafBytes), len(caBytes), legacyMaxChainBytes, modernPQMaxChainBytes)
+	// The presented chain is the leaf alone; the fixture pads the leaf until
+	// it lands inside the window between the two profile budgets.
+	presentedBytes := len(leafBytes)
+	if presentedBytes <= legacyMaxChainBytes || presentedBytes >= modernPQMaxChainBytes {
+		t.Fatalf("large chain fixture presented leaf = %d bytes (CA %d), want strictly between %d and %d",
+			presentedBytes, len(caBytes), legacyMaxChainBytes, modernPQMaxChainBytes)
 	}
 	path := writeTestCAFile(t, caBytes)
 	pool := x509.NewCertPool()
 	pool.AddCert(caCert)
-	return tls.Certificate{Certificate: [][]byte{leafBytes}, PrivateKey: leafKey}, pool, path, chainBytes
+	return tls.Certificate{Certificate: [][]byte{leafBytes}, PrivateKey: leafKey}, pool, path, presentedBytes
 }
 
 // startLargeChainPeer serves the padded certificate over loopback TLS.
@@ -258,22 +258,31 @@ func TestDeploymentScanCompatibilityFixtures(t *testing.T) {
 
 	t.Run("classical X25519 target is compatible for both profiles", func(t *testing.T) {
 		peer, caFile := startScriptPeer(t, domain, nil)
-		for _, profile := range []string{EngineProfileLegacy, EngineProfileModernPQ} {
-			deployment := &scriptDeployment{addresses: []netip.Addr{scanFixtureAddress}, probe: scriptProbeForListener(t, peer.Listener.Addr().String(), domain, caFile)}
-			row := scan(t, deployment, profile)
-			if row.Status != "ok" || row.Compatibility != CompatibilityCompatible || !row.X25519 || row.Curve != "X25519" {
-				t.Fatalf("%s row = %+v, want a compatible classical X25519 observation", profile, row)
-			}
-			wantAttempts := 1
-			if profile == EngineProfileModernPQ {
-				wantAttempts = 2
-			}
-			if row.SampleCount != wantAttempts || row.PQCapable != nil {
-				t.Fatalf("%s row attempts=%d pq=%v, want %d attempts and no pq observation from this stack", profile, row.SampleCount, row.PQCapable, wantAttempts)
-			}
-			if row.CertChainBytes == nil || *row.CertChainBytes <= 0 {
-				t.Fatalf("%s row chain bytes = %v, want the presented chain length", profile, row.CertChainBytes)
-			}
+		legacyDeployment := &scriptDeployment{addresses: []netip.Addr{scanFixtureAddress}, probe: scriptProbeForListener(t, peer.Listener.Addr().String(), domain, caFile)}
+		legacy := scan(t, legacyDeployment, EngineProfileLegacy)
+		if legacy.Status != "ok" || legacy.Compatibility != CompatibilityCompatible || !legacy.X25519 || legacy.Curve != "X25519" {
+			t.Fatalf("legacy row = %+v, want a compatible classical X25519 observation", legacy)
+		}
+		if legacy.SampleCount != 1 || legacy.PQCapable != nil || legacy.GroupUnobserved {
+			t.Fatalf("legacy row attempts=%d pq=%v unobserved=%t, want one classical handshake", legacy.SampleCount, legacy.PQCapable, legacy.GroupUnobserved)
+		}
+		modernDeployment := &scriptDeployment{addresses: []netip.Addr{scanFixtureAddress}, probe: scriptProbeForListener(t, peer.Listener.Addr().String(), domain, caFile)}
+		modern := scan(t, modernDeployment, EngineProfileModernPQ)
+		// The deciding handshake is the profile-shaped hybrid offer, and this
+		// stack cannot name the accepted group (it uses its default group
+		// list): the group is explicitly unobserved, never a classical claim.
+		if modern.Status != "ok" || modern.Compatibility != CompatibilityCompatible ||
+			modern.SampleCount != 2 || !modern.GroupUnobserved || modern.X25519 || modern.Curve != "" {
+			t.Fatalf("modern_pq row = %+v, want a compatible deciding hybrid-offer observation with the group unobserved", modern)
+		}
+		if modern.PQCapable != nil {
+			t.Fatalf("modern_pq pq_capable = %v, want no PQ observation from this stack", *modern.PQCapable)
+		}
+		if modern.CertChainBytes == nil || *modern.CertChainBytes <= 0 {
+			t.Fatalf("modern_pq chain bytes = %v, want the presented chain length", modern.CertChainBytes)
+		}
+		if legacy.CertChainBytes == nil || *legacy.CertChainBytes != *modern.CertChainBytes {
+			t.Fatalf("chain bytes legacy=%v modern=%v, want the same presented chain", derefInt(legacy.CertChainBytes), derefInt(modern.CertChainBytes))
 		}
 	})
 
@@ -312,15 +321,21 @@ func TestDeploymentScanCompatibilityFixtures(t *testing.T) {
 		}
 	})
 
-	t.Run("hybrid-offering hello rejection is a profile difference", func(t *testing.T) {
+	t.Run("generic refusal of the hybrid-offer hello stays transport evidence", func(t *testing.T) {
 		legacy := scan(t, peerFor(startHybridRejectingPeer), EngineProfileLegacy)
 		if legacy.Status != "ok" || legacy.Compatibility != CompatibilityCompatible {
 			t.Fatalf("legacy row against the hybrid-rejecting peer = %+v, want compatible", legacy)
 		}
 		modern := scan(t, peerFor(startHybridRejectingPeer), EngineProfileModernPQ)
-		if modern.Status != "tls_failed" || modern.Compatibility != CompatibilityProtocolIncompatible ||
-			modern.Addresses[0].Failure != "hybrid_hello_rejected" || modern.SampleCount != 2 {
-			t.Fatalf("modern_pq row against the hybrid-rejecting peer = %+v, want an attributed hello rejection", modern)
+		// A generic alert after a completed classical gate is not affirmative
+		// profile-specific evidence: it stays incomplete transport evidence.
+		if modern.Status != "tls_failed" || modern.Compatibility != CompatibilityTransportFailure ||
+			modern.Compatibility.Rejected() || modern.NegotiationMeasured || modern.SampleCount != 2 ||
+			modern.Addresses[0].Failure != "tls_handshake_failed" {
+			t.Fatalf("modern_pq row against the hybrid-rejecting peer = %+v, want a transport failure with no negotiated claim", modern)
+		}
+		if modern.ALPN != "" || modern.ALPNH2 {
+			t.Fatalf("modern_pq row fabricated ALPN evidence from the gate attempt: %+v", modern)
 		}
 	})
 
@@ -562,13 +577,26 @@ func TestDeploymentMeasureReplyNewEvidenceFields(t *testing.T) {
 			},
 		},
 		{
-			name: "rejected hybrid hello",
-			fields: map[string]any{"status": "tls_failed", "attempts": 2, "connect_ms": 2, "tls_ms": 3,
-				"failure": "hybrid_hello_rejected", "negotiation_measured": true, "tls13": true, "curve": "X25519",
-				"x25519": true, "alpn": "h2", "alpn_h2": true, "cert_valid": true},
+			name: "modern hybrid-offer ok with unobserved group",
+			fields: map[string]any{"status": "ok", "attempts": 2, "connect_ms": 2, "tls_ms": 3,
+				"negotiation_measured": true, "tls13": true, "group_unobserved": true,
+				"alpn": "h2", "alpn_h2": true, "cert_valid": true, "cert_chain_bytes": 1200},
 			check: func(t *testing.T, measurement AddressMeasurement) {
-				if measurement.Failure != "hybrid_hello_rejected" || !measurement.X25519 {
-					t.Fatalf("measurement = %+v, want the rejected hybrid hello with the classical evidence", measurement)
+				if !measurement.GroupUnobserved || measurement.X25519 || measurement.Curve != "" ||
+					measurement.CertChainBytes == nil || *measurement.CertChainBytes != 1200 {
+					t.Fatalf("measurement = %+v, want an ok observation with the accepted group unobserved", measurement)
+				}
+			},
+		},
+		{
+			name: "hybrid-offer alpn mismatch with unobserved group",
+			fields: map[string]any{"status": "tls_failed", "attempts": 2, "connect_ms": 2, "tls_ms": 3,
+				"failure": "alpn_mismatch", "negotiation_measured": true, "tls13": true,
+				"group_unobserved": true, "alpn": "http/1.1", "alpn_h2": false, "cert_valid": true},
+			check: func(t *testing.T, measurement AddressMeasurement) {
+				if measurement.Failure != "alpn_mismatch" || !measurement.GroupUnobserved || measurement.X25519 ||
+					measurement.ALPN != "http/1.1" {
+					t.Fatalf("measurement = %+v, want the hybrid-offer ALPN mismatch with an unobserved group", measurement)
 				}
 			},
 		},
@@ -595,8 +623,15 @@ func TestDeploymentMeasureReplyNewEvidenceFields(t *testing.T) {
 		"curve incompatibility without negotiation":     {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "failure": "curve_incompatible", "curve": "P-256"},
 		"curve incompatibility with x25519":             {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "curve_incompatible", "negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true, "alpn": "h2", "alpn_h2": true},
 		"curve incompatibility without p256":            {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "curve_incompatible", "negotiation_measured": true, "tls13": true, "curve": "", "x25519": false, "alpn": "h2", "alpn_h2": true},
+		"retired hybrid hello rejection token":          {"status": "tls_failed", "attempts": 2, "connect_ms": 2, "tls_ms": 3, "failure": "hybrid_hello_rejected", "negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true, "alpn": "h2", "alpn_h2": true},
 		"hybrid hello rejection with p256 curve":        {"status": "tls_failed", "attempts": 2, "connect_ms": 2, "tls_ms": 3, "failure": "hybrid_hello_rejected", "negotiation_measured": true, "tls13": true, "curve": "P-256", "x25519": false, "alpn": "h2", "alpn_h2": true},
-		"hybrid hello rejection with wrong alpn":        {"status": "tls_failed", "attempts": 2, "connect_ms": 2, "tls_ms": 3, "failure": "hybrid_hello_rejected", "negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true, "alpn": "http/1.1", "alpn_h2": false},
+		"unobserved group claiming x25519":              {"status": "ok", "attempts": 2, "connect_ms": 2, "tls_ms": 3, "negotiation_measured": true, "tls13": true, "group_unobserved": true, "x25519": true, "alpn": "h2", "alpn_h2": true, "cert_valid": true},
+		"unobserved group naming a curve":               {"status": "ok", "attempts": 2, "connect_ms": 2, "tls_ms": 3, "negotiation_measured": true, "tls13": true, "group_unobserved": true, "curve": "X25519", "alpn": "h2", "alpn_h2": true, "cert_valid": true},
+		"ok without any accepted group":                 {"status": "ok", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "negotiation_measured": true, "tls13": true, "alpn": "h2", "alpn_h2": true, "cert_valid": true},
+		"alpn mismatch unobserved group claims x25519":  {"status": "tls_failed", "attempts": 2, "connect_ms": 2, "tls_ms": 3, "failure": "alpn_mismatch", "negotiation_measured": true, "tls13": true, "group_unobserved": true, "x25519": true, "alpn": "http/1.1", "alpn_h2": false},
+		"connect failed retry token with duration":      {"status": "connect_failed", "attempts": 2, "connect_ms": 2, "failure": "retry_connect_failed"},
+		"connect failed retry token with negotiation":   {"status": "connect_failed", "attempts": 2, "failure": "retry_connect_failed", "negotiation_measured": true},
+		"connect failed retry token claiming a curve":   {"status": "connect_failed", "attempts": 2, "failure": "retry_connect_failed", "curve": "X25519", "x25519": true},
 		"tls version rejection without negotiation":     {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "failure": "tls_version"},
 		"tls version rejection with tls 1.3 measured":   {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "tls_version", "negotiation_measured": true, "tls13": true, "alpn": "h2", "alpn_h2": true},
 		"unknown curve name":                            {"status": "tls_failed", "attempts": 1, "connect_ms": 2, "tls_ms": 3, "failure": "alpn_mismatch", "negotiation_measured": true, "tls13": true, "curve": "CurveP384", "alpn": "http/1.1", "alpn_h2": false},

@@ -151,8 +151,19 @@ func TestEvidenceCompatibleAcceptsOnlyAnAcceptedKeyExchangeGroup(t *testing.T) {
 		mutate func(*models.VLESSTargetScanEvidence)
 		want   bool
 	}{
-		"classical x25519":         {mutate: func(*models.VLESSTargetScanEvidence) {}, want: true},
-		"hybrid group recorded":    {mutate: func(e *models.VLESSTargetScanEvidence) { e.X25519 = false; e.PQCapable = &hybrid }, want: true},
+		"classical x25519":      {mutate: func(*models.VLESSTargetScanEvidence) {}, want: true},
+		"hybrid group recorded": {mutate: func(e *models.VLESSTargetScanEvidence) { e.X25519 = false; e.PQCapable = &hybrid }, want: true},
+		"modern_pq unobserved group": {mutate: func(e *models.VLESSTargetScanEvidence) {
+			e.X25519 = false
+			e.EngineProfile = "modern_pq"
+			e.GroupUnobserved = true
+		}, want: true},
+		"unobserved group without profile": {mutate: func(e *models.VLESSTargetScanEvidence) { e.X25519 = false; e.GroupUnobserved = true }, want: false},
+		"unobserved group on legacy": {mutate: func(e *models.VLESSTargetScanEvidence) {
+			e.X25519 = false
+			e.EngineProfile = "legacy"
+			e.GroupUnobserved = true
+		}, want: false},
 		"no accepted group":        {mutate: func(e *models.VLESSTargetScanEvidence) { e.X25519 = false }, want: false},
 		"pq not negotiated":        {mutate: func(e *models.VLESSTargetScanEvidence) { e.X25519 = false; notPQ := false; e.PQCapable = &notPQ }, want: false},
 		"tls 1.3 missing":          {mutate: func(e *models.VLESSTargetScanEvidence) { e.TLS13 = false }, want: false},

@@ -108,7 +108,6 @@ var failureCompatibility = map[string]Compatibility{
 	"tls_version":               CompatibilityProtocolIncompatible,
 	"alpn_mismatch":             CompatibilityProtocolIncompatible,
 	"curve_incompatible":        CompatibilityProtocolIncompatible,
-	"hybrid_hello_rejected":     CompatibilityProtocolIncompatible,
 	"cert_verification_failed":  CompatibilityCertificateFailure,
 	"connect_timeout":           CompatibilityTransportFailure,
 	"connect_failed":            CompatibilityTransportFailure,
@@ -158,10 +157,15 @@ type ScanResult struct {
 	// vocabulary (ok, partial_evidence, tls_failed, dns_failed, ...).
 	Compatibility Compatibility `json:"compatibility,omitempty"`
 	// EngineProfile names the profile this observation validated.
-	EngineProfile       string               `json:"engine_profile,omitempty"`
-	CertFailureKind     string               `json:"cert_failure_kind,omitempty"`
-	CertChainBytes      *int                 `json:"cert_chain_bytes,omitempty"`
-	PQCapable           *bool                `json:"pq_capable,omitempty"`
+	EngineProfile   string `json:"engine_profile,omitempty"`
+	CertFailureKind string `json:"cert_failure_kind,omitempty"`
+	CertChainBytes  *int   `json:"cert_chain_bytes,omitempty"`
+	PQCapable       *bool  `json:"pq_capable,omitempty"`
+	// GroupUnobserved records a completed negotiation whose accepted group
+	// the measuring stack could not name (the deployment host stack offering
+	// its default group list for the modern_pq hybrid offer). It is
+	// descriptive evidence, never a negative claim about X25519.
+	GroupUnobserved     bool                 `json:"group_unobserved,omitempty"`
 	ProximityScore      int                  `json:"proximity_score,omitempty"`
 	SampleCount         int                  `json:"sample_count,omitempty"`
 	Status              string               `json:"status"` // "ok", "partial_evidence", "tls_failed", "dns_failed", "rejected_destination", "family_unsupported", "measurement_unavailable", "canceled"
@@ -567,12 +571,17 @@ type addressProbeOutcome struct {
 	rttMS          *int64
 }
 
+// addressProbe pairs one resolved address with its tunneled probe result.
+type addressProbe struct {
+	ip    netip.Addr
+	probe ProbeResult
+}
+
 func probeResolvedAddresses(ctx context.Context, domain string, addrs []netip.Addr, opts ScannerOptions) addressProbeOutcome {
 	var (
-		first     ProbeResult
-		haveFirst bool
-		attempts  int
-		rttMS     *int64
+		probes   []addressProbe
+		attempts int
+		rttMS    *int64
 	)
 	for _, ip := range addrs {
 		probeRes := ProbeTLSH2(ctx, domain, ProbeOptions{
@@ -587,14 +596,35 @@ func probeResolvedAddresses(ctx context.Context, domain string, addrs []netip.Ad
 		}
 		attempts += probeRes.Attempts
 		rttMS = maxMeasuredRTT(rttMS, probeDuration(probeRes))
-		if !haveFirst {
-			first, haveFirst = probeRes, true
-		}
+		probes = append(probes, addressProbe{ip: ip, probe: probeRes})
 		if probeIncompatible(opts.EngineProfile, probeRes) {
 			return addressProbeOutcome{probe: probeRes, failedIP: ip, failed: true, attempts: attempts, rttMS: rttMS}
 		}
 	}
-	return addressProbeOutcome{probe: first, attempts: attempts, rttMS: rttMS}
+	if len(probes) == 0 {
+		return addressProbeOutcome{attempts: attempts, rttMS: rttMS}
+	}
+	// Every resolved address was probed: evaluate the certificate chain budget
+	// per address on the deciding handshake before accepting the candidate or
+	// choosing a representative, so a later DNS answer with an over-budget
+	// chain cannot pass the all-address claim. A missing measurement leaves the
+	// budget unknown and does not reject.
+	if over, ok := chainOverBudgetAddress(opts.EngineProfile, probes); ok {
+		return addressProbeOutcome{probe: over.probe, failedIP: over.ip, failed: true, attempts: attempts, rttMS: rttMS}
+	}
+	return addressProbeOutcome{probe: probes[0].probe, attempts: attempts, rttMS: rttMS}
+}
+
+// chainOverBudgetAddress returns the first probed address whose positively
+// measured presented certificate chain exceeds the profile's mirrored
+// handshake budget.
+func chainOverBudgetAddress(profile string, probes []addressProbe) (addressProbe, bool) {
+	for _, observed := range probes {
+		if exceedsProfileChainLimit(profile, observed.probe.CertChainBytes) {
+			return observed, true
+		}
+	}
+	return addressProbe{}, false
 }
 
 // keyExchangeAccepted reports whether a completed negotiation selected a
@@ -607,6 +637,11 @@ func keyExchangeAccepted(profile string, probe ProbeResult) bool {
 	return profile == EngineProfileModernPQ && probe.PQCapable != nil && *probe.PQCapable
 }
 
+// probeIncompatible reports whether one address's probe is a conclusive
+// rejection of the profile: an error, a missing TLS 1.3, key-exchange or ALPN
+// requirement. The chain budget is evaluated per address once every resolved
+// address has been probed, before the candidate can be accepted or a
+// representative chosen.
 func probeIncompatible(profile string, p ProbeResult) bool {
 	return p.Error != "" || !p.TLS13 || !keyExchangeAccepted(profile, p) || p.ALPN != "h2"
 }
@@ -632,6 +667,8 @@ func probeFailureReason(profile string, p ProbeResult) string {
 		return "requires X25519 key exchange"
 	case p.ALPN != "h2":
 		return "requires ALPN h2 negotiation"
+	case exceedsProfileChainLimit(profile, p.CertChainBytes):
+		return chainLimitReason(profile, p.CertChainBytes)
 	default:
 		return "incompatible TLS configuration"
 	}
@@ -644,6 +681,10 @@ func probeFailureDetail(profile string, p ProbeResult) string {
 	switch {
 	case p.cause != nil:
 		return "tcp dial failed"
+	case p.Failure == "tls_unavailable" && p.Error != "":
+		// The probe's own statement that this host stack could not perform a
+		// required observation, never peer-controlled text.
+		return p.Error
 	case !p.Negotiated:
 		return "tls handshake failed"
 	case p.Error != "":
@@ -692,11 +733,11 @@ func compatibleScanResult(domain string, resolvedIPs []string, geo candidateGeo,
 		Country:             geo.candCountry,
 		ASN:                 geo.candASN,
 		RTTMS:               outcome.rttMS,
-		TLS13:               true,
+		TLS13:               outcome.probe.TLS13,
 		Curve:               outcome.probe.Curve,
-		X25519:              true,
+		X25519:              outcome.probe.X25519,
 		ALPN:                outcome.probe.ALPN,
-		ALPNH2:              true,
+		ALPNH2:              outcome.probe.ALPN == "h2",
 		NegotiationMeasured: outcome.probe.Negotiated,
 		Compatibility:       deriveCompatibility(profile, "ok", []AddressMeasurement{measurement}),
 		EngineProfile:       profile,

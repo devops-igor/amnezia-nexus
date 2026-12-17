@@ -22,7 +22,9 @@ DEFAULT_TIMEOUT_MS = 5000
 MAX_TIMEOUT_MS = 30000
 HELPER_LIFESPAN_GRACE_MS = 200
 PROFILES = ("legacy", "modern_pq")
-MAX_CERT_CHAIN_BYTES = 65536
+# Report bound for a presented certificate chain's DER sum. It is far above
+# both profile budgets so an over-budget chain stays positive evidence.
+MAX_CERT_CHAIN_BYTES = 16 * 1024 * 1024
 FAMILY_UNSUPPORTED_ERRNOS = {
     errno.EAFNOSUPPORT,
     errno.EPROTONOSUPPORT,
@@ -155,10 +157,12 @@ def cert_failure_kind(exc):
 
 
 def certificate_chain_bytes(tls_sock):
-    # The verified chain's DER length, bounded; absent when the host stack
-    # cannot report it or it exceeds the bound.
+    # The presented chain's DER length (what the peer sent), absent when this
+    # host stack cannot report it. get_verified_chain() is the verifier's
+    # rebuilt trust chain, not the presented chain, so it is not used as the
+    # budget measurement.
     try:
-        chain = tls_sock.get_verified_chain()
+        chain = tls_sock.get_unverified_chain()
     except (AttributeError, ssl.SSLError, ValueError):
         return None
     if not chain:
@@ -169,9 +173,20 @@ def certificate_chain_bytes(tls_sock):
             total += len(certificate)
         except TypeError:
             return None
-        if total > MAX_CERT_CHAIN_BYTES:
-            return None
+    if total > MAX_CERT_CHAIN_BYTES:
+        # Preserve a positively over-limit chain instead of collapsing it into
+        # "missing"; no TLS peer can present more than this handshake bound.
+        return MAX_CERT_CHAIN_BYTES
     return total or None
+
+
+def host_offers_hybrid_group():
+    # Python's ssl module cannot name or enumerate TLS groups. OpenSSL 3.5
+    # added ML-KEM and puts X25519MLKEM768 in its default client group list;
+    # an older stack can only send classical groups, so the profile-shaped
+    # modern_pq hello cannot be established and its result stays unknown.
+    info = getattr(ssl, "OPENSSL_VERSION_INFO", None)
+    return isinstance(info, tuple) and info[:2] >= (3, 5)
 
 
 def connect_and_handshake(host, address, family, port, deadline, curve, min_version):
@@ -298,6 +313,11 @@ def record_observations(reply, result, curve, attempts):
     )
     if curve:
         reply["curve"] = curve
+        reply.pop("group_unobserved", None)
+    else:
+        # The stack's default group list cannot name the accepted group: record
+        # that absence explicitly instead of claiming a classical negative.
+        reply["group_unobserved"] = True
     if "tls_ms" in result:
         reply["tls_ms"] = result["tls_ms"]
     if "cert_chain_bytes" in result:
@@ -321,6 +341,7 @@ def retry_failure_token(failure):
         "connect_failed": "retry_connect_failed",
         "family_unsupported": "retry_connect_failed",
         "tls_timeout": "retry_tls_timeout",
+        "tls_unavailable": "tls_unavailable",
     }
     return mapping.get(failure, "tls_handshake_failed")
 
@@ -328,6 +349,16 @@ def retry_failure_token(failure):
 def record_failure(reply, result, attempts, retry=False):
     failure = result.get("failure", "tls_handshake_failed")
     reply["attempts"] = attempts
+    # Durations belong to this deciding attempt only: an attempt that never
+    # connected has neither duration, and a failed retry dial keeps no prior
+    # attempt's timing.
+    reply.pop("connect_ms", None)
+    reply.pop("tls_ms", None)
+    reply.pop("curve", None)
+    reply.pop("group_unobserved", None)
+    reply.pop("x25519", None)
+    if result.get("connected"):
+        reply["connect_ms"] = result.get("connect_ms", 0)
     if failure == "cert_verification_failed":
         reply.update({"status": "tls_failed", "failure": "cert_verification_failed"})
         if result.get("cert_failure_kind"):
@@ -443,28 +474,32 @@ def measure(host, address_text, port_text, profile, timeout_text):
         emit(settle_handshake(reply, gate, "X25519", attempts))
         return 0
 
-    # modern_pq: the classical gate completed. The profile's REALITY client
-    # also sends a hello carrying the hybrid group, so one bounded
-    # hybrid-offering attempt must be tolerated as well. Python cannot name
-    # X25519MLKEM768, so the stack's default group list stands in for it.
+    # modern_pq: the deciding handshake is the profile-shaped hello carrying
+    # the hybrid group (and the classical X25519 fallback). Python cannot name
+    # X25519MLKEM768, so the stack's default group list stands in for it; the
+    # accepted group is then unobserved rather than a classical claim. The
+    # deciding attempt's own ALPN, TLS version, certificate and presented chain
+    # are the recorded evidence, and an alert/timeout/reset on it stays
+    # transport evidence rather than a protocol rejection.
+    if not host_offers_hybrid_group():
+        emit(
+            record_failure(
+                reply,
+                {"failure": "tls_unavailable", "connected": True, "connect_ms": gate.get("connect_ms", 0)},
+                attempts,
+            )
+        )
+        return 0
     attempts += 1
     hybrid = connect_and_handshake(host, str(ip), family, port, deadline, None, ssl.TLSVersion.TLSv1_3)
     if not hybrid.get("connected"):
         emit(record_failure(reply, hybrid, attempts, retry=True))
         return 0
     if "tls_ms" in hybrid:
-        # Tolerated. The accepted gate negotiation is the reported evidence;
-        # which group the hybrid hello negotiated is not observable here.
-        emit(settle_handshake(reply, gate, "X25519", attempts))
+        reply["connect_ms"] = hybrid.get("connect_ms", 0)
+        emit(settle_handshake(reply, hybrid, None, attempts))
         return 0
-    if hybrid.get("failure") in ("cert_verification_failed", "tls_unavailable", "tls_timeout"):
-        emit(record_failure(reply, hybrid, attempts, retry=True))
-        return 0
-    # A completed classical handshake followed by a rejected hybrid-offering
-    # hello attributes the rejection to the hello shape modern_pq sends.
-    settle_handshake(reply, gate, "X25519", attempts)
-    reply.update({"status": "tls_failed", "failure": "hybrid_hello_rejected", "attempts": attempts})
-    emit(reply)
+    emit(record_failure(reply, hybrid, attempts, retry=True))
     return 0
 
 

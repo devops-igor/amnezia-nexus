@@ -147,6 +147,49 @@ func TestVlessSniCompatibilityClassPresentation(t *testing.T) {
 `, "VLESS_SNI_COMPATIBILITY_CLASS_PASS")
 }
 
+// TestVlessSniUnobservedGroupPresentationAndEvidence proves a modern_pq row
+// whose accepted group the deployment stack could not name renders that
+// observation as unknown (not a measured X25519 negative) and carries the
+// explicit unobserved-group flag into the install evidence.
+func TestVlessSniUnobservedGroupPresentationAndEvidence(t *testing.T) {
+	runVlessSniScript(t, `
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    input.value = 'gateway.icloud.com';
+    const report = sshReport([okResult('unobserved-group.example.net', {
+        compatibility: 'compatible',
+        engine_profile: 'modern_pq',
+        x25519: false,
+        group_unobserved: true,
+        sample_count: 2,
+    })]);
+    report.engine_profile = 'modern_pq';
+    pendingImpl = function() { return Promise.resolve(jsonResponse(200, report)); };
+    await w.scanRealitySNI();
+
+    const row = rowFor('unobserved-group.example.net');
+    assert(row, 'the compatible candidate must be listed');
+    assert.strictEqual(row.dataset.resultClass, 'compatible', 'an unobserved accepted group stays compatible');
+    assert(row.textContent.indexOf('X25519 —') !== -1, 'an unobserved accepted group renders as unknown: ' + row.textContent);
+    assert.strictEqual(row.textContent.indexOf('X25519 ✗'), -1, 'an unobserved group must not claim a measured X25519 negative');
+    assert.strictEqual(row.textContent.indexOf('Post-quantum capable'), -1, 'no PQ claim is fabricated from an unobserved group');
+
+    useButtons()[0].click();
+    const evidence = w.vlessSniSelectedEvidence();
+    assert(evidence, 'selecting the compatible candidate produces evidence');
+    assert.strictEqual(evidence.x25519, false, 'no classical claim travels');
+    assert.strictEqual(evidence.group_unobserved, true, 'the unobserved accepted group travels with the evidence');
+    assert.strictEqual(evidence.engine_profile, 'modern_pq', 'the validated profile travels with the evidence');
+    console.log('VLESS_SNI_UNOBSERVED_GROUP_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, "VLESS_SNI_UNOBSERVED_GROUP_PASS")
+}
+
 // A row without a derived compatibility class (evidence from an older panel)
 // still classifies from its status, so the dialog keeps working unchanged.
 func TestVlessSniCompatibilityClassFallsBackToStatus(t *testing.T) {

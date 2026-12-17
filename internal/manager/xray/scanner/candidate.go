@@ -602,6 +602,7 @@ func applyRepresentative(result *ScanResult, representative AddressMeasurement) 
 	result.CertFailureKind = representative.CertFailureKind
 	result.CertChainBytes = representative.CertChainBytes
 	result.PQCapable = representative.PQCapable
+	result.GroupUnobserved = representative.GroupUnobserved
 	if representative.NegotiationMeasured {
 		if total, ok := totalDuration(representative); ok {
 			result.RTTMS = &total
@@ -624,9 +625,14 @@ func mergeUnsupportedFamilies(resolver []string, measurements []AddressMeasureme
 	return merged
 }
 
-// Largest certificate chain the profile's REALITY server can mirror: the
-// pinned handshake byte budget of each profile. A target whose chain exceeds
-// it is incompatible even though TLS 1.3, ALPN and the key exchange negotiated.
+// Largest presented certificate chain the profile's REALITY server can mirror:
+// the pinned handshake byte budget of each profile. The gate measures the
+// presented chain's DER length, which is a lower-bound proxy for the mirror
+// flight (TLS framing and extensions are not counted) and is only used to
+// reject a positively measured chain above the budget. A target whose chain
+// exceeds it is incompatible even though TLS 1.3, ALPN and the key exchange
+// negotiated; a missing measurement leaves the budget unknown and does not
+// reject.
 const (
 	legacyMaxChainBytes   = 8 * 1024
 	modernPQMaxChainBytes = 17 * 1024
@@ -648,7 +654,7 @@ func chainLimitReason(profile string, chainBytes *int) string {
 	if chainBytes != nil {
 		size = *chainBytes
 	}
-	return fmt.Sprintf("certificate chain %d bytes exceeds the %d-byte mirrored handshake budget of the %s profile",
+	return fmt.Sprintf("presented certificate chain %d bytes exceeds the %d-byte mirrored handshake budget of the %s profile",
 		size, profileChainLimit(profile), profile)
 }
 
