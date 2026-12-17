@@ -492,7 +492,9 @@ _ssl.create_default_context = lambda: _FakeContext()
 		t.Fatalf("helper class = %q, want the over-budget chain rejected", class)
 	}
 
-	const noPresentedChain = `import socket as _socket
+	const noPresentedChain = `import shutil as _shutil
+_shutil.which = lambda name: None
+import socket as _socket
 import ssl as _ssl
 import time as _time
 _clock_now = [0.0]

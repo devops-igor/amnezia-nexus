@@ -3,15 +3,21 @@ package scanner
 // deploymentProbeSource is the bounded, read-only helper executed inside the
 // deployment environment through SSH exec. It performs only DNS resolution,
 // TCP connect and a TLS handshake; it writes no files, starts no service and
-// downloads nothing. The helper source is delivered on standard input, so no
-// temporary script file is created on the host.
-const deploymentProbeSource = `import errno
+// downloads nothing. A Python stack below 3.13 has no SSLSocket
+// get_unverified_chain(), so the deciding handshake measures the presented
+// certificate chain through the host's openssl s_client with fixed arguments
+// and fails closed when that client is absent. The helper source is delivered
+// on standard input, so no temporary script file is created on the host.
+const deploymentProbeSource = `import base64
+import errno
 import ipaddress
 import json
 import os
+import shutil
 import signal
 import socket
 import ssl
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -171,8 +177,10 @@ def certificate_chain_bytes(tls_sock):
     # The presented chain's DER length (what the peer sent), absent when this
     # host stack cannot report it. get_verified_chain() is the verifier's
     # rebuilt trust chain, not the presented chain, so it is not used as the
-    # budget measurement. An absent size is missing required evidence: the
-    # completed handshake is reported inconclusive, never ok, below.
+    # budget measurement. get_unverified_chain() exists only from Python 3.13;
+    # the deciding handshake falls back to the host's openssl client when it
+    # is absent, and an absent measurement stays missing required evidence so
+    # the completed handshake is reported inconclusive, never ok.
     try:
         chain = tls_sock.get_unverified_chain()
     except (AttributeError, ssl.SSLError, ValueError):
@@ -190,6 +198,103 @@ def certificate_chain_bytes(tls_sock):
         # "missing"; no TLS peer can present more than this handshake bound.
         return MAX_CERT_CHAIN_BYTES
     return total or None
+
+
+def parse_openssl_chain_output(output):
+    # Parse openssl s_client -showcerts stdout. Only output of a verified,
+    # profile-shaped handshake contributes a presented chain: TLS 1.3, ALPN
+    # h2 and a successful chain and hostname verification (the invocation
+    # requires both and passes -verify_return_error). Anything else is no
+    # measurement: a rejected or unverified chain must never be reported.
+    lines = output.decode("ascii", "replace").splitlines()
+    verified = False
+    alpn_h2 = False
+    tls13 = False
+    total = 0
+    index = 0
+    while index < len(lines):
+        line = lines[index].strip()
+        index += 1
+        if line.startswith("Verify return code:"):
+            if line != "Verify return code: 0 (ok)":
+                return None
+            verified = True
+        elif line == "ALPN protocol: h2":
+            alpn_h2 = True
+        elif line.startswith("New, TLSv1.3,"):
+            tls13 = True
+        elif line == "-----BEGIN CERTIFICATE-----":
+            body = []
+            while index < len(lines) and lines[index].strip() != "-----END CERTIFICATE-----":
+                body.append(lines[index].strip())
+                index += 1
+            if index >= len(lines):
+                return None
+            index += 1
+            try:
+                der = base64.b64decode("".join(body), validate=True)
+            except ValueError:
+                return None
+            if not der:
+                return None
+            total += len(der)
+    if not (verified and alpn_h2 and tls13) or total <= 0:
+        return None
+    if total > MAX_CERT_CHAIN_BYTES:
+        return MAX_CERT_CHAIN_BYTES
+    return total
+
+
+def openssl_certificate_chain_bytes(host, address, port, deadline, curve):
+    # Python below 3.13 has no SSLSocket.get_unverified_chain(). Measure the
+    # chain the peer presents to a handshake shaped like the deciding one:
+    # same endpoint, SNI, ALPN offer, TLS 1.3 minimum and group constraint.
+    # The host's own openssl client is used as it stands; nothing is installed
+    # and no system configuration is changed. The tool must be present at
+    # probe time and verify the chain and hostname itself, and its handshake
+    # must select TLS 1.3 and ALPN h2 (parse_openssl_chain_output); otherwise
+    # no chain size is reported and the required evidence stays missing. The
+    # reply's connect/tls durations remain the deciding Python handshake's.
+    if curve not in ("X25519", None) or not host or host.startswith("-"):
+        return None
+    executable = shutil.which("openssl")
+    if not executable:
+        return None
+    budget = deadline - time.monotonic() - 0.05
+    if budget <= 0.05:
+        return None
+    target = "[%s]:%d" % (address, port) if ":" in address else "%s:%d" % (address, port)
+    argv = [
+        executable,
+        "s_client",
+        "-connect",
+        target,
+        "-servername",
+        host,
+        "-verify_hostname",
+        host,
+        "-verify_return_error",
+        "-showcerts",
+        "-alpn",
+        "h2,http/1.1",
+        "-tls1_3",
+    ]
+    if curve:
+        argv += ["-groups", curve]
+    try:
+        completed = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=budget,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return parse_openssl_chain_output(completed.stdout)
 
 
 def build_tls_context(min_version, curve):
@@ -289,7 +394,7 @@ def host_offers_hybrid_group(host):
     return groups is not None and HYBRID_GROUP_ID in groups
 
 
-def connect_and_handshake(host, address, family, port, deadline, curve, min_version):
+def connect_and_handshake(host, address, family, port, deadline, curve, min_version, chain_fallback=False):
     outcome = {"connected": False}
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
@@ -345,6 +450,7 @@ def connect_and_handshake(host, address, family, port, deadline, curve, min_vers
         except OSError:
             outcome["failure"] = "tls_handshake_failed"
             return outcome
+        chain_bytes = None
         try:
             outcome["tls_ms"] = elapsed_ms(handshake_start)
             outcome["version"] = tls_sock.version() or ""
@@ -354,13 +460,19 @@ def connect_and_handshake(host, address, family, port, deadline, curve, min_vers
             except (ssl.SSLError, ValueError):
                 outcome["cert_valid"] = False
             chain_bytes = certificate_chain_bytes(tls_sock)
-            if chain_bytes:
-                outcome["cert_chain_bytes"] = chain_bytes
         finally:
             try:
                 tls_sock.close()
             except OSError:
                 pass
+        if chain_bytes is None and chain_fallback:
+            # Only the deciding profile-shaped handshake may take its
+            # presented chain from the host's openssl client (Python below
+            # 3.13); the completed Python handshake above is still the sole
+            # source of the negotiation evidence and timing.
+            chain_bytes = openssl_certificate_chain_bytes(host, address, port, deadline, curve)
+        if chain_bytes:
+            outcome["cert_chain_bytes"] = chain_bytes
         return outcome
     finally:
         if sock is not None:
@@ -545,7 +657,10 @@ def measure(host, address_text, port_text, profile, timeout_text):
     # The gate offer is the classical X25519 group both profiles accept; it is
     # the one group this host stack can name explicitly.
     attempts = 1
-    gate = connect_and_handshake(host, str(ip), family, port, deadline, "X25519", ssl.TLSVersion.TLSv1_3)
+    gate = connect_and_handshake(
+        host, str(ip), family, port, deadline, "X25519", ssl.TLSVersion.TLSv1_3,
+        chain_fallback=profile == "legacy",
+    )
     if not gate.get("connected"):
         emit(record_failure(reply, gate, attempts))
         return 0
@@ -604,7 +719,10 @@ def measure(host, address_text, port_text, profile, timeout_text):
         )
         return 0
     attempts += 1
-    hybrid = connect_and_handshake(host, str(ip), family, port, deadline, None, ssl.TLSVersion.TLSv1_3)
+    hybrid = connect_and_handshake(
+        host, str(ip), family, port, deadline, None, ssl.TLSVersion.TLSv1_3,
+        chain_fallback=True,
+    )
     if not hybrid.get("connected"):
         emit(record_failure(reply, hybrid, attempts, retry=True))
         return 0

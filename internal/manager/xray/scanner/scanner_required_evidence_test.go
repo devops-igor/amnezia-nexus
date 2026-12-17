@@ -10,9 +10,12 @@ import (
 
 // noChainMeasurementStack scripted TLS stack completes a TLS 1.3 h2 handshake
 // and offers the modern_pq hybrid group from its effective context, but has no
-// get_unverified_chain() (the Python below 3.13 host shape): the presented
+// get_unverified_chain() (the Python below 3.13 host shape) and no openssl
+// client on PATH (the fallback mechanism is absent too): the presented
 // certificate chain size cannot be measured.
-const noChainMeasurementStack = `import socket as _socket
+const noChainMeasurementStack = `import shutil as _shutil
+_shutil.which = lambda name: None
+import socket as _socket
 import ssl as _ssl
 import time as _time
 _ssl.OPENSSL_VERSION_INFO = (3, 5, 0, 0, 0)

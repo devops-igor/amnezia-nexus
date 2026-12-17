@@ -469,10 +469,13 @@ func TestDeploymentProbeExecutionFailuresAreUnavailable(t *testing.T) {
 		if gotScript != deploymentProbeSource || !strings.Contains(gotScript, "def measure(") {
 			t.Fatal("helper source did not reach the deployment host stdin")
 		}
-		for _, forbidden := range []string{"subprocess", "urllib", "os.system", "wget", "curl", "open("} {
+		for _, forbidden := range []string{"urllib", "os.system", "os.popen", "shell=True", "wget", "curl", "open("} {
 			if strings.Contains(gotScript, forbidden) {
-				t.Fatalf("helper source must stay read-only and self-contained, found %q", forbidden)
+				t.Fatalf("helper source must stay read-only without downloads or a shell, found %q", forbidden)
 			}
+		}
+		if !strings.Contains(gotScript, `shutil.which("openssl")`) || !strings.Contains(gotScript, `"s_client"`) {
+			t.Fatal("helper source lost the Python < 3.13 presented-chain fallback client")
 		}
 	})
 }
