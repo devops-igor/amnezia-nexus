@@ -20,11 +20,30 @@ PROTOCOLS = ("vless", "naive")
 # running. This window covers the inventory read that follows, not a retry.
 POLL_SECONDS = 30
 
+# The camouflage target the VLESS fixture installs.
+#
+# The install path re-resolves the selected target on the deployment host
+# through the scanner and probes every resolved address; one unreachable
+# address refuses the whole target, so the fixture target has to resolve to
+# addresses the deployment host can dial. A dual-stack name fails that check
+# on a host without IPv6 egress: the name resolves an AAAA record it cannot
+# reach, and the install returns 409 target_revalidation_failed.
+#
+# github.com publishes no AAAA record (the family answers NOERROR with an SOA
+# in the authority section and no answers) and its A address negotiates TLS
+# 1.3 over X25519 with ALPN h2, the profile REALITY requires. That is the
+# whole contract: changing this constant needs the A/AAAA answers and that
+# TLS profile re-verified from the deployment host, not just a new hostname.
+#
+# The UI prefill (web/templates/server.html) stays gateway.icloud.com; only
+# the target this fixture provisions has to satisfy the preflight.
+VLESS_SNI_TARGET = "github.com"
+
 
 def install_payload(proto: str) -> Dict[str, Any]:
     """Return the standard install body for a provisioned protocol.
 
-    VLESS: port 443, server_name gateway.icloud.com, flow xtls-rprx-vision.
+    VLESS: port 443, server_name VLESS_SNI_TARGET, flow xtls-rprx-vision.
     NaiveProxy: port 9443, domain proxy.example.com, decoy default.
     """
     if proto == "vless":
@@ -32,7 +51,7 @@ def install_payload(proto: str) -> Dict[str, Any]:
             "protocol": "vless",
             "port": "443",
             "vless_options": {
-                "server_name": "gateway.icloud.com",
+                "server_name": VLESS_SNI_TARGET,
                 "port": "443",
                 "flow": "xtls-rprx-vision",
             },

@@ -24,6 +24,7 @@ from tests.e2e.prerequisites import is_qualification_mode, require
 from tests.e2e.provisioning import (
     POLL_SECONDS,
     PROTOCOLS,
+    VLESS_SNI_TARGET,
     install_payload,
     json_or_none,
     server_by_id,
@@ -835,11 +836,13 @@ def test_multiprotocol_revocation_and_zero_client_state(
 
 def test_vless_uri_validation_oracle() -> None:
     """Oracle test: verify validate_vless_uri against valid and invalid formats."""
-    # Valid VLESS URI with REALITY
+    # Valid VLESS URI with REALITY. The sample carries the fixture's
+    # provisioned target so the oracle cannot drift from what the install
+    # actually produces.
     valid_uri = (
         "vless://9f5b2446-2ab9-42b4-8260-2ff0d061c0de@vpn.example.com:443?"
         "security=reality&encryption=none&pbk=1w_PubkeySecret123&headerType=none"
-        "&fp=chrome&sni=gateway.icloud.com&sid=abcdef12&type=tcp"
+        f"&fp=chrome&sni={VLESS_SNI_TARGET}&sid=abcdef12&type=tcp"
         "&flow=xtls-rprx-vision#MyVlessClient"
     )
     res = validate_vless_uri(valid_uri, expected_name="MyVlessClient")
@@ -847,13 +850,13 @@ def test_vless_uri_validation_oracle() -> None:
     assert res["host"] == "vpn.example.com"
     assert res["port"] == 443
     assert res["flow"] == "xtls-rprx-vision"
-    assert res["sni"] == "gateway.icloud.com"
+    assert res["sni"] == VLESS_SNI_TARGET
 
     # Valid VLESS URI where fragment is the reconstructed client UUID (H2 contract)
     reconstructed_uri = (
         "vless://9f5b2446-2ab9-42b4-8260-2ff0d061c0de@vpn.example.com:443?"
         "security=reality&encryption=none&pbk=1w_PubkeySecret123&headerType=none"
-        "&fp=chrome&sni=gateway.icloud.com&sid=abcdef12&type=tcp"
+        f"&fp=chrome&sni={VLESS_SNI_TARGET}&sid=abcdef12&type=tcp"
         "&flow=xtls-rprx-vision#9f5b2446-2ab9-42b4-8260-2ff0d061c0de"
     )
     res_recon = validate_vless_uri(reconstructed_uri, expected_name="MyVlessClient")
@@ -871,21 +874,22 @@ def test_vless_uri_validation_oracle() -> None:
     with pytest.raises(AssertionError, match="valid UUID"):
         validate_vless_uri(
             "vless://not-a-valid-uuid@vpn.example.com:443?security=reality&flow=xtls-rprx-vision"
-            "&fp=chrome&sni=gateway.icloud.com&pbk=key&sid=123"
+            f"&fp=chrome&sni={VLESS_SNI_TARGET}&pbk=key&sid=123"
         )
 
     # Reject missing security=reality
     with pytest.raises(AssertionError, match="security must be 'reality'"):
         validate_vless_uri(
             "vless://9f5b2446-2ab9-42b4-8260-2ff0d061c0de@vpn.example.com:443?"
-            "security=tls&flow=xtls-rprx-vision&fp=chrome&sni=gateway.icloud.com&pbk=key&sid=123"
+            "security=tls&flow=xtls-rprx-vision&fp=chrome"
+            f"&sni={VLESS_SNI_TARGET}&pbk=key&sid=123"
         )
 
     # Reject missing flow=xtls-rprx-vision
     with pytest.raises(AssertionError, match="flow must be 'xtls-rprx-vision'"):
         validate_vless_uri(
             "vless://9f5b2446-2ab9-42b4-8260-2ff0d061c0de@vpn.example.com:443?"
-            "security=reality&flow=none&fp=chrome&sni=gateway.icloud.com&pbk=key&sid=123"
+            f"security=reality&flow=none&fp=chrome&sni={VLESS_SNI_TARGET}&pbk=key&sid=123"
         )
 
 
