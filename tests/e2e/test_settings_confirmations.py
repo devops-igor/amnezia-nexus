@@ -539,7 +539,7 @@ UPDATE_AVAILABLE = {
     "status": "ok",
     "update_available": True,
     "checked_at": "2026-11-23T18:00:00Z",
-    "base_image": "devopsigor/amneziawg:v3.1.20261116-1",
+    "base_image": "devopsigor/amneziawg:v3.1.20261116-2",
     "components": [
         {
             "name": "amneziawg-go",
@@ -559,8 +559,8 @@ UPDATE_AVAILABLE = {
         },
         {
             "name": "docker-base-image",
-            "pinned_version": "v3.1.20261116-1",
-            "latest_version": "v3.1.20261116-1",
+            "pinned_version": "v3.1.20261116-2",
+            "latest_version": "v3.1.20261116-2",
             "release_url": "https://example.invalid/img",
             "update_available": False,
             "error": "",
