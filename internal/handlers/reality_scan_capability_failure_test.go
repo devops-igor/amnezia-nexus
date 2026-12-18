@@ -13,7 +13,7 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
-const scanCapabilityMissingPythonReply = `{"dig_available":false,"host_available":false,"native_chain_api":false,"native_tls13_x25519":"unknown","offers_hybrid_group":false,"openssl_cli_available":true,"openssl_cli_flags":"supported","openssl_cli_legacy_group":"unknown","openssl_cli_modern_pq_group":"unknown","openssl_cli_version":"3.0.13","python3_version":"","python_openssl_version":"","python_probe":"missing","status":"observed"}`
+const scanCapabilityMissingPythonReply = `{"dig_available":false,"host_available":false,"native_chain_api":false,"native_tls13_x25519":"unknown","offers_hybrid_group":"unknown","openssl_cli_available":true,"openssl_cli_flags":"supported","openssl_cli_legacy_group":"unknown","openssl_cli_modern_pq_group":"unknown","openssl_cli_version":"3.0.13","python3_version":"","python_openssl_version":"","python_probe":"missing","status":"observed"}`
 
 func (f *scanSSHExecFixture) rawCommandsSnapshot() []string {
 	f.mu.Lock()

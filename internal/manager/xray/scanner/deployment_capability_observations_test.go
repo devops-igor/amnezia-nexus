@@ -277,6 +277,15 @@ func TestCapabilityShellFallbackParity(t *testing.T) {
 	})
 }
 
+func TestCapabilityNativeHybridOfferReasonToken(t *testing.T) {
+	if CapabilityReasonHybridOfferUnknown != "hybrid_group_offer_unknown" {
+		t.Fatalf("hybrid offer unknown reason = %q, want hybrid_group_offer_unknown", CapabilityReasonHybridOfferUnknown)
+	}
+	if CapabilityReasonHybridOfferMissing != "hybrid_group_not_offered" {
+		t.Fatalf("hybrid offer missing reason = %q, want hybrid_group_not_offered", CapabilityReasonHybridOfferMissing)
+	}
+}
+
 func TestCapabilityNativeGateReadiness(t *testing.T) {
 	nativePrefix := "import ssl as _ssl\n" +
 		"_ssl.OPENSSL_VERSION = \"OpenSSL 3.5.9 29 Sep 2026\"\n" +
@@ -345,7 +354,7 @@ func TestCapabilityReplyValidationAndRuntimeVersion(t *testing.T) {
 		reply["python3_version"] = ""
 		reply["python_openssl_version"] = ""
 		reply["native_chain_api"] = false
-		reply["offers_hybrid_group"] = false
+		reply["offers_hybrid_group"] = "unknown"
 		reply["native_tls13_x25519"] = "offered"
 		if _, err := parseCapabilityReply([]byte(encodeCapabilityReply(t, reply))); err == nil {
 			t.Fatal("reply carrying a native gate offer without python must be rejected")

@@ -42,6 +42,7 @@ func TestHostCapabilityTrackerFenceTransportGeneration(t *testing.T) {
 		PythonProbe:       capabilityPythonProbeOK,
 		NativeChainAPI:    true,
 		NativeTLS13X25519: capabilityCLIGroupOffered,
+		OffersHybridGroup: capabilityCLIGroupOffered,
 	}, nil, observedAt)
 	newObservedTracker := func(generation string) *HostCapabilityTracker {
 		return &HostCapabilityTracker{

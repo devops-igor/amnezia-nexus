@@ -29,7 +29,7 @@ func capabilityReplyText(mutate func(map[string]any)) string {
 }
 
 func capabilityMissingPythonReply() string {
-	return `{"status":"observed","python_probe":"missing","python3_version":"","python_openssl_version":"","native_chain_api":false,"native_tls13_x25519":"unknown","offers_hybrid_group":false,"openssl_cli_available":true,"openssl_cli_version":"3.0.13","openssl_cli_flags":"supported","openssl_cli_legacy_group":"unknown","openssl_cli_modern_pq_group":"unknown","host_available":true,"dig_available":false}`
+	return `{"status":"observed","python_probe":"missing","python3_version":"","python_openssl_version":"","native_chain_api":false,"native_tls13_x25519":"unknown","offers_hybrid_group":"unknown","openssl_cli_available":true,"openssl_cli_version":"3.0.13","openssl_cli_flags":"supported","openssl_cli_legacy_group":"unknown","openssl_cli_modern_pq_group":"unknown","host_available":true,"dig_available":false}`
 }
 
 func capabilityArgument(command string, index int) string {
@@ -394,7 +394,7 @@ func TestScanCapabilityPositiveFencedToTransportGeneration(t *testing.T) {
 		PythonOpenSSLVersion: "3.5.0",
 		NativeChainAPI:       true,
 		NativeTLS13X25519:    capabilityCLIGroupOffered,
-		OffersHybridGroup:    true,
+		OffersHybridGroup:    capabilityCLIGroupOffered,
 		HostAvailable:        true,
 	}
 	run := func(generations []string, obs HostCapabilityObservation, obsErr error) *ScanReport {

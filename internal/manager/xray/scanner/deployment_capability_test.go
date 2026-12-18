@@ -195,8 +195,8 @@ func TestCapabilityProducerUbuntu2404Control(t *testing.T) {
 		observation.PythonOpenSSLVersion != "3.0.13" {
 		t.Fatalf("python observation = %+v, want Python 3.12.3 linked to OpenSSL 3.0.13", observation)
 	}
-	if observation.NativeChainAPI || observation.OffersHybridGroup {
-		t.Fatalf("python stack = %+v, want no native chain API and no hybrid offer on the 24.04 control", observation)
+	if observation.NativeChainAPI || observation.OffersHybridGroup != capabilityCLIGroupNotOffered {
+		t.Fatalf("python stack = %+v, want no native chain API and a definitive not_offered hybrid observation on the 24.04 control", observation)
 	}
 	if !observation.CLIOpenSSLAvailable || observation.CLIOpenSSLVersion != "3.0.13" ||
 		observation.CLIOpenSSLFlags != capabilityCLIFlagsSupported ||
@@ -224,7 +224,7 @@ func TestCapabilityProducerUbuntu2404Control(t *testing.T) {
 	}
 	if legacyReport.Python3 == nil || !legacyReport.Python3.Available ||
 		legacyReport.Python3.Version != "3.12.3" || legacyReport.Python3.LinkedOpenSSLVersion != "3.0.13" ||
-		legacyReport.Python3.NativeChainAPI || legacyReport.Python3.OffersHybridGroup {
+		legacyReport.Python3.NativeChainAPI || legacyReport.Python3.OffersHybridGroup != capabilityCLIGroupNotOffered {
 		t.Fatalf("report python3 = %+v, want the normalized python and linked openssl facts", legacyReport.Python3)
 	}
 	if legacyReport.CLIOpenSSL == nil || !legacyReport.CLIOpenSSL.Available ||
@@ -267,7 +267,7 @@ func TestCapabilityProducerPythonMissingStillDiagnosesCLIAndDNSTools(t *testing.
 		t.Fatalf("python probe = %q, want missing without python3 on PATH", observation.PythonProbe)
 	}
 	if observation.Python3Version != "" || observation.PythonOpenSSLVersion != "" ||
-		observation.NativeChainAPI || observation.OffersHybridGroup {
+		observation.NativeChainAPI || observation.OffersHybridGroup != capabilityCLIGroupUnknown {
 		t.Fatalf("python observation = %+v, want no python facts when python3 is missing", observation)
 	}
 	if !observation.CLIOpenSSLAvailable || observation.CLIOpenSSLVersion != "3.0.13" ||
@@ -387,26 +387,26 @@ func TestCapabilityProducerEffectiveOfferCheckIsSharedWithMeasurement(t *testing
 	prefix := "import ssl as _ssl\n_ssl.OPENSSL_VERSION_INFO = (3, 5, 0, 0, 0)\n_ssl.SSLSocket.get_unverified_chain = lambda self: []\n"
 	overrides := map[string]struct {
 		code string
-		want bool
+		want string
 	}{
 		"effective offer present": {
-			code: "\ndef host_offers_hybrid_group(host):\n    return True\n",
-			want: true,
+			code: "\ndef hybrid_group_offer_state(host):\n    return \"offered\"\n",
+			want: capabilityCLIGroupOffered,
 		},
 		"active policy drops the hybrid group": {
-			code: "\ndef host_offers_hybrid_group(host):\n    return False\n",
-			want: false,
+			code: "\ndef hybrid_group_offer_state(host):\n    return \"not_offered\"\n",
+			want: capabilityCLIGroupNotOffered,
 		},
 	}
 	for name, tc := range overrides {
 		t.Run(name, func(t *testing.T) {
 			observation := capabilityObservationFromScript(t, capabilityPythonSource(prefix, tc.code), env)
 			if observation.OffersHybridGroup != tc.want {
-				t.Fatalf("offers hybrid = %t, want %t", observation.OffersHybridGroup, tc.want)
+				t.Fatalf("offers hybrid = %q, want %q", observation.OffersHybridGroup, tc.want)
 			}
 			report := capabilityReportFor(t, EngineProfileModernPQ, observation)
 			got := report.Availability[EngineProfileModernPQ]
-			if tc.want {
+			if tc.want == capabilityCLIGroupOffered {
 				if got.State != ProfileAvailabilityMeasurable || report.ConfiguredState != ProfileAvailabilityMeasurable {
 					t.Fatalf("modern_pq = %+v configured=%s, want measurable", got, report.ConfiguredState)
 				}
@@ -428,8 +428,8 @@ func TestCapabilityProducerModernClientGroupAcceptance(t *testing.T) {
 		cliGroups: "secp256r1:x25519:X25519MLKEM768:SecP256r1MLKEM768",
 	})
 	observation := capabilityObservationFromScript(t, capabilityPythonSource(ubuntu2404CapabilityPrefix, ""), env)
-	if observation.NativeChainAPI || observation.OffersHybridGroup {
-		t.Fatalf("python stack = %+v, want the Python 3.12 in-memory hybrid offer to stay false", observation)
+	if observation.NativeChainAPI || observation.OffersHybridGroup != capabilityCLIGroupNotOffered {
+		t.Fatalf("python stack = %+v, want the Python 3.12 in-memory hybrid offer to stay definitively not_offered", observation)
 	}
 	if observation.CLIOpenSSLVersion != "3.5.10" ||
 		observation.CLILegacyGroup != capabilityCLIGroupOffered ||
@@ -443,7 +443,7 @@ func TestCapabilityProducerModernClientGroupAcceptance(t *testing.T) {
 		report.Availability[EngineProfileLegacy].State != ProfileAvailabilityMeasurable {
 		t.Fatalf("report = %+v, want both profiles measurable through the deciding openssl client", report)
 	}
-	if report.Python3 == nil || report.Python3.OffersHybridGroup {
+	if report.Python3 == nil || report.Python3.OffersHybridGroup != capabilityCLIGroupNotOffered {
 		t.Fatalf("report python3 = %+v, want the effective offer to stay a diagnostic field", report.Python3)
 	}
 }
@@ -521,7 +521,7 @@ func TestCapabilityProducerNativeAPIUnchanged(t *testing.T) {
 			python: true, cli: true, cliVersion: "3.0.13", cliFlags: true,
 		})
 		observation := capabilityObservationFromScript(t, capabilityPythonSource(nativePrefix,
-			"\ndef host_offers_hybrid_group(host):\n    return True\n"), env)
+			"\ndef hybrid_group_offer_state(host):\n    return \"offered\"\n"), env)
 		report := capabilityReportFor(t, EngineProfileModernPQ, observation)
 		if report.ChainMechanism != ChainMechanismNativeAPI ||
 			report.Availability[EngineProfileLegacy].State != ProfileAvailabilityMeasurable ||
@@ -535,7 +535,7 @@ func TestCapabilityProducerNativeAPIUnchanged(t *testing.T) {
 			cliGroups: "x25519:X25519MLKEM768",
 		})
 		observation := capabilityObservationFromScript(t, capabilityPythonSource(nativePrefix,
-			"\ndef host_offers_hybrid_group(host):\n    return False\n"), env)
+			"\ndef hybrid_group_offer_state(host):\n    return \"not_offered\"\n"), env)
 		report := capabilityReportFor(t, EngineProfileModernPQ, observation)
 		if report.ChainMechanism != ChainMechanismNativeAPI {
 			t.Fatalf("chain mechanism = %q, want native_api", report.ChainMechanism)
@@ -553,8 +553,8 @@ func TestCapabilityProducerEffectiveOfferVersusClientArgumentMismatch(t *testing
 			python: true, cli: true, cliVersion: "3.0.13", cliFlags: true,
 		})
 		observation := capabilityObservationFromScript(t, capabilityPythonSource(ubuntu2404CapabilityPrefix,
-			"\ndef host_offers_hybrid_group(host):\n    return True\n"), env)
-		if !observation.OffersHybridGroup || observation.CLIModernPQGroup != capabilityCLIGroupNotOffered {
+			"\ndef hybrid_group_offer_state(host):\n    return \"offered\"\n"), env)
+		if observation.OffersHybridGroup != capabilityCLIGroupOffered || observation.CLIModernPQGroup != capabilityCLIGroupNotOffered {
 			t.Fatalf("observation = %+v, want the Python offer true and the deciding client group not offered", observation)
 		}
 		report := capabilityReportFor(t, EngineProfileModernPQ, observation)
@@ -562,7 +562,7 @@ func TestCapabilityProducerEffectiveOfferVersusClientArgumentMismatch(t *testing
 			got.Reason != CapabilityReasonHybridOfferMissing {
 			t.Fatalf("modern_pq availability = %+v, want unavailable with %s", got, CapabilityReasonHybridOfferMissing)
 		}
-		if !report.Python3.OffersHybridGroup {
+		if report.Python3.OffersHybridGroup != capabilityCLIGroupOffered {
 			t.Fatalf("report python3 = %+v, want the diagnostic effective offer preserved", report.Python3)
 		}
 	})
@@ -572,8 +572,8 @@ func TestCapabilityProducerEffectiveOfferVersusClientArgumentMismatch(t *testing
 			cliGroups: "x25519:X25519MLKEM768",
 		})
 		observation := capabilityObservationFromScript(t, capabilityPythonSource(ubuntu2404CapabilityPrefix,
-			"\ndef host_offers_hybrid_group(host):\n    return False\n"), env)
-		if observation.OffersHybridGroup || observation.CLIModernPQGroup != capabilityCLIGroupOffered {
+			"\ndef hybrid_group_offer_state(host):\n    return \"not_offered\"\n"), env)
+		if observation.OffersHybridGroup != capabilityCLIGroupNotOffered || observation.CLIModernPQGroup != capabilityCLIGroupOffered {
 			t.Fatalf("observation = %+v, want the Python offer false and the deciding client group offered", observation)
 		}
 		report := capabilityReportFor(t, EngineProfileModernPQ, observation)
@@ -663,7 +663,7 @@ func validCapabilityReply() map[string]any {
 		"python_openssl_version":      "3.0.13",
 		"native_chain_api":            false,
 		"native_tls13_x25519":         "offered",
-		"offers_hybrid_group":         false,
+		"offers_hybrid_group":         "not_offered",
 		"openssl_cli_available":       true,
 		"openssl_cli_version":         "3.0.13",
 		"openssl_cli_flags":           "supported",

@@ -78,6 +78,7 @@ const (
 	CapabilityReasonLegacyGroupNotOffered      = "legacy_group_not_offered"
 	CapabilityReasonGroupAcceptanceUnknown     = "group_acceptance_unknown"
 	CapabilityReasonHybridOfferMissing         = "hybrid_group_not_offered"
+	CapabilityReasonHybridOfferUnknown         = "hybrid_group_offer_unknown"
 	CapabilityReasonNativeGateNotOffered       = "native_tls13_x25519_not_offered"
 	CapabilityReasonNativeGateUnknown          = "native_tls13_x25519_unknown"
 	CapabilityReasonObservationCanceled        = "observation_canceled"
@@ -118,7 +119,7 @@ type HostCapabilityObservation struct {
 	PythonOpenSSLVersion string
 	NativeChainAPI       bool
 	NativeTLS13X25519    string
-	OffersHybridGroup    bool
+	OffersHybridGroup    string
 	CLIOpenSSLAvailable  bool
 	CLIOpenSSLVersion    string
 	CLIOpenSSLFlags      string
@@ -129,17 +130,19 @@ type HostCapabilityObservation struct {
 }
 
 // PythonCapability describes the observed python3 interpreter and its linked
-// TLS stack. OffersHybridGroup is the effective in-memory ClientHello result,
-// not a version inference. NativeTLS13X25519 is the effective in-memory
-// ClientHello state of the TLS 1.3 X25519 gate context the native measurement
-// producer uses before any profile offer (offered, not_offered or unknown).
+// TLS stack. OffersHybridGroup is the tri-state effective in-memory
+// ClientHello observation of the hybrid group (offered, not_offered or
+// unknown), not a version inference. NativeTLS13X25519 is the effective
+// in-memory ClientHello state of the TLS 1.3 X25519 gate context the native
+// measurement producer uses before any profile offer (offered, not_offered or
+// unknown).
 type PythonCapability struct {
 	Available            bool   `json:"available"`
 	Version              string `json:"version,omitempty"`
 	LinkedOpenSSLVersion string `json:"linked_openssl_version,omitempty"`
 	NativeChainAPI       bool   `json:"native_chain_api"`
 	NativeTLS13X25519    string `json:"native_tls13_x25519,omitempty"`
-	OffersHybridGroup    bool   `json:"offers_hybrid_group"`
+	OffersHybridGroup    string `json:"offers_hybrid_group,omitempty"`
 }
 
 // OpenSSLCLICapability describes the host's optional openssl command. The
@@ -287,7 +290,7 @@ type capabilityReplyPayload struct {
 	PythonOpenSSLVersion string `json:"python_openssl_version"`
 	NativeChainAPI       bool   `json:"native_chain_api"`
 	NativeTLS13X25519    string `json:"native_tls13_x25519"`
-	OffersHybridGroup    bool   `json:"offers_hybrid_group"`
+	OffersHybridGroup    string `json:"offers_hybrid_group"`
 	CLIOpenSSLAvailable  bool   `json:"openssl_cli_available"`
 	CLIOpenSSLVersion    string `json:"openssl_cli_version"`
 	CLIOpenSSLFlags      string `json:"openssl_cli_flags"`
@@ -453,7 +456,11 @@ func validateNativeGateState(payload capabilityReplyPayload) error {
 	if !validCapabilityCLIGroupState(payload.NativeTLS13X25519) {
 		return errors.New("capability reply native tls13 x25519 state is unrecognized")
 	}
-	if payload.PythonProbe != capabilityPythonProbeOK && payload.NativeTLS13X25519 != capabilityCLIGroupUnknown {
+	if !validCapabilityCLIGroupState(payload.OffersHybridGroup) {
+		return errors.New("capability reply native hybrid offer state is unrecognized")
+	}
+	if payload.PythonProbe != capabilityPythonProbeOK &&
+		(payload.NativeTLS13X25519 != capabilityCLIGroupUnknown || payload.OffersHybridGroup != capabilityCLIGroupUnknown) {
 		return errors.New("capability reply carries python facts without python")
 	}
 	return nil
@@ -498,7 +505,10 @@ func carriesPythonFacts(payload capabilityReplyPayload) bool {
 	if payload.Python3Version != "" || payload.PythonOpenSSLVersion != "" {
 		return true
 	}
-	return payload.NativeChainAPI || payload.OffersHybridGroup
+	if payload.NativeChainAPI {
+		return true
+	}
+	return payload.OffersHybridGroup != capabilityCLIGroupUnknown
 }
 
 func validateCLIFields(payload capabilityReplyPayload) error {
@@ -613,13 +623,27 @@ func nativeProfileAvailability(observation HostCapabilityObservation) map[string
 	// group before any profile exchange. Absence of that proof leaves both
 	// profiles unproven; only a parsed offer carrying X25519 can make the
 	// native path measurable, and modern_pq additionally needs its hybrid
-	// offer on the same effective stack.
+	// offer on the same effective stack. A hybrid offer that was positively
+	// observed absent is unavailability; an offer the observation could not
+	// read stays unknown instead of claiming the host cannot offer it.
 	switch observation.NativeTLS13X25519 {
 	case capabilityCLIGroupOffered:
-		availability := uniformProfileAvailability(ProfileAvailabilityUnavailable, CapabilityReasonHybridOfferMissing)
-		availability[EngineProfileLegacy] = ProfileAvailability{State: ProfileAvailabilityMeasurable}
-		if observation.OffersHybridGroup {
+		availability := map[string]ProfileAvailability{
+			EngineProfileLegacy: {State: ProfileAvailabilityMeasurable},
+		}
+		switch observation.OffersHybridGroup {
+		case capabilityCLIGroupOffered:
 			availability[EngineProfileModernPQ] = ProfileAvailability{State: ProfileAvailabilityMeasurable}
+		case capabilityCLIGroupNotOffered:
+			availability[EngineProfileModernPQ] = ProfileAvailability{
+				State:  ProfileAvailabilityUnavailable,
+				Reason: CapabilityReasonHybridOfferMissing,
+			}
+		default:
+			availability[EngineProfileModernPQ] = ProfileAvailability{
+				State:  ProfileAvailabilityUnknown,
+				Reason: CapabilityReasonHybridOfferUnknown,
+			}
 		}
 		return availability
 	case capabilityCLIGroupNotOffered:

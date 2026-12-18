@@ -158,22 +158,39 @@ def client_hello_groups(context, host):
     return None if offer is None else offer["groups"]
 
 
-def host_offers_hybrid_group(host):
+def hybrid_group_offer_state(host):
     # Python's ssl module cannot name or enumerate TLS groups, and the
     # effective OpenSSL configuration (for example a system_default Groups
     # policy) can drop the hybrid group from the default client list even on
     # OpenSSL 3.5+. The version is only a necessary precondition: observe the
     # ClientHello the effective context builds and require the hybrid group
-    # on the wire. Without that proof modern_pq stays unknown capability.
+    # on the wire. Only a definitive version precondition or a parsed
+    # ClientHello without the group is not_offered; a context that cannot be
+    # built or a ClientHello that cannot be read stays unknown rather than
+    # claiming the host cannot offer it.
     info = getattr(ssl, "OPENSSL_VERSION_INFO", None)
-    if not (isinstance(info, tuple) and info[:2] >= (3, 5)):
-        return False
+    if not isinstance(info, tuple) or len(info) < 2:
+        return "unknown"
+    try:
+        supported = info[:2] >= (3, 5)
+    except TypeError:
+        return "unknown"
+    if not supported:
+        return "not_offered"
     try:
         context = build_tls_context(ssl.TLSVersion.TLSv1_3, None)
     except (ssl.SSLError, ValueError, AttributeError):
-        return False
+        return "unknown"
     groups = client_hello_groups(context, host)
-    return groups is not None and HYBRID_GROUP_ID in groups
+    if groups is None:
+        return "unknown"
+    return "offered" if HYBRID_GROUP_ID in groups else "not_offered"
+
+
+def host_offers_hybrid_group(host):
+    # Boolean measurement-helper view: only a positively observed hybrid offer
+    # counts as True; an unreadable observation proves no offer either.
+    return hybrid_group_offer_state(host) == "offered"
 `
 
 const capabilityPythonPrelude = `import json
@@ -372,7 +389,7 @@ def capability_main():
         "python_openssl_version": capability_openssl_runtime_version(),
         "native_chain_api": bool(hasattr(ssl.SSLSocket, "get_unverified_chain")),
         "native_tls13_x25519": host_tls13_x25519_gate_state(CAPABILITY_SNI),
-        "offers_hybrid_group": bool(host_offers_hybrid_group(CAPABILITY_SNI)),
+        "offers_hybrid_group": hybrid_group_offer_state(CAPABILITY_SNI),
         "openssl_cli_available": False,
         "openssl_cli_version": "",
         "openssl_cli_flags": "unknown",
@@ -500,7 +517,7 @@ if command -v openssl >/dev/null 2>&1; then
   fi
   set +f
 fi
-printf '{"status":"observed","python_probe":"%s","python3_version":"","python_openssl_version":"","native_chain_api":false,"native_tls13_x25519":"unknown","offers_hybrid_group":false,"openssl_cli_available":%s,"openssl_cli_version":"%s","openssl_cli_flags":"%s","openssl_cli_legacy_group":"unknown","openssl_cli_modern_pq_group":"unknown","host_available":%s,"dig_available":%s}\n' \
+printf '{"status":"observed","python_probe":"%s","python3_version":"","python_openssl_version":"","native_chain_api":false,"native_tls13_x25519":"unknown","offers_hybrid_group":"unknown","openssl_cli_available":%s,"openssl_cli_version":"%s","openssl_cli_flags":"%s","openssl_cli_legacy_group":"unknown","openssl_cli_modern_pq_group":"unknown","host_available":%s,"dig_available":%s}\n' \
   "$PY_STATE" "$CLI_AVAILABLE" "$CLI_VERSION" "$CLI_FLAGS" "$HOST_AVAILABLE" "$DIG_AVAILABLE"
 `)
 	return builder.String()
