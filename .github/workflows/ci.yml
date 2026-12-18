@@ -182,8 +182,19 @@ jobs:
           chmod +x "$RUNNER_TEMP/caddy/caddy"
 
           # Fail closed: the fixtures need this module, and a binary that cannot
-          # list it is not the artifact the panel installs.
-          "$RUNNER_TEMP/caddy/caddy" list-modules | grep -qx "http.handlers.forward_proxy"
+          # list it is not the artifact the panel installs. Capture the complete
+          # module list first: `grep -q` on a live pipe exits on the first match
+          # and closes it early, so caddy's remaining writes would take SIGPIPE
+          # and `pipefail` would fail the step on a passing binary. awk consumes
+          # the whole list and matches the exact module line.
+          MODULES="$("$RUNNER_TEMP/caddy/caddy" list-modules)"
+          if ! printf '%s\n' "$MODULES" | awk -v want="http.handlers.forward_proxy" '
+                $0 == want { found = 1 }
+                END { exit found ? 0 : 1 }
+              '; then
+            echo "::error::the shipped Caddy binary does not advertise http.handlers.forward_proxy" >&2
+            exit 1
+          fi
 
           # The module name alone does not say which forwardproxy revision is
           # inside. The binary records it, and the panel reports
@@ -317,7 +328,18 @@ jobs:
             caddy_bin="$(go env GOPATH)/bin/caddy"
           fi
           test -x "$caddy_bin"
-          "$caddy_bin" list-modules | grep -qx 'http.handlers.forward_proxy'
+          # Capture the complete list before matching: a `grep -q` downstream of
+          # a live pipe closes it early, turning caddy's remaining writes into
+          # SIGPIPE (exit 141) under `pipefail`. awk reads the whole list and
+          # matches the exact module line.
+          MODULES="$("$caddy_bin" list-modules)"
+          if ! printf '%s\n' "$MODULES" | awk -v want='http.handlers.forward_proxy' '
+                $0 == want { found = 1 }
+                END { exit found ? 0 : 1 }
+              '; then
+            echo "::error::$caddy_bin does not advertise http.handlers.forward_proxy" >&2
+            exit 1
+          fi
           # The pinned NaiveProxy release is musl-linked; the loader must resolve a
           # real DT_NEEDED entry, not merely print a banner.
           /lib/ld-musl-x86_64.so.1 --list /usr/lib/x86_64-linux-musl/libgcc_s.so.1 >/dev/null

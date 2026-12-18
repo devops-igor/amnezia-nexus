@@ -78,12 +78,38 @@ def test_the_go_source_still_declares_both_constants() -> None:
 
 def test_the_binary_is_verified_before_it_is_used() -> None:
     block = executable_lines(step_run_block(STEP))
-    assert "list-modules | grep -qx" in block, (
-        "a binary that cannot advertise forward_proxy must not reach the tests"
+    assert 'MODULES="$("$RUNNER_TEMP/caddy/caddy" list-modules)"' in block, (
+        "the complete module list must be captured before matching"
+    )
+    assert "list-modules | grep" not in block, (
+        "grep -q on a live list-modules pipe closes it early and SIGPIPE fails the step"
     )
     assert block.index("list-modules") < block.index("GITHUB_PATH"), (
         "verification must happen before the binary is published on PATH"
     )
+
+
+def test_no_list_modules_pipe_feeds_an_early_exit_grep() -> None:
+    """Pinning check: the unread-pipe `grep -q` pattern must not return."""
+    workflow = _workflow()
+    offending = [
+        line.strip()
+        for line in workflow.splitlines()
+        if not line.lstrip().startswith("#")
+        and "list-modules" in line
+        and "|" in line
+        and "grep" in line
+    ]
+    assert offending == [], (
+        "a live list-modules pipe into grep -q closes early and turns caddy's "
+        f"remaining writes into SIGPIPE under pipefail: {offending}"
+    )
+    for name in (STEP, "Verify Automatic Naive Consumer Prerequisites"):
+        start, end = _step_span(workflow, name)
+        step = executable_lines(workflow[start:end])
+        assert re.search(r'MODULES="\$\([^)]*list-modules\)"', step), name
+        assert "$0 == want { found = 1 }" in step, name
+        assert "END { exit found ? 0 : 1 }" in step, name
 
 
 def test_the_plugin_revision_is_read_from_build_metadata() -> None:
@@ -138,11 +164,14 @@ def _run_step(
     pull_ok: bool = True,
     constants: bool = True,
     built_commit: str | None = PINNED_COMMIT,
+    long_module_output: bool = False,
 ) -> subprocess.CompletedProcess:
     """Execute the real step with stubbed docker and go.
 
     ``built_commit`` is the forwardproxy revision the extracted binary records;
-    ``None`` means the binary records no replacement at all.
+    ``None`` means the binary records no replacement at all. ``long_module_output``
+    emits forward_proxy followed by more than a pipe buffer of extra modules, so
+    an early-exiting reader closes the pipe while caddy is still writing.
     """
     (tmp / "internal" / "manager" / "naive").mkdir(parents=True)
     source = tmp / "internal" / "manager" / "naive" / "naive.go"
@@ -162,7 +191,13 @@ def _run_step(
 
     bindir = tmp / "bin"
     bindir.mkdir()
-    modules = MODULE if module_present else "http.handlers.file_server"
+    module_lines = [MODULE] if module_present else ["http.handlers.file_server"]
+    if long_module_output:
+        module_lines.extend(
+            f"http.handlers.bulk_{i:05d} " + "x" * 80 for i in range(40000)
+        )
+    modules_file = tmp / "modules.txt"
+    modules_file.write_text("\n".join(module_lines) + "\n", encoding="utf-8")
     (bindir / "docker").write_text(
         textwrap.dedent(
             f"""\
@@ -173,7 +208,7 @@ def _run_step(
               cp)
                 dest="$3"
                 mkdir -p "$(dirname "$dest")"
-                printf '#!/bin/sh\ncase "$1" in\n  version) echo "v2.11.9 h1:stub" ;;\n  list-modules) echo "{modules}" ;;\nesac\n' > "$dest"
+                printf '#!/bin/sh\\ncase "$1" in\\n  version) echo "v2.11.9 h1:stub" ;;\\n  list-modules) cat "%s" ;;\\nesac\\n' "{modules_file}" > "$dest"
                 chmod 755 "$dest"
                 ;;
               rm) exit 0 ;;
@@ -226,6 +261,20 @@ def test_the_shipped_binary_is_extracted_and_published(tmp_path: Path) -> None:
     assert binary.is_file(), "the binary must be extracted from the image"
     published = (tmp_path / "github_path").read_text(encoding="utf-8")
     assert "runner-temp/caddy" in published, "the binary must land on PATH"
+    assert "Using shipped Caddy" in result.stdout
+
+
+def test_a_long_module_list_does_not_fail_the_step_with_sigpipe(tmp_path: Path) -> None:
+    """The regression this guards: early-closing a live pipe under pipefail.
+
+    The stub emits forward_proxy first and >4 MiB of further modules. An
+    early-exiting reader (the old `grep -q`) closes the pipe while caddy is
+    still writing, so pipefail surfaces SIGPIPE as exit 141 even though the
+    required module is present. Consuming the complete list must pass.
+    """
+    result = _run_step(tmp_path, long_module_output=True)
+
+    assert result.returncode == 0, result.stdout + result.stderr
     assert "Using shipped Caddy" in result.stdout
 
 
