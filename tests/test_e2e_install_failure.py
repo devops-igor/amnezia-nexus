@@ -299,6 +299,138 @@ def test_reason_is_not_guessed_outside_a_subprocess_step() -> None:
     assert install_failure.classify_reason(err) == "other"
 
 
+# ── Wrapped Xray launch errors ──────────────────────────────────────
+
+_FRESH_WRAPPER = (
+    "xray fresh installation failed; the new configuration remains on disk and the "
+    "failed container removal was not confirmed: "
+)
+_CONFIG_RESTORED_WRAPPER = (
+    "xray previous configuration restored; there was no previous container and the "
+    "failed container removal was not confirmed: "
+)
+_ROLLBACK_WRAPPER = "xray rollback failed: "
+_READINESS_WRAPPER = "xray readiness check failed: "
+_CONTAINER_START_WRAPPER = "xray container failed to start: "
+_READINESS_PROBE = "xray container failed REALITY handshake readiness probe: "
+
+
+def test_wrapped_fresh_readiness_failure_keeps_stage_and_reason() -> None:
+    """The logged fresh-install error chain still classifies to the readiness stage.
+
+    The manager wraps a launch failure with recovery and stage sentinels before
+    the handler logs it; without peeling those exact prefixes the artifact
+    reported step=other/reason=other for every fresh Xray readiness failure.
+    """
+    err = (
+        _FRESH_WRAPPER
+        + _READINESS_WRAPPER
+        + _READINESS_PROBE
+        + "vless: dial: dial tcp 192.0.2.10:443: connect: connection refused (logs: )"
+    )
+    assert install_failure.classify_step(err) == "readiness_probe"
+    assert install_failure.classify_reason(err) == "connection_refused"
+
+    payload = install_failure.parse_install_failure_log(
+        operator_log(failure_line(err, protocol="vless", port="443"))
+    )
+    assert payload is not None
+    assert payload["failures"][0]["step"] == "readiness_probe"
+    assert payload["failures"][0]["reason"] == "connection_refused"
+
+
+@pytest.mark.parametrize(
+    ("err", "step", "reason"),
+    [
+        (
+            _FRESH_WRAPPER
+            + _READINESS_WRAPPER
+            + _READINESS_PROBE
+            + "vless: reality verification failed (logs: )",
+            "readiness_probe",
+            "reality_verify",
+        ),
+        (
+            _FRESH_WRAPPER
+            + _READINESS_WRAPPER
+            + "xray container readiness check failed (attempt 2, state: true true, logs: )",
+            "container_not_running",
+            "other",
+        ),
+        (
+            _FRESH_WRAPPER
+            + _CONTAINER_START_WRAPPER
+            + "failed to run xray container (code 125): cannot connect to the Docker daemon "
+            "at unix:///var/run/docker.sock. Is the docker daemon running?",
+            "container_run",
+            "docker_unavailable",
+        ),
+        (
+            _CONFIG_RESTORED_WRAPPER
+            + _READINESS_WRAPPER
+            + _READINESS_PROBE
+            + "vless: dial: dial tcp 192.0.2.10:443: connect: connection refused (logs: )",
+            "readiness_probe",
+            "connection_refused",
+        ),
+        (
+            _ROLLBACK_WRAPPER
+            + _READINESS_WRAPPER
+            + _READINESS_PROBE
+            + "vless: reality verification failed (logs: ) "
+            "(rollback failed to restore previous config)",
+            "readiness_probe",
+            "reality_verify",
+        ),
+        (
+            _READINESS_WRAPPER
+            + _READINESS_PROBE
+            + "context deadline exceeded (logs: ) (rolled back to previous container)",
+            "readiness_probe",
+            "caller_cancel",
+        ),
+        (
+            _FRESH_WRAPPER
+            + _READINESS_WRAPPER
+            + _READINESS_PROBE
+            + "context deadline exceeded (logs: vless: reality verification failed)",
+            "readiness_probe",
+            "caller_cancel",
+        ),
+        # A wrapper around an unknown inner error is still not guessed.
+        (_READINESS_WRAPPER + "some new launch failure", "other", "other"),
+        (_FRESH_WRAPPER, "other", "other"),
+    ],
+)
+def test_wrapped_xray_error_classification_stays_closed(err: str, step: str, reason: str) -> None:
+    """Peeling known wrappers keeps the closed step/reason vocabulary intact."""
+    assert install_failure.classify_step(err) == step
+    assert install_failure.classify_reason(err) == reason
+
+
+def test_wrapper_prefixes_match_manager_sentinels() -> None:
+    """Every peeled wrapper is one of the sentinel errors the Go manager declares.
+
+    The collector cannot call Go code, so it mirrors the sentinel strings. This
+    reads the shipped declarations and fails if a wrapper text drifts from the
+    producer, which is how the nested readiness failure became invisible.
+    """
+    root = Path(__file__).resolve().parents[1]
+    source = "\n".join(
+        (root / rel).read_text(encoding="utf-8")
+        for rel in (
+            "internal/manager/xray/xray_install.go",
+            "internal/manager/xray/xray_install_outcome.go",
+        )
+    )
+    for prefix in install_failure._WRAPPER_PREFIXES:
+        assert prefix.endswith(": ")
+        sentinel = prefix[: -len(": ")]
+        assert (
+            f'errors.New("{sentinel}")' in source
+        ), f"wrapper prefix {prefix!r} has no matching Go sentinel declaration"
+
+
 def test_artifact_records_the_build_reason(tmp_path: Path, capsys) -> None:
     """The retained artifact explains why the build failed, not only that it did."""
     err = (

@@ -96,6 +96,45 @@ _SSH_STEP_PREFIXES = (
     "pool failed to dial ",
     "ssh client pool is closed",
 )
+
+# The Xray manager wraps a failed launch stage with recovery sentinels before
+# the handler logs it, so the effective ``err=`` value carries these product
+# wrapper prefixes ahead of the stage text the table above classifies. They
+# mirror the sentinel errors declared in internal/manager/xray/xray_install.go
+# and internal/manager/xray/xray_install_outcome.go, followed by the ": "
+# separator Go's fmt.Errorf("%w: %w") adds. Peeling only these exact prefixes
+# keeps classification closed: an unknown wrapper stays untouched and is still
+# reported as "other".
+_WRAPPER_PREFIXES: Tuple[str, ...] = (
+    (
+        "xray fresh installation failed; the new configuration remains on disk and "
+        "the failed container removal was not confirmed: "
+    ),
+    (
+        "xray previous configuration restored; there was no previous container and "
+        "the failed container removal was not confirmed: "
+    ),
+    "xray rollback failed: ",
+    "xray readiness check failed: ",
+    "xray container failed to start: ",
+)
+
+
+def _strip_known_wrappers(err: str) -> str:
+    """Peel the manager's exact wrapper prefixes from the front of ``err``.
+
+    Repeated so a fresh-install readiness failure peels both its recovery
+    sentinel and the stage sentinel before the closed prefix table runs.
+    """
+    while True:
+        for prefix in _WRAPPER_PREFIXES:
+            if err.startswith(prefix):
+                err = err[len(prefix) :]
+                break
+        else:
+            return err
+
+
 STEPS = frozenset({step for _, step in _STEP_PREFIXES}) | {"ssh_client", "other"}
 
 # Steps whose text is the producer's own subprocess output, so a cause inside it
@@ -164,14 +203,16 @@ MAX_FAILURES = 16
 def classify_step(err: str) -> str:
     """Map an ``err=`` value to an allowlisted step, or ``other`` when unknown.
 
-    Only the producer's own wrapper prefixes are matched. Anything else — a
+    Only the producer's own wrapper prefixes are matched, after peeling the
+    manager's fixed launch-stage/recovery wrappers. Anything else — a
     different error, a reworded message, or hostile text — collapses to
     ``other`` instead of being labelled with a guessed cause.
     """
+    inner = _strip_known_wrappers(err)
     for prefix, step in _STEP_PREFIXES:
-        if err.startswith(prefix):
+        if inner.startswith(prefix):
             return step
-    if err.startswith(_SSH_STEP_PREFIXES):
+    if inner.startswith(_SSH_STEP_PREFIXES):
         return "ssh_client"
     return "other"
 
@@ -180,8 +221,8 @@ def classify_reason(err: str) -> str:
     """Map an ``err=`` value to an allowlisted failure reason, or ``other``.
 
     Only a step whose text is the producer's own subprocess output is eligible,
-    and only allowlisted substrings of that text are matched. Anything else —
-    a wrapper-only error, a reworded message, or hostile text — collapses to
+    and only allowlisted substrings of that text are matched. Anything else — a
+    wrapper-only error, a reworded message, or hostile text — collapses to
     ``other`` instead of being labelled with a guessed cause.
 
     The readiness errors append the container's own logs after the probe error
@@ -192,7 +233,7 @@ def classify_reason(err: str) -> str:
     """
     if classify_step(err) not in _REASON_STEPS:
         return "other"
-    haystack = err.split(" (logs: ", 1)[0].lower()
+    haystack = _strip_known_wrappers(err).split(" (logs: ", 1)[0].lower()
     for marker, reason in _REASON_MARKERS:
         if marker in haystack:
             return reason
