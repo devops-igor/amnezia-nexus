@@ -634,6 +634,14 @@ def measure(host, address_text, port_text, profile, timeout_text):
     if not has_native_chain_api():
         attempted, timed_out, connect_ms, measured = openssl_profile_exchange(host, str(ip), port, deadline, profile)
         attempts += 1 if attempted else 0
+        if measured is CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED:
+            # The peer solicited a client certificate. Below 3.13 the host
+            # client exchange cannot evidence the peer's decision on the empty
+            # response, so this established attempt is reported as the existing
+            # unavailable observation and no further exchange or attribution
+            # handshake is made for this address.
+            emit(record_failure(reply, {"failure": "tls_unavailable", "connected": True, "connect_ms": connect_ms}, attempts))
+            return 0
         if measured is not None:
             reply["connect_ms"] = measured["connect_ms"]
             curve = "X25519" if profile == "legacy" else None

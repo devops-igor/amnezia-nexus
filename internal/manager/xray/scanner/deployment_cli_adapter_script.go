@@ -12,23 +12,16 @@ const deploymentProbeCLIAdapterSource = `
 # that does not complete within this bound stays unproven, never an ALPN
 # verdict; later output is drained and discarded under the same deadline.
 RETAINED_PREFIX_BYTES = 2 * 1024 * 1024
-# OpenSSL s_client drains the peer stream for up to 500 ms after it
-# half-closes the connection (shutdown(SHUT_WR) followed by a 500 ms select in
-# apps/s_client.c). Closing stdin this long before the exchange deadline leaves
-# that documented drain plus process-exit margin, so an accepting idle peer
-# still reaches a genuine zero exit; a ticket or server record closes stdin
-# earlier as before.
-STDIN_SETTLEMENT_RESERVE_SECONDS = 1.0
+# Distinct internal marker returned when the retained -msg trace contains a
+# complete inbound type-13 CertificateRequest block. It is not a measurement
+# dict and not None: below Python 3.13 the peer's decision on an empty client
+# response is not observable, so this result is terminal and supplies no TLS
+# evidence.
+CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED = object()
 ALPN_SELECTION_BYTES = tuple(protocol.encode("ascii") for protocol in OFFERED_ALPN_PROTOCOLS)
 ALPN_RENDERED_LINES = {protocol: "ALPN protocol: " + protocol for protocol in OFFERED_ALPN_PROTOCOLS}
 ALPN_RENDERED_LINES[""] = "No ALPN negotiated"
 HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
-# TLS 1.3 empty client Certificate body: zero-length request context followed by
-# a zero-length certificate list. This is the only client Certificate the fixed
-# s_client exchange (which holds no credential) may send.
-EMPTY_CLIENT_CERTIFICATE_BODY = b"\x00\x00\x00\x00"
-REQUESTED_SIGALGS_PREFIX = "Requested Signature Algorithms: "
-SHARED_REQUESTED_SIGALGS_PREFIX = "Shared Requested Signature Algorithms: "
 SERVER_FATAL_ALERT = re.compile(r"^<<< TLS [0-9]+\.[0-9]+, Alert \[length 0002\], fatal .+$")
 CONNECTED_LINE = re.compile(r"^CONNECTED\([0-9a-fA-F]{8}\)$")
 MSG_HEADER = re.compile(r"^(>>>|<<<) TLS [0-9]+\.[0-9]+, ([A-Za-z]+) \[length ([0-9a-f]+)\](?:, (.+))?$")
@@ -219,13 +212,42 @@ def skip_ticket_record(lines, index):
     return None
 
 
+def openssl_tail_requests_client_certificate(lines, index):
+    # Veto-only scan of the retained lines after the first summary frame
+    # opener: an actual complete inbound type-13 CertificateRequest trace block
+    # observed later (out of order or post-handshake) still forbids admitting
+    # the exchange. Ordinary summary text, ticket records and post-fence
+    # conflict are not trace blocks and never match the length-checked parser.
+    while index < len(lines):
+        header = MSG_HEADER.match(lines[index][1])
+        if header is None:
+            index += 1
+            continue
+        direction, kind, _length, detail = header.groups()
+        if direction != "<<<" or kind != "Handshake" or detail != "CertificateRequest":
+            index += 1
+            continue
+        block = parse_msg_block(lines, index)
+        if block is None:
+            index += 1
+            continue
+        _direction, _kind, _detail, payload, index = block
+        if (len(payload) >= 4
+                and payload[0] == HANDSHAKE_TYPE_NAMES["CertificateRequest"]
+                and handshake_body(payload) is not None):
+            return True
+    return False
+
+
 def parse_openssl_trace(lines, host, profile):
-    # Validate the first exchange's -msg trace and return (frame_index, alpn,
-    # client_certificate_requested) where frame_index is the opening "---" of
-    # the first summary frame, alpn is the EncryptedExtensions selection bytes
-    # or None for no ALPN, and client_certificate_requested records whether
-    # the server asked for a client certificate. Only the empty client
-    # Certificate response to that request is accepted as non-evidence.
+    # Validate the first exchange's -msg trace and return (frame_index, alpn)
+    # where frame_index is the opening "---" of the first summary frame and
+    # alpn is the EncryptedExtensions selection bytes or None for no ALPN. A
+    # complete inbound type-13 CertificateRequest block reached anywhere in the
+    # retained trace returns CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED immediately
+    # (veto-only, even out of order). A block that is not a complete inbound
+    # type-13 request is never proof of one, and a malformed or partial trace
+    # stays unproven.
     spec = OPENSSL_PROFILE_OFFERS[profile]
     if not lines or CONNECTED_LINE.match(lines[0][1]) is None:
         return None
@@ -234,8 +256,6 @@ def parse_openssl_trace(lines, host, profile):
     hrr_used = False
     ee_alpn = None
     ticket_traced = False
-    client_cert_requested = False
-    client_cert_sent = False
     while index < len(lines):
         text = lines[index][1]
         if text == "---":
@@ -245,7 +265,9 @@ def parse_openssl_trace(lines, host, profile):
             if following == "Certificate chain":
                 if stage != 7:
                     return None
-                return index, ee_alpn, client_cert_requested
+                if openssl_tail_requests_client_certificate(lines, index + 2):
+                    return CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED
+                return index, ee_alpn
             if following == "Post-Handshake New Session Ticket arrived:":
                 if stage != 7 or not ticket_traced:
                     return None
@@ -295,14 +317,19 @@ def parse_openssl_trace(lines, host, profile):
                 if not ok:
                     return None
                 stage = 5
+            elif detail == "CertificateRequest":
+                # A complete inbound type-13 CertificateRequest is outside the
+                # supported below-3.13 evidence: return the marker as soon as
+                # the parse reaches the request. It is veto-only even out of
+                # order; an outbound request block is a malformed trace, not a
+                # request.
+                if direction == "<<<":
+                    return CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED
+                return None
             elif detail == "Finished":
                 if direction == "<<<" and stage == 5:
                     stage = 6
                 elif direction == ">>>" and stage == 6:
-                    # A received CertificateRequest requires the client
-                    # Certificate response (empty here) before client Finished.
-                    if client_cert_requested and not client_cert_sent:
-                        return None
                     stage = 7
                 else:
                     return None
@@ -310,19 +337,7 @@ def parse_openssl_trace(lines, host, profile):
                 if direction != "<<<" or stage != 7:
                     return None
                 ticket_traced = True
-            elif detail == "CertificateRequest":
-                if direction != "<<<" or stage != 5 or client_cert_requested:
-                    return None
-                client_cert_requested = True
-            elif detail == "Certificate":
-                if direction == "<<<" and stage == 5:
-                    pass
-                elif (direction == ">>>" and stage == 6 and client_cert_requested
-                      and not client_cert_sent and body == EMPTY_CLIENT_CERTIFICATE_BODY):
-                    client_cert_sent = True
-                else:
-                    return None
-            elif detail == "CertificateVerify":
+            elif detail in ("Certificate", "CertificateVerify"):
                 if direction != "<<<" or stage != 5:
                     return None
             elif stage != 7:
@@ -332,14 +347,13 @@ def parse_openssl_trace(lines, host, profile):
     return None
 
 
-def parse_openssl_summary(lines, frame_index, ee_alpn, profile, client_cert_requested):
+def parse_openssl_summary(lines, frame_index, ee_alpn, profile):
     # Parse the first complete summary frame in order: chain entries with one
     # complete PEM each, server certificate and key details, handshake read
     # and verification lines, then the exact rendered ALPN line matching the
     # trace selection. Returns (handshake_stamp, chain_total, alpn) or None.
-    # The requested-signature-algorithm detail lines are accepted as
-    # non-evidence only in their own section and order, and only when the same
-    # exchange's trace recorded the incoming CertificateRequest.
+    # A requested-signature-algorithm detail line is not part of this grammar:
+    # the exchange's trace has already refused a CertificateRequest as terminal.
     count = len(lines)
     index = frame_index + 1
     if index >= count or lines[index][1] != "Certificate chain":
@@ -412,27 +426,6 @@ def parse_openssl_summary(lines, frame_index, ee_alpn, profile, client_cert_requ
         key = None
         if line == "No client certificate CA names sent":
             key = "client_ca"
-        elif line.startswith(REQUESTED_SIGALGS_PREFIX):
-            # OpenSSL prints these two detail lines in this order after the CA
-            # names line and before the peer signature and group lines, only
-            # when the handshake carried an incoming CertificateRequest.
-            if not client_cert_requested or "client_ca" not in seen_details:
-                return None
-            if seen_details & {"shared_requested_sigalgs", "signing_digest", "signature_type", "temp_key", "negotiated_group"}:
-                return None
-            tail = line[len(REQUESTED_SIGALGS_PREFIX):]
-            if not tail or any(ord(char) < 0x21 or ord(char) > 0x7e for char in tail):
-                return None
-            key = "requested_sigalgs"
-        elif line.startswith(SHARED_REQUESTED_SIGALGS_PREFIX):
-            if not client_cert_requested or "requested_sigalgs" not in seen_details:
-                return None
-            if seen_details & {"signing_digest", "signature_type", "temp_key", "negotiated_group"}:
-                return None
-            tail = line[len(SHARED_REQUESTED_SIGALGS_PREFIX):]
-            if not tail or any(ord(char) < 0x21 or ord(char) > 0x7e for char in tail):
-                return None
-            key = "shared_requested_sigalgs"
         elif line.startswith("Peer signing digest: ") and len(line) > len("Peer signing digest: "):
             key = "signing_digest"
         elif line.startswith("Peer signature type: ") and len(line) > len("Peer signature type: "):
@@ -460,10 +453,6 @@ def parse_openssl_summary(lines, frame_index, ee_alpn, profile, client_cert_requ
         seen_details.add(key)
         index += 1
     if index >= count:
-        return None
-    if client_cert_requested and "requested_sigalgs" not in seen_details:
-        # A traced CertificateRequest always renders the requested signature
-        # algorithm detail in this section; its absence is not a complete frame.
         return None
     index += 1
     if index >= count or HANDSHAKE_READ_LINE.match(lines[index][1]) is None:
@@ -534,18 +523,20 @@ def parse_openssl_exchange(lines, host, profile):
     # One host openssl client exchange supplies every field of the deciding
     # observation only after the first complete summary frame is corroborated
     # by the same exchange's trace; any gap is no measurement, and later output
-    # is never interpreted as evidence. A fatal alert received from the peer
-    # anywhere in the drained exchange disqualifies the measurement: a TLS 1.3
-    # server which required a client certificate sends certificate_required
-    # only after the client's Finished, so the first frame can already be
-    # complete when that rejection arrives.
-    if any(SERVER_FATAL_ALERT.match(text) is not None for _, text in lines):
-        return None
+    # is never interpreted as evidence. A complete inbound CertificateRequest
+    # block in the retained trace is terminal and returns its unsupported
+    # marker before any alert or summary rule; otherwise a fatal alert received
+    # from the peer anywhere in the drained exchange disqualifies the
+    # measurement.
     trace = parse_openssl_trace(lines, host, profile)
+    if trace is CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED:
+        return trace
     if trace is None:
         return None
-    frame_index, ee_alpn, client_cert_requested = trace
-    summary = parse_openssl_summary(lines, frame_index, ee_alpn, profile, client_cert_requested)
+    if any(SERVER_FATAL_ALERT.match(text) is not None for _, text in lines):
+        return None
+    frame_index, ee_alpn = trace
+    summary = parse_openssl_summary(lines, frame_index, ee_alpn, profile)
     if summary is None:
         return None
     handshake_stamp, chain_total, alpn = summary
@@ -562,15 +553,10 @@ def run_openssl_stream(argv, budget):
     # output streams with an observed timestamp for each line; stderr stays
     # separate. The child is killed and reaped at the budget, the retained
     # prefix is bounded, and only complete lines are kept as evidence.
-    # stdin stays open until the summary frame completes: closing it on EOF
-    # would let the client exit before reading a TLS 1.3 server's
-    # post-handshake reaction. When the trace recorded an incoming
-    # CertificateRequest, the client keeps waiting for the server's next
-    # record (a fatal alert when the peer required a client certificate, or a
-    # ticket when it accepted the empty response) before the pipe is closed.
-    # Without such a record, stdin is closed with at least
-    # STDIN_SETTLEMENT_RESERVE_SECONDS left so the client can finish its
-    # bounded TCP drain and exit zero rather than being killed at the deadline.
+    # stdin stays open until the first summary frame completes, then closes so
+    # the client performs its ordinary bounded shutdown: a valid exchange must
+    # still reach a genuine zero exit before the deadline, and a child killed or
+    # still unsettled at the deadline is never admitted.
     try:
         master, slave = pty.openpty()
     except OSError:
@@ -590,9 +576,6 @@ def run_openssl_stream(argv, budget):
     capped = False
     timed_out = False
     stdin_closed = False
-    cert_request_seen = False
-    ticket_seen = False
-    frame_end_seen = False
     last_text = None
 
     def close_stdin():
@@ -618,8 +601,6 @@ def run_openssl_stream(argv, budget):
             if not ready:
                 if process.poll() is not None:
                     break
-                if frame_end_seen and cert_request_seen and not stdin_closed and time.monotonic() >= deadline - STDIN_SETTLEMENT_RESERVE_SECONDS:
-                    close_stdin()
                 continue
             try:
                 chunk = os.read(master, 4096)
@@ -642,15 +623,7 @@ def run_openssl_stream(argv, budget):
                 retained += len(raw) + 1
                 text = raw.decode("utf-8", "replace")
                 lines.append((stamp, text))
-                if text.startswith("<<< ") and text.endswith(", CertificateRequest"):
-                    cert_request_seen = True
-                if text.startswith("<<< ") and text.endswith(", NewSessionTicket"):
-                    ticket_seen = True
                 if last_text is not None and last_text.startswith("Verify return code: ") and text == "---":
-                    frame_end_seen = True
-                    if not cert_request_seen or ticket_seen:
-                        close_stdin()
-                elif frame_end_seen and cert_request_seen and not stdin_closed and text.startswith("<<< "):
                     close_stdin()
                 last_text = text
             if not capped and retained + len(pending) > RETAINED_PREFIX_BYTES:
@@ -681,7 +654,11 @@ def openssl_profile_exchange(host, address, port, deadline, profile):
     # exchange is bounded by the remaining helper deadline. Returns
     # (attempted, timed_out, connect_ms, result); attempted is true only after
     # the client reached a TCP connection, so a client that cannot even
-    # configure the profile offer is not counted as a failed exchange.
+    # configure the profile offer is not counted as a failed exchange. A
+    # complete inbound CertificateRequest in the retained trace returns the
+    # distinct unsupported marker even after a non-zero exit, a timeout or
+    # without a complete frame, before the connected-timeout and fallback
+    # decisions.
     spec = OPENSSL_PROFILE_OFFERS.get(profile)
     executable = shutil.which("openssl")
     budget = deadline - time.monotonic() - 0.05
@@ -696,6 +673,8 @@ def openssl_profile_exchange(host, address, port, deadline, profile):
         return False, timed_out, None, None
     connect_ms = max(0, int(round(connect_at * 1000)))
     if timed_out or returncode != 0:
+        if parse_openssl_trace(lines, host, profile) is CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED:
+            return True, False, connect_ms, CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED
         return True, timed_out, connect_ms, None
     return True, False, connect_ms, parse_openssl_exchange(lines, host, profile)
 `
