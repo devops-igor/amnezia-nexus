@@ -64,7 +64,7 @@ type scanSSHExecFixture struct {
 // scanCapabilityReplyDefault is an observed Ubuntu 24.04-shaped capability
 // reply: Python 3.12 linked to OpenSSL 3.0, no native chain API, no hybrid
 // offer, the existing CLI openssl available, host present and dig absent.
-const scanCapabilityReplyDefault = `{"dig_available":false,"host_available":true,"native_chain_api":false,"offers_hybrid_group":false,"openssl_cli_available":true,"openssl_cli_flags":"supported","openssl_cli_legacy_group":"offered","openssl_cli_modern_pq_group":"not_offered","openssl_cli_version":"3.0.13","python3_version":"3.12.3","python_openssl_version":"3.0.13","python_probe":"ok","status":"observed"}`
+const scanCapabilityReplyDefault = `{"dig_available":false,"host_available":true,"native_chain_api":false,"native_tls13_x25519":"offered","offers_hybrid_group":false,"openssl_cli_available":true,"openssl_cli_flags":"supported","openssl_cli_legacy_group":"offered","openssl_cli_modern_pq_group":"not_offered","openssl_cli_version":"3.0.13","python3_version":"3.12.3","python_openssl_version":"3.0.13","python_probe":"ok","status":"observed"}`
 
 type scanFixtureConnection struct {
 	id        int

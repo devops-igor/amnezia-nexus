@@ -11,7 +11,7 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 )
 
-const scanCapabilityMissingDNSToolsReply = `{"dig_available":false,"host_available":false,"native_chain_api":false,"offers_hybrid_group":false,"openssl_cli_available":true,"openssl_cli_flags":"supported","openssl_cli_legacy_group":"offered","openssl_cli_modern_pq_group":"not_offered","openssl_cli_version":"3.0.13","python3_version":"3.12.3","python_openssl_version":"3.0.13","python_probe":"ok","status":"observed"}`
+const scanCapabilityMissingDNSToolsReply = `{"dig_available":false,"host_available":false,"native_chain_api":false,"native_tls13_x25519":"offered","offers_hybrid_group":false,"openssl_cli_available":true,"openssl_cli_flags":"supported","openssl_cli_legacy_group":"offered","openssl_cli_modern_pq_group":"not_offered","openssl_cli_version":"3.0.13","python3_version":"3.12.3","python_openssl_version":"3.0.13","python_probe":"ok","status":"observed"}`
 
 func capabilityReplyForHandler(t *testing.T, scanReport *scanner.ScanReport) *scanner.HostCapabilityReport {
 	t.Helper()

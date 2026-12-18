@@ -23,6 +23,10 @@ import (
 type scanSSHLane struct {
 	h      *Handlers
 	server *models.Server
+	// capability is the one scan-start observation, performed before the
+	// Python-dependent exclusion resolution so a deployment host without a
+	// usable Python helper still produces the diagnostic on every response.
+	capability *scanner.HostCapabilityTracker
 
 	mu      sync.Mutex
 	closed  bool
@@ -56,7 +60,13 @@ type scanActiveCandidate struct {
 	prepared *ssh.PreparedSession
 }
 
-func newScanSSHLane(ctx context.Context, h *Handlers, server *models.Server) (*scanSSHLane, *scanner.ScanReport, error) {
+func newScanSSHLane(
+	ctx context.Context,
+	h *Handlers,
+	server *models.Server,
+	configuredProfile string,
+	timeout time.Duration,
+) (*scanSSHLane, *scanner.ScanReport, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	client, err := ssh.DialFromServer(dialCtx, server, h.db)
 	cancel()
@@ -78,10 +88,14 @@ func newScanSSHLane(ctx context.Context, h *Handlers, server *models.Server) (*s
 	}
 	gen := &scanSSHGeneration{id: 1, client: client, raw: raw, gate: ssh.NewSessionGate(1), endpoint: endpoint}
 	lane := &scanSSHLane{h: h, server: server, current: gen}
+	capabilityProbe, _ := lane.deploymentProbe().(scanner.HostCapabilityProbe)
+	lane.capability = scanner.BeginHostCapabilityObservation(ctx, configuredProfile, timeout, capabilityProbe)
 	excluded, unsupported, err := h.scanExclusions(ctx, endpoint.Addr(), lane.generationProbe(gen))
 	if err != nil {
 		gen.close()
-		return nil, scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
+		report := scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable")
+		report.HostCapability = lane.capability.Snapshot()
+		return nil, report, nil
 	}
 	gen.excluded = excluded
 	gen.unsupported = unsupported

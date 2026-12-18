@@ -78,6 +78,8 @@ const (
 	CapabilityReasonLegacyGroupNotOffered      = "legacy_group_not_offered"
 	CapabilityReasonGroupAcceptanceUnknown     = "group_acceptance_unknown"
 	CapabilityReasonHybridOfferMissing         = "hybrid_group_not_offered"
+	CapabilityReasonNativeGateNotOffered       = "native_tls13_x25519_not_offered"
+	CapabilityReasonNativeGateUnknown          = "native_tls13_x25519_unknown"
 	CapabilityReasonObservationCanceled        = "observation_canceled"
 	CapabilityReasonObservationTimeout         = "observation_timeout"
 	CapabilityReasonTransportLost              = "transport_lost"
@@ -115,6 +117,7 @@ type HostCapabilityObservation struct {
 	Python3Version       string
 	PythonOpenSSLVersion string
 	NativeChainAPI       bool
+	NativeTLS13X25519    string
 	OffersHybridGroup    bool
 	CLIOpenSSLAvailable  bool
 	CLIOpenSSLVersion    string
@@ -127,12 +130,15 @@ type HostCapabilityObservation struct {
 
 // PythonCapability describes the observed python3 interpreter and its linked
 // TLS stack. OffersHybridGroup is the effective in-memory ClientHello result,
-// not a version inference.
+// not a version inference. NativeTLS13X25519 is the effective in-memory
+// ClientHello state of the TLS 1.3 X25519 gate context the native measurement
+// producer uses before any profile offer (offered, not_offered or unknown).
 type PythonCapability struct {
 	Available            bool   `json:"available"`
 	Version              string `json:"version,omitempty"`
 	LinkedOpenSSLVersion string `json:"linked_openssl_version,omitempty"`
 	NativeChainAPI       bool   `json:"native_chain_api"`
+	NativeTLS13X25519    string `json:"native_tls13_x25519,omitempty"`
 	OffersHybridGroup    bool   `json:"offers_hybrid_group"`
 }
 
@@ -280,6 +286,7 @@ type capabilityReplyPayload struct {
 	Python3Version       string `json:"python3_version"`
 	PythonOpenSSLVersion string `json:"python_openssl_version"`
 	NativeChainAPI       bool   `json:"native_chain_api"`
+	NativeTLS13X25519    string `json:"native_tls13_x25519"`
 	OffersHybridGroup    bool   `json:"offers_hybrid_group"`
 	CLIOpenSSLAvailable  bool   `json:"openssl_cli_available"`
 	CLIOpenSSLVersion    string `json:"openssl_cli_version"`
@@ -296,6 +303,7 @@ var capabilityReplyKeys = map[string]struct{}{
 	"python3_version":             {},
 	"python_openssl_version":      {},
 	"native_chain_api":            {},
+	"native_tls13_x25519":         {},
 	"offers_hybrid_group":         {},
 	"openssl_cli_available":       {},
 	"openssl_cli_version":         {},
@@ -428,6 +436,9 @@ func validateCapabilityPayload(payload capabilityReplyPayload) (HostCapabilityOb
 	if err := validatePythonProbe(payload); err != nil {
 		return HostCapabilityObservation{}, err
 	}
+	if err := validateNativeGateState(payload); err != nil {
+		return HostCapabilityObservation{}, err
+	}
 	if err := validateCLIFields(payload); err != nil {
 		return HostCapabilityObservation{}, err
 	}
@@ -438,12 +449,23 @@ func validateCapabilityPayload(payload capabilityReplyPayload) (HostCapabilityOb
 	return observation, nil
 }
 
+func validateNativeGateState(payload capabilityReplyPayload) error {
+	if !validCapabilityCLIGroupState(payload.NativeTLS13X25519) {
+		return errors.New("capability reply native tls13 x25519 state is unrecognized")
+	}
+	if payload.PythonProbe != capabilityPythonProbeOK && payload.NativeTLS13X25519 != capabilityCLIGroupUnknown {
+		return errors.New("capability reply carries python facts without python")
+	}
+	return nil
+}
+
 func capabilityObservationFromPayload(payload capabilityReplyPayload) HostCapabilityObservation {
 	return HostCapabilityObservation{
 		PythonProbe:          payload.PythonProbe,
 		Python3Version:       normalizeCapabilityVersion(payload.Python3Version),
 		PythonOpenSSLVersion: normalizeCapabilityVersion(payload.PythonOpenSSLVersion),
 		NativeChainAPI:       payload.NativeChainAPI,
+		NativeTLS13X25519:    payload.NativeTLS13X25519,
 		OffersHybridGroup:    payload.OffersHybridGroup,
 		CLIOpenSSLAvailable:  payload.CLIOpenSSLAvailable,
 		CLIOpenSSLVersion:    normalizeCapabilityVersion(payload.CLIOpenSSLVersion),
@@ -560,7 +582,7 @@ func hostProfileAvailability(observation HostCapabilityObservation) map[string]P
 		return uniformProfileAvailability(ProfileAvailabilityUnknown, CapabilityReasonChainMechanismUnknown)
 	}
 	if observation.NativeChainAPI {
-		return nativeProfileAvailability(observation.OffersHybridGroup)
+		return nativeProfileAvailability(observation)
 	}
 	// Below Python 3.13 the host openssl client performs the single deciding
 	// profile-shaped exchange. Each profile's availability follows whether
@@ -586,13 +608,25 @@ func uniformProfileAvailability(state, reason string) map[string]ProfileAvailabi
 	}
 }
 
-func nativeProfileAvailability(offersHybrid bool) map[string]ProfileAvailability {
-	availability := uniformProfileAvailability(ProfileAvailabilityUnavailable, CapabilityReasonHybridOfferMissing)
-	availability[EngineProfileLegacy] = ProfileAvailability{State: ProfileAvailabilityMeasurable}
-	if offersHybrid {
-		availability[EngineProfileModernPQ] = ProfileAvailability{State: ProfileAvailabilityMeasurable}
+func nativeProfileAvailability(observation HostCapabilityObservation) map[string]ProfileAvailability {
+	// The native producer's gate context offers TLS 1.3 with the named X25519
+	// group before any profile exchange. Absence of that proof leaves both
+	// profiles unproven; only a parsed offer carrying X25519 can make the
+	// native path measurable, and modern_pq additionally needs its hybrid
+	// offer on the same effective stack.
+	switch observation.NativeTLS13X25519 {
+	case capabilityCLIGroupOffered:
+		availability := uniformProfileAvailability(ProfileAvailabilityUnavailable, CapabilityReasonHybridOfferMissing)
+		availability[EngineProfileLegacy] = ProfileAvailability{State: ProfileAvailabilityMeasurable}
+		if observation.OffersHybridGroup {
+			availability[EngineProfileModernPQ] = ProfileAvailability{State: ProfileAvailabilityMeasurable}
+		}
+		return availability
+	case capabilityCLIGroupNotOffered:
+		return uniformProfileAvailability(ProfileAvailabilityUnavailable, CapabilityReasonNativeGateNotOffered)
+	default:
+		return uniformProfileAvailability(ProfileAvailabilityUnknown, CapabilityReasonNativeGateUnknown)
 	}
-	return availability
 }
 
 func clientProfileAvailability(groupState, notOfferedReason string) ProfileAvailability {
@@ -641,6 +675,7 @@ func buildHostCapabilityReport(
 			Version:              observation.Python3Version,
 			LinkedOpenSSLVersion: observation.PythonOpenSSLVersion,
 			NativeChainAPI:       observation.NativeChainAPI,
+			NativeTLS13X25519:    observation.NativeTLS13X25519,
 			OffersHybridGroup:    observation.OffersHybridGroup,
 		},
 		CLIOpenSSL: &OpenSSLCLICapability{
@@ -677,11 +712,13 @@ func unknownHostCapabilityReport(configuredProfile, reason string, observedAt ti
 	}
 }
 
-// hostCapabilityTracker owns the one observation of a scan and fences its
+// HostCapabilityTracker owns the one observation of a scan and fences its
 // positive against a transport generation change observed while candidates
 // are admitted. A nil tracker means the deployment probe did not offer the
-// capability observation; no report is added then.
-type hostCapabilityTracker struct {
+// capability observation; no report is added then. A caller that must run the
+// observation before Python-dependent work shares the same tracker through
+// ScannerOptions.CapabilityTracker so ScanSNI does not observe a second time.
+type HostCapabilityTracker struct {
 	mu                sync.Mutex
 	configuredProfile string
 	observedAt        time.Time
@@ -697,7 +734,35 @@ func capabilityObservationBound(configured time.Duration) time.Duration {
 	return configured
 }
 
-func beginHostCapabilityObservation(parent context.Context, opts ScannerOptions) *hostCapabilityTracker {
+// BeginHostCapabilityObservation performs the one bounded capability
+// observation for a probe bound to the current session generation. It is the
+// same observation ScanSNI performs itself when no tracker is supplied; the
+// configured profile is normalized so the default matches the scan's profile.
+func BeginHostCapabilityObservation(
+	parent context.Context,
+	configuredProfile string,
+	timeout time.Duration,
+	probe HostCapabilityProbe,
+) *HostCapabilityTracker {
+	if probe == nil {
+		return nil
+	}
+	if normalized, ok := normalizeEngineProfile(configuredProfile); ok {
+		configuredProfile = normalized
+	}
+	observedAt := time.Now().UTC()
+	ctx, cancel := context.WithTimeout(parent, capabilityObservationBound(timeout))
+	defer cancel()
+	observation, err := probe.ObserveCapabilities(ctx)
+	return &HostCapabilityTracker{
+		configuredProfile: configuredProfile,
+		observedAt:        observedAt,
+		generation:        observation.TransportGeneration,
+		report:            buildHostCapabilityReport(configuredProfile, observation, err, observedAt),
+	}
+}
+
+func beginHostCapabilityObservation(parent context.Context, opts ScannerOptions) *HostCapabilityTracker {
 	if opts.Deployment == nil {
 		return nil
 	}
@@ -705,23 +770,14 @@ func beginHostCapabilityObservation(parent context.Context, opts ScannerOptions)
 	if !ok {
 		return nil
 	}
-	observedAt := time.Now().UTC()
-	ctx, cancel := context.WithTimeout(parent, capabilityObservationBound(opts.Timeout))
-	defer cancel()
-	observation, err := probe.ObserveCapabilities(ctx)
-	return &hostCapabilityTracker{
-		configuredProfile: opts.EngineProfile,
-		observedAt:        observedAt,
-		generation:        observation.TransportGeneration,
-		report:            buildHostCapabilityReport(opts.EngineProfile, observation, err, observedAt),
-	}
+	return BeginHostCapabilityObservation(parent, opts.EngineProfile, opts.Timeout, probe)
 }
 
 // wrapAdmission fences the capability observation against the transport
 // generation each admitted candidate uses. A positive observed on one
 // generation is never reported as current after a candidate starts measuring
 // on another; it becomes an explicit unknown with a normalized reason.
-func (t *hostCapabilityTracker) wrapAdmission(admit func(context.Context) (CandidateAdmission, error)) func(context.Context) (CandidateAdmission, error) {
+func (t *HostCapabilityTracker) wrapAdmission(admit func(context.Context) (CandidateAdmission, error)) func(context.Context) (CandidateAdmission, error) {
 	if t == nil || admit == nil || t.generation == "" {
 		return admit
 	}
@@ -734,7 +790,7 @@ func (t *hostCapabilityTracker) wrapAdmission(admit func(context.Context) (Candi
 	}
 }
 
-func (t *hostCapabilityTracker) markTransportGenerationChanged() {
+func (t *HostCapabilityTracker) markTransportGenerationChanged() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.generationChanged || t.report.Status != HostCapabilityStatusObserved {
@@ -744,7 +800,10 @@ func (t *hostCapabilityTracker) markTransportGenerationChanged() {
 	t.report = unknownHostCapabilityReport(t.configuredProfile, CapabilityReasonTransportGenerationChanged, t.observedAt)
 }
 
-func (t *hostCapabilityTracker) reportSnapshot() *HostCapabilityReport {
+// Snapshot returns a copy of the tracker's current normalized report. It is
+// safe to call after the scan finishes so callers can attach the observation
+// to an explicit failure response; a nil tracker returns nil.
+func (t *HostCapabilityTracker) Snapshot() *HostCapabilityReport {
 	if t == nil {
 		return nil
 	}
@@ -754,7 +813,7 @@ func (t *hostCapabilityTracker) reportSnapshot() *HostCapabilityReport {
 	return &report
 }
 
-func assembleScanReport(serverIP netip.Addr, opts ScannerOptions, results []ScanResult, tracker *hostCapabilityTracker) *ScanReport {
+func assembleScanReport(serverIP netip.Addr, opts ScannerOptions, results []ScanResult, tracker *HostCapabilityTracker) *ScanReport {
 	serverASN, serverCountry, _ := opts.GeoDB.Lookup(serverIP.AsSlice())
 	RankScanResults(results)
 	scope := "ssh_tunneled_proximity"
@@ -770,6 +829,6 @@ func assembleScanReport(serverIP netip.Addr, opts ScannerOptions, results []Scan
 		ServerCountry:  serverCountry,
 		ServerASN:      serverASN,
 		Results:        results,
-		HostCapability: tracker.reportSnapshot(),
+		HostCapability: tracker.Snapshot(),
 	}
 }

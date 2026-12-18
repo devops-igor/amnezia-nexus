@@ -245,6 +245,11 @@ type ScannerOptions struct {
 	// set it is the measurement origin for the scan; nil leaves the tunneled
 	// path (used by target revalidation) in charge.
 	Deployment DeploymentProbe
+	// CapabilityTracker, when set, is the already-performed host capability
+	// observation for this scan. ScanSNI reuses its single observation and
+	// generation fence instead of observing a second time; callers that must
+	// observe before Python-dependent setup share the same tracker here.
+	CapabilityTracker *HostCapabilityTracker
 }
 
 // calculateProximityScore ranks candidate domains by locality, treating Anycast CDNs as graceful fallback.
@@ -285,7 +290,10 @@ func ScanSNI(ctx context.Context, serverIP netip.Addr, opts ScannerOptions) (*Sc
 	if err := prepareScannerOptions(&opts); err != nil {
 		return nil, err
 	}
-	tracker := beginHostCapabilityObservation(ctx, opts)
+	tracker := opts.CapabilityTracker
+	if tracker == nil {
+		tracker = beginHostCapabilityObservation(ctx, opts)
+	}
 	opts.AdmitCandidate = tracker.wrapAdmission(opts.AdmitCandidate)
 	results, err := probeCandidates(ctx, serverIP.Unmap(), opts)
 	if err != nil {

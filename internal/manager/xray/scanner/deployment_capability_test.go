@@ -80,7 +80,7 @@ func capabilityStubEnv(t *testing.T, env capabilityToolEnv) string {
 		if version == "" {
 			version = "3.0.13"
 		}
-		helpBranch := "      printf '%s\\n'" + flags + "; exit 0\n"
+		helpBranch := "      printf 'Usage: s_client [options] [host:port]\\n'; printf '%s\\n'" + flags + "; exit 0\n"
 		if env.cliFlagsUnknown {
 			helpBranch = "      exit 1\n"
 		}
@@ -161,7 +161,8 @@ func capabilityObservationFromScript(t *testing.T, pythonSource, pathDir string)
 // offer X25519MLKEM768), CLI OpenSSL present and prepared to carry the legacy
 // s_client chain fallback.
 const ubuntu2404CapabilityPrefix = `import ssl as _ssl
-_ssl.OPENSSL_VERSION_INFO = (3, 0, 13, 0, 0)
+_ssl.OPENSSL_VERSION = "OpenSSL 3.0.13 30 Jan 2024"
+_ssl.OPENSSL_VERSION_INFO = (3, 0, 0, 13, 0)
 if hasattr(_ssl.SSLSocket, "get_unverified_chain"):
     delattr(_ssl.SSLSocket, "get_unverified_chain")
 import sys as _sys
@@ -448,26 +449,25 @@ func TestCapabilityProducerModernClientGroupAcceptance(t *testing.T) {
 }
 
 func TestCapabilityProducerCLIGroupStateUnknownAndFlagsUnknown(t *testing.T) {
-	t.Run("group listing unavailable on a 3.5 client leaves modern_pq unknown", func(t *testing.T) {
+	t.Run("group listing unavailable on a 3.5 client leaves both profiles unknown", func(t *testing.T) {
 		env := capabilityStubEnv(t, capabilityToolEnv{
 			python: true, cli: true, cliVersion: "3.5.0", cliFlags: true,
 		})
 		observation := capabilityObservationFromScript(t, capabilityPythonSource(ubuntu2404CapabilityPrefix, ""), env)
-		if observation.CLILegacyGroup != capabilityCLIGroupOffered ||
+		if observation.CLILegacyGroup != capabilityCLIGroupUnknown ||
 			observation.CLIModernPQGroup != capabilityCLIGroupUnknown {
-			t.Fatalf("cli groups = legacy %q modern_pq %q, want legacy offered and modern_pq unknown",
+			t.Fatalf("cli groups = legacy %q modern_pq %q, want both unknown when a 3.5 listing cannot be read",
 				observation.CLILegacyGroup, observation.CLIModernPQGroup)
 		}
 		report := capabilityReportFor(t, EngineProfileModernPQ, observation)
 		if report.ChainMechanism != ChainMechanismOpenSSLClient {
 			t.Fatalf("chain mechanism = %q, want the deciding openssl client named", report.ChainMechanism)
 		}
-		if got := report.Availability[EngineProfileLegacy]; got.State != ProfileAvailabilityMeasurable {
-			t.Fatalf("legacy availability = %+v, want measurable", got)
-		}
-		if got := report.Availability[EngineProfileModernPQ]; got.State != ProfileAvailabilityUnknown ||
-			got.Reason != CapabilityReasonGroupAcceptanceUnknown {
-			t.Fatalf("modern_pq availability = %+v, want unknown with %s", got, CapabilityReasonGroupAcceptanceUnknown)
+		for _, profile := range []string{EngineProfileLegacy, EngineProfileModernPQ} {
+			got := report.Availability[profile]
+			if got.State != ProfileAvailabilityUnknown || got.Reason != CapabilityReasonGroupAcceptanceUnknown {
+				t.Fatalf("%s availability = %+v, want unknown with %s", profile, got, CapabilityReasonGroupAcceptanceUnknown)
+			}
 		}
 		if report.ConfiguredState != ProfileAvailabilityUnknown {
 			t.Fatalf("configured modern_pq state = %q, want unknown rather than measurable", report.ConfiguredState)
@@ -662,6 +662,7 @@ func validCapabilityReply() map[string]any {
 		"python3_version":             "3.12.3",
 		"python_openssl_version":      "3.0.13",
 		"native_chain_api":            false,
+		"native_tls13_x25519":         "offered",
 		"offers_hybrid_group":         false,
 		"openssl_cli_available":       true,
 		"openssl_cli_version":         "3.0.13",

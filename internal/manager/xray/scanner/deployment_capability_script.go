@@ -187,6 +187,25 @@ CAPABILITY_SNI = "capability.invalid"
 `
 
 const capabilityPythonBody = `
+CAPABILITY_CLI_OUTPUT_LIMIT = 64 * 1024
+CAPABILITY_X25519_GROUP_ID = 0x001D
+CAPABILITY_KNOWN_TLS_GROUPS = frozenset((
+    "x25519",
+    "x448",
+    "secp256r1",
+    "secp384r1",
+    "secp521r1",
+    "prime256v1",
+    "brainpoolp256r1tls13",
+    "ffdhe2048",
+    "mlkem512",
+    "mlkem768",
+    "mlkem1024",
+    "x25519mlkem768",
+))
+CAPABILITY_HELP_USAGE = re.compile(r"(?im)^\s*usage:\s*s_client\b")
+
+
 def capability_version_text(values):
     try:
         numbers = [int(value) for value in values[:3]]
@@ -197,33 +216,27 @@ def capability_version_text(values):
     return ".".join(str(number) for number in numbers)
 
 
-def capability_cli_version(executable):
-    try:
-        completed = subprocess.run(
-            [executable, "version"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=1.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return ""
-    if completed.returncode != 0:
-        return ""
-    text = completed.stdout.decode("ascii", "replace")
-    match = re.search(r"[0-9]+\.[0-9]+(?:\.[0-9]+){0,2}", text)
-    return match.group(0) if match else ""
+def capability_openssl_runtime_version():
+    # ssl.OPENSSL_VERSION carries the full running library version, while
+    # OPENSSL_VERSION_INFO packs OpenSSL 3.x tuples differently (3.5.9 is
+    # (3, 5, 0, 9, 0), so its first three parts report 3.5.0). Normalize the
+    # runtime string first and fall back to the info tuple only when absent.
+    text = getattr(ssl, "OPENSSL_VERSION", "")
+    if isinstance(text, str):
+        match = re.search(r"OpenSSL\s+([0-9]+\.[0-9]+(?:\.[0-9]+){0,2}[a-z]?)", text)
+        if match:
+            return match.group(1)
+    return capability_version_text(getattr(ssl, "OPENSSL_VERSION_INFO", ()))
 
 
-def capability_cli_flags(executable):
-    # Flag support of the fixed client invocation is a diagnostic: without
-    # every fixed argument the client cannot be the deciding exchange, whose
-    # fenced first-frame summary is admitted only when the same exchange's
-    # -msg trace (including the -msg offer proof) corroborates it.
+def capability_run_cli(executable, arguments):
+    # Run one local CLI read with a bounded combined output. A failed launch,
+    # timeout or output beyond the retained limit returns no observation so
+    # callers keep the capability unknown instead of classifying truncated or
+    # failed output.
     try:
         completed = subprocess.run(
-            [executable, "s_client", "-help"],
+            [executable] + arguments,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -231,13 +244,40 @@ def capability_cli_flags(executable):
             check=False,
         )
     except (OSError, subprocess.SubprocessError, ValueError):
+        return None, "", ""
+    if len(completed.stdout) + len(completed.stderr) > CAPABILITY_CLI_OUTPUT_LIMIT:
+        return None, "", ""
+    return (
+        completed.returncode,
+        completed.stdout.decode("ascii", "replace"),
+        completed.stderr.decode("ascii", "replace"),
+    )
+
+
+def capability_cli_version(executable):
+    code, stdout, _ = capability_run_cli(executable, ["version"])
+    if code != 0:
+        return ""
+    match = re.search(r"[0-9]+\.[0-9]+(?:\.[0-9]+){0,2}", stdout)
+    return match.group(0) if match else ""
+
+
+def capability_cli_flags(executable):
+    # Flag support of the fixed client invocation is a diagnostic: only a
+    # successful OpenSSL s_client help listing with the usage inventory is a
+    # complete observation. A nonzero exit, diagnostic text, truncation or a
+    # missing usage marker stays unknown, and each fixed flag must appear as
+    # its own complete token (-msgfile does not satisfy -msg).
+    code, stdout, stderr = capability_run_cli(executable, ["s_client", "-help"])
+    if code != 0:
         return "unknown"
-    text = completed.stdout.decode("ascii", "replace") + completed.stderr.decode("ascii", "replace")
-    if all(re.search(r"(?:^|\s)" + re.escape(flag) + r"(?=\s|$)", text) for flag in REQUIRED_S_CLIENT_FLAGS):
+    text = stdout + stderr
+    if not CAPABILITY_HELP_USAGE.search(text):
+        return "unknown"
+    tokens = set(text.split())
+    if all(flag in tokens for flag in REQUIRED_S_CLIENT_FLAGS):
         return "supported"
-    if completed.returncode == 0 or text.strip():
-        return "unsupported"
-    return "unknown"
+    return "unsupported"
 
 
 def capability_version_tuple(text):
@@ -253,27 +293,34 @@ def capability_version_tuple(text):
     return numbers
 
 
-def capability_cli_group_names(executable):
-    # Ask the client which TLS groups it implements. OpenSSL below 3.5 does
-    # not support this listing; None means the listing could not be read.
-    try:
-        completed = subprocess.run(
-            [executable, "list", "-tls-groups"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=1.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    if completed.returncode != 0:
-        return None
-    text = completed.stdout.decode("ascii", "replace")
-    if "unknown option" in text.lower() or "usage:" in text.lower():
-        return None
-    names = {token.strip().lower() for token in re.split(r"[:\s]+", text) if token.strip()}
-    return names or None
+def capability_cli_group_inventory(executable):
+    # Ask the client which TLS groups it implements. An explicit "listing
+    # option unsupported" diagnostic from an older client is the only
+    # recognized negative; any other failure, diagnostic, malformed or
+    # truncated output returns unknown so version cannot stand in for an
+    # unreadable inventory.
+    code, stdout, stderr = capability_run_cli(executable, ["list", "-tls-groups"])
+    if code is None:
+        return "unknown", None
+    combined = stdout + "\n" + stderr
+    if code == 0:
+        if stderr.strip():
+            return "unknown", None
+        lowered = stdout.lower()
+        if any(marker in lowered for marker in ("unknown option", "usage:", "error", "invalid")):
+            return "unknown", None
+        tokens = [token.strip().lower() for token in re.split(r"[:\s]+", stdout) if token.strip()]
+        if not tokens or any(not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", token) for token in tokens):
+            return "unknown", None
+        if not any(token in CAPABILITY_KNOWN_TLS_GROUPS for token in tokens):
+            return "unknown", None
+        return "inventory", set(tokens)
+    if (
+        re.search(r"(?i)(unknown|unrecognized|invalid)\s+option[^\n]*tls-groups", combined)
+        or re.search(r"(?i)invalid\s+command[^\n]*tls-groups", combined)
+    ):
+        return "unsupported", None
+    return "unknown", None
 
 
 def capability_group_offered(names, tokens):
@@ -284,20 +331,37 @@ def capability_cli_group_states(executable, version_text):
     # The deciding openssl-client exchange sends the profile's required
     # -groups argument. Whether the client implements every token decides
     # whether it can offer that profile shape at all; when the host CLI
-    # cannot tell us, the state stays unknown instead of guessed.
-    names = capability_cli_group_names(executable)
-    if names is not None:
+    # cannot tell us, the state stays unknown instead of guessed. Version
+    # facts apply only to an older client that explicitly reports the group
+    # listing option unsupported, and only below OpenSSL 3.5 where the
+    # listing feature does not exist.
+    outcome, names = capability_cli_group_inventory(executable)
+    if outcome == "inventory":
         return (capability_group_offered(names, PROFILE_GROUP_ARGS["legacy"]),
                 capability_group_offered(names, PROFILE_GROUP_ARGS["modern_pq"]))
-    version = capability_version_tuple(version_text)
-    if version is None:
-        return "unknown", "unknown"
-    legacy = "offered" if version >= (1, 1, 1) else "not_offered"
-    if version < (3, 5, 0):
-        modern = "not_offered"
-    else:
-        modern = "unknown"
-    return legacy, modern
+    if outcome == "unsupported":
+        version = capability_version_tuple(version_text)
+        if version is None or version >= (3, 5, 0):
+            return "unknown", "unknown"
+        legacy = "offered" if version >= (1, 1, 1) else "not_offered"
+        return legacy, "not_offered"
+    return "unknown", "unknown"
+
+
+def host_tls13_x25519_gate_state(host):
+    # Native measurement uses one gate context: minimum TLS 1.3 with the
+    # named X25519 curve. Observe that exact effective context's in-memory
+    # ClientHello. Only a parsed offer carrying X25519 counts as offered; an
+    # unreadable or empty ClientHello stays unknown, and a parsed ClientHello
+    # without X25519 is not_offered.
+    try:
+        context = build_tls_context(ssl.TLSVersion.TLSv1_3, "X25519")
+    except (ssl.SSLError, ValueError, AttributeError):
+        return "unknown"
+    groups = client_hello_groups(context, host)
+    if groups is None:
+        return "unknown"
+    return "offered" if CAPABILITY_X25519_GROUP_ID in groups else "not_offered"
 
 
 def capability_main():
@@ -305,8 +369,9 @@ def capability_main():
         "status": "observed",
         "python_probe": "ok",
         "python3_version": capability_version_text(sys.version_info),
-        "python_openssl_version": capability_version_text(getattr(ssl, "OPENSSL_VERSION_INFO", ())),
+        "python_openssl_version": capability_openssl_runtime_version(),
         "native_chain_api": bool(hasattr(ssl.SSLSocket, "get_unverified_chain")),
+        "native_tls13_x25519": host_tls13_x25519_gate_state(CAPABILITY_SNI),
         "offers_hybrid_group": bool(host_offers_hybrid_group(CAPABILITY_SNI)),
         "openssl_cli_available": False,
         "openssl_cli_version": "",
@@ -404,25 +469,38 @@ if command -v openssl >/dev/null 2>&1; then
       *) CLI_VERSION=$2 ;;
     esac
   fi
-  set +f
   CLI_HELP=$(LC_ALL=C openssl s_client -help 2>&1)
   CLI_HELP_RC=$?
-  if [ -n "$CLI_HELP" ] || [ "$CLI_HELP_RC" -eq 0 ]; then
-    CLI_FLAGS=supported
-    for CLI_FLAG in`)
+  CLI_FLAGS=unknown
+  if [ "$CLI_HELP_RC" -eq 0 ] && [ "${#CLI_HELP}" -le 65536 ]; then
+    case "$CLI_HELP" in
+      *Usage:*)
+        CLI_FLAGS=supported
+        set -- $CLI_HELP
+        for CLI_FLAG in`)
 	for _, flag := range capabilityRequiredSClientFlags {
 		builder.WriteString(" ")
 		builder.WriteString(flag)
 	}
 	builder.WriteString(`; do
-      case "$CLI_HELP" in
-        *"$CLI_FLAG"*) ;;
-        *) CLI_FLAGS=unsupported; break ;;
-      esac
-    done
+          CLI_FOUND=false
+          for CLI_TOKEN in "$@"; do
+            if [ "$CLI_TOKEN" = "$CLI_FLAG" ]; then
+              CLI_FOUND=true
+              break
+            fi
+          done
+          if [ "$CLI_FOUND" != true ]; then
+            CLI_FLAGS=unsupported
+            break
+          fi
+        done
+        ;;
+    esac
   fi
+  set +f
 fi
-printf '{"status":"observed","python_probe":"%s","python3_version":"","python_openssl_version":"","native_chain_api":false,"offers_hybrid_group":false,"openssl_cli_available":%s,"openssl_cli_version":"%s","openssl_cli_flags":"%s","openssl_cli_legacy_group":"unknown","openssl_cli_modern_pq_group":"unknown","host_available":%s,"dig_available":%s}\n' \
+printf '{"status":"observed","python_probe":"%s","python3_version":"","python_openssl_version":"","native_chain_api":false,"native_tls13_x25519":"unknown","offers_hybrid_group":false,"openssl_cli_available":%s,"openssl_cli_version":"%s","openssl_cli_flags":"%s","openssl_cli_legacy_group":"unknown","openssl_cli_modern_pq_group":"unknown","host_available":%s,"dig_available":%s}\n' \
   "$PY_STATE" "$CLI_AVAILABLE" "$CLI_VERSION" "$CLI_FLAGS" "$HOST_AVAILABLE" "$DIG_AVAILABLE"
 `)
 	return builder.String()
