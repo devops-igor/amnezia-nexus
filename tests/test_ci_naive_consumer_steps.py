@@ -240,6 +240,24 @@ def test_prerequisite_step_fails_when_caddy_lacks_forward_proxy(tmp_path):
     assert not any(c.startswith(LOADER) for c in result.calls), "loader check ran anyway"
 
 
+def test_prerequisite_step_survives_a_long_list_modules_output(tmp_path):
+    """The old `list-modules | grep -qx` closed the pipe early and SIGPIPE failed."""
+    modules_file = tmp_path / "modules.txt"
+    modules_file.write_text(
+        "http.handlers.forward_proxy\n"
+        + "\n".join(f"http.handlers.bulk_{i:05d} " + "x" * 80 for i in range(40000))
+        + "\n",
+        encoding="utf-8",
+    )
+    result = run_block(
+        tmp_path,
+        step_run_block(PREREQ_STEP),
+        caddy=f'cat "{modules_file}"',
+    )
+    assert result.status == 0, result.output
+    assert any(c.startswith(LOADER) and "--list" in c for c in result.calls), result.calls
+
+
 def test_prerequisite_step_fails_when_the_loader_cannot_resolve_libgcc(tmp_path):
     result = run_block(tmp_path, step_run_block(PREREQ_STEP), loader=UNUSABLE_LOADER)
     assert result.status == 126, result.output
