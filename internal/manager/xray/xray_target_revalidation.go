@@ -30,8 +30,10 @@ var ErrTargetRevalidation = errors.New("selected target revalidation failed")
 // measure for the configuration install applies. The narrowed managed template
 // has one SNI and one dial tuple: plain TCP to that host on port 443, with no
 // PROXY framing, so the endpoint the probe must prove is the selected hostname.
+// EngineProfile names the profile being installed; empty means the default.
 type RealityEndpointScope struct {
-	Target string
+	Target        string
+	EngineProfile string
 }
 
 // TargetRevalidatorFn revalidates a selected SNI target before an Xray
@@ -106,17 +108,57 @@ func revalidateSelectedTarget(
 			return fmt.Errorf("%w: %v", ErrTargetRevalidation, err)
 		}
 	}
+	profile, err := revalidationEngineProfile(scope, evidence)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrTargetRevalidation, err)
+	}
 
-	result, err := probeTargetFromDeployment(ctx, serverHost, target, env)
+	result, err := probeTargetFromDeployment(ctx, serverHost, target, env, profile)
 	if err != nil {
 		return err
 	}
 	return compareTargetEvidence(target, evidence, result)
 }
 
+// revalidationEngineProfile decides which engine profile the fresh
+// revalidation validates. The installed profile is authoritative; a manual
+// target without one falls back to the profile recorded in the scan evidence,
+// and then to the default. Evidence recorded for a different profile is
+// refused rather than re-read as proof for this one.
+func revalidationEngineProfile(scope RealityEndpointScope, evidence *models.VLESSTargetScanEvidence) (string, error) {
+	evidenceProfile := ""
+	if evidence != nil {
+		evidenceProfile = strings.TrimSpace(evidence.EngineProfile)
+	}
+	if evidenceProfile != "" && !validEngineProfile(evidenceProfile) {
+		return "", fmt.Errorf("scan evidence names unsupported engine profile %q", evidenceProfile)
+	}
+	profile := strings.TrimSpace(scope.EngineProfile)
+	if profile == "" {
+		profile = evidenceProfile
+	}
+	if profile == "" {
+		profile = scanner.DefaultEngineProfile
+	}
+	if !validEngineProfile(profile) {
+		return "", fmt.Errorf("unsupported engine profile %q", profile)
+	}
+	if evidenceProfile != "" && evidenceProfile != profile {
+		return "", fmt.Errorf("scan evidence was recorded for engine profile %q, not %q", evidenceProfile, profile)
+	}
+	return profile, nil
+}
+
+// validEngineProfile reports whether a profile name is one the scanner can
+// validate.
+func validEngineProfile(profile string) bool {
+	return profile == scanner.EngineProfileLegacy || profile == scanner.EngineProfileModernPQ
+}
+
 // probeTargetFromDeployment runs the existing scan path for the one selected
-// target and returns the fresh deployment-environment observation.
-func probeTargetFromDeployment(ctx context.Context, serverHost, target string, env targetRevalidationEnv) (*scanner.ScanResult, error) {
+// target and returns the fresh deployment-environment observation, validated
+// under the named engine profile.
+func probeTargetFromDeployment(ctx context.Context, serverHost, target string, env targetRevalidationEnv, profile string) (*scanner.ScanResult, error) {
 	inventory, err := scanner.AdmitTargets([]string{target}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: target %q is not a valid scan target: %v", ErrTargetRevalidation, target, err)
@@ -129,13 +171,11 @@ func probeTargetFromDeployment(ctx context.Context, serverHost, target string, e
 		Concurrency:   1,
 		Timeout:       targetRevalidationTimeout,
 		Inventory:     inventory,
+		EngineProfile: profile,
 		GeoDB:         env.geoDB,
 		RootCAs:       env.rootCAs,
 		DialContext:   env.dialContext,
 		ResolveDomain: env.resolveHost,
-		// Geography is a discovery heuristic: a compatible manually entered
-		// or retained target is measured by deployment DNS and TLS alone.
-		SkipGeoFilter: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: could not revalidate target %q from the deployment host: %v", ErrTargetRevalidation, target, err)
@@ -247,6 +287,9 @@ func validateTargetEvidence(target string, evidence *models.VLESSTargetScanEvide
 	if !evidenceCompatible(evidence) {
 		return errors.New("scan evidence does not describe a compatible target")
 	}
+	if evidence.Compatibility != "" && evidence.Compatibility != string(scanner.CompatibilityCompatible) {
+		return fmt.Errorf("scan evidence records compatibility class %q for the target", evidence.Compatibility)
+	}
 	return validateEvidenceAddressList(evidence.ResolvedIPs)
 }
 
@@ -271,13 +314,41 @@ func findScanResult(report *scanner.ScanReport, target string) *scanner.ScanResu
 	return nil
 }
 
+// evidenceCompatible keeps the evidence predicate: an ok status whose
+// negotiation measured TLS 1.3, ALPN h2 and an accepted key-exchange group.
+// The group is classical X25519, accepted by both profiles; the hybrid group
+// the modern_pq profile also accepts; or, for a modern_pq deployment-host
+// measurement, an explicitly recorded unobserved group (the host stack's
+// default group list cannot name the hybrid offer's choice).
 func evidenceCompatible(evidence *models.VLESSTargetScanEvidence) bool {
-	return evidence.Status == "ok" && evidence.NegotiationMeasured &&
-		evidence.TLS13 && evidence.X25519 && evidence.ALPNH2
+	if evidence == nil {
+		return false
+	}
+	return evidence.Status == "ok" && evidence.NegotiationMeasured && evidence.TLS13 && evidence.ALPNH2 &&
+		acceptedGroup(evidence.EngineProfile, evidence.X25519, evidence.PQCapable, evidence.GroupUnobserved)
 }
 
 func targetResultCompatible(result *scanner.ScanResult) bool {
-	return result.Status == "ok" && result.NegotiationMeasured && result.TLS13 && result.X25519 && result.ALPNH2 && result.ALPN == "h2"
+	if result == nil {
+		return false
+	}
+	return result.Status == "ok" && result.NegotiationMeasured && result.TLS13 &&
+		result.ALPNH2 && result.ALPN == "h2" &&
+		acceptedGroup(result.EngineProfile, result.X25519, result.PQCapable, result.GroupUnobserved)
+}
+
+// acceptedGroup is the one accepted-key-exchange decision shared by the
+// evidence and fresh-observation predicates: classical X25519, the modern
+// hybrid group, or an explicit unobserved group recorded for modern_pq.
+func acceptedGroup(profile string, x25519 bool, pq *bool, unobserved bool) bool {
+	return x25519 || pqCapable(pq) ||
+		(unobserved && profile == scanner.EngineProfileModernPQ)
+}
+
+// pqCapable reports the descriptive hybrid-group observation when a probe
+// recorded one; it is the modern_pq profile's accepted alternative to X25519.
+func pqCapable(observed *bool) bool {
+	return observed != nil && *observed
 }
 
 func targetFailureReason(result *scanner.ScanResult) string {

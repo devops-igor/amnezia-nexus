@@ -405,12 +405,17 @@ func TestXrayInstall_ManagedTemplateAdmission(t *testing.T) {
 			sort.Strings(gotDialed)
 			wantDialed := append([]string(nil), tc.wantDialed...)
 			sort.Strings(wantDialed)
-			if strings.Join(gotDialed, ",") != strings.Join(wantDialed, ",") {
-				t.Fatalf("dialed = %v, want every fixture address probed at :443 (%v)", gotDialed, wantDialed)
+			if got := uniqueSorted(gotDialed); strings.Join(got, ",") != strings.Join(wantDialed, ",") {
+				t.Fatalf("dialed = %v, want every fixture address probed at :443 and nothing else (%v)", gotDialed, wantDialed)
+			}
+			// The modern_pq profile adds one bounded hybrid-hello probe per
+			// address; no address is dialed more than twice.
+			if len(gotDialed) > 2*len(wantDialed) {
+				t.Fatalf("dialed %d times for %d fixture addresses, want at most two bounded probes per address", len(gotDialed), len(wantDialed))
 			}
 			seen := sniSeen()
-			if len(seen) != len(resolvedIPs) {
-				t.Fatalf("TLS SNI observations = %v, want one probe per fixture address (%d)", seen, len(resolvedIPs))
+			if len(seen) < len(resolvedIPs) {
+				t.Fatalf("TLS SNI observations = %v, want at least one probe per fixture address (%d)", seen, len(resolvedIPs))
 			}
 			for _, name := range seen {
 				if name != target {

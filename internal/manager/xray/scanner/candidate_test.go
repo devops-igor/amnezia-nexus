@@ -56,7 +56,7 @@ func TestScanSNICompatibleSampleAndInconclusiveAddressIsPartialEvidence(t *testi
 				}
 				body := tc.secondBody
 				if strings.Contains(command, "'11.0.0.3'") {
-					body = `"status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true`
+					body = `"status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true,"cert_chain_bytes":1200`
 				}
 				return fmt.Sprintf(`{"family":"ipv4","measured_at":"%s",%s}`, time.Now().UTC().Format(time.RFC3339Nano), body), "", 0, nil
 			})
@@ -96,10 +96,12 @@ func TestScanSNICompatibleSampleAndInconclusiveAddressIsPartialEvidence(t *testi
 }
 
 // An affirmative certificate verification rejection beside a positively
-// compatible address keeps the certificate rejection as the row verdict. The
-// observation comes from the shipped Python helper against loopback TLS
-// peers: the untrusted certificate is a definitive rejection, not absent
-// evidence, and the sibling success must not demote it to partial coverage.
+// compatible address keeps the certificate rejection as the row verdict and is
+// a conclusive rejection of the candidate: the scan therefore has no
+// compatible target, exactly like an observed negotiation incompatibility. The
+// observation comes from the shipped Python helper against loopback TLS peers:
+// the untrusted certificate is a definitive rejection, not absent evidence,
+// and the sibling success must not demote it to partial coverage.
 func TestScanSNICompatibleSampleAndCertificateRejectionStaysFailed(t *testing.T) {
 	domain := scanFixtureDomain
 	good, trust := startScriptPeer(t, domain, nil)
@@ -143,11 +145,15 @@ func TestScanSNICompatibleSampleAndCertificateRejectionStaysFailed(t *testing.T)
 		!strings.Contains(rejected.Reason, "certificate verification failed") {
 		t.Fatalf("rejected observation=%+v, want the helper's affirmative certificate rejection without fabricated negotiation", rejected)
 	}
-	if report.Outcome != OutcomeFailed {
-		t.Fatalf("outcome=%s, want failed for the affirmative certificate rejection", report.Outcome)
+	if report.Outcome != OutcomeNoCompatibleTarget {
+		t.Fatalf("outcome=%s, want no-compatible-target for the affirmative certificate rejection", report.Outcome)
 	}
 	if row.Status != "tls_failed" || row.Reason != "tls handshake failed: certificate verification failed" {
 		t.Fatalf("row=%+v, want tls_failed with the certificate reason as the row verdict", row)
+	}
+	if row.Compatibility != CompatibilityCertificateFailure || rejected.CertFailureKind != certFailureUntrusted {
+		t.Fatalf("row compatibility=%q kind=%q, want the certificate_failure class with its untrusted kind",
+			row.Compatibility, rejected.CertFailureKind)
 	}
 	if row.NegotiationMeasured || row.RTTMS != nil {
 		t.Fatalf("row negotiation=%t rtt=%v, want no fabricated negotiation or timing on a pre-negotiation rejection", row.NegotiationMeasured, row.RTTMS)
@@ -170,7 +176,7 @@ func TestScanSNICompatibleSampleAndObservedIncompatibilityStaysFailed(t *testing
 		}
 		body := `"status":"tls_failed","attempts":1,"connect_ms":2,"tls_ms":3,"failure":"alpn_mismatch","negotiation_measured":true,"tls13":true,"cert_valid":true,"alpn":"http/1.1","alpn_h2":false`
 		if strings.Contains(command, "'11.0.0.3'") {
-			body = `"status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true`
+			body = `"status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true,"cert_chain_bytes":1200`
 		}
 		return fmt.Sprintf(`{"family":"ipv4","measured_at":"%s",%s}`, time.Now().UTC().Format(time.RFC3339Nano), body), "", 0, nil
 	})
@@ -200,7 +206,7 @@ func TestScanSNICompatibleSampleAndTimeoutControlCompleteCoverage(t *testing.T) 
 		if !strings.HasPrefix(command, "python3 - measure ") {
 			return "", "", 2, nil
 		}
-		return fmt.Sprintf(`{"family":"ipv4","measured_at":"%s","status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true}`, time.Now().UTC().Format(time.RFC3339Nano)), "", 0, nil
+		return fmt.Sprintf(`{"family":"ipv4","measured_at":"%s","status":"ok","attempts":1,"connect_ms":2,"tls_ms":3,"negotiation_measured":true,"tls13":true,"cert_valid":true,"curve":"X25519","x25519":true,"alpn":"h2","alpn_h2":true,"cert_chain_bytes":1200}`, time.Now().UTC().Format(time.RFC3339Nano)), "", 0, nil
 	})
 	report, err := ScanSNI(t.Context(), netip.MustParseAddr("192.0.2.200"), stubScanOptions(t, probe, "complete.example.test"))
 	if err != nil || report == nil || len(report.Results) != 1 {

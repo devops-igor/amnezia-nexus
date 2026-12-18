@@ -41,6 +41,9 @@ type installRequest struct {
 	hasServerName bool
 	flow          string
 	hasFlow       bool
+	// engineProfile is the profile the configuration is installed for; the
+	// selected target is revalidated under this same profile.
+	engineProfile string
 }
 
 // existingInstallState is what Install observed before any rewrite: whether the
@@ -77,6 +80,15 @@ func buildInstallPlan(state existingInstallState, req installRequest, server *mo
 	if err := refuseConfigDirInputs(state.dirEntries); err != nil {
 		return installPlan{}, err
 	}
+	plan, err := admitInstallPlan(state, req, server)
+	if err != nil {
+		return installPlan{}, err
+	}
+	plan.scope.EngineProfile = req.engineProfile
+	return plan, nil
+}
+
+func admitInstallPlan(state existingInstallState, req installRequest, server *models.Server) (installPlan, error) {
 	if !state.exists {
 		return buildFreshInstallPlan(req)
 	}

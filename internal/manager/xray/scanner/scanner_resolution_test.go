@@ -226,11 +226,11 @@ func TestScanSNIFailsWhenAnyResolvedAddressIsIncompatible(t *testing.T) {
 	}
 }
 
-// TestScanSNIGeoFilterStaysDiscoveryOnly proves the geographic filter still
-// rejects an out-of-region discovery candidate before probing, while the same
-// resolution/TLS path with SkipGeoFilter lets deployment revalidation measure
-// the compatible target.
-func TestScanSNIGeoFilterStaysDiscoveryOnly(t *testing.T) {
+// TestScanSNIGeoIsDescriptiveNotAVeto proves geography no longer vetoes a
+// compatible target: an out-of-region candidate for the scanned server is
+// probed and reported compatible, and the country/ASN pair plus the proximity
+// note stay as descriptive metadata on the result.
+func TestScanSNIGeoIsDescriptiveNotAVeto(t *testing.T) {
 	const domain = "nonlocal.example.net"
 	server, rootCAs := startScannerTLSServer(t, domain)
 	geoDB := geodb.NewGeoDBFromRanges([]geodb.IPRange{
@@ -239,45 +239,38 @@ func TestScanSNIGeoFilterStaysDiscoveryOnly(t *testing.T) {
 	})
 	answer := []string{"11.0.0.9"}
 
-	discoveryDialer := &recordingDialer{routes: map[string]string{"11.0.0.9": server.Listener.Addr().String()}}
-	discovery, err := ScanSNI(context.Background(), netip.MustParseAddr("198.51.100.5"), ScannerOptions{
+	dialer := &recordingDialer{routes: map[string]string{"11.0.0.9": server.Listener.Addr().String()}}
+	report, err := ScanSNI(context.Background(), netip.MustParseAddr("198.51.100.5"), ScannerOptions{
 		Concurrency:   1,
 		Timeout:       2 * time.Second,
 		Inventory:     testInventory(t, domain),
 		GeoDB:         geoDB,
 		RootCAs:       rootCAs,
 		ResolveDomain: resolverFor(answer),
-		DialContext:   discoveryDialer.dial,
+		DialContext:   dialer.dial,
 	})
 	if err != nil {
-		t.Fatalf("ScanSNI (discovery): %v", err)
+		t.Fatalf("ScanSNI: %v", err)
 	}
-	if discovery.Results[0].Status != "rejected_geo_mismatch" {
-		t.Fatalf("discovery status = %q, want rejected_geo_mismatch (unchanged discovery filter)", discovery.Results[0].Status)
+	row := report.Results[0]
+	if row.Status != "ok" || row.Compatibility != CompatibilityCompatible {
+		t.Fatalf("out-of-region candidate = %q/%q (%s), want a compatible result once geography is descriptive",
+			row.Status, row.Compatibility, row.Reason)
 	}
-	if len(discoveryDialer.snapshot()) != 0 {
-		t.Fatalf("geo-rejected discovery candidate must not be probed; dialed %v", discoveryDialer.snapshot())
+	if got := strings.Join(dialer.snapshot(), ","); got != "11.0.0.9:443" {
+		t.Fatalf("dialed = %q, want the resolved endpoint", got)
 	}
-
-	revalidationDialer := &recordingDialer{routes: map[string]string{"11.0.0.9": server.Listener.Addr().String()}}
-	revalidation, err := ScanSNI(context.Background(), netip.MustParseAddr("198.51.100.5"), ScannerOptions{
-		Concurrency:   1,
-		Timeout:       2 * time.Second,
-		Inventory:     testInventory(t, domain),
-		GeoDB:         geoDB,
-		RootCAs:       rootCAs,
-		ResolveDomain: resolverFor(answer),
-		DialContext:   revalidationDialer.dial,
-		SkipGeoFilter: true,
-	})
-	if err != nil {
-		t.Fatalf("ScanSNI (revalidation): %v", err)
+	if row.Country != "DE" || row.ASN != 64512 {
+		t.Fatalf("descriptive geo metadata = %q/AS%d, want the candidate's country and ASN", row.Country, row.ASN)
 	}
-	if revalidation.Results[0].Status != "ok" {
-		t.Fatalf("revalidation status = %q (%s), want ok once geography is not a veto", revalidation.Results[0].Status, revalidation.Results[0].Reason)
+	if !strings.Contains(row.Reason, "server country=US") || !strings.Contains(row.Reason, "candidate country=DE") {
+		t.Fatalf("reason = %q, want the descriptive proximity note", row.Reason)
 	}
-	if got := strings.Join(revalidationDialer.snapshot(), ","); got != "11.0.0.9:443" {
-		t.Fatalf("revalidation dialed = %q, want the resolved endpoint", got)
+	if report.ServerCountry != "US" || report.ServerASN != 64513 {
+		t.Fatalf("report server geo = %q/AS%d, want US/64513", report.ServerCountry, report.ServerASN)
+	}
+	if row.ProximityScore != calculateProximityScore("US", 64513, "DE", 64512) {
+		t.Fatalf("proximity score = %d, want the descriptive ranking score", row.ProximityScore)
 	}
 }
 
@@ -318,7 +311,7 @@ func TestProbeFailureReasonNamesEachIncompatibility(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := probeFailureReason(tt.probe); got != tt.want {
+			if got := probeFailureReason(EngineProfileLegacy, tt.probe); got != tt.want {
 				t.Fatalf("probeFailureReason(%+v) = %q, want %q", tt.probe, got, tt.want)
 			}
 		})

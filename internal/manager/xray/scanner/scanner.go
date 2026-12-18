@@ -28,15 +28,109 @@ const (
 	OutcomeFailed             Outcome = "failed"
 )
 
+// Engine profiles a measurement can validate. They match the Xray engine
+// profile names the deployment uses; the scanner does not own their image
+// pins, only the probe shape each one requires.
+const (
+	EngineProfileLegacy   = "legacy"
+	EngineProfileModernPQ = "modern_pq"
+)
+
+// DefaultEngineProfile is the profile a scan validates when the caller names
+// none: the Legacy Compatibility Baseline, the deployment default.
+const DefaultEngineProfile = EngineProfileLegacy
+
+// normalizeEngineProfile returns the profile a measurement validates and
+// whether this build supports it. An empty profile means the default; any
+// other value is refused rather than approximated.
+func normalizeEngineProfile(raw string) (string, bool) {
+	switch strings.TrimSpace(raw) {
+	case "", EngineProfileLegacy:
+		return EngineProfileLegacy, true
+	case EngineProfileModernPQ:
+		return EngineProfileModernPQ, true
+	default:
+		return "", false
+	}
+}
+
+// Compatibility is the single compatibility vocabulary of target
+// classification. It is derived once per candidate from the observed evidence
+// and carried in the scan result, so the badge, the summary counts, the
+// selection gate and the next action cannot disagree about one candidate.
+type Compatibility string
+
+const (
+	// CompatibilityCompatible: every admitted address was positively validated
+	// under the profile and the whole resolved destination was observed.
+	CompatibilityCompatible Compatibility = "compatible"
+	// CompatibilityProtocolIncompatible: a completed negotiation or an
+	// attribution handshake proved the target lacks a requirement of the
+	// profile (TLS 1.3, ALPN h2, an accepted key-exchange group, or the
+	// profile's handshake size limit). Conclusive.
+	CompatibilityProtocolIncompatible Compatibility = "protocol_incompatible"
+	// CompatibilityCertificateFailure: the verifier affirmatively rejected the
+	// presented certificate (untrusted chain, expired, or wrong hostname).
+	// Conclusive.
+	CompatibilityCertificateFailure Compatibility = "certificate_failure"
+	// CompatibilityTransportFailure: no TLS handshake could be exchanged
+	// (dial timeout or refusal, handshake timeout, reset, generic peer alert
+	// before a ServerHello). Incomplete evidence, never a confirmed rejection.
+	CompatibilityTransportFailure Compatibility = "transport_failure"
+	// CompatibilityUnknownCapability: the capability was not measured or not
+	// attributable (deployment helper unavailable, session capacity,
+	// unsupported address family, inconclusive curve retry, incomplete
+	// destination evidence). Never a rejection and never selectable.
+	CompatibilityUnknownCapability Compatibility = "unknown_capability"
+)
+
+// Valid reports whether the class is one of the five defined values.
+func (c Compatibility) Valid() bool {
+	switch c {
+	case CompatibilityCompatible, CompatibilityProtocolIncompatible, CompatibilityCertificateFailure,
+		CompatibilityTransportFailure, CompatibilityUnknownCapability:
+		return true
+	default:
+		return false
+	}
+}
+
+// Rejected reports whether the class is a conclusive rejection: the target
+// was measured and proved incompatible, never merely unmeasured.
+func (c Compatibility) Rejected() bool {
+	return c == CompatibilityProtocolIncompatible || c == CompatibilityCertificateFailure
+}
+
+// failureCompatibility maps a validated failure token to its class. Every
+// failure token of the deployment reply vocabulary appears here, so a new
+// token cannot silently fall back to an unrelated class.
+var failureCompatibility = map[string]Compatibility{
+	"tls_version":               CompatibilityProtocolIncompatible,
+	"alpn_mismatch":             CompatibilityProtocolIncompatible,
+	"curve_incompatible":        CompatibilityProtocolIncompatible,
+	"cert_verification_failed":  CompatibilityCertificateFailure,
+	"connect_timeout":           CompatibilityTransportFailure,
+	"connect_failed":            CompatibilityTransportFailure,
+	"tls_timeout":               CompatibilityTransportFailure,
+	"tls_handshake_failed":      CompatibilityTransportFailure,
+	"retry_connect_timeout":     CompatibilityTransportFailure,
+	"retry_connect_failed":      CompatibilityTransportFailure,
+	"retry_tls_timeout":         CompatibilityTransportFailure,
+	"x25519_retry_inconclusive": CompatibilityUnknownCapability,
+	"tls_unavailable":           CompatibilityUnknownCapability,
+	"family_unsupported":        CompatibilityUnknownCapability,
+}
+
 // ScanResult contains diagnostic and compatibility information for a candidate domain.
 //
 // Presence is explicit: NegotiationMeasured says whether a TLS handshake
 // completed, and only then are TLS13/X25519/ALPN/ALPNH2 observations (including
 // an observed false). RTTMS is a pointer so an observed 0 ms stays distinct from
-// a duration that was not measured. SampleCount is the number of probe attempts
-// actually performed for this candidate (a TCP dial and handshake each, plus the
-// X25519-only retry when one happened); it is absent when the candidate was
-// never probed.
+// a duration that was not measured. SampleCount sums the attempt counts of the
+// candidate's observations: the Go probe and the Python helper count each dial
+// attempt, while below Python 3.13 the host openssl-client exchange counts one
+// only after it reached a TCP connection (a pre-connect group refusal is zero).
+// It is absent when the candidate was never probed.
 type ScanResult struct {
 	cause  error
 	Domain string `json:"domain"`
@@ -53,16 +147,29 @@ type ScanResult struct {
 	ALPN                string   `json:"alpn,omitempty"`
 	ALPNH2              bool     `json:"alpn_h2"`
 	NegotiationMeasured bool     `json:"negotiation_measured"`
-	// CurveIncompatible is a conclusive X25519 rejection measured by a
-	// completed negotiation; CurveInconclusive records that the first
-	// handshake was measured but the retry did not complete one. Generic peer
+	// CurveIncompatible is a conclusive key-exchange rejection measured by a
+	// completed negotiation; CurveInconclusive records that a negotiation was
+	// observed but the attribution could not decide the cause. Generic peer
 	// alerts never set CurveIncompatible.
-	CurveIncompatible   bool                 `json:"curve_incompatible,omitempty"`
-	CurveInconclusive   bool                 `json:"curve_inconclusive,omitempty"`
-	PassedGeoFilter     bool                 `json:"passed_geo_filter"`
+	CurveIncompatible bool `json:"curve_incompatible,omitempty"`
+	CurveInconclusive bool `json:"curve_inconclusive,omitempty"`
+	// Compatibility is the single compatibility class derived once for this
+	// candidate from the observed evidence. Status keeps its own outcome
+	// vocabulary (ok, partial_evidence, tls_failed, dns_failed, ...).
+	Compatibility Compatibility `json:"compatibility,omitempty"`
+	// EngineProfile names the profile this observation validated.
+	EngineProfile   string `json:"engine_profile,omitempty"`
+	CertFailureKind string `json:"cert_failure_kind,omitempty"`
+	CertChainBytes  *int   `json:"cert_chain_bytes,omitempty"`
+	PQCapable       *bool  `json:"pq_capable,omitempty"`
+	// GroupUnobserved records a completed negotiation whose accepted group
+	// the measuring stack could not name (the deployment host stack offering
+	// its default group list for the modern_pq hybrid offer). It is
+	// descriptive evidence, never a negative claim about X25519.
+	GroupUnobserved     bool                 `json:"group_unobserved,omitempty"`
 	ProximityScore      int                  `json:"proximity_score,omitempty"`
 	SampleCount         int                  `json:"sample_count,omitempty"`
-	Status              string               `json:"status"` // "ok", "partial_evidence", "rejected_geo_mismatch", "tls_failed", "dns_failed", "rejected_destination", "family_unsupported", "measurement_unavailable", "canceled"
+	Status              string               `json:"status"` // "ok", "partial_evidence", "tls_failed", "dns_failed", "rejected_destination", "family_unsupported", "measurement_unavailable", "canceled"
 	Reason              string               `json:"reason,omitempty"`
 	Addresses           []AddressMeasurement `json:"addresses,omitempty"`
 	UnsupportedFamilies []string             `json:"unsupported_families,omitempty"`
@@ -76,9 +183,11 @@ type ScanResult struct {
 // revalidation path reports its own scope and probes the resolved addresses
 // through the supplied transport.
 type ScanReport struct {
-	Outcome       Outcome      `json:"outcome"`
-	Reason        string       `json:"reason,omitempty"`
-	Scope         string       `json:"scope,omitempty"`
+	Outcome Outcome `json:"outcome"`
+	Reason  string  `json:"reason,omitempty"`
+	Scope   string  `json:"scope,omitempty"`
+	// EngineProfile names the profile this scan validated every candidate for.
+	EngineProfile string       `json:"engine_profile,omitempty"`
 	ScannedAt     time.Time    `json:"scanned_at,omitzero"`
 	ServerIP      string       `json:"server_ip,omitempty"`
 	ServerCountry string       `json:"server_country,omitempty"`
@@ -109,9 +218,15 @@ type ScannerOptions struct {
 	// own timeout starts. Its exclusion snapshot replaces Excluded for that
 	// candidate and its UnsupportedFamilies are folded into admission.
 	AdmitCandidate func(ctx context.Context) (CandidateAdmission, error)
-	GeoDB          *geodb.GeoDB
-	RootCAs        *x509.CertPool
-	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
+	// EngineProfile names the profile this scan validates. Empty means the
+	// default (legacy) profile; an unknown profile fails the scan rather than
+	// probing with a different hello shape.
+	EngineProfile string
+	// GeoDB only supplies descriptive country/ASN metadata and the ranking
+	// score; it never vetoes a compatible target.
+	GeoDB       *geodb.GeoDB
+	RootCAs     *x509.CertPool
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	// LookupIP defaults to the panel resolver; only TCP is tunneled in this scan.
 	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
 	// ResolveDomain resolves a candidate domain to addresses. When set it takes
@@ -119,11 +234,6 @@ type ScannerOptions struct {
 	// deployment host resolves. Nil uses LookupIP (the panel resolver by
 	// default).
 	ResolveDomain func(ctx context.Context, domain string) ([]net.IP, error)
-	// SkipGeoFilter disables the discovery-only geographic proximity veto.
-	// Discovery leaves it false; target revalidation sets it true so a
-	// compatible target is measured by deployment DNS and TLS instead of being
-	// vetoed by a finder heuristic.
-	SkipGeoFilter bool
 	// Deployment is the one bounded server-side native measurement path. When
 	// set it is the measurement origin for the scan; nil leaves the tunneled
 	// path (used by target revalidation) in charge.
@@ -181,6 +291,7 @@ func ScanSNI(ctx context.Context, serverIP netip.Addr, opts ScannerOptions) (*Sc
 	return &ScanReport{
 		Outcome:       scanOutcome(results),
 		Scope:         scope,
+		EngineProfile: opts.EngineProfile,
 		ScannedAt:     time.Now().UTC(),
 		ServerIP:      serverIP.String(),
 		ServerCountry: serverCountry,
@@ -190,14 +301,11 @@ func ScanSNI(ctx context.Context, serverIP netip.Addr, opts ScannerOptions) (*Sc
 }
 
 func prepareScannerOptions(opts *ScannerOptions) error {
-	if opts.Concurrency == 0 {
-		opts.Concurrency = 5
+	if err := applyScanDefaults(opts); err != nil {
+		return err
 	}
-	if opts.Timeout == 0 {
-		opts.Timeout = 5 * time.Second
-	}
-	if opts.Concurrency < 1 || opts.Concurrency > MaxConcurrency || opts.Timeout < 0 || opts.Timeout > MaxTimeoutSec*time.Second {
-		return errors.New("scan settings exceed resource limits")
+	if err := applyEngineProfile(opts); err != nil {
+		return err
 	}
 	if opts.ResolveDomain == nil && opts.LookupIP == nil {
 		opts.LookupIP = net.DefaultResolver.LookupNetIP
@@ -209,6 +317,32 @@ func prepareScannerOptions(opts *ScannerOptions) error {
 			return fmt.Errorf("load default geodb: %w", err)
 		}
 	}
+	return nil
+}
+
+// applyScanDefaults fills the worker and timeout defaults and enforces the
+// resource limits one scan may request.
+func applyScanDefaults(opts *ScannerOptions) error {
+	if opts.Concurrency == 0 {
+		opts.Concurrency = 5
+	}
+	if opts.Timeout == 0 {
+		opts.Timeout = 5 * time.Second
+	}
+	if opts.Concurrency < 1 || opts.Concurrency > MaxConcurrency || opts.Timeout < 0 || opts.Timeout > MaxTimeoutSec*time.Second {
+		return errors.New("scan settings exceed resource limits")
+	}
+	return nil
+}
+
+// applyEngineProfile normalizes the requested profile into the option the scan
+// validates, refusing an unknown profile instead of approximating it.
+func applyEngineProfile(opts *ScannerOptions) error {
+	profile, ok := normalizeEngineProfile(opts.EngineProfile)
+	if !ok {
+		return fmt.Errorf("unsupported engine profile %q", opts.EngineProfile)
+	}
+	opts.EngineProfile = profile
 	return nil
 }
 
@@ -234,6 +368,7 @@ func probeCandidates(ctx context.Context, serverIP netip.Addr, opts ScannerOptio
 		wg.Go(func() {
 			for domain := range jobs {
 				res := scanCandidateDomain(ctx, domain, serverIP, opts)
+				res.EngineProfile = opts.EngineProfile
 				results <- res
 				if scanAbortCause(res.cause) {
 					cancel()
@@ -279,14 +414,18 @@ type scanOutcomeCounts struct {
 func countScanOutcomes(results []ScanResult) scanOutcomeCounts {
 	var counts scanOutcomeCounts
 	for _, r := range results {
-		switch {
-		case r.Status == "ok":
+		switch r.Compatibility {
+		case CompatibilityCompatible:
 			counts.compatible++
 			counts.conclusive++
-		case r.Status == "partial_evidence":
-			counts.partialEvidence++
-		case r.NegotiationMeasured && !r.CurveInconclusive, r.Status == "rejected_geo_mismatch", r.Status == "rejected_destination":
+		case CompatibilityProtocolIncompatible, CompatibilityCertificateFailure:
 			counts.conclusive++
+		}
+		if r.Status == "rejected_destination" {
+			counts.conclusive++
+		}
+		if r.Status == "partial_evidence" {
+			counts.partialEvidence++
 		}
 	}
 	return counts
@@ -365,21 +504,10 @@ func scanTunneledCandidate(ctx context.Context, domain string, serverIP netip.Ad
 	resolvedIPs := addrStrings(addrs)
 	candIP := addrs[0]
 
-	// GeoDB is a ranking/compatibility input, not an address safety check. The
-	// geographic veto is discovery-only; revalidation skips it and still keeps
-	// the descriptive metadata.
-	serverCountry, serverASN, candCountry, candASN, geoReason, passed := evaluateCandidateGeo(serverIP, candIP, opts.GeoDB, opts.SkipGeoFilter)
-	if !passed {
-		return ScanResult{
-			Domain:          domain,
-			ResolvedIPs:     resolvedIPs,
-			Country:         candCountry,
-			ASN:             candASN,
-			PassedGeoFilter: false,
-			Status:          "rejected_geo_mismatch",
-			Reason:          geoReason,
-		}
-	}
+	// Country and ASN are descriptive metadata: they are recorded for display
+	// and ranking and never veto a target that satisfies the profile's
+	// measured requirements.
+	geo := candidateGeoMetadata(serverIP, candIP, opts.GeoDB)
 
 	// Probe every resolved address: the hostname stays in the config, and any
 	// address the deployment host resolves must serve the REALITY profile.
@@ -388,9 +516,9 @@ func scanTunneledCandidate(ctx context.Context, domain string, serverIP netip.Ad
 		return ScanResult{Domain: domain, cause: ssh.ErrProviderAbsent}
 	}
 	if outcome.failed {
-		return tlsFailedScanResult(domain, resolvedIPs, candCountry, candASN, outcome)
+		return tlsFailedScanResult(domain, resolvedIPs, geo, outcome, opts.EngineProfile)
 	}
-	return compatibleScanResult(domain, resolvedIPs, candCountry, candASN, geoReason, serverCountry, serverASN, outcome)
+	return compatibleScanResult(domain, resolvedIPs, geo, outcome, opts.EngineProfile)
 }
 
 // resolveCandidateAddresses resolves a candidate through the deployment-host
@@ -423,17 +551,12 @@ func resolveCandidateAddresses(ctx context.Context, opts ScannerOptions, domain 
 	return resolveCandidate(ctx, opts.LookupIP, domain, opts.Excluded)
 }
 
-// evaluateCandidateGeo returns the server and candidate geo metadata together
-// with discovery-filter eligibility. Skipping the filter still records the
-// metadata for display; it never vetoes the target.
-func evaluateCandidateGeo(serverIP, candIP netip.Addr, geoDB *geodb.GeoDB, skip bool) (serverCountry string, serverASN uint32, candCountry string, candASN uint32, reason string, passed bool) {
-	if skip {
-		serverASN, serverCountry, _ = geoDB.Lookup(serverIP.AsSlice())
-		candASN, candCountry, _ = geoDB.Lookup(candIP.AsSlice())
-		return serverCountry, serverASN, candCountry, candASN, "", true
-	}
-	passed, serverCountry, candCountry, serverASN, candASN, reason = geoDB.ValidateGeoProximity(serverIP.AsSlice(), candIP.AsSlice())
-	return serverCountry, serverASN, candCountry, candASN, reason, passed
+// candidateGeoMetadata records the server and candidate country and ASN
+// together with the descriptive proximity note. It is informational only: the
+// scanner never vetoes a target on geographic grounds.
+func candidateGeoMetadata(serverIP, candIP netip.Addr, geoDB *geodb.GeoDB) candidateGeo {
+	_, serverCountry, candCountry, serverASN, candASN, reason := geoDB.ValidateGeoProximity(serverIP.AsSlice(), candIP.AsSlice())
+	return candidateGeo{serverCountry: serverCountry, candCountry: candCountry, serverASN: serverASN, candASN: candASN, reason: reason}
 }
 
 // addressProbeOutcome aggregates the probes of one candidate's resolved
@@ -449,37 +572,79 @@ type addressProbeOutcome struct {
 	rttMS          *int64
 }
 
+// addressProbe pairs one resolved address with its tunneled probe result.
+type addressProbe struct {
+	ip    netip.Addr
+	probe ProbeResult
+}
+
 func probeResolvedAddresses(ctx context.Context, domain string, addrs []netip.Addr, opts ScannerOptions) addressProbeOutcome {
 	var (
-		first     ProbeResult
-		haveFirst bool
-		attempts  int
-		rttMS     *int64
+		probes   []addressProbe
+		attempts int
+		rttMS    *int64
 	)
 	for _, ip := range addrs {
 		probeRes := ProbeTLSH2(ctx, domain, ProbeOptions{
-			Timeout:     opts.Timeout,
-			RootCAs:     opts.RootCAs,
-			TargetIP:    ip.AsSlice(),
-			DialContext: guardedDial(opts.DialContext, ip, opts.Excluded),
+			Timeout:       opts.Timeout,
+			RootCAs:       opts.RootCAs,
+			TargetIP:      ip.AsSlice(),
+			DialContext:   guardedDial(opts.DialContext, ip, opts.Excluded),
+			EngineProfile: opts.EngineProfile,
 		})
 		if errors.Is(probeRes.cause, ssh.ErrProviderAbsent) {
 			return addressProbeOutcome{providerAbsent: true}
 		}
 		attempts += probeRes.Attempts
 		rttMS = maxMeasuredRTT(rttMS, probeDuration(probeRes))
-		if !haveFirst {
-			first, haveFirst = probeRes, true
-		}
-		if probeIncompatible(probeRes) {
+		probes = append(probes, addressProbe{ip: ip, probe: probeRes})
+		if probeIncompatible(opts.EngineProfile, probeRes) {
 			return addressProbeOutcome{probe: probeRes, failedIP: ip, failed: true, attempts: attempts, rttMS: rttMS}
 		}
 	}
-	return addressProbeOutcome{probe: first, attempts: attempts, rttMS: rttMS}
+	if len(probes) == 0 {
+		return addressProbeOutcome{attempts: attempts, rttMS: rttMS}
+	}
+	// Every resolved address was probed: evaluate the certificate chain budget
+	// per address on the deciding handshake before accepting the candidate or
+	// choosing a representative, so a later DNS answer with an over-budget
+	// chain cannot pass the all-address claim. A required measurement that is
+	// absent is classified as incomplete evidence, never compatible.
+	if over, ok := chainOverBudgetAddress(opts.EngineProfile, probes); ok {
+		return addressProbeOutcome{probe: over.probe, failedIP: over.ip, failed: true, attempts: attempts, rttMS: rttMS}
+	}
+	return addressProbeOutcome{probe: probes[0].probe, attempts: attempts, rttMS: rttMS}
 }
 
-func probeIncompatible(p ProbeResult) bool {
-	return p.Error != "" || !p.TLS13 || !p.X25519 || p.ALPN != "h2"
+// chainOverBudgetAddress returns the first probed address whose positively
+// measured presented certificate chain exceeds the profile's mirrored
+// handshake budget.
+func chainOverBudgetAddress(profile string, probes []addressProbe) (addressProbe, bool) {
+	for _, observed := range probes {
+		if exceedsProfileChainLimit(profile, observed.probe.CertChainBytes) {
+			return observed, true
+		}
+	}
+	return addressProbe{}, false
+}
+
+// keyExchangeAccepted reports whether a completed negotiation selected a
+// key-exchange group the profile accepts: classical X25519, or the hybrid
+// group the modern_pq profile also accepts.
+func keyExchangeAccepted(profile string, probe ProbeResult) bool {
+	if probe.X25519 {
+		return true
+	}
+	return profile == EngineProfileModernPQ && probe.PQCapable != nil && *probe.PQCapable
+}
+
+// probeIncompatible reports whether one address's probe is a conclusive
+// rejection of the profile: an error, a missing TLS 1.3, key-exchange or ALPN
+// requirement. The chain budget is evaluated per address once every resolved
+// address has been probed, before the candidate can be accepted or a
+// representative chosen.
+func probeIncompatible(profile string, p ProbeResult) bool {
+	return p.Error != "" || !p.TLS13 || !keyExchangeAccepted(profile, p) || p.ALPN != "h2"
 }
 
 func maxMeasuredRTT(current, observed *int64) *int64 {
@@ -492,17 +657,19 @@ func maxMeasuredRTT(current, observed *int64) *int64 {
 	return current
 }
 
-func probeFailureReason(p ProbeResult) string {
+func probeFailureReason(profile string, p ProbeResult) string {
 	if p.Error != "" {
 		return p.Error
 	}
 	switch {
 	case !p.TLS13:
 		return "requires TLS 1.3"
-	case !p.X25519:
+	case !keyExchangeAccepted(profile, p):
 		return "requires X25519 key exchange"
 	case p.ALPN != "h2":
 		return "requires ALPN h2 negotiation"
+	case exceedsProfileChainLimit(profile, p.CertChainBytes):
+		return chainLimitReason(profile, p.CertChainBytes)
 	default:
 		return "incompatible TLS configuration"
 	}
@@ -511,29 +678,34 @@ func probeFailureReason(p ProbeResult) string {
 // probeFailureDetail keeps the reason category without returning a
 // peer-controlled error or the numeric destination address contained in a raw
 // transport error.
-func probeFailureDetail(p ProbeResult) string {
+func probeFailureDetail(profile string, p ProbeResult) string {
 	switch {
 	case p.cause != nil:
 		return "tcp dial failed"
+	case p.Failure == "tls_unavailable" && p.Error != "":
+		// The probe's own statement that this host stack could not perform a
+		// required observation, never peer-controlled text.
+		return p.Error
 	case !p.Negotiated:
 		return "tls handshake failed"
 	case p.Error != "":
 		return p.Error
 	default:
-		return probeFailureReason(p)
+		return probeFailureReason(profile, p)
 	}
 }
 
-func tlsFailedScanResult(domain string, resolvedIPs []string, candCountry string, candASN uint32, outcome addressProbeOutcome) ScanResult {
-	reason := probeFailureDetail(outcome.probe)
+func tlsFailedScanResult(domain string, resolvedIPs []string, geo candidateGeo, outcome addressProbeOutcome, profile string) ScanResult {
+	reason := probeFailureDetail(profile, outcome.probe)
 	if len(resolvedIPs) > 1 && outcome.failedIP.IsValid() {
 		reason = fmt.Sprintf("address %s: %s", outcome.failedIP.String(), reason)
 	}
+	measurement := probeMeasurement(domain, outcome.probe)
 	return ScanResult{
 		Domain:              domain,
 		ResolvedIPs:         resolvedIPs,
-		Country:             candCountry,
-		ASN:                 candASN,
+		Country:             geo.candCountry,
+		ASN:                 geo.candASN,
 		RTTMS:               outcome.rttMS,
 		TLS13:               outcome.probe.TLS13,
 		Curve:               outcome.probe.Curve,
@@ -543,34 +715,58 @@ func tlsFailedScanResult(domain string, resolvedIPs []string, candCountry string
 		NegotiationMeasured: outcome.probe.Negotiated,
 		CurveIncompatible:   outcome.probe.CurveIncompatible,
 		CurveInconclusive:   outcome.probe.CurveInconclusive,
-		PassedGeoFilter:     true,
+		Compatibility:       deriveCompatibility(profile, "tls_failed", []AddressMeasurement{measurement}),
+		EngineProfile:       profile,
+		CertFailureKind:     outcome.probe.CertFailureKind,
+		CertChainBytes:      outcome.probe.CertChainBytes,
+		PQCapable:           outcome.probe.PQCapable,
 		SampleCount:         outcome.attempts,
 		Status:              "tls_failed",
 		Reason:              reason,
 	}
 }
 
-func compatibleScanResult(domain string, resolvedIPs []string, candCountry string, candASN uint32, geoReason, serverCountry string, serverASN uint32, outcome addressProbeOutcome) ScanResult {
-	return ScanResult{
+func compatibleScanResult(domain string, resolvedIPs []string, geo candidateGeo, outcome addressProbeOutcome, profile string) ScanResult {
+	measurement := probeMeasurement(domain, outcome.probe)
+	result := ScanResult{
 		Domain:              domain,
 		ResolvedIPs:         resolvedIPs,
-		Country:             candCountry,
-		ASN:                 candASN,
+		Country:             geo.candCountry,
+		ASN:                 geo.candASN,
 		RTTMS:               outcome.rttMS,
-		TLS13:               true,
+		TLS13:               outcome.probe.TLS13,
 		Curve:               outcome.probe.Curve,
-		X25519:              true,
+		X25519:              outcome.probe.X25519,
 		ALPN:                outcome.probe.ALPN,
-		ALPNH2:              true,
+		ALPNH2:              outcome.probe.ALPN == "h2",
 		NegotiationMeasured: outcome.probe.Negotiated,
-		CurveIncompatible:   false,
-		CurveInconclusive:   false,
-		PassedGeoFilter:     true,
-		ProximityScore:      calculateProximityScore(serverCountry, serverASN, candCountry, candASN),
+		Compatibility:       deriveCompatibility(profile, "ok", []AddressMeasurement{measurement}),
+		EngineProfile:       profile,
+		CertChainBytes:      outcome.probe.CertChainBytes,
+		PQCapable:           outcome.probe.PQCapable,
+		ProximityScore:      calculateProximityScore(geo.serverCountry, geo.serverASN, geo.candCountry, geo.candASN),
 		SampleCount:         outcome.attempts,
 		Status:              "ok",
-		Reason:              geoReason,
+		Reason:              geo.reason,
 	}
+	if result.Compatibility != CompatibilityCompatible {
+		if result.Compatibility.Rejected() {
+			// The negotiation itself succeeded; the profile's
+			// mirrored-handshake budget did not. A completed negotiation that
+			// exceeds the limit is a conclusive protocol incompatibility.
+			result.Status = "tls_failed"
+			result.Reason = chainLimitReason(profile, outcome.probe.CertChainBytes)
+		} else {
+			// A required criterion was not measured: incomplete evidence.
+			reason := missingRequiredEvidence(profile, measurement)
+			if reason == "" {
+				reason = "required handshake evidence was not measured"
+			}
+			result.Status = "measurement_unavailable"
+			result.Reason = reason
+		}
+	}
+	return result
 }
 
 func canonicalIPs(ips []net.IP) []net.IP {

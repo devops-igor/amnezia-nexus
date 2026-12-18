@@ -35,9 +35,10 @@ func (d *r4PreflightDeployment) Resolve(context.Context, string) (scanner.Resolv
 	return observation, nil
 }
 
-func (d *r4PreflightDeployment) Measure(_ context.Context, _ string, address netip.Addr, _ time.Duration) (scanner.AddressMeasurement, error) {
+func (d *r4PreflightDeployment) Measure(_ context.Context, _ string, address netip.Addr, _ time.Duration, _ string) (scanner.AddressMeasurement, error) {
 	d.measured = append(d.measured, address)
 	connectMS, tlsMS := int64(2), int64(3)
+	chainBytes := 1200
 	return scanner.AddressMeasurement{
 		Address:             address.String(),
 		Family:              "ipv4",
@@ -53,6 +54,7 @@ func (d *r4PreflightDeployment) Measure(_ context.Context, _ string, address net
 		ALPNH2:              true,
 		NegotiationMeasured: true,
 		CertValid:           true,
+		CertChainBytes:      &chainBytes,
 		Attempts:            1,
 	}, nil
 }

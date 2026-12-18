@@ -904,6 +904,7 @@ func (m *XrayManager) Install(ctx context.Context, server *models.Server, params
 		hasServerName: hasServerName,
 		flow:          flow,
 		hasFlow:       hasFlow,
+		engineProfile: string(profile.Name),
 	})
 	if err != nil {
 		return err

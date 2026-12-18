@@ -377,9 +377,12 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
             reason: 'requires ALPN h2 negotiation',
         },
         {
-            domain: 'geo-rejected.example.net',
-            status: 'rejected_geo_mismatch',
-            reason: 'server country=US (AS714), candidate country=NL (AS12345), non-CDN ASN',
+            // A pre-probe destination refusal is still produced by the scanner:
+            // a rejection established without a measured negotiation, which
+            // keeps the lighter severity badge.
+            domain: 'destination-rejected.example.net',
+            status: 'rejected_destination',
+            reason: 'destination address is not permitted',
         },
     ];
     const report = sshReport(results);
@@ -414,9 +417,9 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
     assert(badRow.textContent.indexOf('Duration: 22 ms') !== -1, 'a probed candidate must show its observed duration');
     assert(badRow.textContent.indexOf('Probe attempts: 1') !== -1, 'a probed candidate must show its own probe-attempt count');
     assert(badRow.textContent.indexOf('TLS 1.3') !== -1, 'the compatibility diagnostics must be shown');
-    const geoRow = rowFor('geo-rejected.example.net');
-    assert(geoRow.textContent.indexOf('Rejected') !== -1, 'a geo rejection must be labelled rejected');
-    assert(geoRow.textContent.indexOf('server country=US') !== -1, 'a geo rejection must show its rejection reason');
+    const geoRow = rowFor('destination-rejected.example.net');
+    assert(geoRow.textContent.indexOf('Rejected') !== -1, 'a destination rejection must be labelled rejected');
+    assert(geoRow.textContent.indexOf('destination address is not permitted') !== -1, 'a destination rejection must show its rejection reason');
     assert(geoRow.textContent.indexOf('Duration: Not measured') !== -1, 'a candidate rejected before probing must say the duration was not measured');
     assert(geoRow.textContent.indexOf('Probe attempts: Not measured') !== -1, 'a candidate rejected before probing must say its probe count was not measured');
     assert.strictEqual(geoRow.querySelector('button[data-sni-select]'), null, 'a rejected candidate must not be selectable');
@@ -491,9 +494,11 @@ func TestVlessSniScanDialogEmptyAndAllRejectedStates(t *testing.T) {
     input.value = 'typed.example.com';
     const rejected = [
         {
-            domain: 'geo-rejected.example.net',
-            status: 'rejected_geo_mismatch',
-            reason: 'candidate IP not found in GeoDB',
+            // A pre-probe destination refusal: rejected without a measured
+            // negotiation. Geography is never a rejection.
+            domain: 'destination-rejected.example.net',
+            status: 'rejected_destination',
+            reason: 'destination address is not permitted',
         },
         {
             domain: 'tls-failed.example.net',
@@ -515,8 +520,8 @@ func TestVlessSniScanDialogEmptyAndAllRejectedStates(t *testing.T) {
     assert(statusEl.textContent.indexOf('nothing is applied automatically') !== -1, 'all rejected must say the target is unchanged without a choice');
     assert(statusEl.textContent.indexOf('MISSING:') === -1, 'every all-rejected message key must resolve');
     assert.strictEqual(rows().length, 2, 'all rejected must still list every tested candidate');
-    assert(rowFor('geo-rejected.example.net').textContent.indexOf('candidate IP not found in GeoDB') !== -1, 'a geo rejection must carry its reason');
-    assert.strictEqual(rowFor('geo-rejected.example.net').querySelector('.badge').textContent, 'Rejected', 'a geo rejection must be labelled rejected');
+    assert(rowFor('destination-rejected.example.net').textContent.indexOf('destination address is not permitted') !== -1, 'a destination rejection must carry its reason');
+    assert.strictEqual(rowFor('destination-rejected.example.net').querySelector('.badge').textContent, 'Rejected', 'a destination rejection must be labelled rejected');
     assert(rowFor('tls-failed.example.net').textContent.indexOf('requires X25519 key exchange') !== -1, 'a TLS rejection must carry its reason');
     assert.strictEqual(rowFor('tls-failed.example.net').querySelector('.badge').textContent, 'Rejected', 'a measured TLS rejection must be labelled rejected');
     assert.strictEqual(useButtons().length, 0, 'all rejected must offer no selectable candidate');
@@ -716,6 +721,20 @@ var vlessSniLocaleKeys = []string{
 	"sni_scan_state_stale",
 	"sni_scan_state_unavailable",
 	"sni_scan_selected_announcement",
+	// Compatibility class labels and the descriptive attributes the scan
+	// evidence records for a candidate.
+	"sni_scan_class_label",
+	"sni_scan_class_protocol_incompatible",
+	"sni_scan_class_certificate_failure",
+	"sni_scan_class_transport_failure",
+	"sni_scan_class_unknown_capability",
+	"sni_scan_cert_kind_hostname",
+	"sni_scan_cert_kind_untrusted",
+	"sni_scan_cert_kind_expired",
+	"sni_scan_profile_label",
+	"sni_scan_pq_capable",
+	"sni_scan_pq_not_capable",
+	"sni_scan_cert_chain",
 }
 
 // vlessSniReusedKeys names the existing labels the dialog reuses instead of
@@ -800,6 +819,15 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 		"sni_scan_status_rejected",
 		"sni_scan_status_inconclusive",
 		"gigahost_status_stage_cancelled",
+		// Each compatibility class and certificate failure kind is its own
+		// label, so a copied translation cannot make two classes read alike.
+		"sni_scan_class_protocol_incompatible",
+		"sni_scan_class_certificate_failure",
+		"sni_scan_class_transport_failure",
+		"sni_scan_class_unknown_capability",
+		"sni_scan_cert_kind_hostname",
+		"sni_scan_cert_kind_untrusted",
+		"sni_scan_cert_kind_expired",
 	}
 
 	for _, key := range vlessSniLocaleKeys {
@@ -859,6 +887,9 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 		"sni_scan_state_inconclusive":    {"{compatible}", "{rejected}", "{inconclusive}"},
 		"sni_scan_selected_announcement": {"{domain}"},
 		"sni_scan_probes_row":            {"{count}"},
+		"sni_scan_class_label":           {"{value}"},
+		"sni_scan_profile_label":         {"{value}"},
+		"sni_scan_cert_chain":            {"{bytes}"},
 	}
 	for key, tokens := range placeholders {
 		for _, locale := range requiredLocales {

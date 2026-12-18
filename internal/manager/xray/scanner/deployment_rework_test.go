@@ -35,7 +35,7 @@ func testMeasureReplyJSON(t *testing.T, address string, connectMS, tlsMS int64) 
 		"status": "ok", "family": family, "measured_at": "2026-01-02T03:04:05.000Z",
 		"attempts": 1, "connect_ms": connectMS, "tls_ms": tlsMS,
 		"negotiation_measured": true, "tls13": true, "curve": "X25519", "x25519": true,
-		"alpn": "h2", "alpn_h2": true, "cert_valid": true,
+		"alpn": "h2", "alpn_h2": true, "cert_valid": true, "cert_chain_bytes": 1200,
 	})
 	if err != nil {
 		t.Fatalf("marshal measure reply: %v", err)
@@ -78,7 +78,7 @@ _socket.socket = _NoRouteSocket
 
 func TestDeploymentHelperNoRouteKeepsHealthyIPv4Evidence(t *testing.T) {
 	raw, code := runDeploymentScriptSource(t, noRouteSocketPrefix+deploymentProbeSource,
-		[]string{"measure", "no-route.example.test", "2600::9", "443", "1000"}, nil, "")
+		[]string{"measure", "no-route.example.test", "2600::9", "443", "legacy", "1000"}, nil, "")
 	if code != 0 {
 		t.Fatalf("no-route helper exit=%d stdout=%q", code, raw)
 	}
@@ -114,7 +114,7 @@ func TestDeploymentHelperNoRouteKeepsHealthyIPv4Evidence(t *testing.T) {
 			return answerObservation([]netip.Addr{netip.MustParseAddr("11.0.0.1")}), nil
 		},
 		measure: func(ctx context.Context, domain string, address netip.Addr, timeout time.Duration) (AddressMeasurement, error) {
-			return probe.Measure(ctx, domain, address, timeout)
+			return probe.Measure(ctx, domain, address, timeout, EngineProfileLegacy)
 		},
 	}
 	options := stubScanOptions(t, deployment, scanFixtureDomain, "second.example.test")
@@ -144,18 +144,22 @@ func TestDeploymentHelperNoRouteKeepsHealthyIPv4Evidence(t *testing.T) {
 
 // Distinct connect and TLS times are driven by the helper's own socket and
 // TLS operations through a controlled clock: the first attempt connects in
-// 101 ms and gets a TLS alert, the retry connects in 7 ms and handshakes in
-// 13 ms. The reported pair must belong to the successful retry attempt.
+// 101 ms and gets a TLS alert, the TLS 1.2 attribution attempt connects in
+// 9 ms and completes at TLS 1.3 without deciding the gate, and the bounded
+// P-256 attribution attempt connects in 7 ms and handshakes in 13 ms. The
+// reported pair must belong to that deciding attempt.
 const retryTimingPrefix = `import socket as _socket
 import ssl as _ssl
 import time as _time
+if not hasattr(_ssl.SSLSocket, "get_unverified_chain"):
+    _ssl.SSLSocket.get_unverified_chain = lambda self: []
 
 class _Clock:
     now = 0.0
 
 _clock = _Clock()
 _time.monotonic = lambda: _clock.now
-_connect_times = [0.101, 0.007]
+_connect_times = [0.101, 0.009, 0.007]
 _connect_index = [0]
 _wrap_index = [0]
 
@@ -177,8 +181,21 @@ class _FakeTLSSock:
         return "h2"
     def getpeercert(self):
         return {"subject": "fixture"}
+    def get_unverified_chain(self):
+        return [b"x" * 1200]
     def close(self):
         pass
+
+class _FakeBioStream:
+    def __init__(self, outgoing):
+        self._outgoing = outgoing
+    def do_handshake(self):
+        # Minimal ClientHello advertising the hybrid group, so the helper can
+        # observe the offer of the effective context without a socket.
+        self._outgoing.write(bytes.fromhex(
+            "16030100390100003503030000000000000000000000000000000000"
+            "00000000000000000000000000000000000213010100000a000a0006000411ec001d"
+        ))
 
 class _FakeContext:
     minimum_version = None
@@ -186,6 +203,8 @@ class _FakeContext:
         pass
     def set_ecdh_curve(self, curve):
         pass
+    def wrap_bio(self, incoming, outgoing, server_hostname=None):
+        return _FakeBioStream(outgoing)
     def wrap_socket(self, sock, server_hostname=None):
         attempt = _wrap_index[0]
         _wrap_index[0] += 1
@@ -201,30 +220,35 @@ _ssl.create_default_context = lambda: _FakeContext()
 
 func TestDeploymentHelperRetryTimingComesFromSelectedAttempt(t *testing.T) {
 	raw, code := runDeploymentScriptSource(t, retryTimingPrefix+deploymentProbeSource,
-		[]string{"measure", scanFixtureDomain, "11.0.0.1", "443", "5000"}, nil, "")
+		[]string{"measure", scanFixtureDomain, "11.0.0.1", "443", "legacy", "5000"}, nil, "")
 	if code != 0 {
 		t.Fatalf("retry helper exit=%d stdout=%q", code, raw)
 	}
 	trimmed := strings.TrimSpace(raw)
 	if !strings.Contains(trimmed, `"connect_ms":7`) || !strings.Contains(trimmed, `"tls_ms":13`) ||
-		strings.Contains(trimmed, `"connect_ms":101`) {
-		t.Fatalf("retry helper reply = %s, want the retry attempt's connect 7 and tls 13", trimmed)
+		strings.Contains(trimmed, `"connect_ms":101`) || strings.Contains(trimmed, `"connect_ms":9`) {
+		t.Fatalf("retry helper reply = %s, want the deciding attempt's connect 7 and tls 13", trimmed)
 	}
 	address := netip.MustParseAddr("11.0.0.1")
 	measurement, err := parseMeasureReply([]byte(trimmed), address)
 	if err != nil {
 		t.Fatalf("parse retry reply: %v", err)
 	}
-	if measurement.Status != "tls_failed" || measurement.Attempts != 2 || measurement.ConnectMS == nil || *measurement.ConnectMS != 7 ||
-		measurement.TLSMS == nil || *measurement.TLSMS != 13 || !measurement.CurveInconclusive || !measurement.NegotiationMeasured {
-		t.Fatalf("retry measurement = %+v, want attempts=2 connect=7 tls=13", measurement)
+	if measurement.Status != "tls_failed" || measurement.Failure != "curve_incompatible" ||
+		measurement.Attempts != 3 || measurement.ConnectMS == nil || *measurement.ConnectMS != 7 ||
+		measurement.TLSMS == nil || *measurement.TLSMS != 13 || measurement.CurveInconclusive ||
+		!measurement.NegotiationMeasured || measurement.X25519 || measurement.Curve != "P-256" {
+		t.Fatalf("retry measurement = %+v, want attempts=3 connect=7 tls=13 from the deciding attribution attempt", measurement)
 	}
 	if total, ok := totalDuration(measurement); !ok || total != 20 {
 		t.Fatalf("retry total duration = %d (ok=%v), want 20, not first connect + retry TLS", total, ok)
 	}
-	result := aggregateCandidate(scanFixtureDomain, "US", "US", 714, 714, "whole duration", []AddressMeasurement{measurement}, []netip.Addr{netip.MustParseAddr("11.0.0.1")}, nil)
+	result := aggregateCandidate(scanFixtureDomain, candidateGeo{serverCountry: "US", candCountry: "US", serverASN: 714, candASN: 714, reason: "whole duration"}, []AddressMeasurement{measurement}, []netip.Addr{netip.MustParseAddr("11.0.0.1")}, nil, EngineProfileLegacy)
 	if result.RTTMS == nil || *result.RTTMS != 20 {
 		t.Fatalf("aggregate rtt_ms = %v, want the same-attempt wire total 20", result.RTTMS)
+	}
+	if result.Compatibility != CompatibilityProtocolIncompatible || result.Status != "tls_failed" {
+		t.Fatalf("aggregate classification = %q/%q, want a conclusive protocol rejection", result.Status, result.Compatibility)
 	}
 	wire, err := json.Marshal(result)
 	if err != nil {

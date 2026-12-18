@@ -20,7 +20,7 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 		},
 	}
 	before := time.Now().UTC().Add(-time.Second)
-	report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), stubScanOptions(t, deployment, scanFixtureDomain, scanFixtureRejected))
+	report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), stubScanOptions(t, deployment, scanFixtureDomain, scanFixtureUnresolved))
 	if err != nil {
 		t.Fatalf("ScanSNI: %v", err)
 	}
@@ -66,18 +66,18 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 		t.Fatalf("address observation = %+v, want native server-side connect/tls observations", observation)
 	}
 
-	rejected, rejectedFound := byDomain[scanFixtureRejected]
-	if !rejectedFound || rejected.Status != "rejected_geo_mismatch" {
-		t.Fatalf("rejected candidate = %+v, want a geo rejection", rejected)
+	unprobed, unprobedFound := byDomain[scanFixtureUnresolved]
+	if !unprobedFound || unprobed.Status != "dns_failed" || unprobed.Compatibility != "" {
+		t.Fatalf("unresolved candidate = %+v, want a dns_failed result outside the compatibility vocabulary", unprobed)
 	}
-	if rejected.SampleCount != 0 {
-		t.Fatalf("rejected candidate SampleCount = %d, want 0 (never probed)", rejected.SampleCount)
+	if unprobed.SampleCount != 0 {
+		t.Fatalf("unresolved candidate SampleCount = %d, want 0 (never probed)", unprobed.SampleCount)
 	}
-	if rejected.NegotiationMeasured || rejected.RTTMS != nil || len(rejected.Addresses) != 0 {
-		t.Fatalf("never-probed candidate carries measurement evidence: %+v", rejected)
+	if unprobed.NegotiationMeasured || unprobed.RTTMS != nil || len(unprobed.Addresses) != 0 {
+		t.Fatalf("never-probed candidate carries measurement evidence: %+v", unprobed)
 	}
-	if strings.TrimSpace(rejected.Reason) == "" {
-		t.Fatal("rejected candidate must carry its rejection reason")
+	if strings.TrimSpace(unprobed.Reason) == "" {
+		t.Fatal("unresolved candidate must carry its resolution failure reason")
 	}
 
 	raw, err := json.Marshal(report)
@@ -135,7 +135,7 @@ func TestScanSNIReportCarriesMeasurementEvidence(t *testing.T) {
 			if _, err := time.Parse(time.RFC3339Nano, addr.MeasuredAt); err != nil {
 				t.Fatalf("json measured_at = %q, want RFC 3339: %v", addr.MeasuredAt, err)
 			}
-		case scanFixtureRejected:
+		case scanFixtureUnresolved:
 			if res.SampleCount != nil {
 				t.Fatalf("json sample_count for %s = %d, want omitted for a never-probed candidate", res.Domain, *res.SampleCount)
 			}

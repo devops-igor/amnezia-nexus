@@ -167,7 +167,7 @@ func TestRankScanResults_DirectProductionSort(t *testing.T) {
 		{Domain: "high-score-slow.com", Status: "ok", ProximityScore: 100, RTTMS: int64Ptr(80)},
 		{Domain: "high-score-fast.com", Status: "ok", ProximityScore: 100, RTTMS: int64Ptr(20)},
 		{Domain: "mid-score.com", Status: "ok", ProximityScore: 80, RTTMS: int64Ptr(30)},
-		{Domain: "a-failed.com", Status: "rejected_geo_mismatch"},
+		{Domain: "a-failed.com", Status: "rejected_destination"},
 	}
 
 	RankScanResults(input)

@@ -85,7 +85,7 @@ func TestScanSNIReportsActualProbeAttempts(t *testing.T) {
 
 	t.Run("never probed candidate omits count", func(t *testing.T) {
 		deployment := &stubDeployment{}
-		report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), stubScanOptions(t, deployment, scanFixtureDomain, scanFixtureRejected))
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), stubScanOptions(t, deployment, scanFixtureDomain, scanFixtureUnresolved))
 		if err != nil {
 			t.Fatalf("ScanSNI: %v", err)
 		}
@@ -103,7 +103,7 @@ func TestScanSNIReportsActualProbeAttempts(t *testing.T) {
 			t.Fatalf("unmarshal report: %v", err)
 		}
 		for _, res := range decoded.Results {
-			if res.Domain == scanFixtureRejected && res.SampleCount != nil {
+			if res.Domain == scanFixtureUnresolved && res.SampleCount != nil {
 				t.Fatalf("never-probed candidate sample_count = %d, want omitted", *res.SampleCount)
 			}
 		}
