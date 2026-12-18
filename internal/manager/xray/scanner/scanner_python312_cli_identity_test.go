@@ -297,6 +297,7 @@ const (
 	cliALPNBoundaryMeasured
 	cliALPNBoundaryFallbackUnproven
 	cliALPNBoundaryFallbackNoALPN
+	cliALPNBoundaryTruncated
 )
 
 // TestHelperPython312CLIALPNUnprovenOutputStaysInconclusive drives the shipped
@@ -481,7 +482,7 @@ func TestHelperPython312CLIALPNUnprovenOutputStaysInconclusive(t *testing.T) {
 				huge := strings.Repeat("A", 2*1024*1024+1024)
 				return replaceOnce(t, base, "-----BEGIN CERTIFICATE-----\n", "-----BEGIN CERTIFICATE-----\n"+huge+"\n")
 			},
-			want: cliALPNBoundaryInconclusive,
+			want: cliALPNBoundaryTruncated,
 		},
 		{
 			name:   "valid first frame h2 with conflicting post-fence stdout and stderr stays measured",
@@ -554,6 +555,26 @@ func TestHelperPython312CLIALPNUnprovenOutputStaysInconclusive(t *testing.T) {
 				if row.Status != "tls_failed" || row.Compatibility != CompatibilityProtocolIncompatible || !row.Compatibility.Rejected() ||
 					report.Outcome != OutcomeNoCompatibleTarget {
 					t.Fatalf("row = %+v outcome = %s, want the explicit no-ALPN outcome to stay a conclusive rejection", row, report.Outcome)
+				}
+			case cliALPNBoundaryTruncated:
+				// Reaching the collector's retained prefix bound makes the
+				// exchange inconclusive even beside a healthy fallback: the
+				// terminal unavailable observation carries one established
+				// attempt, no chain, ALPN, timing or negotiation evidence and
+				// makes no second handshake.
+				if measurement.CertChainBytes != nil || measurement.Status != "tls_failed" || measurement.Failure != "tls_unavailable" ||
+					measurement.NegotiationMeasured || measurement.TLS13 || measurement.ALPN != "" || measurement.ALPNH2 ||
+					measurement.Attempts != 1 || measurement.TLSMS != nil {
+					t.Fatalf("measurement = %+v, want the terminal unavailable result from a capped collector prefix", measurement)
+				}
+				if total.Load() != 0 {
+					t.Fatalf("peer saw %d fallback handshakes, want none after a capped collector prefix", total.Load())
+				}
+				row, report := python312Row(t, EngineProfileLegacy, measurement)
+				if row.Status != "tls_failed" || row.Compatibility != CompatibilityUnknownCapability || row.Compatibility.Rejected() ||
+					report.Outcome != OutcomeFailed || row.CertChainBytes != nil || row.NegotiationMeasured || row.ALPN != "" ||
+					row.TLS13 || row.RTTMS != nil {
+					t.Fatalf("row = %+v outcome = %s, want an inconclusive unknown capability row without TLS evidence", row, report.Outcome)
 				}
 			default:
 				if measurement.CertChainBytes != nil || measurement.Status != "tls_failed" || measurement.Failure != "tls_unavailable" ||

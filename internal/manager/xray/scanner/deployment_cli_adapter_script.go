@@ -18,6 +18,11 @@ RETAINED_PREFIX_BYTES = 2 * 1024 * 1024
 # response is not observable, so this result is terminal and supplies no TLS
 # evidence.
 CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED = object()
+# Distinct internal marker returned when the collector's retained stdout prefix
+# reached RETAINED_PREFIX_BYTES. The exchange was not observed completely (a
+# later fatal alert, server record or request may have been discarded), so it
+# is inconclusive and terminal: never a measurement dict and not None.
+CLI_EXCHANGE_TRUNCATED = object()
 ALPN_SELECTION_BYTES = tuple(protocol.encode("ascii") for protocol in OFFERED_ALPN_PROTOCOLS)
 ALPN_RENDERED_LINES = {protocol: "ALPN protocol: " + protocol for protocol in OFFERED_ALPN_PROTOCOLS}
 ALPN_RENDERED_LINES[""] = "No ALPN negotiated"
@@ -552,7 +557,9 @@ def run_openssl_stream(argv, budget):
     # Run the host openssl client with stdout on a pseudo-terminal so its line
     # output streams with an observed timestamp for each line; stderr stays
     # separate. The child is killed and reaped at the budget, the retained
-    # prefix is bounded, and only complete lines are kept as evidence.
+    # prefix is bounded, and only complete lines are kept as evidence. The
+    # caller receives whether the bound was reached: a truncated exchange is
+    # incomplete evidence and stays inconclusive.
     # stdin stays open until the first summary frame completes, then closes so
     # the client performs its ordinary bounded shutdown: a valid exchange must
     # still reach a genuine zero exit before the deadline, and a child killed or
@@ -560,7 +567,7 @@ def run_openssl_stream(argv, budget):
     try:
         master, slave = pty.openpty()
     except OSError:
-        return None, None, False, []
+        return None, None, False, [], False
     start = time.monotonic()
     deadline = start + budget
     try:
@@ -568,7 +575,7 @@ def run_openssl_stream(argv, budget):
     except OSError:
         os.close(master)
         os.close(slave)
-        return None, None, False, []
+        return None, None, False, [], False
     os.close(slave)
     lines = []
     pending = b""
@@ -643,8 +650,8 @@ def run_openssl_stream(argv, budget):
         os.close(master)
     connect_at = initial_connected_stamp(lines)
     if timed_out:
-        return connect_at, None, True, lines
-    return connect_at, process.returncode, False, lines
+        return connect_at, None, True, lines, capped
+    return connect_at, process.returncode, False, lines, capped
 
 
 def openssl_profile_exchange(host, address, port, deadline, profile):
@@ -656,9 +663,12 @@ def openssl_profile_exchange(host, address, port, deadline, profile):
     # the client reached a TCP connection, so a client that cannot even
     # configure the profile offer is not counted as a failed exchange. A
     # complete inbound CertificateRequest in the retained trace returns the
-    # distinct unsupported marker even after a non-zero exit, a timeout or
-    # without a complete frame, before the connected-timeout and fallback
-    # decisions.
+    # distinct unsupported marker even after a non-zero exit, a timeout, a
+    # truncated prefix or without a complete frame, before the truncation,
+    # connected-timeout and fallback decisions. Reaching the collector's
+    # retained stdout bound otherwise returns the distinct truncated marker:
+    # the exchange was not observed completely, so it supplies no measurement
+    # and makes no fallback handshake.
     spec = OPENSSL_PROFILE_OFFERS.get(profile)
     executable = shutil.which("openssl")
     budget = deadline - time.monotonic() - 0.05
@@ -668,13 +678,15 @@ def openssl_profile_exchange(host, address, port, deadline, profile):
     argv = [executable, "s_client", "-msg", "-connect", target, "-servername", host,
             "-verify_hostname", host, "-verify_return_error", "-showcerts", "-nameopt", "RFC2253",
             "-alpn", ",".join(OFFERED_ALPN_PROTOCOLS), "-tls1_3", "-groups", spec["argv"]]
-    connect_at, returncode, timed_out, lines = run_openssl_stream(argv, budget)
+    connect_at, returncode, timed_out, lines, capped = run_openssl_stream(argv, budget)
     if connect_at is None:
         return False, timed_out, None, None
     connect_ms = max(0, int(round(connect_at * 1000)))
-    if timed_out or returncode != 0:
+    if capped or timed_out or returncode != 0:
         if parse_openssl_trace(lines, host, profile) is CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED:
             return True, False, connect_ms, CLIENT_CERTIFICATE_REQUEST_UNSUPPORTED
+        if capped:
+            return True, False, connect_ms, CLI_EXCHANGE_TRUNCATED
         return True, timed_out, connect_ms, None
     return True, False, connect_ms, parse_openssl_exchange(lines, host, profile)
 `

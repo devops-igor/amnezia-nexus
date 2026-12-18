@@ -642,6 +642,15 @@ def measure(host, address_text, port_text, profile, timeout_text):
             # handshake is made for this address.
             emit(record_failure(reply, {"failure": "tls_unavailable", "connected": True, "connect_ms": connect_ms}, attempts))
             return 0
+        if measured is CLI_EXCHANGE_TRUNCATED:
+            # The bounded collector reached its retained stdout limit, so the
+            # exchange was not observed completely (a later fatal alert, server
+            # record or request may have been discarded). It is inconclusive:
+            # report the existing unavailable observation with the one
+            # established attempt and make no further exchange or attribution
+            # handshake for this address.
+            emit(record_failure(reply, {"failure": "tls_unavailable", "connected": True, "connect_ms": connect_ms}, attempts))
+            return 0
         if measured is not None:
             reply["connect_ms"] = measured["connect_ms"]
             curve = "X25519" if profile == "legacy" else None
