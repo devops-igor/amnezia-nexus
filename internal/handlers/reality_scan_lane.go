@@ -88,18 +88,56 @@ func newScanSSHLane(
 	}
 	gen := &scanSSHGeneration{id: 1, client: client, raw: raw, gate: ssh.NewSessionGate(1), endpoint: endpoint}
 	lane := &scanSSHLane{h: h, server: server, current: gen}
-	capabilityProbe, _ := lane.deploymentProbe().(scanner.HostCapabilityProbe)
-	lane.capability = scanner.BeginHostCapabilityObservation(ctx, configuredProfile, timeout, capabilityProbe)
-	excluded, unsupported, err := h.scanExclusions(ctx, endpoint.Addr(), lane.generationProbe(gen))
+	report, err := lane.establishScanStart(ctx, configuredProfile, timeout)
+	if report != nil || err != nil {
+		return nil, report, err
+	}
+	return lane, nil, nil
+}
+
+// establishScanStart performs the one bounded capability observation and
+// resolves complete managed exclusions before any candidate is admitted. When
+// an inconclusive preflight retires the initial transport generation, the
+// permitted same-endpoint replacement rebuilds those exclusions once.
+func (l *scanSSHLane) establishScanStart(
+	ctx context.Context,
+	configuredProfile string,
+	timeout time.Duration,
+) (*scanner.ScanReport, error) {
+	gen := l.current
+	probe, _ := l.deploymentProbe().(scanner.HostCapabilityProbe)
+	l.capability = scanner.BeginHostCapabilityObservation(ctx, configuredProfile, timeout, probe)
+	if err := l.resolveGenerationExclusions(ctx, gen); err != nil {
+		if !gen.gate.Retired() || ctx.Err() != nil {
+			gen.close()
+			return l.managedInventoryFailureReport(), nil
+		}
+		if _, recoverErr := l.recoverGeneration(ctx, gen); recoverErr != nil {
+			if errors.Is(recoverErr, ssh.ErrProviderAbsent) {
+				return nil, recoverErr
+			}
+			return l.managedInventoryFailureReport(), nil
+		}
+	}
+	return nil, nil
+}
+
+func (l *scanSSHLane) managedInventoryFailureReport() *scanner.ScanReport {
+	report := scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable")
+	report.HostCapability = l.capability.Snapshot()
+	return report
+}
+
+// resolveGenerationExclusions resolves the complete managed inventory view on
+// one transport generation and records it before any candidate is admitted.
+func (l *scanSSHLane) resolveGenerationExclusions(ctx context.Context, gen *scanSSHGeneration) error {
+	excluded, unsupported, err := l.h.scanExclusions(ctx, gen.endpoint.Addr(), l.generationProbe(gen))
 	if err != nil {
-		gen.close()
-		report := scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable")
-		report.HostCapability = lane.capability.Snapshot()
-		return nil, report, nil
+		return err
 	}
 	gen.excluded = excluded
 	gen.unsupported = unsupported
-	return lane, nil, nil
+	return nil
 }
 
 func (l *scanSSHLane) deploymentProbe() scanner.DeploymentProbe {
@@ -421,8 +459,7 @@ func (l *scanSSHLane) replacementTransport(ctx context.Context, client *ssh.Clie
 }
 
 func (l *scanSSHLane) applyReplacementExclusions(ctx context.Context, replacement *scanSSHGeneration) error {
-	excluded, unsupported, err := l.h.scanExclusions(ctx, replacement.endpoint.Addr(), l.generationProbe(replacement))
-	if err != nil {
+	if err := l.resolveGenerationExclusions(ctx, replacement); err != nil {
 		if errors.Is(err, ssh.ErrProviderAbsent) {
 			return err
 		}
@@ -431,8 +468,6 @@ func (l *scanSSHLane) applyReplacementExclusions(ctx context.Context, replacemen
 		}
 		return fmt.Errorf("%w: recovery managed inventory unavailable", scanner.ErrDeploymentProbeUnavailable)
 	}
-	replacement.excluded = excluded
-	replacement.unsupported = unsupported
 	return nil
 }
 
@@ -448,6 +483,7 @@ func (l *scanSSHLane) installReplacement(ctx context.Context, replacement *scanS
 	}
 	l.current = replacement
 	l.mu.Unlock()
+	l.capability.FenceTransportGeneration(fmt.Sprint(replacement.id))
 	return replacement, nil
 }
 

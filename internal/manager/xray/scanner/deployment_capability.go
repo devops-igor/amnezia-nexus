@@ -793,6 +793,27 @@ func (t *HostCapabilityTracker) wrapAdmission(admit func(context.Context) (Candi
 func (t *HostCapabilityTracker) markTransportGenerationChanged() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.invalidateObservedLocked()
+}
+
+// FenceTransportGeneration fences the observation against the generation that
+// became current after a guarded replacement. A positive observed on an earlier
+// generation is invalidated even when candidate admission fails afterwards and
+// only an error response is written; an observation from the same generation
+// or an already-unknown report is left unchanged.
+func (t *HostCapabilityTracker) FenceTransportGeneration(generation string) {
+	if t == nil || generation == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.generation == "" || t.generation == generation {
+		return
+	}
+	t.invalidateObservedLocked()
+}
+
+func (t *HostCapabilityTracker) invalidateObservedLocked() {
 	if t.generationChanged || t.report.Status != HostCapabilityStatusObserved {
 		return
 	}

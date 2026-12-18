@@ -35,3 +35,61 @@ func TestCapabilityBeginObservationAPI(t *testing.T) {
 		t.Fatalf("configured profile = %q, want the normalized default legacy profile", snap.ConfiguredProfile)
 	}
 }
+
+func TestHostCapabilityTrackerFenceTransportGeneration(t *testing.T) {
+	observedAt := time.Now().UTC()
+	observed := buildHostCapabilityReport(EngineProfileLegacy, HostCapabilityObservation{
+		PythonProbe:       capabilityPythonProbeOK,
+		NativeChainAPI:    true,
+		NativeTLS13X25519: capabilityCLIGroupOffered,
+	}, nil, observedAt)
+	newObservedTracker := func(generation string) *HostCapabilityTracker {
+		return &HostCapabilityTracker{
+			configuredProfile: EngineProfileLegacy,
+			observedAt:        observedAt,
+			generation:        generation,
+			report:            observed,
+		}
+	}
+
+	var nilTracker *HostCapabilityTracker
+	nilTracker.FenceTransportGeneration("gen-2")
+
+	same := newObservedTracker("gen-1")
+	same.FenceTransportGeneration("")
+	same.FenceTransportGeneration("gen-1")
+	if snap := same.Snapshot(); snap.Status != HostCapabilityStatusObserved ||
+		snap.ConfiguredState != ProfileAvailabilityMeasurable ||
+		snap.Python3 == nil || snap.Reason != "" {
+		t.Fatalf("same-generation snapshot = %+v, want the observed positive unchanged", snap)
+	}
+
+	changed := newObservedTracker("gen-1")
+	changed.FenceTransportGeneration("gen-2")
+	snap := changed.Snapshot()
+	if snap.Status != HostCapabilityStatusUnknown ||
+		snap.Reason != CapabilityReasonTransportGenerationChanged ||
+		snap.ConfiguredState != ProfileAvailabilityUnknown ||
+		snap.Python3 != nil || snap.CLIOpenSSL != nil || snap.ChainMechanism != "" {
+		t.Fatalf("changed-generation snapshot = %+v, want unknown %s with observed facts withheld",
+			snap, CapabilityReasonTransportGenerationChanged)
+	}
+	for _, profile := range []string{EngineProfileLegacy, EngineProfileModernPQ} {
+		if got := snap.Availability[profile]; got.State != ProfileAvailabilityUnknown ||
+			got.Reason != CapabilityReasonTransportGenerationChanged {
+			t.Fatalf("%s availability = %+v, want unknown %s", profile, got, CapabilityReasonTransportGenerationChanged)
+		}
+	}
+
+	unknown := &HostCapabilityTracker{
+		configuredProfile: EngineProfileLegacy,
+		observedAt:        observedAt,
+		generation:        "gen-1",
+		report:            unknownHostCapabilityReport(EngineProfileLegacy, CapabilityReasonObservationTimeout, observedAt),
+	}
+	unknown.FenceTransportGeneration("gen-2")
+	if snap := unknown.Snapshot(); snap.Status != HostCapabilityStatusUnknown ||
+		snap.Reason != CapabilityReasonObservationTimeout {
+		t.Fatalf("unknown snapshot = %+v, want the existing observation_timeout preserved", snap)
+	}
+}
