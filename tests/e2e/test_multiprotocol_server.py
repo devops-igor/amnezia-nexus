@@ -49,9 +49,23 @@ def _sni_ok_result(domain: str, **overrides: Any) -> Dict[str, Any]:
         "x25519": True,
         "alpn": "h2",
         "alpn_h2": True,
-        "passed_geo_filter": True,
+        "compatibility": "compatible",
+        "engine_profile": "legacy",
+        "cert_chain_bytes": 1200,
         "sample_count": 1,
         "reason": "country match (US)",
+    }
+    result.update(overrides)
+    return result
+
+
+def _sni_classified_result(
+    domain: str, status: str, compatibility: str, reason: str, **overrides: Any
+) -> Dict[str, Any]:
+    """Build one classified candidate using the landed compatibility vocabulary."""
+    result: Dict[str, Any] = {
+        "domain": domain, "status": status, "compatibility": compatibility,
+        "sample_count": 1, "reason": reason,
     }
     result.update(overrides)
     return result
@@ -416,42 +430,33 @@ def test_reality_sni_scanner_ui_flow(
 
     scanned_at = _utc_now_iso()
     mock_candidates = {
-        "scope": "ssh_tunneled_proximity",
+        "scope": "deployment_host_native",
         "outcome": "partial",
+        "engine_profile": "legacy",
         "scanned_at": scanned_at,
         "server_ip": "198.51.100.1",
         "server_country": "US",
         "server_asn": 714,
         "results": [
             _sni_ok_result("ok-one.example.net"),
-            _sni_ok_result("ok-two.example.net", rtt_ms=26, country="DE", asn=15169),
+            _sni_ok_result(
+                "ok-two.example.net", rtt_ms=26, country="DE", asn=15169,
+                reason="server country=US (AS714), candidate country=DE (AS15169), non-CDN ASN",
+            ),
+            _sni_classified_result(
+                "bad-tls.example.net", "tls_failed", "protocol_incompatible",
+                "requires ALPN h2 negotiation",
+                rtt_ms=22, country="US", asn=714, tls13=True, x25519=True,
+                alpn="http/1.1", alpn_h2=False, negotiation_measured=True,
+            ),
             {
-                "domain": "bad-tls.example.net",
-                "status": "tls_failed",
-                "rtt_ms": 22,
-                "country": "US",
-                "asn": 714,
-                "tls13": True,
-                "x25519": True,
-                "alpn": "http/1.1",
-                "alpn_h2": False,
-                "negotiation_measured": True,
-                "sample_count": 1,
-                "reason": "requires ALPN h2 negotiation",
+                "domain": "destination-rejected.example.net",
+                "status": "rejected_destination",
+                "reason": "destination address is not permitted",
             },
-            {
-                "domain": "geo-rejected.example.net",
-                "status": "rejected_geo_mismatch",
-                "country": "NL",
-                "asn": 12345,
-                "reason": "candidate IP not found in GeoDB",
-            },
-            {
-                "domain": "timeout.example.net",
-                "status": "tls_failed",
-                "sample_count": 1,
-                "reason": "tcp dial failed",
-            },
+            _sni_classified_result(
+                "timeout.example.net", "tls_failed", "transport_failure", "tcp dial failed",
+            ),
         ],
     }
 
@@ -506,8 +511,9 @@ def test_reality_sni_scanner_ui_flow(
         )
 
         # Evidence metadata and every rejection reason are shown.
-        expect(region).to_contain_text("Measured from the deployment host over SSH")
-        expect(region).to_contain_text("observed duration includes SSH transport overhead")
+        expect(region).to_contain_text("Measured natively on the deployment host")
+        expect(region).to_contain_text("connect and TLS durations are observed there")
+        expect(region).not_to_contain_text("Measured from the panel host")
         # Probe counts are per candidate: a probed row states its own count and a
         # never-probed row says it was not measured; the report meta carries no
         # aggregate count that could read as per-candidate.
@@ -518,7 +524,8 @@ def test_reality_sni_scanner_ui_flow(
         expect(region).to_contain_text("2 compatible, 2 rejected, 1 inconclusive")
         expect(region.locator("time")).to_have_attribute("datetime", scanned_at)
         expect(region).to_contain_text("requires ALPN h2 negotiation")
-        expect(region).to_contain_text("candidate IP not found in GeoDB")
+        expect(region).to_contain_text("candidate country=DE (AS15169)")
+        expect(region).to_contain_text("destination address is not permitted")
         expect(region).to_contain_text("tcp dial failed")
         expect(region).to_contain_text("Duration: Not measured")
 
@@ -602,9 +609,8 @@ def test_reality_sni_scan_evidence_states(
 
         # No candidates tested.
         state["body"] = {
-            "scope": "ssh_tunneled_proximity",
-            "scanned_at": _utc_now_iso(),
-            "server_ip": "198.51.100.1",
+            "outcome": "unavailable",
+            "reason": "no_authorized_targets",
             "results": [],
         }
         scan_btn.click()
@@ -617,52 +623,54 @@ def test_reality_sni_scan_evidence_states(
 
         # All tested candidates definitively rejected.
         state["body"] = {
-            "scope": "ssh_tunneled_proximity",
+            "scope": "deployment_host_native",
             "outcome": "no-compatible-target",
+            "engine_profile": "legacy",
             "scanned_at": _utc_now_iso(),
             "server_ip": "198.51.100.1",
+            "server_country": "US",
+            "server_asn": 714,
             "results": [
-                {
-                    "domain": "geo-rejected.example.net",
-                    "status": "rejected_geo_mismatch",
-                    "reason": "candidate IP not found in GeoDB",
-                },
-                {
-                    "domain": "tls-failed.example.net",
-                    "status": "tls_failed",
-                    "rtt_ms": 31,
-                    "negotiation_measured": True,
-                    "tls13": True,
-                    "x25519": False,
-                    "alpn": "h2",
-                    "alpn_h2": True,
-                    "sample_count": 1,
-                    "reason": "requires X25519 key exchange",
-                },
+                _sni_classified_result(
+                    "cert-failed.example.net", "tls_failed", "certificate_failure",
+                    "tls handshake failed: certificate verification failed",
+                    cert_failure_kind="hostname",
+                ),
+                _sni_classified_result(
+                    "tls-failed.example.net", "tls_failed", "protocol_incompatible",
+                    "requires X25519 key exchange",
+                    rtt_ms=31, negotiation_measured=True, tls13=True, x25519=False,
+                    alpn="h2", alpn_h2=True,
+                ),
             ],
         }
         scan_btn.click()
         expect(region).to_have_attribute("data-state", "all_rejected")
         expect(region).to_contain_text("0 compatible, 2 rejected, 0 inconclusive")
-        expect(region).to_contain_text("candidate IP not found in GeoDB")
+        expect(region).to_contain_text("Compatibility: Certificate failure (hostname mismatch)")
+        expect(region).to_contain_text("Compatibility: Protocol incompatible")
+        expect(region).to_contain_text("tls handshake failed: certificate verification failed")
         expect(region).to_contain_text("requires X25519 key exchange")
+        expect(region).to_contain_text("Country and ASN are descriptive metadata")
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
         expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
         expect(sni_input).to_have_value("typed.example.com")
 
         # Every candidate inconclusive: temporary failures are never rejected.
         state["body"] = {
-            "scope": "ssh_tunneled_proximity",
+            "scope": "deployment_host_native",
             "outcome": "failed",
+            "engine_profile": "legacy",
             "scanned_at": _utc_now_iso(),
             "server_ip": "198.51.100.1",
             "results": [
-                {
-                    "domain": "timeout.example.net",
-                    "status": "tls_failed",
-                    "sample_count": 1,
-                    "reason": "tcp dial failed",
-                },
+                _sni_classified_result(
+                    "timeout.example.net", "tls_failed", "transport_failure", "tcp dial failed",
+                ),
+                _sni_classified_result(
+                    "unknown-capability.example.net", "measurement_unavailable",
+                    "unknown_capability", "presented certificate chain size was not measured",
+                ),
                 {
                     "domain": "dns-failed.example.net",
                     "status": "dns_failed",
@@ -672,16 +680,15 @@ def test_reality_sni_scan_evidence_states(
         }
         scan_btn.click()
         expect(region).to_have_attribute("data-state", "inconclusive")
-        expect(region).to_contain_text("0 compatible, 0 rejected, 2 inconclusive")
+        expect(region).to_contain_text("0 compatible, 0 rejected, 3 inconclusive")
         expect(region).to_contain_text("No candidate was conclusively measured")
+        expect(region).to_contain_text("Compatibility: Transport failure")
+        expect(region).to_contain_text("Compatibility: Unknown capability")
         expect(region).to_contain_text("tcp dial failed")
-        expect(
-            modal.locator('#vlessScanResults li[data-domain="timeout.example.net"] .badge')
-        ).to_have_text("Inconclusive")
-        expect(
-            modal.locator('#vlessScanResults li[data-domain="dns-failed.example.net"] .badge')
-        ).to_have_text("Inconclusive")
-        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(2)
+        expect(modal.locator('#vlessScanResults li[data-domain="timeout.example.net"] .badge')).to_have_text("Inconclusive")
+        expect(modal.locator('#vlessScanResults li[data-domain="unknown-capability.example.net"] .badge')).to_have_text("Inconclusive")
+        expect(modal.locator('#vlessScanResults li[data-domain="dns-failed.example.net"] .badge')).to_have_text("Inconclusive")
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(3)
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
         expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
         expect(sni_input).to_have_value("typed.example.com")
@@ -706,7 +713,7 @@ def test_reality_sni_scan_evidence_states(
 
         # Stale evidence cannot be selected.
         state["body"] = {
-            "scope": "ssh_tunneled_proximity",
+            "scope": "deployment_host_native",
             "scanned_at": "2020-01-01T00:00:00Z",
             "server_ip": "198.51.100.1",
             "results": [_sni_ok_result("old.example.net")],
@@ -744,7 +751,7 @@ def test_reality_sni_scan_can_be_cancelled(
     expect(modal).to_be_visible()
 
     report = {
-        "scope": "ssh_tunneled_proximity",
+        "scope": "deployment_host_native",
         "scanned_at": _utc_now_iso(),
         "server_ip": "198.51.100.1",
         "results": [_sni_ok_result("ok.example.net")],
