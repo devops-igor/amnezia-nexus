@@ -40,13 +40,49 @@ func scanDeploymentCandidate(parent context.Context, domain string, serverIP net
 	ctx, cancel := context.WithTimeout(parent, opts.Timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return ScanResult{Domain: domain, Status: "canceled", Reason: err.Error()}
+		return canceledByParent(domain, parent, err.Error())
 	}
 	observation, err := opts.Deployment.Resolve(ctx, domain)
 	if err != nil {
 		return classifyResolutionFailure(ctx, parent, domain, err)
 	}
 	return evaluateCandidate(ctx, parent, domain, serverIP, observation, inventoryUnsupported, opts)
+}
+
+// canceledByParent classifies a row canceled before measurement could run. It
+// carries the whole-scan deadline marker only when that parent budget stopped
+// it; an ordinary caller cancellation stays an unmarked canceled row.
+func canceledByParent(domain string, parent context.Context, reason string) ScanResult {
+	return markWholeScanDeadline(ScanResult{Domain: domain, Status: "canceled", Reason: reason}, parent)
+}
+
+// markWholeScanDeadline attaches the non-wire whole-scan deadline marker when
+// the scan parent budget stopped this row. A candidate timer, helper timeout
+// or caller cancellation leaves the result unmarked.
+func markWholeScanDeadline(result ScanResult, parent context.Context) ScanResult {
+	if wholeScanDeadlineExpired(parent) {
+		result.cause = context.DeadlineExceeded
+	}
+	return result
+}
+
+// wholeScanDeadlineExpired reports that the whole-scan parent budget has
+// expired, including the window after its deadline passed but before the
+// timer's cancellation is observed. Only the whole-scan parent is inspected,
+// so a helper timeout, candidate timer or a completed run cannot become a
+// whole-scan deadline stop.
+func wholeScanDeadlineExpired(parent context.Context) bool {
+	if parent == nil {
+		return false
+	}
+	if errors.Is(parent.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	if parent.Err() != nil {
+		return false
+	}
+	deadline, ok := parent.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 func classifyAdmissionFailure(parent context.Context, domain string, err error) ScanResult {
@@ -57,10 +93,10 @@ func classifyAdmissionFailure(parent context.Context, domain string, err error) 
 		return ScanResult{Domain: domain, Status: "measurement_unavailable", Reason: deploymentSessionUnavailableReason}
 	}
 	if parent.Err() != nil {
-		return ScanResult{Domain: domain, Status: "canceled", Reason: parent.Err().Error()}
+		return canceledByParent(domain, parent, parent.Err().Error())
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return ScanResult{Domain: domain, Status: "canceled", Reason: err.Error()}
+		return canceledByParent(domain, parent, err.Error())
 	}
 	return ScanResult{Domain: domain, cause: fmt.Errorf("%w: candidate admission failed", ErrDeploymentProbeUnavailable)}
 }
@@ -135,21 +171,40 @@ func admittedCandidateAddresses(domain string, observation ResolveObservation, e
 
 func measuredCandidate(ctx, parent context.Context, domain string, addresses []netip.Addr, resolvedIPs []string, geo candidateGeo, unsupported []string, opts ScannerOptions) ScanResult {
 	tested := testedCandidateAddresses(addresses)
-	measurements, cause, rejected, canceled := measureDeploymentAddresses(ctx, parent, domain, tested, opts)
+	series, cause, rejected, canceled := measureDeploymentAddresses(ctx, parent, domain, tested, opts)
 	if cause != nil {
 		return ScanResult{Domain: domain, cause: cause}
 	}
 	if rejected {
 		return ScanResult{Domain: domain, Status: "rejected_destination", Reason: errUnsafeDestination.Error()}
 	}
+	measurements := seriesMeasurements(series)
+	summary := summarizeSeries(opts.EngineProfile, series)
 	if canceled {
 		result := canceledCandidateResult(domain, measurements, unsupported, opts.EngineProfile)
 		result.ResolvedIPs = resolvedIPs
+		applyObservationSummary(&result, summary)
+		result.Partial = true
+		if seriesDeadlineStopped(series) {
+			result.cause = context.DeadlineExceeded
+		}
 		return result
 	}
 	result := aggregateCandidate(domain, geo, measurements, addresses, unsupported, opts.EngineProfile)
 	result.ResolvedIPs = resolvedIPs
+	applyObservationSummary(&result, summary)
+	if result.Status == "partial_evidence" {
+		result.Partial = true
+	}
 	return result
+}
+
+func seriesMeasurements(series []addressObservationSeries) []AddressMeasurement {
+	measurements := make([]AddressMeasurement, 0, len(series))
+	for _, entry := range series {
+		measurements = append(measurements, entry.measurement)
+	}
+	return measurements
 }
 
 // testedCandidateAddresses bounds how many admitted addresses one candidate
@@ -202,8 +257,16 @@ func canceledCandidateResult(domain string, measurements []AddressMeasurement, u
 	}
 }
 
+func resolutionAbortCause(err error) bool {
+	return errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ErrDeploymentProbeUnavailable)
+}
+
+func resolutionFailureDeadlineReason(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func classifyResolutionFailure(ctx, parent context.Context, domain string, err error) ScanResult {
-	if errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ErrDeploymentProbeUnavailable) {
+	if resolutionAbortCause(err) {
 		return ScanResult{Domain: domain, cause: err}
 	}
 	if errors.Is(err, ssh.ErrSessionUnavailable) {
@@ -213,10 +276,10 @@ func classifyResolutionFailure(ctx, parent context.Context, domain string, err e
 		return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}
 	}
 	if parent.Err() != nil {
-		return ScanResult{Domain: domain, Status: "canceled", Reason: parent.Err().Error()}
+		return markWholeScanDeadline(ScanResult{Domain: domain, Status: "canceled", Reason: parent.Err().Error()}, parent)
 	}
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}
+	if resolutionFailureDeadlineReason(ctx, err) {
+		return markWholeScanDeadline(ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}, parent)
 	}
 	return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}
 }
@@ -255,33 +318,96 @@ func geoRepresentative(addresses []netip.Addr) netip.Addr {
 	return addresses[0]
 }
 
-func measureDeploymentAddresses(ctx, parent context.Context, domain string, addresses []netip.Addr, opts ScannerOptions) ([]AddressMeasurement, error, bool, bool) {
+// measureDeploymentAddresses measures each admitted address with the bounded
+// observation series, sequentially inside the candidate deadline. It stops at
+// the first address that is rejected, fails the scan, is cut short by the
+// deadline or is canceled. Each address's observations are aggregated into one
+// AddressMeasurement for the existing classification rules, while the raw
+// series carries the observed success rate and durations.
+func measureDeploymentAddresses(ctx, parent context.Context, domain string, addresses []netip.Addr, opts ScannerOptions) ([]addressObservationSeries, error, bool, bool) {
 	deadline, hasDeadline := ctx.Deadline()
-	measurements := make([]AddressMeasurement, 0, len(addresses))
+	planned := opts.ObservationSamples
+	if planned < 1 {
+		planned = observationSamples
+	}
+	series := make([]addressObservationSeries, 0, len(addresses))
 	for _, address := range addresses {
 		// The address handed to the helper is the same literal address that
 		// passed the admission check; it is rechecked here immediately before
 		// the measurement request.
 		if !DestinationAllowed(address, opts.Excluded) {
-			return measurements, nil, true, false
+			return series, nil, true, false
+		}
+		result := measureAddressObservations(ctx, parent, domain, address, deadline, hasDeadline, planned, opts)
+		if len(result.observations) > 0 {
+			series = append(series, addressObservationSeries{
+				measurement:  aggregateObservationSeries(opts.EngineProfile, result.observations),
+				observations: result.observations,
+				incomplete:   result.incomplete,
+				deadlineStop: result.deadlineStop,
+			})
+		}
+		if result.cause != nil {
+			return series, result.cause, false, false
+		}
+		if result.canceled {
+			return series, nil, false, true
+		}
+		if result.stop {
+			return series, nil, false, false
+		}
+	}
+	return series, nil, false, false
+}
+
+type addressSeriesResult struct {
+	observations []AddressMeasurement
+	cause        error
+	canceled     bool
+	stop         bool
+	// incomplete marks a series stopped before its full planned sample count
+	// was observed (interruption, deadline, error or terminal unproven result).
+	incomplete bool
+	// deadlineStop marks a series stopped by the whole-scan deadline.
+	deadlineStop bool
+}
+
+func measureAddressObservations(ctx, parent context.Context, domain string, address netip.Addr, deadline time.Time, hasDeadline bool, planned int, opts ScannerOptions) addressSeriesResult {
+	observations := make([]AddressMeasurement, 0, planned)
+	for performed := 0; performed < planned; performed++ {
+		if wholeScanDeadlineExpired(parent) {
+			// The between-calls stop is the same whole-scan deadline stop even
+			// when the parent timer's cancellation has not been observed yet.
+			observations = append(observations, unissuedInterruption(address, "canceled", "measurement canceled"))
+			return addressSeriesResult{observations: observations, canceled: true, stop: true, incomplete: true, deadlineStop: true}
 		}
 		if parent.Err() != nil {
-			return interruptedMeasurements(measurements, address, "canceled", "measurement canceled", true)
+			observations = append(observations, unissuedInterruption(address, "canceled", "measurement canceled"))
+			return addressSeriesResult{observations: observations, canceled: true, stop: true, incomplete: true}
 		}
 		timeout, ok := remainingMeasureTimeout(opts.Timeout, deadline, hasDeadline)
 		if !ok {
-			return interruptedMeasurements(measurements, address, "unavailable", "deployment-host measurement timed out", false)
+			observations = append(observations, unissuedInterruption(address, "unavailable", "deployment-host measurement timed out"))
+			return addressSeriesResult{observations: observations, stop: true, incomplete: true}
 		}
 		measurement, err := opts.Deployment.Measure(ctx, domain, address, timeout, opts.EngineProfile)
 		if err != nil {
-			return handleMeasurementError(measurements, ctx, parent, address, err)
+			return handleMeasurementError(observations, ctx, parent, address, err)
 		}
 		if !validMeasurementIdentity(address, measurement) {
-			return measurements, fmt.Errorf("%w: helper observation does not match the admitted address", ErrDeploymentProbeUnavailable), false, false
+			return addressSeriesResult{observations: observations, cause: fmt.Errorf("%w: helper observation does not match the admitted address", ErrDeploymentProbeUnavailable), stop: true, incomplete: true}
 		}
-		measurements = append(measurements, measurement)
+		observations = append(observations, measurement)
+		// A terminal unproven observation (the helper cannot perform the
+		// required TLS observation) ends measurement of this address. Its
+		// evidence stays in the series, so a preceding positive sample cannot
+		// turn the address into a recommendation. Other admitted addresses may
+		// still be measured.
+		if terminalUnprovenObservation(measurement) {
+			return addressSeriesResult{observations: observations, incomplete: performed+1 < planned}
+		}
 	}
-	return measurements, nil, false, false
+	return addressSeriesResult{observations: observations}
 }
 
 func remainingMeasureTimeout(configured time.Duration, deadline time.Time, hasDeadline bool) (time.Duration, bool) {
@@ -302,28 +428,31 @@ func validMeasurementIdentity(address netip.Addr, measurement AddressMeasurement
 	return measurement.Address == address.String() && measurement.Origin == OriginDeploymentHost
 }
 
-func interruptedMeasurements(measurements []AddressMeasurement, address netip.Addr, status, reason string, canceled bool) ([]AddressMeasurement, error, bool, bool) {
-	measurements = append(measurements, interruptedAddress(address, status, reason))
-	return measurements, nil, false, canceled
-}
-
-func handleMeasurementError(measurements []AddressMeasurement, ctx, parent context.Context, address netip.Addr, err error) ([]AddressMeasurement, error, bool, bool) {
+func handleMeasurementError(observations []AddressMeasurement, ctx, parent context.Context, address netip.Addr, err error) addressSeriesResult {
 	if errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ErrDeploymentProbeUnavailable) {
-		return measurements, err, false, false
+		return addressSeriesResult{observations: observations, cause: err, stop: true, incomplete: true}
 	}
 	if errors.Is(err, ssh.ErrSessionUnavailable) {
-		return interruptedMeasurements(measurements, address, "unavailable", deploymentSessionUnavailableReason, false)
+		observations = append(observations, interruptedAddress(address, "unavailable", deploymentSessionUnavailableReason))
+		return addressSeriesResult{observations: observations, stop: true, incomplete: true}
+	}
+	if wholeScanDeadlineExpired(parent) {
+		observations = append(observations, interruptedAddress(address, "canceled", "measurement canceled"))
+		return addressSeriesResult{observations: observations, canceled: true, stop: true, incomplete: true, deadlineStop: true}
 	}
 	if parent.Err() != nil {
-		return interruptedMeasurements(measurements, address, "canceled", "measurement canceled", true)
+		observations = append(observations, interruptedAddress(address, "canceled", "measurement canceled"))
+		return addressSeriesResult{observations: observations, canceled: true, stop: true, incomplete: true}
 	}
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		return interruptedMeasurements(measurements, address, "unavailable", "deployment-host measurement timed out", false)
+		observations = append(observations, interruptedAddress(address, "unavailable", "deployment-host measurement timed out"))
+		return addressSeriesResult{observations: observations, stop: true, incomplete: true}
 	}
 	if errors.Is(err, context.Canceled) {
-		return interruptedMeasurements(measurements, address, "canceled", "measurement canceled", true)
+		observations = append(observations, interruptedAddress(address, "canceled", "measurement canceled"))
+		return addressSeriesResult{observations: observations, canceled: true, stop: true, incomplete: true}
 	}
-	return measurements, fmt.Errorf("%w: deployment helper failed", ErrDeploymentProbeUnavailable), false, false
+	return addressSeriesResult{observations: observations, cause: fmt.Errorf("%w: deployment helper failed", ErrDeploymentProbeUnavailable), stop: true, incomplete: true}
 }
 
 func interruptedAddress(address netip.Addr, status, reason string) AddressMeasurement {
@@ -335,6 +464,26 @@ func interruptedAddress(address netip.Addr, status, reason string) AddressMeasur
 		Attempts: 1,
 		Reason:   reason,
 	}
+}
+
+// unissuedInterruption records that the series stopped before another Measure
+// call was issued. It keeps the diagnostic address row without counting a
+// sample or a probe attempt that never happened.
+func unissuedInterruption(address netip.Addr, status, reason string) AddressMeasurement {
+	measurement := interruptedAddress(address, status, reason)
+	measurement.Attempts = 0
+	measurement.UnissuedInterruption = true
+	return measurement
+}
+
+// terminalUnprovenObservation reports a helper failure that declares the
+// required TLS observation could not be performed (for example a below-3.13
+// client-certificate request or truncated deciding exchange). Repeating that
+// address cannot establish its capability, so the series must not measure it
+// again and their aggregated evidence stays unknown rather than positive.
+func terminalUnprovenObservation(measurement AddressMeasurement) bool {
+	return measurement.Status == "tls_failed" &&
+		failureCompatibility[measurement.Failure] == CompatibilityUnknownCapability
 }
 
 func countAttempts(measurements []AddressMeasurement) int {

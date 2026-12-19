@@ -126,11 +126,12 @@ func TestDeploymentScanWorkerPool(t *testing.T) {
 		},
 	}
 	report, err := ScanSNI(ctx, netip.MustParseAddr("127.0.0.1"), ScannerOptions{
-		Concurrency: 2,
-		Timeout:     1 * time.Second,
-		Inventory:   testInventory(t, scanFixtureDomain, "nonexistent.domain.test"),
-		GeoDB:       scanFixtureGeoDB(),
-		Deployment:  deployment,
+		Concurrency:        2,
+		Timeout:            1 * time.Second,
+		Inventory:          testInventory(t, scanFixtureDomain, "nonexistent.domain.test"),
+		GeoDB:              scanFixtureGeoDB(),
+		Deployment:         deployment,
+		ObservationSamples: 1,
 	})
 	if err != nil {
 		t.Fatalf("ScanSNI failed: %v", err)
@@ -159,32 +160,85 @@ func TestDeploymentScanWorkerPool(t *testing.T) {
 	}
 }
 
-func TestRankScanResults_DirectProductionSort(t *testing.T) {
+func rankedResult(domain string, success, observations int, medianMS *int64) ScanResult {
+	return ScanResult{
+		Domain:              domain,
+		Status:              "ok",
+		Compatibility:       CompatibilityCompatible,
+		ObservationCount:    observations,
+		SuccessCount:        success,
+		SuccessRate:         float64(success) / float64(observations),
+		MedianMS:            medianMS,
+		Country:             "US",
+		ASN:                 13335,
+		ProximityScore:      20,
+		NegotiationMeasured: true,
+		TLS13:               true,
+		X25519:              true,
+		ALPN:                "h2",
+		ALPNH2:              true,
+	}
+}
+
+func TestRankScanResults_EvidenceOrderIsProximityIndependent(t *testing.T) {
 	input := []ScanResult{
 		{Domain: "z-failed.com", Status: "dns_failed"},
 		{Domain: "b-failed.com", Status: "tls_failed"},
-		{Domain: "low-score.com", Status: "ok", ProximityScore: 40, RTTMS: int64Ptr(10)},
-		{Domain: "high-score-slow.com", Status: "ok", ProximityScore: 100, RTTMS: int64Ptr(80)},
-		{Domain: "high-score-fast.com", Status: "ok", ProximityScore: 100, RTTMS: int64Ptr(20)},
-		{Domain: "mid-score.com", Status: "ok", ProximityScore: 80, RTTMS: int64Ptr(30)},
 		{Domain: "a-failed.com", Status: "rejected_destination"},
+		rankedResult("slower-full.example", 3, 3, int64Ptr(80)),
+		rankedResult("faster-sample.example", 2, 3, int64Ptr(5)),
+		rankedResult("same-rate-slow.example", 3, 3, int64Ptr(90)),
+		rankedResult("same-rate-fast.example", 3, 3, int64Ptr(20)),
+		rankedResult("tie-b.example", 3, 3, int64Ptr(20)),
+		rankedResult("missing-duration.example", 3, 3, nil),
+		func() ScanResult {
+			r := rankedResult("partial.example", 3, 3, int64Ptr(1))
+			r.Partial = true
+			return r
+		}(),
+		func() ScanResult {
+			r := rankedResult("missing-sample.example", 0, 0, nil)
+			return r
+		}(),
+		// A nearby, high-proximity target with a worse observed rate must not
+		// outrank a distant target with better observed evidence.
+		func() ScanResult {
+			r := rankedResult("local-low-rate.example", 1, 3, int64Ptr(2))
+			r.ProximityScore = 100
+			r.Country = "SE"
+			return r
+		}(),
 	}
 
 	RankScanResults(input)
 
 	wantDomains := []string{
-		"high-score-fast.com", // ok, score 100, RTT 20
-		"high-score-slow.com", // ok, score 100, RTT 80
-		"mid-score.com",       // ok, score 80
-		"low-score.com",       // ok, score 40
-		"a-failed.com",        // non-ok, alphabetical 'a'
-		"b-failed.com",        // non-ok, alphabetical 'b'
-		"z-failed.com",        // non-ok, alphabetical 'z'
+		"same-rate-fast.example",   // 3/3, median 20, deterministic tie by domain
+		"tie-b.example",            // 3/3, median 20
+		"slower-full.example",      // 3/3, median 80
+		"same-rate-slow.example",   // 3/3, median 90
+		"missing-duration.example", // 3/3, missing duration sorts after observed
+		"faster-sample.example",    // 2/3 beats a faster failing target's latency
+		"local-low-rate.example",   // 1/3 despite proximity score 100
+		"missing-sample.example",   // ineligible: no sample, follows eligible rows
+		"partial.example",          // ineligible: incomplete observation series
+		"a-failed.com",
+		"b-failed.com",
+		"z-failed.com",
 	}
 
 	for i, want := range wantDomains {
 		if input[i].Domain != want {
 			t.Errorf("result[%d] = %q, want %q", i, input[i].Domain, want)
 		}
+	}
+	for i, result := range input {
+		wantRecommended := i == 0
+		if result.Recommended != wantRecommended {
+			t.Errorf("result[%d] %q recommended = %t, want %t", i, result.Domain, result.Recommended, wantRecommended)
+		}
+	}
+	if input[0].ProximityScore >= input[6].ProximityScore {
+		t.Fatalf("fixture must prove geography is not the order: winner score=%d low-rate score=%d", input[0].ProximityScore, input[6].ProximityScore)
 	}
 }

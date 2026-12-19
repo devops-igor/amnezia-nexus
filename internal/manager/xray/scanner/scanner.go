@@ -166,9 +166,30 @@ type ScanResult struct {
 	// the measuring stack could not name (the deployment host stack offering
 	// its default group list for the modern_pq hybrid offer). It is
 	// descriptive evidence, never a negative claim about X25519.
-	GroupUnobserved     bool                 `json:"group_unobserved,omitempty"`
-	ProximityScore      int                  `json:"proximity_score,omitempty"`
-	SampleCount         int                  `json:"sample_count,omitempty"`
+	GroupUnobserved bool `json:"group_unobserved,omitempty"`
+	ProximityScore  int  `json:"proximity_score,omitempty"`
+	SampleCount     int  `json:"sample_count,omitempty"`
+	// Bounded observation evidence for this candidate: ObservationCount is
+	// the number of observations performed, SuccessCount the positively
+	// validated ones, SuccessRate their ratio, and MedianMS/MinMS/MaxMS the
+	// observed connect+TLS durations over the positive observations.
+	// MeasuredAt is the latest observation time and Partial marks an
+	// observation series that was incomplete or cut short. Cached/Stale
+	// describe evidence served from the scoped evidence cache; ExpiresAt is
+	// the end of its bounded freshness window. Recommended is set only for
+	// the best eligible fresh compatible candidate (see RankScanResults).
+	ObservationCount    int                  `json:"observation_count,omitempty"`
+	SuccessCount        int                  `json:"success_count,omitempty"`
+	SuccessRate         float64              `json:"success_rate,omitempty"`
+	MedianMS            *int64               `json:"median_ms,omitempty"`
+	MinMS               *int64               `json:"min_ms,omitempty"`
+	MaxMS               *int64               `json:"max_ms,omitempty"`
+	MeasuredAt          time.Time            `json:"measured_at,omitzero"`
+	Partial             bool                 `json:"partial,omitempty"`
+	Cached              bool                 `json:"cached,omitempty"`
+	Stale               bool                 `json:"stale,omitempty"`
+	ExpiresAt           time.Time            `json:"expires_at,omitzero"`
+	Recommended         bool                 `json:"recommended,omitempty"`
 	Status              string               `json:"status"` // "ok", "partial_evidence", "tls_failed", "dns_failed", "rejected_destination", "family_unsupported", "measurement_unavailable", "canceled"
 	Reason              string               `json:"reason,omitempty"`
 	Addresses           []AddressMeasurement `json:"addresses,omitempty"`
@@ -187,12 +208,16 @@ type ScanReport struct {
 	Reason  string  `json:"reason,omitempty"`
 	Scope   string  `json:"scope,omitempty"`
 	// EngineProfile names the profile this scan validated every candidate for.
-	EngineProfile string       `json:"engine_profile,omitempty"`
-	ScannedAt     time.Time    `json:"scanned_at,omitzero"`
-	ServerIP      string       `json:"server_ip,omitempty"`
-	ServerCountry string       `json:"server_country,omitempty"`
-	ServerASN     uint32       `json:"server_asn,omitempty"`
-	Results       []ScanResult `json:"results"`
+	EngineProfile string    `json:"engine_profile,omitempty"`
+	ScannedAt     time.Time `json:"scanned_at,omitzero"`
+	ServerIP      string    `json:"server_ip,omitempty"`
+	ServerCountry string    `json:"server_country,omitempty"`
+	ServerASN     uint32    `json:"server_asn,omitempty"`
+	// Cached/Stale mark a report built from the scoped evidence cache rather
+	// than live probing; Stale means every returned entry outlived its expiry.
+	Cached  bool         `json:"cached,omitempty"`
+	Stale   bool         `json:"stale,omitempty"`
+	Results []ScanResult `json:"results"`
 	// HostCapability is the additive scan-start capability readout of the
 	// deployment host; nil when the probe did not offer the observation.
 	HostCapability *HostCapabilityReport `json:"host_capability,omitempty"`
@@ -245,6 +270,12 @@ type ScannerOptions struct {
 	// set it is the measurement origin for the scan; nil leaves the tunneled
 	// path (used by target revalidation) in charge.
 	Deployment DeploymentProbe
+	// ObservationSamples bounds repeated deployment-host observations per
+	// admitted address within one candidate deadline. Zero applies the fixed
+	// bounded default (observationSamples); an outside-range value is refused.
+	// The tunneled revalidation path performs one bounded fresh probe per
+	// address regardless.
+	ObservationSamples int
 	// CapabilityTracker, when set, is the already-performed host capability
 	// observation for this scan. ScanSNI reuses its single observation and
 	// generation fence instead of observing a second time; callers that must
@@ -252,27 +283,7 @@ type ScannerOptions struct {
 	CapabilityTracker *HostCapabilityTracker
 }
 
-// calculateProximityScore ranks candidate domains by locality, treating Anycast CDNs as graceful fallback.
-func calculateProximityScore(serverCountry string, serverASN uint32, candCountry string, candASN uint32) int {
-	isCDN := geodb.IsMultiRegionCDNASN(candASN)
-	sameASN := serverASN > 0 && candASN > 0 && serverASN == candASN
-	sameCountry := serverCountry != "" && candCountry != "" && serverCountry == candCountry
-
-	switch {
-	case sameASN && sameCountry:
-		return 100 // Same-ASN and same-country: optimal proximity
-	case sameASN:
-		return 90 // Same-ASN
-	case sameCountry && !isCDN:
-		return 80 // Same country local domain (non-CDN)
-	case sameCountry && isCDN:
-		return 60 // Same country CDN edge
-	case isCDN:
-		return 40 // Multi-region Anycast CDN fallback
-	default:
-		return 20 // Other allowed fallback
-	}
-}
+// calculateProximityScore has moved to evidence.go.
 
 // ScanSNI measures admitted candidates in the deployment environment. A
 // deployment probe measures natively on the deployment host; otherwise the
@@ -331,7 +342,27 @@ func applyScanDefaults(opts *ScannerOptions) error {
 	if opts.Timeout == 0 {
 		opts.Timeout = 5 * time.Second
 	}
-	if opts.Concurrency < 1 || opts.Concurrency > MaxConcurrency || opts.Timeout < 0 || opts.Timeout > MaxTimeoutSec*time.Second {
+	if err := validateScanResourceLimits(opts); err != nil {
+		return err
+	}
+	return applyObservationSampleDefault(opts)
+}
+
+func validateScanResourceLimits(opts *ScannerOptions) error {
+	if opts.Concurrency < 1 || opts.Concurrency > MaxConcurrency {
+		return errors.New("scan settings exceed resource limits")
+	}
+	if opts.Timeout < 0 || opts.Timeout > MaxTimeoutSec*time.Second {
+		return errors.New("scan settings exceed resource limits")
+	}
+	return nil
+}
+
+func applyObservationSampleDefault(opts *ScannerOptions) error {
+	if opts.ObservationSamples == 0 {
+		opts.ObservationSamples = observationSamples
+	}
+	if opts.ObservationSamples < 1 || opts.ObservationSamples > maxObservationSamples {
 		return errors.New("scan settings exceed resource limits")
 	}
 	return nil
@@ -398,9 +429,9 @@ func scanOutcome(results []ScanResult) Outcome {
 		return OutcomeMeasured
 	case len(results) > 0 && counts.compatible == 0 && counts.conclusive == len(results):
 		return OutcomeNoCompatibleTarget
-	case counts.partialEvidence > 0:
+	case counts.partialEvidence > 0 && !wholeBudgetZeroEvidence(results):
 		return OutcomePartial
-	case counts.conclusive == 0:
+	case counts.conclusive == 0, wholeBudgetZeroEvidence(results):
 		return OutcomeFailed
 	default:
 		return OutcomePartial
@@ -416,6 +447,12 @@ type scanOutcomeCounts struct {
 func countScanOutcomes(results []ScanResult) scanOutcomeCounts {
 	var counts scanOutcomeCounts
 	for _, r := range results {
+		// Partial evidence never counts as compatible or conclusive; a fully
+		// canceled row stays failed unless the whole-scan deadline marked it.
+		if scanResultCountsAsPartialEvidence(r) {
+			counts.partialEvidence++
+			continue
+		}
 		switch r.Compatibility {
 		case CompatibilityCompatible:
 			counts.compatible++
@@ -426,43 +463,8 @@ func countScanOutcomes(results []ScanResult) scanOutcomeCounts {
 		if r.Status == "rejected_destination" {
 			counts.conclusive++
 		}
-		if r.Status == "partial_evidence" {
-			counts.partialEvidence++
-		}
 	}
 	return counts
-}
-
-// scanResultRTTMS reads the observed duration for ranking; an absent duration
-// sorts first, matching the zero value the ranking used before presence existed.
-func scanResultRTTMS(r ScanResult) int64 {
-	if r.RTTMS == nil {
-		return 0
-	}
-	return *r.RTTMS
-}
-
-// RankScanResults sorts scan results in-place per production ranking rules:
-// "ok" status candidates appear first, ordered by ProximityScore descending,
-// then RTTMS ascending. Non-"ok" results follow, ordered alphabetically by domain.
-func RankScanResults(results []ScanResult) {
-	sort.Slice(results, func(i, j int) bool {
-		iOk := results[i].Status == "ok"
-		jOk := results[j].Status == "ok"
-		if iOk && jOk {
-			if results[i].ProximityScore != results[j].ProximityScore {
-				return results[i].ProximityScore > results[j].ProximityScore
-			}
-			return scanResultRTTMS(results[i]) < scanResultRTTMS(results[j])
-		}
-		if iOk && !jOk {
-			return true
-		}
-		if !iOk && jOk {
-			return false
-		}
-		return results[i].Domain < results[j].Domain
-	})
 }
 
 // probeDuration returns the observed handshake duration only when a TLS
@@ -703,7 +705,7 @@ func tlsFailedScanResult(domain string, resolvedIPs []string, geo candidateGeo, 
 		reason = fmt.Sprintf("address %s: %s", outcome.failedIP.String(), reason)
 	}
 	measurement := probeMeasurement(domain, outcome.probe)
-	return ScanResult{
+	result := ScanResult{
 		Domain:              domain,
 		ResolvedIPs:         resolvedIPs,
 		Country:             geo.candCountry,
@@ -726,6 +728,8 @@ func tlsFailedScanResult(domain string, resolvedIPs []string, geo candidateGeo, 
 		Status:              "tls_failed",
 		Reason:              reason,
 	}
+	applyObservationSummary(&result, tunneledEvidenceSummary(profile, outcome.probe, result.Status))
+	return result
 }
 
 func compatibleScanResult(domain string, resolvedIPs []string, geo candidateGeo, outcome addressProbeOutcome, profile string) ScanResult {
@@ -768,6 +772,7 @@ func compatibleScanResult(domain string, resolvedIPs []string, geo candidateGeo,
 			result.Reason = reason
 		}
 	}
+	applyObservationSummary(&result, tunneledEvidenceSummary(profile, outcome.probe, result.Status))
 	return result
 }
 

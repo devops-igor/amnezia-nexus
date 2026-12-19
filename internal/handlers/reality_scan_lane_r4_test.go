@@ -39,7 +39,7 @@ func TestScanRealitySNICommandSessionRefusalRetriesInsideCandidate(t *testing.T)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+	report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, Concurrency: 1, Timeout: 2 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 	})
 	if scanErr != nil || report == nil || report.Outcome != scanner.OutcomeMeasured {
@@ -78,7 +78,7 @@ func TestScanRealitySNILaneRecoveryIsNotRepeated(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+	report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, Timeout: 600 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
 	})
 	if !errors.Is(scanErr, scanner.ErrDeploymentProbeUnavailable) || report != nil || ctx.Err() != nil {
@@ -137,7 +137,7 @@ func TestScanRealitySNILaneRetirementAndAdmission(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		defer cancel()
 		started := time.Now()
-		report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+		report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{ObservationSamples: 1,
 			Inventory: inventory, Concurrency: 2, Timeout: 700 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
 		})
 		elapsed := time.Since(started)
@@ -204,7 +204,7 @@ func TestScanRealitySNILaneRetirementAndAdmission(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 		defer cancel()
-		report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+		report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{ObservationSamples: 1,
 			Inventory: inventory, Concurrency: 2, Timeout: 200 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
 		})
 		if scanErr != nil || report == nil || len(report.Results) != 2 || ctx.Err() != nil {
@@ -257,7 +257,7 @@ func TestScanRealitySNILaneRetirementAndAdmission(t *testing.T) {
 		}
 		done := make(chan scanResult, 1)
 		go func() {
-			report, scanErr := h.measureRealityScan(parent, server, scanner.ScannerOptions{
+			report, scanErr := h.measureRealityScan(parent, server, scanner.ScannerOptions{ObservationSamples: 1,
 				Inventory: inventory, Concurrency: 2, Timeout: 300 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
 			})
 			done <- scanResult{report: report, err: scanErr}
@@ -328,7 +328,7 @@ func TestScanRealitySNILaneRetirementAndAdmission(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 		defer cancel()
-		report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+		report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{ObservationSamples: 1,
 			Inventory: inventory, Concurrency: 2, Timeout: 2 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 		})
 		if scanErr != nil || report == nil || len(report.Results) != 2 {
@@ -382,7 +382,7 @@ func TestScanRealitySNILaneRetirementAndAdmission(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 		defer cancel()
-		report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+		report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{ObservationSamples: 1,
 			Inventory: inventory, Concurrency: 1, Timeout: 550 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
 		})
 		if scanErr != nil || report == nil || len(report.Results) != 2 || ctx.Err() != nil {

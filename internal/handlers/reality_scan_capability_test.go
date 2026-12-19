@@ -39,7 +39,7 @@ func TestScanRealitySNICapabilityPreflightAtScanStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
-		Inventory: inventory, Concurrency: 1, Timeout: 2 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
+		ObservationSamples: 1, Inventory: inventory, Concurrency: 1, Timeout: 2 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 	})
 	if scanErr != nil || report == nil || len(report.Results) != 1 {
 		t.Fatalf("report=%+v err=%v, want one measured row", report, scanErr)

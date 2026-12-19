@@ -16,16 +16,162 @@ const (
 	maxManagedScanAnswers = 64
 )
 
-func (h *Handlers) scanExclusions(ctx context.Context, serverIP netip.Addr, deployment scanner.DeploymentProbe) ([]netip.Prefix, []string, error) {
+var errNonLiteralScanHost = errors.New("scan admission host requires resolution")
+
+// scanExclusionMaterial is the raw panel-visible admission material read once
+// to build one generation's effective exclusions or to rebuild the current
+// evidence-cache scope locally.
+type scanExclusionMaterial struct {
+	configured   []string
+	interfaceIPs []string
+	deployment   netip.Addr
+	hosts        []string
+}
+
+func (m scanExclusionMaterial) fixedAddresses() []string {
+	addresses := make([]string, 0, len(m.configured)+len(m.interfaceIPs)+1)
+	addresses = append(addresses, m.configured...)
+	addresses = append(addresses, m.interfaceIPs...)
+	if m.deployment.IsValid() {
+		addresses = append(addresses, m.deployment.String())
+	}
+	return addresses
+}
+
+// scanExclusions returns the effective admission exclusions for a generation,
+// its unsupported address families and whether the exclusion set was built
+// from literal inputs only. A literal-only set comes from one pure assembly
+// that the read-time scope proof also uses, so a captured scope cannot drift
+// from the rebuilt one.
+func (h *Handlers) scanExclusions(ctx context.Context, serverIP netip.Addr, deployment scanner.DeploymentProbe) ([]netip.Prefix, []string, bool, error) {
+	material, err := h.readScanExclusionMaterial(ctx, serverIP)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	literalExcluded, literal, err := assembleLiteralScanExclusions(material)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if literal {
+		return literalExcluded, nil, true, nil
+	}
+	// A managed or panel hostname still resolves live, as before; only reuse
+	// is withheld because the set is not locally provable.
+	excluded, err := parseScanExclusions(material.fixedAddresses())
+	if err != nil {
+		return nil, nil, false, err
+	}
+	lookup := net.DefaultResolver.LookupNetIP
+	if h.scanPanelLookup != nil {
+		lookup = h.scanPanelLookup
+	}
+	excluded, err = resolveScanInfrastructure(ctx, material.hosts, excluded, lookup)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	excluded, unsupported, err := resolveDeploymentScanInfrastructure(ctx, material.hosts, excluded, deployment)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return excluded, unsupported, false, nil
+}
+
+// readScanExclusionMaterial performs the reads both effective exclusion
+// assembly and the read-time scope proof share, so neither approximates the
+// other's inputs.
+func (h *Handlers) readScanExclusionMaterial(ctx context.Context, deployment netip.Addr) (scanExclusionMaterial, error) {
 	hosts, err := h.managedScanHosts(ctx)
 	if err != nil {
-		return nil, nil, err
+		return scanExclusionMaterial{}, err
 	}
-	excluded, err := h.fixedScanExclusions(serverIP)
+	var configured []string
+	if h.cfg != nil {
+		configured = scanConfigList(h.cfg.RealityScanExcluded)
+	}
+	if len(configured) > maxManagedScanHosts {
+		return scanExclusionMaterial{}, errors.New("scan infrastructure exceeds configured exclusion limit")
+	}
+	interfaces, err := net.InterfaceAddrs()
 	if err != nil {
-		return nil, nil, err
+		return scanExclusionMaterial{}, err
 	}
-	return h.resolveManagedScanHosts(ctx, hosts, excluded, deployment)
+	interfaceIPs := make([]string, 0, len(interfaces))
+	for _, addr := range interfaces {
+		prefix, err := netip.ParsePrefix(addr.String())
+		if err != nil {
+			return scanExclusionMaterial{}, errors.New("invalid panel interface address")
+		}
+		interfaceIPs = append(interfaceIPs, prefix.Addr().String())
+	}
+	return scanExclusionMaterial{
+		configured:   configured,
+		interfaceIPs: interfaceIPs,
+		deployment:   deployment,
+		hosts:        hosts,
+	}, nil
+}
+
+func appendLiteralHostExclusions(excluded []netip.Prefix, hosts []string) ([]netip.Prefix, error) {
+	for _, endpoint := range hosts {
+		host := scanEndpointHost(endpoint)
+		ip, err := netip.ParseAddr(host)
+		if err != nil {
+			return nil, errNonLiteralScanHost
+		}
+		excluded = append(excluded, scanHostPrefix(ip))
+	}
+	return excluded, nil
+}
+
+// assembleLiteralScanExclusions is the one pure literal-input exclusion
+// assembly used both to record a generation's effective prefixes when every
+// input is literal and to rebuild the current scope proof. It performs no
+// panel or remote DNS, SSH or TLS: an entry or managed host that needs
+// resolution marks the literal set unverified while keeping the literal subset
+// deterministic for the caller's refusal.
+func assembleLiteralScanExclusions(material scanExclusionMaterial) ([]netip.Prefix, bool, error) {
+	excluded, err := parseScanExclusions(material.fixedAddresses())
+	if err != nil {
+		return nil, false, err
+	}
+	verified := material.deployment.IsValid()
+	literalExcluded, literalErr := appendLiteralHostExclusions(excluded, material.hosts)
+	if literalErr == nil {
+		return literalExcluded, verified, nil
+	}
+	if !errors.Is(literalErr, errNonLiteralScanHost) {
+		return nil, false, literalErr
+	}
+	for _, endpoint := range material.hosts {
+		host := scanEndpointHost(endpoint)
+		if ip, err := netip.ParseAddr(host); err == nil {
+			literalExcluded = append(literalExcluded, scanHostPrefix(ip))
+		}
+	}
+	return literalExcluded, false, nil
+}
+
+// currentScanExclusionPrefixStrings rebuilds the canonical exclusion prefix
+// set from current literal inputs only using the same pure assembly. Any input
+// needing resolution or failing validation marks the scope unverified, so it
+// can only refuse reuse.
+func currentScanExclusionPrefixStrings(material scanExclusionMaterial) ([]string, bool) {
+	prefixes, literal, err := assembleLiteralScanExclusions(material)
+	if err != nil {
+		return []string{}, false
+	}
+	return canonicalPrefixStrings(prefixes), literal
+}
+
+func canonicalPrefixStrings(prefixes []netip.Prefix) []string {
+	out := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		if !prefix.IsValid() {
+			continue
+		}
+		out = append(out, prefix.Masked().String())
+	}
+	return sortedUniqueStrings(out)
 }
 
 func (h *Handlers) managedScanHosts(ctx context.Context) ([]string, error) {
@@ -43,41 +189,9 @@ func (h *Handlers) managedScanHosts(ctx context.Context) ([]string, error) {
 	return append(hosts, panelHosts...), nil
 }
 
-func (h *Handlers) fixedScanExclusions(serverIP netip.Addr) ([]netip.Prefix, error) {
-	interfaces, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil, err
-	}
-	addresses := scanConfigList(h.cfg.RealityScanExcluded)
-	if len(addresses) > maxManagedScanHosts {
-		return nil, errors.New("scan infrastructure exceeds configured exclusion limit")
-	}
-	for _, addr := range interfaces {
-		prefix, err := netip.ParsePrefix(addr.String())
-		if err != nil {
-			return nil, errors.New("invalid panel interface address")
-		}
-		addresses = append(addresses, prefix.Addr().String())
-	}
-	addresses = append(addresses, serverIP.String())
-	return parseScanExclusions(addresses)
-}
-
-func (h *Handlers) resolveManagedScanHosts(ctx context.Context, managed []string, excluded []netip.Prefix, deployment scanner.DeploymentProbe) ([]netip.Prefix, []string, error) {
-	lookup := net.DefaultResolver.LookupNetIP
-	if h.scanPanelLookup != nil {
-		lookup = h.scanPanelLookup
-	}
-	excluded, err := resolveScanInfrastructure(ctx, managed, excluded, lookup)
-	if err != nil {
-		return nil, nil, err
-	}
-	return resolveDeploymentScanInfrastructure(ctx, managed, excluded, deployment)
-}
-
 func (h *Handlers) scanPanelHosts(ctx context.Context) ([]string, error) {
 	var hosts []string
-	if h.cfg.Host != "" {
+	if h.cfg != nil && h.cfg.Host != "" {
 		hosts = append(hosts, h.cfg.Host)
 	}
 	vpnConfig, err := h.db.GetVPNConfig(ctx)

@@ -136,7 +136,7 @@ func TestScanRealitySNIManagedNameOnIPv4OnlyHost(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+			report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{ObservationSamples: 1,
 				Inventory: inventory, Concurrency: 1, Timeout: 2 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 			})
 			if scanErr != nil || report == nil {
@@ -209,7 +209,7 @@ func TestScanRealitySNIQueuedCandidatesKeepBudgetsAfterHeldFirstSession(t *testi
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+	report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, Concurrency: 3, Timeout: 700 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
 	})
 	if scanErr != nil || report == nil || len(report.Results) != 3 || ctx.Err() != nil {
@@ -267,7 +267,7 @@ func TestScanRealitySNICanceledStartedSessionKeepsLaneForHealthyNext(t *testing.
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
-	report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+	report, scanErr := h.measureRealityScan(ctx, server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, Concurrency: 2, Timeout: 200 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
 	})
 	if scanErr != nil || report == nil || len(report.Results) != 2 || ctx.Err() != nil {

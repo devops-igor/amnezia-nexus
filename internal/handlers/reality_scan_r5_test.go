@@ -95,14 +95,18 @@ func TestScanRealitySNINamedInventoryPreflightRetirement(t *testing.T) {
 			t.Fatalf("retired generation commands = %v, want no helper execution after the retiring preflight", got)
 		}
 		commands := fixture.commandsForConnection(2)
-		if len(commands) != 3 ||
+		if len(commands) != 5 ||
 			scanExecMode(commands[0]) != "resolve" || scanExecArg(commands[0], 3) != "panel.example.test" ||
-			scanExecMode(commands[1]) != "resolve" || scanExecArg(commands[1], 3) != "example.com" ||
-			scanExecMode(commands[2]) != "measure" || scanAddressFromMeasureCommand(commands[2]) != "11.0.0.4" {
-			t.Fatalf("replacement commands = %v, want rebuilt named exclusions before candidate resolve and measure", commands)
+			scanExecMode(commands[1]) != "resolve" || scanExecArg(commands[1], 3) != "example.com" {
+			t.Fatalf("replacement commands = %v, want rebuilt named exclusions before candidate resolve and bounded measurement series", commands)
 		}
-		if fixture.countMode("measure") != 1 || fixture.otherChannels.Load() != 0 {
-			t.Fatalf("commands=%v otherChannels=%d, want one measurement and no candidate dial",
+		for _, command := range commands[2:] {
+			if scanExecMode(command) != "measure" || scanAddressFromMeasureCommand(command) != "11.0.0.4" {
+				t.Fatalf("replacement commands = %v, want three bounded observations of the admitted address", commands)
+			}
+		}
+		if fixture.countMode("measure") != 3 || fixture.otherChannels.Load() != 0 {
+			t.Fatalf("commands=%v otherChannels=%d, want three measurements and no candidate dial",
 				fixture.rawCommandsSnapshot(), fixture.otherChannels.Load())
 		}
 	})
@@ -210,8 +214,8 @@ func TestScanRealitySNICapabilityFenceAfterReplacementWithoutAdmission(t *testin
 				if row.Status != "ok" || row.Compatibility != scanner.CompatibilityCompatible {
 					t.Fatalf("row = %+v, want compatible measurement on the healthy replacement", row)
 				}
-				if len(replacementCommands) != 3 || fixture.countMode("measure") != 1 {
-					t.Fatalf("replacement commands = %v, want rebuilt exclusions, candidate resolve and measure", replacementCommands)
+				if len(replacementCommands) != 5 || fixture.countMode("measure") != 3 {
+					t.Fatalf("replacement commands = %v, want rebuilt exclusions, candidate resolve and three bounded observations", replacementCommands)
 				}
 			}
 			if capability == nil || capability.Status != scanner.HostCapabilityStatusUnknown ||
