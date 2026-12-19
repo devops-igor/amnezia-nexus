@@ -429,9 +429,9 @@ func scanOutcome(results []ScanResult) Outcome {
 		return OutcomeMeasured
 	case len(results) > 0 && counts.compatible == 0 && counts.conclusive == len(results):
 		return OutcomeNoCompatibleTarget
-	case counts.partialEvidence > 0:
+	case counts.partialEvidence > 0 && !wholeBudgetZeroEvidence(results):
 		return OutcomePartial
-	case counts.conclusive == 0:
+	case counts.conclusive == 0, wholeBudgetZeroEvidence(results):
 		return OutcomeFailed
 	default:
 		return OutcomePartial

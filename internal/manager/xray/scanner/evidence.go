@@ -188,6 +188,36 @@ func scanResultCountsAsPartialEvidence(result ScanResult) bool {
 	return wholeScanDeadlineStopped(result) && result.SuccessCount > 0
 }
 
+// scanResultRetainsEvidence reports whether one result settled a positive
+// observation or a conclusive compatibility verdict. An individually partial
+// or unknown row establishes neither.
+func scanResultRetainsEvidence(result ScanResult) bool {
+	if result.SuccessCount > 0 {
+		return true
+	}
+	if result.Compatibility == CompatibilityCompatible || result.Compatibility.Rejected() {
+		return true
+	}
+	return result.Status == "rejected_destination"
+}
+
+// wholeBudgetZeroEvidence reports a whole-scan deadline cutoff that retains
+// neither positive nor conclusive evidence. An earlier individually partial
+// row is diagnostic only in that case: the aggregate report stays failed with
+// the deadline reason instead of claiming partial evidence.
+func wholeBudgetZeroEvidence(results []ScanResult) bool {
+	stopped := false
+	for _, result := range results {
+		if wholeScanDeadlineStopped(result) {
+			stopped = true
+		}
+		if scanResultRetainsEvidence(result) {
+			return false
+		}
+	}
+	return stopped
+}
+
 // scanReportReason names the reason a non-measured report was produced: the
 // whole-scan deadline when the marker stopped native work, otherwise empty so
 // existing report reasons stay untouched.
