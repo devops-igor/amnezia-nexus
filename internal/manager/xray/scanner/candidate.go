@@ -135,21 +135,37 @@ func admittedCandidateAddresses(domain string, observation ResolveObservation, e
 
 func measuredCandidate(ctx, parent context.Context, domain string, addresses []netip.Addr, resolvedIPs []string, geo candidateGeo, unsupported []string, opts ScannerOptions) ScanResult {
 	tested := testedCandidateAddresses(addresses)
-	measurements, cause, rejected, canceled := measureDeploymentAddresses(ctx, parent, domain, tested, opts)
+	series, cause, rejected, canceled := measureDeploymentAddresses(ctx, parent, domain, tested, opts)
 	if cause != nil {
 		return ScanResult{Domain: domain, cause: cause}
 	}
 	if rejected {
 		return ScanResult{Domain: domain, Status: "rejected_destination", Reason: errUnsafeDestination.Error()}
 	}
+	measurements := seriesMeasurements(series)
+	summary := summarizeSeries(opts.EngineProfile, series)
 	if canceled {
 		result := canceledCandidateResult(domain, measurements, unsupported, opts.EngineProfile)
 		result.ResolvedIPs = resolvedIPs
+		applyObservationSummary(&result, summary)
+		result.Partial = true
 		return result
 	}
 	result := aggregateCandidate(domain, geo, measurements, addresses, unsupported, opts.EngineProfile)
 	result.ResolvedIPs = resolvedIPs
+	applyObservationSummary(&result, summary)
+	if result.Status == "partial_evidence" {
+		result.Partial = true
+	}
 	return result
+}
+
+func seriesMeasurements(series []addressObservationSeries) []AddressMeasurement {
+	measurements := make([]AddressMeasurement, 0, len(series))
+	for _, entry := range series {
+		measurements = append(measurements, entry.measurement)
+	}
+	return measurements
 }
 
 // testedCandidateAddresses bounds how many admitted addresses one candidate
@@ -255,33 +271,76 @@ func geoRepresentative(addresses []netip.Addr) netip.Addr {
 	return addresses[0]
 }
 
-func measureDeploymentAddresses(ctx, parent context.Context, domain string, addresses []netip.Addr, opts ScannerOptions) ([]AddressMeasurement, error, bool, bool) {
+// measureDeploymentAddresses measures each admitted address with the bounded
+// observation series, sequentially inside the candidate deadline. It stops at
+// the first address that is rejected, fails the scan, is cut short by the
+// deadline or is canceled. Each address's observations are aggregated into one
+// AddressMeasurement for the existing classification rules, while the raw
+// series carries the observed success rate and durations.
+func measureDeploymentAddresses(ctx, parent context.Context, domain string, addresses []netip.Addr, opts ScannerOptions) ([]addressObservationSeries, error, bool, bool) {
 	deadline, hasDeadline := ctx.Deadline()
-	measurements := make([]AddressMeasurement, 0, len(addresses))
+	planned := opts.ObservationSamples
+	if planned < 1 {
+		planned = observationSamples
+	}
+	series := make([]addressObservationSeries, 0, len(addresses))
 	for _, address := range addresses {
 		// The address handed to the helper is the same literal address that
 		// passed the admission check; it is rechecked here immediately before
 		// the measurement request.
 		if !DestinationAllowed(address, opts.Excluded) {
-			return measurements, nil, true, false
+			return series, nil, true, false
 		}
+		result := measureAddressObservations(ctx, parent, domain, address, deadline, hasDeadline, planned, opts)
+		if len(result.observations) > 0 {
+			series = append(series, addressObservationSeries{
+				measurement:  aggregateObservationSeries(opts.EngineProfile, result.observations),
+				observations: result.observations,
+				incomplete:   result.stop || len(result.observations) != planned,
+			})
+		}
+		if result.cause != nil {
+			return series, result.cause, false, false
+		}
+		if result.canceled {
+			return series, nil, false, true
+		}
+		if result.stop {
+			return series, nil, false, false
+		}
+	}
+	return series, nil, false, false
+}
+
+type addressSeriesResult struct {
+	observations []AddressMeasurement
+	cause        error
+	canceled     bool
+	stop         bool
+}
+
+func measureAddressObservations(ctx, parent context.Context, domain string, address netip.Addr, deadline time.Time, hasDeadline bool, planned int, opts ScannerOptions) addressSeriesResult {
+	observations := make([]AddressMeasurement, 0, planned)
+	for performed := 0; performed < planned; performed++ {
 		if parent.Err() != nil {
-			return interruptedMeasurements(measurements, address, "canceled", "measurement canceled", true)
+			observations = append(observations, interruptedAddress(address, "canceled", "measurement canceled"))
+			return addressSeriesResult{observations: observations, canceled: true, stop: true}
 		}
 		timeout, ok := remainingMeasureTimeout(opts.Timeout, deadline, hasDeadline)
 		if !ok {
-			return interruptedMeasurements(measurements, address, "unavailable", "deployment-host measurement timed out", false)
+			observations = append(observations, interruptedAddress(address, "unavailable", "deployment-host measurement timed out"))
+			return addressSeriesResult{observations: observations, stop: true}
 		}
 		measurement, err := opts.Deployment.Measure(ctx, domain, address, timeout, opts.EngineProfile)
 		if err != nil {
-			return handleMeasurementError(measurements, ctx, parent, address, err)
+			return handleMeasurementError(observations, ctx, parent, address, err)
 		}
 		if !validMeasurementIdentity(address, measurement) {
-			return measurements, fmt.Errorf("%w: helper observation does not match the admitted address", ErrDeploymentProbeUnavailable), false, false
+			return addressSeriesResult{observations: observations, cause: fmt.Errorf("%w: helper observation does not match the admitted address", ErrDeploymentProbeUnavailable), stop: true}
 		}
-		measurements = append(measurements, measurement)
+		observations = append(observations, measurement)
 	}
-	return measurements, nil, false, false
+	return addressSeriesResult{observations: observations}
 }
 
 func remainingMeasureTimeout(configured time.Duration, deadline time.Time, hasDeadline bool) (time.Duration, bool) {
@@ -302,28 +361,27 @@ func validMeasurementIdentity(address netip.Addr, measurement AddressMeasurement
 	return measurement.Address == address.String() && measurement.Origin == OriginDeploymentHost
 }
 
-func interruptedMeasurements(measurements []AddressMeasurement, address netip.Addr, status, reason string, canceled bool) ([]AddressMeasurement, error, bool, bool) {
-	measurements = append(measurements, interruptedAddress(address, status, reason))
-	return measurements, nil, false, canceled
-}
-
-func handleMeasurementError(measurements []AddressMeasurement, ctx, parent context.Context, address netip.Addr, err error) ([]AddressMeasurement, error, bool, bool) {
+func handleMeasurementError(observations []AddressMeasurement, ctx, parent context.Context, address netip.Addr, err error) addressSeriesResult {
 	if errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ErrDeploymentProbeUnavailable) {
-		return measurements, err, false, false
+		return addressSeriesResult{observations: observations, cause: err, stop: true}
 	}
 	if errors.Is(err, ssh.ErrSessionUnavailable) {
-		return interruptedMeasurements(measurements, address, "unavailable", deploymentSessionUnavailableReason, false)
+		observations = append(observations, interruptedAddress(address, "unavailable", deploymentSessionUnavailableReason))
+		return addressSeriesResult{observations: observations, stop: true}
 	}
 	if parent.Err() != nil {
-		return interruptedMeasurements(measurements, address, "canceled", "measurement canceled", true)
+		observations = append(observations, interruptedAddress(address, "canceled", "measurement canceled"))
+		return addressSeriesResult{observations: observations, canceled: true, stop: true}
 	}
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		return interruptedMeasurements(measurements, address, "unavailable", "deployment-host measurement timed out", false)
+		observations = append(observations, interruptedAddress(address, "unavailable", "deployment-host measurement timed out"))
+		return addressSeriesResult{observations: observations, stop: true}
 	}
 	if errors.Is(err, context.Canceled) {
-		return interruptedMeasurements(measurements, address, "canceled", "measurement canceled", true)
+		observations = append(observations, interruptedAddress(address, "canceled", "measurement canceled"))
+		return addressSeriesResult{observations: observations, canceled: true, stop: true}
 	}
-	return measurements, fmt.Errorf("%w: deployment helper failed", ErrDeploymentProbeUnavailable), false, false
+	return addressSeriesResult{observations: observations, cause: fmt.Errorf("%w: deployment helper failed", ErrDeploymentProbeUnavailable), stop: true}
 }
 
 func interruptedAddress(address netip.Addr, status, reason string) AddressMeasurement {

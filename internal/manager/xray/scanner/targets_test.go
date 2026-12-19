@@ -198,7 +198,7 @@ func TestScanSNICancellationAndWorkerLimit(t *testing.T) {
 		},
 	}
 	options := ScannerOptions{
-		Concurrency: 2, Inventory: testInventory(t, domains...), GeoDB: scanFixtureGeoDB(), Deployment: deployment,
+		Concurrency: 2, Inventory: testInventory(t, domains...), GeoDB: scanFixtureGeoDB(), Deployment: deployment, ObservationSamples: 1,
 	}
 	type scanResult struct {
 		report *ScanReport

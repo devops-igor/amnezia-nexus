@@ -113,8 +113,8 @@ func TestRevalidateSelectedTarget_NativeSampleVsFullDestination(t *testing.T) {
 	}
 
 	report, measured := r4PreflightNativeReport(t, all)
-	if len(measured) != 4 || len(report.Results) != 1 || report.Outcome != scanner.OutcomePartial {
-		t.Fatalf("producer report=%+v measured=%v, want four measured addresses and partial outcome", report, measured)
+	if len(measured) != 4*3 || len(report.Results) != 1 || report.Outcome != scanner.OutcomePartial {
+		t.Fatalf("producer report=%+v measured=%v, want four measured addresses (three bounded samples each) and partial outcome", report, measured)
 	}
 	row := report.Results[0]
 	if row.Status != "partial_evidence" || len(row.ResolvedIPs) != 5 || row.Reason == "" {
@@ -168,7 +168,7 @@ func TestRevalidateSelectedTarget_NativeSampleVsFullDestination(t *testing.T) {
 	// Complete compatible four-answer native control: the produced full-set
 	// evidence is accepted by the unchanged preflight.
 	completeReport, completeMeasured := r4PreflightNativeReport(t, all[:4])
-	if len(completeMeasured) != 4 || completeReport.Outcome != scanner.OutcomeMeasured ||
+	if len(completeMeasured) != 4*3 || completeReport.Outcome != scanner.OutcomeMeasured ||
 		completeReport.Results[0].Status != "ok" || len(completeReport.Results[0].ResolvedIPs) != 4 {
 		t.Fatalf("complete producer report=%+v measured=%v", completeReport, completeMeasured)
 	}

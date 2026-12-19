@@ -96,8 +96,8 @@ func r4NativeScanReport(t *testing.T, rawAddresses []string) (*scanner.ScanRepor
 func TestVlessSniNativeSampledEvidenceSelectionAndPreflight(t *testing.T) {
 	t.Run("sampled five-answer discovery is partial evidence with no selection or install", func(t *testing.T) {
 		report, measured := r4NativeScanReport(t, []string{"11.0.0.1", "11.0.0.2", "11.0.0.3", "11.0.0.4", "11.0.0.5"})
-		if len(measured) != 4 || len(report.Results) != 1 || report.Outcome != scanner.OutcomePartial {
-			t.Fatalf("producer report=%+v measured=%v, want four measurements and partial outcome", report, measured)
+		if len(measured) != 4*3 || len(report.Results) != 1 || report.Outcome != scanner.OutcomePartial {
+			t.Fatalf("producer report=%+v measured=%v, want four measured addresses (three bounded samples each) and partial outcome", report, measured)
 		}
 		row := report.Results[0]
 		if row.Status != "partial_evidence" || len(row.ResolvedIPs) != 5 || len(row.Addresses) != 4 ||
@@ -154,7 +154,7 @@ func TestVlessSniNativeSampledEvidenceSelectionAndPreflight(t *testing.T) {
 
 	t.Run("complete compatible four-answer discovery selects and installs full-set evidence", func(t *testing.T) {
 		report, measured := r4NativeScanReport(t, []string{"11.0.0.1", "11.0.0.2", "11.0.0.3", "11.0.0.4"})
-		if len(measured) != 4 || len(report.Results) != 1 || report.Outcome != scanner.OutcomeMeasured ||
+		if len(measured) != 4*3 || len(report.Results) != 1 || report.Outcome != scanner.OutcomeMeasured ||
 			report.Results[0].Status != "ok" || len(report.Results[0].ResolvedIPs) != 4 {
 			t.Fatalf("complete producer report=%+v measured=%v", report, measured)
 		}

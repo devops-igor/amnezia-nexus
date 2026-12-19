@@ -246,6 +246,20 @@ type VLESSTargetScanEvidence struct {
 	CertChainBytes  int   `json:"cert_chain_bytes,omitempty"`
 	PQCapable       *bool `json:"pq_capable,omitempty"`
 	GroupUnobserved bool  `json:"group_unobserved,omitempty"`
+	// Additive bounded observation evidence from Phase 5. ExpiresAt is the
+	// evidence freshness deadline; when absent the scanned_at timestamp plus
+	// the bounded evidence lifetime is used. Partial evidence is never usable
+	// for deployment, and observation fields let the server refuse a record
+	// with no positive sample.
+	MeasuredAt       string  `json:"measured_at,omitempty"`
+	ExpiresAt        string  `json:"expires_at,omitempty"`
+	ObservationCount int     `json:"observation_count,omitempty"`
+	SuccessCount     int     `json:"success_count,omitempty"`
+	SuccessRate      float64 `json:"success_rate,omitempty"`
+	MedianMS         *int64  `json:"median_ms,omitempty"`
+	MinMS            *int64  `json:"min_ms,omitempty"`
+	MaxMS            *int64  `json:"max_ms,omitempty"`
+	Partial          bool    `json:"partial,omitempty"`
 }
 
 // VLESSInstallOptions defines installation parameters specific to VLESS+REALITY.

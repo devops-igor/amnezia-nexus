@@ -301,7 +301,8 @@ func TestVlessSniEvidenceWireKeysMatchModel(t *testing.T) {
 	expected := []string{
 		"domain", "resolved_ips", "scanned_at", "scope", "status", "tls13", "x25519",
 		"alpn_h2", "negotiation_measured", "compatibility", "engine_profile",
-		"cert_chain_bytes",
+		"cert_chain_bytes", "measured_at", "expires_at", "observation_count",
+		"success_count", "success_rate", "median_ms", "min_ms", "max_ms",
 	}
 	runVlessSniScript(t, fmt.Sprintf(`
 (async () => {
@@ -312,6 +313,14 @@ func TestVlessSniEvidenceWireKeysMatchModel(t *testing.T) {
         compatibility: 'compatible',
         engine_profile: 'legacy',
         cert_chain_bytes: 1200,
+        measured_at: freshAt(0),
+        expires_at: freshAt(300000),
+        observation_count: 3,
+        success_count: 2,
+        success_rate: 2/3,
+        median_ms: 20,
+        min_ms: 10,
+        max_ms: 30,
     })]);
     pendingImpl = function() { return Promise.resolve(jsonResponse(200, report)); };
     await w.scanRealitySNI();

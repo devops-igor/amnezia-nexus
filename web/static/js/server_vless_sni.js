@@ -59,6 +59,14 @@ function vlessSniResultClass(result) {
     return 'inconclusive';
 }
 
+// A compatible row is usable only when the evidence is fresh (not marked
+// stale) and the bounded observation series is complete (not partial). A
+// cached stale or partial row stays visible as evidence but cannot be selected.
+function vlessSniResultUsable(result) {
+    if (!result || result.stale === true || result.partial === true) return false;
+    return vlessSniResultClass(result) === 'compatible';
+}
+
 // The class line names the compatibility class the scanner derived, with the
 // certificate failure kind beside it where one was reported.
 function vlessSniCompatibilityText(result) {
@@ -191,6 +199,7 @@ function vlessSniClassify(report, nowMs) {
         return report.reason === 'no_authorized_targets' ? 'empty' : 'unavailable';
     }
     if (!vlessSniOrigin(report).selectable) return 'unavailable';
+    if (report && report.stale === true) return 'stale';
     if (!vlessSniIsFresh(report, nowMs)) return 'stale';
     if (report.outcome === 'no-compatible-target') return 'all_rejected';
     if (report.outcome === 'partial') return 'partial';
@@ -310,6 +319,19 @@ function vlessSniResultRow(result, selectable) {
     li.dataset.status = status;
     li.dataset.resultClass = resultClass;
     li.dataset.selected = (vlessSniSelected && vlessSniSelected === domain) ? 'true' : 'false';
+    li.dataset.recommended = (result && result.recommended === true) ? 'true' : 'false';
+    if (result && result.cached === true) li.dataset.cached = 'true';
+    if (result && result.stale === true) li.dataset.stale = 'true';
+    if (result && result.partial === true) li.dataset.partial = 'true';
+    if (result && typeof result.observation_count === 'number' && Number.isFinite(result.observation_count)) {
+        li.dataset.observationCount = String(result.observation_count);
+    }
+    if (result && typeof result.success_count === 'number' && Number.isFinite(result.success_count)) {
+        li.dataset.successCount = String(result.success_count);
+    }
+    if (result && typeof result.success_rate === 'number' && Number.isFinite(result.success_rate)) {
+        li.dataset.successRate = String(result.success_rate);
+    }
 
     const head = document.createElement('div');
     head.className = 'sni-scan-item-head';
@@ -322,7 +344,8 @@ function vlessSniResultRow(result, selectable) {
     badge.textContent = vlessSniLabel(classMeta.labelKey);
     head.appendChild(badge);
 
-    if (selectable && compatible) {
+    const usable = vlessSniResultUsable(result);
+    if (selectable && usable) {
         const useBtn = document.createElement('button');
         useBtn.type = 'button';
         useBtn.className = 'btn btn-secondary btn-sm sni-scan-use';
@@ -334,10 +357,15 @@ function vlessSniResultRow(result, selectable) {
     }
     li.appendChild(head);
 
-    // Observed duration, or "Not measured" when no handshake completed. A
-    // completed handshake that rounded to 0 ms is still an observed 0 ms.
-    const duration = (typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms))
-        ? result.rtt_ms + ' ' + vlessSniLabel('vpn_unit_ms')
+    // Observed duration, or "Not measured" when no handshake completed. The
+    // bounded observation median is preferred when present; older single-sample
+    // reports still show rtt_ms. A completed handshake that rounded to 0 ms is
+    // still an observed 0 ms.
+    const observedDuration = (typeof result.median_ms === 'number' && Number.isFinite(result.median_ms))
+        ? result.median_ms
+        : ((typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms)) ? result.rtt_ms : null);
+    const duration = observedDuration !== null
+        ? observedDuration + ' ' + vlessSniLabel('vpn_unit_ms')
         : vlessSniLabel('vpn_diag_not_measured');
     const metaParts = [vlessSniLabel('vpn_diag_duration') + ': ' + duration];
     // This row's own probe-attempt count; a row that was never probed says so
@@ -507,7 +535,7 @@ function selectVlessSniCandidate(domain) {
         return false;
     }
     const target = vlessSniResults(vlessSniReport).find(function(r) {
-        return r && r.domain === domain && vlessSniResultClass(r) === 'compatible';
+        return r && r.domain === domain && vlessSniResultUsable(r);
     });
     if (!target) return false;
     const input = vlessSniEl('installVlessSni');
@@ -558,7 +586,7 @@ function vlessSniSelectedEvidence() {
     const input = vlessSniEl('installVlessSni');
     if (!input || String(input.value || '').trim() !== vlessSniSelected) return null;
     const result = vlessSniResults(vlessSniReport).find(function(r) {
-        return r && r.domain === vlessSniSelected && vlessSniResultClass(r) === 'compatible';
+        return r && r.domain === vlessSniSelected && vlessSniResultUsable(r);
     });
     if (!result) return null;
     const reportProfile = (typeof vlessSniReport.engine_profile === 'string') ? vlessSniReport.engine_profile : '';
@@ -576,6 +604,29 @@ function vlessSniSelectedEvidence() {
         engine_profile: (typeof result.engine_profile === 'string' && result.engine_profile !== '')
             ? result.engine_profile : reportProfile,
     };
+    if (typeof result.measured_at === 'string' && result.measured_at !== '') {
+        evidence.measured_at = result.measured_at;
+    }
+    if (typeof result.expires_at === 'string' && result.expires_at !== '') {
+        evidence.expires_at = result.expires_at;
+    }
+    if (typeof result.observation_count === 'number' && Number.isFinite(result.observation_count)) {
+        evidence.observation_count = result.observation_count;
+    }
+    if (typeof result.success_count === 'number' && Number.isFinite(result.success_count)) {
+        evidence.success_count = result.success_count;
+    }
+    if (typeof result.success_rate === 'number' && Number.isFinite(result.success_rate)) {
+        evidence.success_rate = result.success_rate;
+    }
+    ['median_ms', 'min_ms', 'max_ms'].forEach(function(field) {
+        if (typeof result[field] === 'number' && Number.isFinite(result[field])) {
+            evidence[field] = result[field];
+        }
+    });
+    if (result.partial === true) {
+        evidence.partial = true;
+    }
     if (typeof result.cert_chain_bytes === 'number' && Number.isFinite(result.cert_chain_bytes) && result.cert_chain_bytes > 0) {
         evidence.cert_chain_bytes = result.cert_chain_bytes;
     }

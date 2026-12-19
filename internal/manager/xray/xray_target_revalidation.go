@@ -266,14 +266,32 @@ var deploymentHostEvidenceScopes = map[string]struct{}{
 
 // validateTargetEvidence rejects evidence that cannot be compared: wrong
 // domain, an origin other than the deployment host, a malformed measurement
-// time, an address set that is missing or not IP addresses, or a scan result
-// that was not itself compatible. Evidence is compared against a fresh
-// deployment-host observation, so an age window is not used; the fresh
-// observation is the authority on the target's current state.
+// time, stale evidence past its expiry (or the bounded freshness window),
+// partial evidence or a record with no positive observation sample, an address
+// set that is missing or not IP addresses, or a scan result that was not
+// itself compatible. Fresh evidence is still compared against a fresh
+// deployment-host observation.
 func validateTargetEvidence(target string, evidence *models.VLESSTargetScanEvidence) error {
 	if evidence == nil {
 		return nil
 	}
+	if err := validateEvidenceIdentity(target, evidence); err != nil {
+		return err
+	}
+	scannedAt, err := time.Parse(time.RFC3339, evidence.ScannedAt)
+	if err != nil {
+		return errors.New("scan evidence has no valid measurement time")
+	}
+	if err := validateTargetEvidenceFreshness(evidence, scannedAt); err != nil {
+		return err
+	}
+	if err := validateTargetEvidenceUsability(evidence); err != nil {
+		return err
+	}
+	return validateEvidenceAddressList(evidence.ResolvedIPs)
+}
+
+func validateEvidenceIdentity(target string, evidence *models.VLESSTargetScanEvidence) error {
 	evidenceDomain := strings.TrimSuffix(strings.TrimSpace(evidence.Domain), ".")
 	if !strings.EqualFold(evidenceDomain, target) {
 		return fmt.Errorf("scan evidence is for %q, not the selected target %q", evidence.Domain, target)
@@ -281,8 +299,15 @@ func validateTargetEvidence(target string, evidence *models.VLESSTargetScanEvide
 	if _, ok := deploymentHostEvidenceScopes[evidence.Scope]; !ok {
 		return errors.New("scan evidence was not measured from the deployment host")
 	}
-	if _, err := time.Parse(time.RFC3339, evidence.ScannedAt); err != nil {
-		return errors.New("scan evidence has no valid measurement time")
+	return nil
+}
+
+func validateTargetEvidenceUsability(evidence *models.VLESSTargetScanEvidence) error {
+	if evidence.Partial {
+		return errors.New("scan evidence is partial and cannot authorize deployment")
+	}
+	if !evidenceHasPositiveObservationSample(evidence) {
+		return errors.New("scan evidence has no positive observation sample")
 	}
 	if !evidenceCompatible(evidence) {
 		return errors.New("scan evidence does not describe a compatible target")
@@ -290,7 +315,42 @@ func validateTargetEvidence(target string, evidence *models.VLESSTargetScanEvide
 	if evidence.Compatibility != "" && evidence.Compatibility != string(scanner.CompatibilityCompatible) {
 		return fmt.Errorf("scan evidence records compatibility class %q for the target", evidence.Compatibility)
 	}
-	return validateEvidenceAddressList(evidence.ResolvedIPs)
+	return nil
+}
+
+// evidenceHasPositiveObservationSample accepts legacy evidence that predates
+// observation counts; when a count is present it must include a positive
+// observation.
+func evidenceHasPositiveObservationSample(evidence *models.VLESSTargetScanEvidence) bool {
+	if evidence.ObservationCount <= 0 {
+		return true
+	}
+	return evidence.SuccessCount > 0 && evidence.SuccessCount <= evidence.ObservationCount
+}
+
+// validateTargetEvidenceFreshness refuses stale evidence: an explicit expiry
+// must still be in the future and within the bounded evidence lifetime of the
+// measurement time; without one, the measurement time plus the same bounded
+// lifetime is the deadline.
+func validateTargetEvidenceFreshness(evidence *models.VLESSTargetScanEvidence, scannedAt time.Time) error {
+	now := time.Now().UTC()
+	if rawExpiry := strings.TrimSpace(evidence.ExpiresAt); rawExpiry != "" {
+		expiresAt, err := time.Parse(time.RFC3339, rawExpiry)
+		if err != nil {
+			return errors.New("scan evidence has no valid expiry time")
+		}
+		if !expiresAt.After(scannedAt) || expiresAt.Sub(scannedAt) > scanner.EvidenceTTL {
+			return errors.New("scan evidence expiry is outside the bounded freshness window")
+		}
+		if !expiresAt.After(now) {
+			return errors.New("scan evidence is stale (expired); run a fresh scan")
+		}
+		return nil
+	}
+	if !scannedAt.Add(scanner.EvidenceTTL).After(now) {
+		return errors.New("scan evidence is stale (older than the bounded freshness window); run a fresh scan")
+	}
+	return nil
 }
 
 func validateEvidenceAddressList(addresses []string) error {

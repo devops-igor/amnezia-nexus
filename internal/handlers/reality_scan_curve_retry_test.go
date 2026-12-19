@@ -43,7 +43,7 @@ func TestScanRealitySNITransientPeerAlertReport(t *testing.T) {
 	}
 	scan := func() *scanner.ScanReport {
 		t.Helper()
-		report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+		report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{ObservationSamples: 1,
 			Inventory: inventory, GeoDB: geodb.NewGeoDBFromRanges(nil), Timeout: 2 * time.Second,
 		})
 		if scanErr != nil || report == nil || len(report.Results) != 1 {

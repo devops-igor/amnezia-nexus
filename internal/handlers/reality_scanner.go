@@ -87,6 +87,9 @@ func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r 
 	}
 
 	report, err := h.measureRealityScan(ctx, server, opts)
+	if err == nil && report != nil {
+		h.persistRealityScanEvidence(ctx, server, profile, report)
+	}
 	// A scan deadline may already have elapsed. Give the final authoritative
 	// observation its own short budget without detaching from the HTTP request.
 	h.writeScanOutcome(w, r, server.ID, report, err)

@@ -131,9 +131,10 @@ func TestScanSNICurveRetryVerdicts(t *testing.T) {
 			}
 			report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 				Concurrency: 1, Timeout: 4 * time.Second,
-				Inventory:  testInventory(t, scanFixtureDomain),
-				GeoDB:      scanFixtureGeoDB(),
-				Deployment: deployment,
+				Inventory:          testInventory(t, scanFixtureDomain),
+				GeoDB:              scanFixtureGeoDB(),
+				Deployment:         deployment,
+				ObservationSamples: 1,
 			})
 			if err != nil || report == nil || len(report.Results) != 1 {
 				t.Fatalf("invalid controlled report: %+v %v", report, err)
@@ -215,9 +216,10 @@ func TestScanSNICurveRetryTransientPeerAlertStaysInconclusive(t *testing.T) {
 		t.Helper()
 		report, err := ScanSNI(t.Context(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
 			Concurrency: 1, Timeout: 4 * time.Second,
-			Inventory:  testInventory(t, scanFixtureDomain),
-			GeoDB:      scanFixtureGeoDB(),
-			Deployment: deployment,
+			Inventory:          testInventory(t, scanFixtureDomain),
+			GeoDB:              scanFixtureGeoDB(),
+			Deployment:         deployment,
+			ObservationSamples: 1,
 		})
 		if err != nil || report == nil || len(report.Results) != 1 {
 			t.Fatalf("controlled report=%+v err=%v", report, err)

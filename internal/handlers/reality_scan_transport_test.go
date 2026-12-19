@@ -51,7 +51,7 @@ func TestScanRealitySNIServerSideMeasurement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, GeoDB: geodb.NewGeoDBFromRanges(nil), Timeout: 2 * time.Second,
 	})
 	if err != nil || report == nil || report.Outcome != scanner.OutcomeMeasured || report.Scope != scanner.ScopeDeploymentHost {
@@ -115,7 +115,7 @@ func TestScanRealitySNIRejectsReservedIPv6BeforeMeasurement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, GeoDB: geodb.NewGeoDBFromRanges(nil), Timeout: 2 * time.Second,
 	})
 	if err != nil || report == nil || report.Outcome != scanner.OutcomeNoCompatibleTarget || len(report.Results) != 1 {
@@ -156,7 +156,7 @@ func TestScanRealitySNIStalledExecKeepsHealthyCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, Concurrency: 1, Timeout: 700 * time.Millisecond, GeoDB: geodb.NewGeoDBFromRanges(nil),
 	})
 	if err != nil || report == nil || report.Outcome != scanner.OutcomePartial || len(report.Results) != 2 {
@@ -204,7 +204,7 @@ func TestScanRealitySNICancelClosesStalledTransport(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		report, err := h.measureRealityScan(ctx, server, scanner.ScannerOptions{
+		report, err := h.measureRealityScan(ctx, server, scanner.ScannerOptions{ObservationSamples: 1,
 			Inventory: inventory, Concurrency: 1, Timeout: 10 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 		})
 		done <- result{report: report, err: err}
@@ -301,7 +301,7 @@ func TestScanRealitySNIMixedFamiliesAndIPv6Only(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+	report, err := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, Concurrency: 1, Timeout: 2 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 	})
 	if err != nil || report == nil || len(report.Results) != 2 {

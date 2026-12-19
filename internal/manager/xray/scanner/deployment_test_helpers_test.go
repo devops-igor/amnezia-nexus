@@ -158,10 +158,11 @@ func deploymentFamilyUnsupported(address netip.Addr) AddressMeasurement {
 func stubScanOptions(t *testing.T, deployment DeploymentProbe, domains ...string) ScannerOptions {
 	t.Helper()
 	return ScannerOptions{
-		Concurrency: 1,
-		Timeout:     2 * time.Second,
-		Inventory:   testInventory(t, domains...),
-		GeoDB:       scanFixtureGeoDB(),
-		Deployment:  deployment,
+		Concurrency:        1,
+		Timeout:            2 * time.Second,
+		Inventory:          testInventory(t, domains...),
+		GeoDB:              scanFixtureGeoDB(),
+		Deployment:         deployment,
+		ObservationSamples: 1,
 	}
 }
