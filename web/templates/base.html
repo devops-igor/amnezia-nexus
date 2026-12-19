@@ -326,6 +326,10 @@
                         <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-globe"></use></svg></span>
                         <span class="nav-label">{{ _ "nav_routing" }}</span>
                     </a>
+                    <a href="/sni-catalog" class="sidebar-nav-link nav-link {{ if eq .active_page "sni_catalog" }}active{{ end }}"{{ if eq .active_page "sni_catalog" }} aria-current="page"{{ end }}>
+                        <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-book"></use></svg></span>
+                        <span class="nav-label">{{ _ "nav_sni_catalog" }}</span>
+                    </a>
                     <a href="/settings" class="sidebar-nav-link nav-link {{ if eq .active_page "settings" }}active{{ end }}">
                         <span class="nav-icon"><svg class="icon"><use href="#icon-settings"></use></svg></span>
                         <span class="nav-label">{{ _ "nav_settings" }}</span>

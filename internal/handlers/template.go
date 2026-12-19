@@ -107,6 +107,7 @@ func (te *TemplateEngine) ReloadTemplates() error {
 		"my_connections.html",
 		"settings.html",
 		"routing.html",
+		"sni_catalog.html",
 		"leaderboard.html",
 		"user_share.html",
 		"vpn.html",

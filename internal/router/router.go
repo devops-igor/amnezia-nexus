@@ -247,6 +247,10 @@ func NewRouterWithOptions(opts Options) *chi.Mux {
 		// the page and the API behind it are refused to the same roles, and the
 		// refusal is the existing RequireAdmin answer.
 		r.Get("/routing", h.RoutingPageHandler)
+		// The CrUX reference catalog page (#1134) is admin-only beside /settings
+		// and /routing: its two API endpoints already live in this group, and the
+		// page is reference browsing, not a VPN/dataplane surface.
+		r.Get("/sni-catalog", h.SNICatalogPageHandler)
 		r.Route("/api/settings", func(r chi.Router) {
 			r.Get("/", h.GetSettingsHandler)
 			r.Post("/save", h.SaveSettingsHandler)

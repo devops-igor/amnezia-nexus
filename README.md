@@ -355,6 +355,10 @@ An SNI scan resolves candidate names with the selected server's DNS resolver and
 > [!NOTE]
 > **CrUX SNI catalog license.** `SNI_CATALOG_REFRESH_ENABLED` gates `POST /api/admin/sni-catalog/refresh`. The upstream list repository is a community cache of the public Chrome UX Report (CrUX) country top lists: its GitHub metadata reports `license: null`, there is no `LICENSE` file, and the README's usage paragraph is a description, not a redistribution grant. The underlying CrUX dataset is published under CC BY (attribution required). The importer fetches at run time only (no bundled snapshot, no startup or scheduled fetch) and skips rows that are not eligible `https` origins, but permission for the cache's CSV files is not established; the switch therefore defaults to `false`, and an administrator's refresh is refused before any fetch or write until the owner enables it.
 
+### CrUX reference catalog page
+
+Administrators can open **SNI catalog** (`GET /sni-catalog`) in the panel sidebar to search the retained CrUX reference snapshots by hostname substring and optional two-letter country list, and to read each origin's country list, popularity bucket, snapshot month, server-derived freshness, provenance and backend attribution. The page is reference-only: catalog entries are not authorized targets, they cannot be selected for scanning, deployment or probing, and searching or viewing them never contacts an origin or changes `REALITY_SCAN_DOMAINS`. Manual refresh in that page posts to `POST /api/admin/sni-catalog/refresh` only when the panel is running with `SNI_CATALOG_REFRESH_ENABLED=true`; while the switch is off the refresh controls are disabled and no request is sent. A failed refresh leaves the stored catalog intact, and searching for refreshed entries is always an explicit operator action.
+
 ### HTTPS behind a reverse proxy
 
 If nginx, Caddy, BunkerWeb, or another proxy handles HTTPS and forwards HTTP to Nexus, set `TRUSTED_PROXIES` to the proxy's IP address or network range:
