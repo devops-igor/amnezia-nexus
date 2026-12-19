@@ -201,21 +201,29 @@ func scanResultRetainsEvidence(result ScanResult) bool {
 	return result.Status == "rejected_destination"
 }
 
-// wholeBudgetZeroEvidence reports a whole-scan deadline cutoff that retains
-// neither positive nor conclusive evidence. An earlier individually partial
-// row is diagnostic only in that case: the aggregate report stays failed with
-// the deadline reason instead of claiming partial evidence.
-func wholeBudgetZeroEvidence(results []ScanResult) bool {
-	stopped := false
+// wholeBudgetOutcome derives the aggregate outcome for a report where at
+// least one row carries the whole-scan deadline marker. The cutoff is partial
+// when any retained row settled a positive observation or conclusive verdict,
+// regardless of row-level partial flags or partial-evidence counters, and
+// failed when no retained row did. Reports without the marker are not handled
+// here and keep their existing classification.
+func wholeBudgetOutcome(results []ScanResult) (Outcome, bool) {
+	stopped, retainsEvidence := false, false
 	for _, result := range results {
 		if wholeScanDeadlineStopped(result) {
 			stopped = true
 		}
 		if scanResultRetainsEvidence(result) {
-			return false
+			retainsEvidence = true
 		}
 	}
-	return stopped
+	if !stopped {
+		return "", false
+	}
+	if retainsEvidence {
+		return OutcomePartial, true
+	}
+	return OutcomeFailed, true
 }
 
 // scanReportReason names the reason a non-measured report was produced: the

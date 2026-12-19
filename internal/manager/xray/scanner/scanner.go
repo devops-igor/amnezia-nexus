@@ -423,18 +423,19 @@ func probeCandidates(ctx context.Context, serverIP netip.Addr, opts ScannerOptio
 }
 
 func scanOutcome(results []ScanResult) Outcome {
+	if outcome, marked := wholeBudgetOutcome(results); marked {
+		return outcome
+	}
 	counts := countScanOutcomes(results)
 	switch {
 	case len(results) > 0 && counts.compatible == len(results):
 		return OutcomeMeasured
 	case len(results) > 0 && counts.compatible == 0 && counts.conclusive == len(results):
 		return OutcomeNoCompatibleTarget
-	case counts.partialEvidence > 0 && !wholeBudgetZeroEvidence(results):
+	case counts.partialEvidence > 0 || counts.conclusive > 0:
 		return OutcomePartial
-	case counts.conclusive == 0, wholeBudgetZeroEvidence(results):
-		return OutcomeFailed
 	default:
-		return OutcomePartial
+		return OutcomeFailed
 	}
 }
 
