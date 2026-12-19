@@ -21,8 +21,12 @@ import (
 // bounded grace the transport is closed and replaced once, with managed
 // exclusions rebuilt for the replacement before another candidate is admitted.
 type scanSSHLane struct {
-	h      *Handlers
-	server *models.Server
+	h       *Handlers
+	server  *models.Server
+	profile string
+	// configuredDomains is the canonical configured authorized scan set
+	// captured at admission; it anchors the reusable evidence scope.
+	configuredDomains []string
 	// capability is the one scan-start observation, performed before the
 	// Python-dependent exclusion resolution so a deployment host without a
 	// usable Python helper still produces the diagnostic on every response.
@@ -32,17 +36,26 @@ type scanSSHLane struct {
 	closed  bool
 	current *scanSSHGeneration
 	active  *scanActiveCandidate
+	// admission is captured from the first generation that actually admits a
+	// candidate. A later admitting generation with a different or unverified
+	// scope makes the whole scan permanently non-cacheable.
+	admissionCaptured bool
+	admissionVerified bool
+	admissionScope    models.SNIEvidenceScope
 }
 
 type scanSSHGeneration struct {
-	id          int
-	client      *ssh.Client
-	raw         *gossh.Client
-	gate        *ssh.SessionGate
-	endpoint    netip.AddrPort
-	excluded    []netip.Prefix
-	unsupported []string
-	closeOnce   sync.Once
+	id                int
+	client            *ssh.Client
+	raw               *gossh.Client
+	gate              *ssh.SessionGate
+	endpoint          netip.AddrPort
+	fingerprint       string
+	sshUser           string
+	excluded          []netip.Prefix
+	unsupported       []string
+	literalExclusions bool
+	closeOnce         sync.Once
 }
 
 func (g *scanSSHGeneration) close() {
@@ -66,6 +79,7 @@ func newScanSSHLane(
 	server *models.Server,
 	configuredProfile string,
 	timeout time.Duration,
+	configuredDomains []string,
 ) (*scanSSHLane, *scanner.ScanReport, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	client, err := ssh.DialFromServer(dialCtx, server, h.db)
@@ -86,8 +100,17 @@ func newScanSSHLane(
 		_ = client.Close()
 		return nil, nil, err
 	}
-	gen := &scanSSHGeneration{id: 1, client: client, raw: raw, gate: ssh.NewSessionGate(1), endpoint: endpoint}
-	lane := &scanSSHLane{h: h, server: server, current: gen}
+	profile := configuredProfile
+	if profile == "" {
+		profile = scanner.EngineProfileLegacy
+	}
+	gen := &scanSSHGeneration{
+		id: 1, client: client, raw: raw, gate: ssh.NewSessionGate(1), endpoint: endpoint,
+		fingerprint: client.CapturedFingerprint(), sshUser: client.GetUser(),
+	}
+	lane := &scanSSHLane{
+		h: h, server: server, profile: profile, configuredDomains: configuredDomains, current: gen,
+	}
 	report, err := lane.establishScanStart(ctx, configuredProfile, timeout)
 	if report != nil || err != nil {
 		return nil, report, err
@@ -131,12 +154,13 @@ func (l *scanSSHLane) managedInventoryFailureReport() *scanner.ScanReport {
 // resolveGenerationExclusions resolves the complete managed inventory view on
 // one transport generation and records it before any candidate is admitted.
 func (l *scanSSHLane) resolveGenerationExclusions(ctx context.Context, gen *scanSSHGeneration) error {
-	excluded, unsupported, err := l.h.scanExclusions(ctx, gen.endpoint.Addr(), l.generationProbe(gen))
+	excluded, unsupported, literal, err := l.h.scanExclusions(ctx, gen.endpoint.Addr(), l.generationProbe(gen))
 	if err != nil {
 		return err
 	}
 	gen.excluded = excluded
 	gen.unsupported = unsupported
+	gen.literalExclusions = literal
 	return nil
 }
 
@@ -318,6 +342,7 @@ func (l *scanSSHLane) admittableGeneration(ctx context.Context) (*scanSSHGenerat
 }
 
 func (l *scanSSHLane) installAdmission(ctx context.Context, gen *scanSSHGeneration, prepared *ssh.PreparedSession) (scanner.CandidateAdmission, error) {
+	candidateScope, candidateVerified := l.generationAdmissionScope(gen)
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -327,6 +352,7 @@ func (l *scanSSHLane) installAdmission(ctx context.Context, gen *scanSSHGenerati
 		}
 		return scanner.CandidateAdmission{}, scanner.ErrDeploymentProbeUnavailable
 	}
+	l.recordAdmissionScopeLocked(candidateScope, candidateVerified)
 	l.active = &scanActiveCandidate{gen: gen, prepared: prepared}
 	excluded := append([]netip.Prefix(nil), gen.excluded...)
 	unsupported := append([]string(nil), gen.unsupported...)
@@ -338,6 +364,96 @@ func (l *scanSSHLane) installAdmission(ctx context.Context, gen *scanSSHGenerati
 		UnsupportedFamilies: unsupported,
 		TransportGeneration: fmt.Sprint(gen.id),
 	}, nil
+}
+
+// recordAdmissionScopeLocked captures the first admitting generation's scope
+// and permanently withholds cache eligibility if a later admitting generation
+// is unverified or differs. No I/O runs under the lane lock.
+func (l *scanSSHLane) recordAdmissionScopeLocked(scope models.SNIEvidenceScope, verified bool) {
+	if !l.admissionCaptured {
+		l.admissionCaptured = true
+		l.admissionVerified = verified
+		l.admissionScope = scope
+		return
+	}
+	if !verified || !l.admissionVerified || scope != l.admissionScope {
+		l.admissionVerified = false
+	}
+}
+
+// generationAdmissionScope derives the immutable v3 scope a generation proves:
+// the captured configured authorized set, its effective literal exclusions,
+// the actual dialed peer endpoint and login, and the SHA-256 host fingerprint
+// observed by that generation's authenticated one-shot handshake.
+func (l *scanSSHLane) generationAdmissionScope(gen *scanSSHGeneration) (models.SNIEvidenceScope, bool) {
+	if !l.hasConfigurableGenerationScope(gen) {
+		return models.SNIEvidenceScope{}, false
+	}
+	actualEndpoint, deploymentHost, identityOK := l.authenticatedGenerationIdentity(gen)
+	if !identityOK {
+		return models.SNIEvidenceScope{}, false
+	}
+	fingerprint, fingerprintOK := canonicalSSHHostFingerprint(gen.fingerprint)
+	if !fingerprintOK {
+		return models.SNIEvidenceScope{}, false
+	}
+	networkContext, err := sniEvidenceNetworkContextValue(sniEvidenceContextFields{
+		authorizedDomains:  l.configuredDomains,
+		excludedPrefixes:   canonicalPrefixStrings(gen.excluded),
+		sshEndpoint:        actualEndpoint,
+		sshUser:            gen.sshUser,
+		sshHostFingerprint: fingerprint,
+	})
+	if err != nil {
+		return models.SNIEvidenceScope{}, false
+	}
+	return models.SNIEvidenceScope{
+		ServerID:       l.server.ID,
+		EngineProfile:  l.profile,
+		DeploymentHost: deploymentHost,
+		NetworkContext: networkContext,
+	}, true
+}
+
+func (l *scanSSHLane) hasConfigurableGenerationScope(gen *scanSSHGeneration) bool {
+	return l != nil && l.server != nil && gen != nil && gen.literalExclusions && len(l.configuredDomains) > 0
+}
+
+// authenticatedGenerationIdentity proves the dialed peer equals the configured
+// literal SSH endpoint and effective login used by the one-shot connection.
+func (l *scanSSHLane) authenticatedGenerationIdentity(gen *scanSSHGeneration) (string, string, bool) {
+	_, deploymentHost, literalHost := scanDeploymentHost(l.server.Host)
+	if !literalHost {
+		return "", "", false
+	}
+	expectedEndpoint, endpointOK := canonicalScanSSHEndpoint(l.server.Host, l.server.SSHPort)
+	actualEndpoint := canonicalSSHEndpointValue(gen.endpoint)
+	if !endpointOK || actualEndpoint != expectedEndpoint {
+		return "", "", false
+	}
+	if gen.sshUser == "" || gen.sshUser != effectiveSSHUser(l.server.SSHUser) {
+		return "", "", false
+	}
+	return actualEndpoint, deploymentHost, true
+}
+
+func canonicalSSHEndpointValue(endpoint netip.AddrPort) string {
+	if !endpoint.IsValid() {
+		return ""
+	}
+	return netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port()).String()
+}
+
+// capturedAdmission returns the scan's immutable admission snapshot for POST
+// persistence. A scan with no admitted candidate or any unverified/differing
+// generation is not cacheable.
+func (l *scanSSHLane) capturedAdmission() scanEvidenceAdmission {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.admissionCaptured || !l.admissionVerified {
+		return scanEvidenceAdmission{}
+	}
+	return scanEvidenceAdmission{captured: true, verified: true, scope: l.admissionScope}
 }
 
 func classifyAdmissionOpenFailure(ctx context.Context, err error) error {
@@ -455,6 +571,7 @@ func (l *scanSSHLane) replacementTransport(ctx context.Context, client *ssh.Clie
 	}
 	return &scanSSHGeneration{
 		id: old.id + 1, client: client, raw: raw, gate: ssh.NewSessionGate(1), endpoint: endpoint,
+		fingerprint: client.CapturedFingerprint(), sshUser: client.GetUser(),
 	}, nil
 }
 

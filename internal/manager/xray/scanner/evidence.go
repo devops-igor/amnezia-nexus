@@ -1,12 +1,18 @@
 package scanner
 
 import (
+	"context"
+	"errors"
 	"sort"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
+
+// ScanDeadlineExceededReason is the scan report reason when the whole-scan
+// budget stopped native measurement instead of the candidate or a helper.
+const ScanDeadlineExceededReason = "scan_deadline_exceeded"
 
 // Bounded observation series for the deployment-host scan path. A scan
 // measures each admitted address this fixed number of times, sequentially
@@ -149,6 +155,52 @@ type addressObservationSeries struct {
 	measurement  AddressMeasurement
 	observations []AddressMeasurement
 	incomplete   bool
+	// deadlineStop marks a series stopped by the whole-scan deadline.
+	deadlineStop bool
+}
+
+// wholeScanDeadlineStopped reports whether native measurement for this row was
+// stopped by the whole-scan deadline. Only the non-wire marker carries it, so
+// a helper timeout, candidate timer or partial flag alone never qualifies.
+func wholeScanDeadlineStopped(result ScanResult) bool {
+	return errors.Is(result.cause, context.DeadlineExceeded)
+}
+
+// seriesDeadlineStopped reports whether any address series of one candidate
+// was cut short by the whole-scan deadline.
+func seriesDeadlineStopped(series []addressObservationSeries) bool {
+	for _, entry := range series {
+		if entry.deadlineStop {
+			return true
+		}
+	}
+	return false
+}
+
+// scanResultCountsAsPartialEvidence reports whether one result contributes
+// partial evidence to the aggregate scan outcome. A canceled row keeps its
+// failed-report classification unless the whole-scan deadline marker stopped
+// it after at least one settled positive observation.
+func scanResultCountsAsPartialEvidence(result ScanResult) bool {
+	if result.Status == "partial_evidence" || (result.Partial && result.Status != "canceled") {
+		return true
+	}
+	return wholeScanDeadlineStopped(result) && result.SuccessCount > 0
+}
+
+// scanReportReason names the reason a non-measured report was produced: the
+// whole-scan deadline when the marker stopped native work, otherwise empty so
+// existing report reasons stay untouched.
+func scanReportReason(outcome Outcome, results []ScanResult) string {
+	if outcome == OutcomeMeasured {
+		return ""
+	}
+	for _, result := range results {
+		if wholeScanDeadlineStopped(result) {
+			return ScanDeadlineExceededReason
+		}
+	}
+	return ""
 }
 
 // aggregateObservationSeries folds one address's bounded observations into a

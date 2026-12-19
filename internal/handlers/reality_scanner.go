@@ -64,7 +64,7 @@ func (h *Handlers) ScanRealitySNIHandler(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r *http.Request, server *models.Server) {
-	opts, ok := h.scanOptions(w, r, server.ID)
+	opts, configuredDomains, ok := h.scanOptions(w, r, server.ID)
 	if !ok {
 		return
 	}
@@ -86,9 +86,9 @@ func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r 
 		return
 	}
 
-	report, capability, err := h.measureRealityScanWithCapability(ctx, server, opts)
+	report, capability, admission, err := h.measureRealityScanWithCapability(ctx, server, opts, configuredDomains)
 	if err == nil && report != nil {
-		h.persistRealityScanEvidence(ctx, server, profile, report)
+		h.persistRealityScanEvidence(ctx, server, profile, report, admission)
 	}
 	// A scan deadline may already have elapsed. Give the final authoritative
 	// observation its own short budget without detaching from the HTTP request.
@@ -122,7 +122,7 @@ func (h *Handlers) writeScanOutcome(w http.ResponseWriter, r *http.Request, serv
 	}
 }
 
-func (h *Handlers) scanOptions(w http.ResponseWriter, r *http.Request, serverID int64) (scanner.ScannerOptions, bool) {
+func (h *Handlers) scanOptions(w http.ResponseWriter, r *http.Request, serverID int64) (scanner.ScannerOptions, []string, bool) {
 	req, domains, err := readScanRequest(w, r)
 	var tooLarge *http.MaxBytesError
 	switch {
@@ -133,10 +133,10 @@ func (h *Handlers) scanOptions(w http.ResponseWriter, r *http.Request, serverID 
 	default:
 		return h.admitScanOptions(w, r, serverID, req, domains)
 	}
-	return scanner.ScannerOptions{}, false
+	return scanner.ScannerOptions{}, nil, false
 }
 
-func (h *Handlers) admitScanOptions(w http.ResponseWriter, r *http.Request, serverID int64, req ScanRealitySNIRequest, domains []string) (scanner.ScannerOptions, bool) {
+func (h *Handlers) admitScanOptions(w http.ResponseWriter, r *http.Request, serverID int64, req ScanRealitySNIRequest, domains []string) (scanner.ScannerOptions, []string, bool) {
 	var authorized []string
 	if h.cfg != nil {
 		authorized = scanConfigList(h.cfg.RealityScanDomains)
@@ -150,9 +150,14 @@ func (h *Handlers) admitScanOptions(w http.ResponseWriter, r *http.Request, serv
 	case err != nil:
 		h.JSONError(w, http.StatusBadRequest, "invalid_scan_inventory", "Invalid scan inventory")
 	default:
-		return scanner.ScannerOptions{Inventory: inventory, Concurrency: req.Concurrency, Timeout: time.Duration(req.TimeoutSec) * time.Second}, true
+		configured, normalizeErr := scanner.NormalizedAuthorizedTargets(authorized)
+		if normalizeErr != nil {
+			h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeFailed, "invalid_authorized_inventory"))
+			return scanner.ScannerOptions{}, nil, false
+		}
+		return scanner.ScannerOptions{Inventory: inventory, Concurrency: req.Concurrency, Timeout: time.Duration(req.TimeoutSec) * time.Second}, configured, true
 	}
-	return scanner.ScannerOptions{}, false
+	return scanner.ScannerOptions{}, nil, false
 }
 
 func readScanRequest(w http.ResponseWriter, r *http.Request) (ScanRealitySNIRequest, []string, error) {
@@ -192,31 +197,38 @@ func scanRequestOptions(req ScanRealitySNIRequest) (ScanRealitySNIRequest, []str
 }
 
 func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server, opts scanner.ScannerOptions) (*scanner.ScanReport, error) {
-	report, _, err := h.measureRealityScanWithCapability(ctx, server, opts)
+	configuredDomains := []string{}
+	if configured, ok := h.configuredAuthorizedScanDomains(); ok {
+		configuredDomains = configured
+	}
+	report, _, _, err := h.measureRealityScanWithCapability(ctx, server, opts, configuredDomains)
 	return report, err
 }
 
 // measureRealityScanWithCapability runs the scan and separately returns the
 // normalized capability observation snapshot so the HTTP outcome writer can
-// attach it to an explicit failure response. Direct callers keep the original
-// single-report contract: the successful report and the managed-inventory
-// failure report already carry HostCapability internally.
+// attach it to an explicit failure response. It also returns the handler-local
+// admission/identity snapshot captured from the first generation that actually
+// admitted a candidate, for the POST persistence scope proof. Direct callers
+// keep the original single-report contract: the successful report and the
+// managed-inventory failure report already carry HostCapability internally.
 func (h *Handlers) measureRealityScanWithCapability(
 	ctx context.Context,
 	server *models.Server,
 	opts scanner.ScannerOptions,
-) (*scanner.ScanReport, *scanner.HostCapabilityReport, error) {
+	configuredDomains []string,
+) (*scanner.ScanReport, *scanner.HostCapabilityReport, scanEvidenceAdmission, error) {
 	// This scan owns one serial connection generation. Whole-scan cancellation
 	// closes the current transport; one candidate's timeout cancels only its
 	// own helper invocation, with the capacity owner transferring the slot to
 	// bounded peer retirement before the next candidate is admitted. The
 	// helper source arrives on stdin and creates no temporary files.
-	lane, report, err := newScanSSHLane(ctx, h, server, opts.EngineProfile, opts.Timeout)
+	lane, report, err := newScanSSHLane(ctx, h, server, opts.EngineProfile, opts.Timeout, configuredDomains)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, scanEvidenceAdmission{}, err
 	}
 	if report != nil {
-		return report, report.HostCapability, nil
+		return report, report.HostCapability, scanEvidenceAdmission{}, nil
 	}
 	defer lane.close()
 	stop := context.AfterFunc(ctx, lane.close)
@@ -240,7 +252,7 @@ func (h *Handlers) measureRealityScanWithCapability(
 	// panel-side resolver or tunnel dial is configured for this scan.
 	opts.Concurrency = maxDeploymentSessionsPerConnection
 	scanReport, scanErr := scanner.ScanSNI(ctx, endpoint.Addr(), opts)
-	return scanReport, lane.capability.Snapshot(), scanErr
+	return scanReport, lane.capability.Snapshot(), lane.capturedAdmission(), scanErr
 }
 
 func scanConfigList(setting string) []string {

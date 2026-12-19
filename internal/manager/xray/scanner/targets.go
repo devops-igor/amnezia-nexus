@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -112,6 +113,18 @@ func AdmitTargets(authorized, requested []string) (TargetInventory, error) {
 		}
 	}
 	return TargetInventory{domains: domains}, nil
+}
+
+// NormalizedAuthorizedTargets returns the configured authorized scan domain
+// set normalized by the same rules AdmitTargets applies, sorted for a stable
+// scope digest. An invalid configured set is refused rather than approximated.
+func NormalizedAuthorizedTargets(configured []string) ([]string, error) {
+	names, err := normalizeTargets(configured)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func normalizeTargets(domains []string) ([]string, error) {

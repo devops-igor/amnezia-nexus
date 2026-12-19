@@ -865,8 +865,10 @@ func assembleScanReport(serverIP netip.Addr, opts ScannerOptions, results []Scan
 	if opts.Deployment != nil {
 		scope = ScopeDeploymentHost
 	}
+	outcome := scanOutcome(results)
 	return &ScanReport{
-		Outcome:        scanOutcome(results),
+		Outcome:        outcome,
+		Reason:         scanReportReason(outcome, results),
 		Scope:          scope,
 		EngineProfile:  opts.EngineProfile,
 		ScannedAt:      time.Now().UTC(),

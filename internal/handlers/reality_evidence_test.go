@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -40,6 +41,39 @@ func mustEvidenceScope(t *testing.T, h *Handlers, server *models.Server, profile
 	return scope
 }
 
+// testEvidenceFingerprint is a canonical OpenSSH SHA-256 fixture value.
+const testEvidenceFingerprint = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+
+// testEvidenceServer stores a literal-host server with a valid trusted host
+// binding so its current v3 admission/identity scope is verifiable.
+func testEvidenceServer(t *testing.T, db *database.DB, host string) *models.Server {
+	t.Helper()
+	server := &models.Server{Name: "evidence", Host: host, SSHPort: 22}
+	id, err := db.CreateServer(t.Context(), server)
+	if err != nil {
+		t.Fatalf("create evidence server: %v", err)
+	}
+	server.ID = id
+	if err := db.SaveKnownHostFingerprint(t.Context(), id, testEvidenceFingerprint); err != nil {
+		t.Fatalf("save evidence host fingerprint: %v", err)
+	}
+	return server
+}
+
+// currentEvidenceAdmission builds the verified admission snapshot a real lane
+// captures when its actual admission and identity match the current proof.
+func currentEvidenceAdmission(t *testing.T, h *Handlers, server *models.Server, profile string) scanEvidenceAdmission {
+	t.Helper()
+	scope, verified, err := h.sniEvidenceScope(t.Context(), server, profile)
+	if err != nil {
+		t.Fatalf("sniEvidenceScope: %v", err)
+	}
+	if !verified {
+		t.Fatalf("evidence scope is not verified: %+v", scope)
+	}
+	return scanEvidenceAdmission{captured: true, verified: true, scope: scope}
+}
+
 func TestScanEvidenceScopeSeparatesServerProfileHostAndConfiguration(t *testing.T) {
 	h, _, cfg := setupTestHandlers(t)
 	cfg.RealityScanDomains = "b.example.test, a.example.test"
@@ -48,7 +82,7 @@ func TestScanEvidenceScopeSeparatesServerProfileHostAndConfiguration(t *testing.
 
 	base := mustEvidenceScope(t, h, server, scanner.EngineProfileLegacy)
 	if base.ServerID != 7 || base.EngineProfile != "legacy" || base.DeploymentHost != "example.host" ||
-		len(base.NetworkContext) != 64 {
+		len(base.NetworkContext) != len("sni-evidence-v3:")+64 || !strings.HasPrefix(base.NetworkContext, "sni-evidence-v3:") {
 		t.Fatalf("base scope = %+v", base)
 	}
 	// Order and spelling normalization must keep the same scope.
@@ -258,8 +292,9 @@ func eligibleEvidenceResult(domain string) scanner.ScanResult {
 
 func TestPersistRealityScanEvidenceOnlyValidatedPositiveCancellable(t *testing.T) {
 	h, db, _ := setupTestHandlers(t)
-	server := &models.Server{ID: 42, Host: "192.0.2.42", SSHPort: 22}
+	server := testEvidenceServer(t, db, "192.0.2.42")
 	scope := mustEvidenceScope(t, h, server, scanner.EngineProfileLegacy)
+	admission := currentEvidenceAdmission(t, h, server, scanner.EngineProfileLegacy)
 
 	eligible := eligibleEvidenceResult("good.example.test")
 	partial := eligibleEvidenceResult("partial.example.test")
@@ -270,7 +305,7 @@ func TestPersistRealityScanEvidenceOnlyValidatedPositiveCancellable(t *testing.T
 	unknown := eligibleEvidenceResult("unknown.example.test")
 	unknown.Compatibility = scanner.CompatibilityUnknownCapability
 	report := evidenceCandidateReport(scanner.OutcomePartial, eligible, partial, incompatible, unknown)
-	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy, report)
+	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy, report, admission)
 
 	records, err := db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 1 || records[0].Domain != "good.example.test" {
@@ -288,7 +323,7 @@ func TestPersistRealityScanEvidenceOnlyValidatedPositiveCancellable(t *testing.T
 		r.Compatibility = scanner.CompatibilityUnknownCapability
 		return r
 	}())
-	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy, canceled)
+	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy, canceled, admission)
 	records, err = db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 1 || records[0].Domain != "good.example.test" {
 		t.Fatalf("records after canceled report = %+v err=%v, want original preserved", records, err)
@@ -298,7 +333,7 @@ func TestPersistRealityScanEvidenceOnlyValidatedPositiveCancellable(t *testing.T
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 	h.persistRealityScanEvidence(canceledCtx, server, scanner.EngineProfileLegacy,
-		evidenceCandidateReport(scanner.OutcomeMeasured, eligibleEvidenceResult("after-cancel.example.test")))
+		evidenceCandidateReport(scanner.OutcomeMeasured, eligibleEvidenceResult("after-cancel.example.test")), admission)
 	records, err = db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 1 || records[0].Domain != "good.example.test" {
 		t.Fatalf("records after canceled context = %+v err=%v, want original preserved", records, err)
@@ -306,7 +341,7 @@ func TestPersistRealityScanEvidenceOnlyValidatedPositiveCancellable(t *testing.T
 
 	// An inconclusive/failed scan leaves the previous cache untouched.
 	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy,
-		evidenceCandidateReport(scanner.OutcomeFailed, incompatible))
+		evidenceCandidateReport(scanner.OutcomeFailed, incompatible), admission)
 	records, err = db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 1 || records[0].Domain != "good.example.test" {
 		t.Fatalf("records after failed outcome = %+v err=%v, want original preserved", records, err)
@@ -314,7 +349,7 @@ func TestPersistRealityScanEvidenceOnlyValidatedPositiveCancellable(t *testing.T
 
 	// A completed scan that no longer validates any candidate clears the scope.
 	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy,
-		evidenceCandidateReport(scanner.OutcomeNoCompatibleTarget, incompatible))
+		evidenceCandidateReport(scanner.OutcomeNoCompatibleTarget, incompatible), admission)
 	records, err = db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 0 {
 		t.Fatalf("records after no-compatible-target scan = %+v err=%v, want cleared", records, err)
@@ -344,7 +379,8 @@ func TestScanRealitySNIMidScanCancellationWritesNoFreshCache(t *testing.T) {
 	if ctx.Err() == nil {
 		t.Fatalf("scan returned before the deadline/cancellation: report=%+v err=%v", report, scanErr)
 	}
-	h.persistRealityScanEvidence(ctx, server, scanner.EngineProfileLegacy, report)
+	admission := currentEvidenceAdmission(t, h, server, scanner.EngineProfileLegacy)
+	h.persistRealityScanEvidence(ctx, server, scanner.EngineProfileLegacy, report, admission)
 	scope := mustEvidenceScope(t, h, server, scanner.EngineProfileLegacy)
 	records, err := db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 0 {
@@ -538,6 +574,10 @@ func TestScanEvidenceCacheRequiresCurrentEffectiveAdmissionContext(t *testing.T)
 		if err := json.Unmarshal(changed.Body.Bytes(), &changedReport); err != nil {
 			t.Fatal(err)
 		}
+		if changedReport.Outcome != scanner.OutcomeUnavailable || changedReport.Reason != "no_cached_evidence" ||
+			len(changedReport.Results) != 0 {
+			t.Fatalf("changed-context GET report = %+v, want unavailable/no_cached_evidence with no rows", changedReport)
+		}
 		for _, row := range changedReport.Results {
 			if row.Recommended || scanner.EvidenceEligible(row) {
 				t.Fatalf("cache returned recommendation-eligible row after managed endpoint change: %+v", row)
@@ -572,10 +612,13 @@ func TestScanEvidenceCacheRequiresCurrentEffectiveAdmissionContext(t *testing.T)
 		if verified {
 			t.Fatal("hostname admission host was reported as verified read-only")
 		}
-		// Seed a valid positive row in that scope; the unverified context must
-		// still prevent recommendation-eligible output.
-		h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy,
-			evidenceCandidateReport(scanner.OutcomeMeasured, eligibleEvidenceResult("seed.example.test")))
+		// Seed a valid positive row under that unverified scope; the current
+		// unverified context must still withhold any recommendation.
+		now := time.Now().UTC()
+		record := evidenceRecordFromResult(eligibleEvidenceResult("seed.example.test"), now, now.Add(scanner.EvidenceTTL))
+		if err := db.ReplaceSNIEvidence(t.Context(), scope, []models.SNIEvidenceRecord{record}, now); err != nil {
+			t.Fatalf("seed unverified scope: %v", err)
+		}
 		records, err := db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 		if err != nil || len(records) != 1 {
 			t.Fatalf("seeded records = %+v err=%v, want one", records, err)
@@ -636,10 +679,11 @@ func TestScanEvidenceCacheRequiresCurrentEffectiveAdmissionContext(t *testing.T)
 
 func TestPersistRealityScanEvidenceCutShortSeriesDoesNotClearCache(t *testing.T) {
 	h, db, _ := setupTestHandlers(t)
-	server := &models.Server{ID: 42, Host: "192.0.2.42", SSHPort: 22}
+	server := testEvidenceServer(t, db, "192.0.2.42")
 	scope := mustEvidenceScope(t, h, server, scanner.EngineProfileLegacy)
+	admission := currentEvidenceAdmission(t, h, server, scanner.EngineProfileLegacy)
 	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy,
-		evidenceCandidateReport(scanner.OutcomeMeasured, eligibleEvidenceResult("old.example.test")))
+		evidenceCandidateReport(scanner.OutcomeMeasured, eligibleEvidenceResult("old.example.test")), admission)
 	records, err := db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 1 || records[0].Domain != "old.example.test" {
 		t.Fatalf("seeded records = %+v err=%v", records, err)
@@ -650,7 +694,7 @@ func TestPersistRealityScanEvidenceCutShortSeriesDoesNotClearCache(t *testing.T)
 	cutShort.Compatibility = scanner.CompatibilityUnknownCapability
 	cutShort.Partial = true
 	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy,
-		evidenceCandidateReport(scanner.OutcomePartial, cutShort))
+		evidenceCandidateReport(scanner.OutcomePartial, cutShort), admission)
 	records, err = db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 1 || records[0].Domain != "old.example.test" {
 		t.Fatalf("records after cut-short scan = %+v err=%v, want previous positive preserved", records, err)
@@ -660,7 +704,7 @@ func TestPersistRealityScanEvidenceCutShortSeriesDoesNotClearCache(t *testing.T)
 	unknown.Compatibility = scanner.CompatibilityUnknownCapability
 	unknown.Status = "tls_failed"
 	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy,
-		evidenceCandidateReport(scanner.OutcomePartial, unknown))
+		evidenceCandidateReport(scanner.OutcomePartial, unknown), admission)
 	records, err = db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 1 || records[0].Domain != "old.example.test" {
 		t.Fatalf("records after inconclusive scan = %+v err=%v, want previous positive preserved", records, err)
@@ -670,7 +714,7 @@ func TestPersistRealityScanEvidenceCutShortSeriesDoesNotClearCache(t *testing.T)
 	rejected.Status = "tls_failed"
 	rejected.Compatibility = scanner.CompatibilityProtocolIncompatible
 	h.persistRealityScanEvidence(t.Context(), server, scanner.EngineProfileLegacy,
-		evidenceCandidateReport(scanner.OutcomeNoCompatibleTarget, rejected))
+		evidenceCandidateReport(scanner.OutcomeNoCompatibleTarget, rejected), admission)
 	records, err = db.GetSNIEvidence(t.Context(), scope, time.Now().UTC())
 	if err != nil || len(records) != 0 {
 		t.Fatalf("records after conclusive no-compatible-target scan = %+v err=%v, want cleared", records, err)
@@ -692,6 +736,9 @@ func TestScanEvidenceHandlerRefusesInvalidAndMissingServers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := db.SaveKnownHostFingerprint(t.Context(), id, testEvidenceFingerprint); err != nil {
+		t.Fatal(err)
+	}
 	empty := realityEvidenceRequest(t, h, fmt.Sprint(id))
 	var report scanner.ScanReport
 	if err := json.Unmarshal(empty.Body.Bytes(), &report); err != nil {
@@ -700,5 +747,21 @@ func TestScanEvidenceHandlerRefusesInvalidAndMissingServers(t *testing.T) {
 	if empty.Code != http.StatusOK || report.Outcome != scanner.OutcomeUnavailable ||
 		report.Reason != "no_cached_evidence" || report.Results == nil {
 		t.Fatalf("empty server evidence HTTP %d body=%s", empty.Code, empty.Body.String())
+	}
+	// A server whose trusted identity is missing cannot establish a verified
+	// context, so the read withholds rows as context-unverified.
+	unbound := &models.Server{Name: "unbound", Host: "192.0.2.6", SSHPort: 22}
+	unboundID, err := db.CreateServer(t.Context(), unbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unverified := realityEvidenceRequest(t, h, fmt.Sprint(unboundID))
+	var unverifiedReport scanner.ScanReport
+	if err := json.Unmarshal(unverified.Body.Bytes(), &unverifiedReport); err != nil {
+		t.Fatal(err)
+	}
+	if unverified.Code != http.StatusOK || unverifiedReport.Outcome != scanner.OutcomeUnavailable ||
+		unverifiedReport.Reason != "cached_evidence_context_unverified" || len(unverifiedReport.Results) != 0 {
+		t.Fatalf("unbound server evidence HTTP %d body=%s", unverified.Code, unverified.Body.String())
 	}
 }

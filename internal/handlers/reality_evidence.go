@@ -3,15 +3,16 @@ package handlers
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,17 +20,18 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
-const sniEvidenceNetworkContextVersion = "sni-evidence-v2"
+const sniEvidenceNetworkContextPrefix = "sni-evidence-v3:"
 
 // sniEvidenceScope derives the exact evidence-cache scope for a server's
 // current engine profile and effective scan-admission context. The scope binds
 // the same material context that governs candidate admission: configured scan
-// domains/exclusions and SSH port, managed infrastructure hosts, panel hosts
-// and panel interface addresses. Changing any of them selects a different
-// scope key, so previously cached rows are never reused for the changed
-// context. The bool reports whether the effective admission context can be
-// established without any probe: every admission host is a literal address.
-// No credentials or secret material enter the scope.
+// domains, effective literal exclusions, the authenticated SSH deployment
+// endpoint/user and current persisted host fingerprint. Changing any of them
+// selects a different scope key, so previously cached rows are never reused
+// for the changed context. The bool reports whether that context could be
+// established without any probe: every input is a literal address and the
+// trusted binding is a canonical SHA-256 fingerprint. No credentials or secret
+// material enter the scope.
 func (h *Handlers) sniEvidenceScope(ctx context.Context, server *models.Server, profile string) (models.SNIEvidenceScope, bool, error) {
 	if server == nil {
 		return models.SNIEvidenceScope{}, false, errors.New("scan evidence scope needs a server")
@@ -38,10 +40,11 @@ func (h *Handlers) sniEvidenceScope(ctx context.Context, server *models.Server, 
 	if err != nil {
 		return models.SNIEvidenceScope{}, false, err
 	}
+	_, deploymentHost, _ := scanDeploymentHost(server.Host)
 	return models.SNIEvidenceScope{
 		ServerID:       server.ID,
 		EngineProfile:  profile,
-		DeploymentHost: normalizeEvidenceDeploymentHost(server.Host),
+		DeploymentHost: deploymentHost,
 		NetworkContext: networkContext,
 	}, verified, nil
 }
@@ -53,119 +56,178 @@ func normalizeEvidenceDeploymentHost(raw string) string {
 	return strings.ToLower(host)
 }
 
-func (h *Handlers) sniEvidenceNetworkContext(ctx context.Context, server *models.Server) (string, bool, error) {
-	admissionHosts, verified, err := h.scanAdmissionHosts(ctx, server)
+// scanDeploymentHost returns the canonical configured deployment host: a
+// literal IP is canonicalized by netip, while any other spelling stays the
+// normalized hostname and reports false so it can never match a literal peer.
+func scanDeploymentHost(raw string) (netip.Addr, string, bool) {
+	normalized := normalizeEvidenceDeploymentHost(raw)
+	ip, err := netip.ParseAddr(normalized)
 	if err != nil {
-		return "", false, err
+		return netip.Addr{}, normalized, false
 	}
-	panelInterfaces, err := panelInterfaceAddressStrings()
-	if err != nil {
-		return "", false, err
-	}
-	var domains, excluded []string
-	if h.cfg != nil {
-		domains = sortedScanConfigList(h.cfg.RealityScanDomains)
-		excluded = sortedScanConfigList(h.cfg.RealityScanExcluded)
-	}
+	ip = ip.Unmap()
+	return ip, ip.String(), true
+}
+
+type sniEvidenceContextFields struct {
+	authorizedDomains  []string
+	excludedPrefixes   []string
+	sshEndpoint        string
+	sshUser            string
+	sshHostFingerprint string
+}
+
+// sniEvidenceNetworkContextValue is the single v3 network-context digest. The
+// payload fields are fixed and normalized by their producers, so the digest
+// changes only with the named admission and deployment-identity inputs.
+func sniEvidenceNetworkContextValue(fields sniEvidenceContextFields) (string, error) {
 	payload, err := json.Marshal(struct {
-		Version         string   `json:"version"`
-		SSHPort         int      `json:"ssh_port"`
-		Domains         []string `json:"domains"`
-		Excluded        []string `json:"excluded"`
-		AdmissionHosts  []string `json:"admission_hosts"`
-		PanelInterfaces []string `json:"panel_interfaces"`
+		AuthorizedDomains  []string `json:"authorized_domains"`
+		ExcludedPrefixes   []string `json:"excluded_prefixes"`
+		SSHEndpoint        string   `json:"ssh_endpoint"`
+		SSHUser            string   `json:"ssh_user"`
+		SSHHostFingerprint string   `json:"ssh_host_fingerprint"`
 	}{
-		Version:         sniEvidenceNetworkContextVersion,
-		SSHPort:         server.SSHPort,
-		Domains:         domains,
-		Excluded:        excluded,
-		AdmissionHosts:  admissionHosts,
-		PanelInterfaces: panelInterfaces,
+		AuthorizedDomains:  sortedUniqueStrings(fields.authorizedDomains),
+		ExcludedPrefixes:   sortedUniqueStrings(fields.excludedPrefixes),
+		SSHEndpoint:        fields.sshEndpoint,
+		SSHUser:            fields.sshUser,
+		SSHHostFingerprint: fields.sshHostFingerprint,
 	})
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	digest := sha256.Sum256(payload)
-	return hex.EncodeToString(digest[:]), verified, nil
+	return sniEvidenceNetworkContextPrefix + hex.EncodeToString(digest[:]), nil
 }
 
-// scanAdmissionHosts reads the panel-observable material host context that
-// governs candidate admission: managed infrastructure hosts, panel hosts and
-// the deployment host. It reads storage and configuration only.
-func (h *Handlers) scanAdmissionHosts(ctx context.Context, server *models.Server) ([]string, bool, error) {
-	if h == nil || h.db == nil {
-		return nil, false, errors.New("scan admission context unavailable")
-	}
+func (h *Handlers) sniEvidenceNetworkContext(ctx context.Context, server *models.Server) (string, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return "", false, err
 	}
-	managed, err := h.db.ReadScanInfrastructure(ctx, maxManagedScanHosts+1)
+	if h == nil || h.db == nil {
+		return "", false, errors.New("scan admission context unavailable")
+	}
+	fields, verified, err := h.sniEvidenceAdmissionFields(ctx, server)
 	if err != nil {
-		return nil, false, fmt.Errorf("read managed scan infrastructure: %w", err)
+		return "", false, err
 	}
-	if len(managed) > maxManagedScanHosts {
-		return nil, false, errors.New("scan infrastructure exceeds host limit")
-	}
-	panelHosts, err := h.scanPanelHosts(ctx)
+	fingerprint, fingerprintVerified, err := h.sniEvidenceHostFingerprint(ctx, server.ID)
 	if err != nil {
-		return nil, false, err
+		return "", false, err
 	}
-	allHosts := make([]string, 0, len(managed)+len(panelHosts)+1)
-	allHosts = append(allHosts, managed...)
-	allHosts = append(allHosts, panelHosts...)
-	allHosts = append(allHosts, server.Host)
-	hosts, verified := normalizeScanAdmissionHosts(allHosts)
-	return hosts, verified, nil
+	fields.sshHostFingerprint = fingerprint
+	verified = verified && fingerprintVerified
+	contextValue, err := sniEvidenceNetworkContextValue(fields)
+	if err != nil {
+		return "", false, err
+	}
+	return contextValue, verified, nil
 }
 
-func normalizeScanAdmissionHosts(raw []string) ([]string, bool) {
-	hosts := make([]string, 0, len(raw))
+// sniEvidenceAdmissionFields reads the locally provable admission inputs:
+// configured authorized domains, literal deployment exclusions and the
+// configured literal SSH endpoint/login. Any hostname or read failure marks
+// the context unverified or returns the existing error.
+func (h *Handlers) sniEvidenceAdmissionFields(ctx context.Context, server *models.Server) (sniEvidenceContextFields, bool, error) {
+	var fields sniEvidenceContextFields
 	verified := true
-	for _, entry := range raw {
-		host, present, literal := normalizeScanAdmissionHost(entry)
-		if !present {
-			continue
-		}
-		if !literal {
-			verified = false
-		}
-		hosts = append(hosts, host)
+	if domains, ok := h.configuredAuthorizedScanDomains(); ok {
+		fields.authorizedDomains = domains
+	} else {
+		verified = false
 	}
-	return sortedUniqueStrings(hosts), verified
-}
-
-func panelInterfaceAddressStrings() ([]string, error) {
-	addresses, err := net.InterfaceAddrs()
+	deploymentIP, endpoint, identityVerified := scanServerScopeIdentity(server)
+	fields.sshEndpoint = endpoint
+	fields.sshUser = effectiveSSHUser(server.SSHUser)
+	verified = verified && identityVerified
+	material, err := h.readScanExclusionMaterial(ctx, deploymentIP)
 	if err != nil {
-		return nil, fmt.Errorf("read panel interface addresses: %w", err)
+		return fields, false, err
 	}
-	out := make([]string, 0, len(addresses))
-	for _, address := range addresses {
-		if address != nil {
-			out = append(out, address.String())
-		}
-	}
-	return sortedUniqueStrings(out), nil
+	excluded, excludedVerified := currentScanExclusionPrefixStrings(material)
+	fields.excludedPrefixes = excluded
+	verified = verified && excludedVerified
+	return fields, verified, nil
 }
 
-// normalizeScanAdmissionHost canonicalizes one configured infrastructure host.
-// A literal address is known without any network query; a hostname needs
-// resolution, so the effective admission context cannot be established
-// read-only from it.
-func normalizeScanAdmissionHost(raw string) (string, bool, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", false, false
+// scanServerScopeIdentity resolves the literal configured deployment address,
+// canonical SSH endpoint and effective login without any probe.
+func scanServerScopeIdentity(server *models.Server) (netip.Addr, string, bool) {
+	deploymentIP, _, literalHost := scanDeploymentHost(server.Host)
+	endpoint, endpointOK := canonicalScanSSHEndpoint(server.Host, server.SSHPort)
+	if !literalHost {
+		deploymentIP = netip.Addr{}
 	}
-	host := strings.TrimSpace(scanEndpointHost(trimmed))
-	host = strings.Trim(host, "[]")
-	if host == "" {
-		return "", false, false
+	return deploymentIP, endpoint, literalHost && endpointOK
+}
+
+func (h *Handlers) sniEvidenceHostFingerprint(ctx context.Context, serverID int64) (string, bool, error) {
+	stored, err := h.db.GetKnownHostFingerprint(ctx, serverID)
+	if err != nil {
+		return "", false, err
 	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Unmap().String(), true, true
+	fingerprint, ok := canonicalSSHHostFingerprint(stored)
+	return fingerprint, ok, nil
+}
+
+func (h *Handlers) configuredAuthorizedScanDomains() ([]string, bool) {
+	var configured []string
+	if h != nil && h.cfg != nil {
+		configured = scanConfigList(h.cfg.RealityScanDomains)
 	}
-	return strings.TrimSuffix(strings.ToLower(host), "."), true, false
+	names, err := scanner.NormalizedAuthorizedTargets(configured)
+	if err != nil {
+		return nil, false
+	}
+	return names, true
+}
+
+// effectiveSSHUser is the SSH login the lane dials with: the configured user
+// or NewClient's root default.
+func effectiveSSHUser(user string) string {
+	if user == "" {
+		return "root"
+	}
+	return user
+}
+
+func effectiveSSHPort(port int) int {
+	if port <= 0 {
+		return 22
+	}
+	return port
+}
+
+// canonicalScanSSHEndpoint renders the literal configured SSH host and
+// effective port in the same canonical form as the dialed peer endpoint. A
+// hostname or invalid port reports false so it cannot match a captured peer.
+func canonicalScanSSHEndpoint(host string, port int) (string, bool) {
+	effectivePort := effectiveSSHPort(port)
+	normalized := normalizeEvidenceDeploymentHost(host)
+	if ip, err := netip.ParseAddr(normalized); err == nil && effectivePort <= 65535 {
+		return net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(effectivePort)), true
+	}
+	return net.JoinHostPort(normalized, strconv.Itoa(effectivePort)), false
+}
+
+// canonicalSSHHostFingerprint accepts only a canonical OpenSSH SHA-256
+// fingerprint, bare or with the "SHA256:" prefix. Base64 is case-sensitive;
+// missing, malformed or legacy MD5 bindings are never a matchable token.
+func canonicalSSHHostFingerprint(raw string) (string, bool) {
+	value := strings.TrimPrefix(strings.TrimSpace(raw), "SHA256:")
+	if len(value) != 43 {
+		return "", false
+	}
+	key, err := base64.RawStdEncoding.Strict().DecodeString(value)
+	if err != nil || len(key) != sha256.Size {
+		return "", false
+	}
+	canonical := base64.RawStdEncoding.EncodeToString(key)
+	if canonical != value {
+		return "", false
+	}
+	return "SHA256:" + canonical, true
 }
 
 func sortedUniqueStrings(values []string) []string {
@@ -182,12 +244,6 @@ func sortedUniqueStrings(values []string) []string {
 		out = append(out, value)
 	}
 	return out
-}
-
-func sortedScanConfigList(raw string) []string {
-	values := scanConfigList(raw)
-	sort.Strings(values)
-	return values
 }
 
 func evidenceRecordFromResult(result scanner.ScanResult, observedAt, expiresAt time.Time) models.SNIEvidenceRecord {
@@ -262,39 +318,111 @@ func copyInt64Ptr(value *int64) *int64 {
 	return &copied
 }
 
+// scanEvidenceAdmission is the handler-local immutable admission/identity
+// snapshot captured from the first scan generation that actually admitted a
+// candidate. Only a verified snapshot whose current panel-visible proof still
+// matches may persist reusable evidence.
+type scanEvidenceAdmission struct {
+	captured bool
+	verified bool
+	scope    models.SNIEvidenceScope
+}
+
 // persistRealityScanEvidence stores only sufficiently validated usable scan
-// evidence for one completed scan in the server/profile/effective-admission
-// scope, and stamps each eligible result with its expiry. Cancellation skips
-// the write entirely so an interrupted scan can never leave a fresh cache
-// entry; inconclusive, cut-short or failed scans leave the previous cache
-// untouched. Only a completed scan that conclusively validated no compatible
-// target may clear older positives for the scope.
-func (h *Handlers) persistRealityScanEvidence(ctx context.Context, server *models.Server, profile string, report *scanner.ScanReport) {
+// evidence for one completed scan, under the scope captured from its actual
+// admission and authenticated deployment identity, and only while the current
+// panel-visible scope still matches that capture. Cancellation, a whole-scan
+// deadline cutoff, unverified or changed scope or inconclusive/failed scans
+// skip the write entirely so an interrupted scan can never leave a fresh cache
+// entry. Only a completed scan that conclusively validated no compatible target
+// may clear older positives for the captured scope.
+func (h *Handlers) persistRealityScanEvidence(ctx context.Context, server *models.Server, profile string, report *scanner.ScanReport, admission scanEvidenceAdmission) {
 	if !canRecordScanEvidence(ctx, h, server, report) {
 		return
 	}
-	scope, _, err := h.sniEvidenceScope(ctx, server, profile)
-	if err != nil {
-		slog.Warn("Could not establish scan evidence scope", "server_id", server.ID, "err", err)
+	if !admissionMatchesReportServer(admission, server, profile) {
 		return
 	}
+	scope := admission.scope
 	now := time.Now().UTC()
 	observedAt, expiresAt, ok := scanEvidenceWindow(report.ScannedAt, now)
 	if !ok {
 		return
 	}
-	records, ok := collectEligibleScanEvidence(report, observedAt, expiresAt)
+	records, ok := scanPersistenceRecords(report, observedAt, expiresAt)
 	if !ok {
 		return
 	}
-	if len(records) == 0 && !scanReportConclusivelyInvalidates(report) {
+	current, verified, err := h.currentScanEvidenceScope(ctx, scope.ServerID)
+	if err != nil {
+		slog.Warn("Could not establish current scan evidence scope", "server_id", scope.ServerID, "err", err)
+		return
+	}
+	if !verified || current != scope {
 		return
 	}
 	h.writeScopedScanEvidence(ctx, scope, records, now)
 }
 
+func admissionMatchesReportServer(admission scanEvidenceAdmission, server *models.Server, profile string) bool {
+	if !admission.captured || !admission.verified || server == nil {
+		return false
+	}
+	return admission.scope.ServerID == server.ID && admission.scope.EngineProfile == profile
+}
+
+// scanPersistenceRecords returns the eligible rows a report may persist, or
+// false when the scan is inconclusive/failed and must leave the cache untouched.
+func scanPersistenceRecords(report *scanner.ScanReport, observedAt, expiresAt time.Time) ([]models.SNIEvidenceRecord, bool) {
+	records, ok := collectEligibleScanEvidence(report, observedAt, expiresAt)
+	if !ok {
+		return nil, false
+	}
+	if len(records) == 0 && !scanReportConclusivelyInvalidates(report) {
+		return nil, false
+	}
+	return records, true
+}
+
+// currentScanEvidenceScope re-reads the server, resolves its VLESS engine
+// profile and derives the current verified v3 scope. Any read failure,
+// unverified identity or changed input withholds reuse or a fresh write.
+func (h *Handlers) currentScanEvidenceScope(ctx context.Context, serverID int64) (models.SNIEvidenceScope, bool, error) {
+	server, ok, err := h.currentEvidenceServer(ctx, serverID)
+	if err != nil || !ok {
+		return models.SNIEvidenceScope{}, false, err
+	}
+	profile, supported := scanEngineProfile(server)
+	if !supported {
+		return models.SNIEvidenceScope{}, false, nil
+	}
+	return h.sniEvidenceScope(ctx, server, profile)
+}
+
+func (h *Handlers) currentEvidenceServer(ctx context.Context, serverID int64) (*models.Server, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if h == nil || h.db == nil {
+		return nil, false, errors.New("scan evidence scope unavailable")
+	}
+	server, err := h.db.GetServer(ctx, serverID)
+	if err != nil {
+		return nil, false, err
+	}
+	if server == nil {
+		return nil, false, nil
+	}
+	return server, true, nil
+}
+
 func canRecordScanEvidence(ctx context.Context, h *Handlers, server *models.Server, report *scanner.ScanReport) bool {
 	if h == nil || h.db == nil || server == nil || report == nil || ctx.Err() != nil {
+		return false
+	}
+	// The whole-budget cutoff is an explicit veto, not merely a failed outcome
+	// or the absence of eligible rows: the scanner also has its own 60s cap.
+	if report.Reason == scanner.ScanDeadlineExceededReason {
 		return false
 	}
 	return scanOutcomeMayWriteEvidence(report.Outcome)
@@ -383,8 +511,39 @@ func (h *Handlers) SNIEvidenceHandler(w http.ResponseWriter, r *http.Request) {
 		h.JSONError(w, http.StatusInternalServerError, "scan_evidence_unavailable", "Scan evidence unavailable")
 		return
 	}
+	if len(records) > 0 {
+		// Recheck the current panel-visible scope before releasing any stored
+		// row, so a change that landed during the lookup cannot be served as
+		// current evidence.
+		replacement, err := h.recheckCachedEvidenceScope(r.Context(), scope, profile)
+		if err != nil {
+			h.JSONError(w, http.StatusInternalServerError, "scan_evidence_unavailable", "Scan evidence unavailable")
+			return
+		}
+		if replacement != nil {
+			h.JSON(w, http.StatusOK, replacement)
+			return
+		}
+	}
 	scanner.RankScanResults(results)
 	h.JSON(w, http.StatusOK, cachedEvidenceReport(results, records, profile))
+}
+
+// recheckCachedEvidenceScope compares the current verified scope with the one
+// whose rows were read. A non-nil report replaces the response when the scope
+// changed or can no longer be verified.
+func (h *Handlers) recheckCachedEvidenceScope(ctx context.Context, scope models.SNIEvidenceScope, profile string) (*scanner.ScanReport, error) {
+	current, verified, err := h.currentScanEvidenceScope(ctx, scope.ServerID)
+	if err != nil {
+		return nil, err
+	}
+	if !verified {
+		return cachedEvidenceContextUnverifiedReport(profile), nil
+	}
+	if current != scope {
+		return cachedEvidenceReport([]scanner.ScanResult{}, nil, profile), nil
+	}
+	return nil, nil
 }
 
 func (h *Handlers) evidenceTargetServer(w http.ResponseWriter, r *http.Request) (*models.Server, string, bool) {
