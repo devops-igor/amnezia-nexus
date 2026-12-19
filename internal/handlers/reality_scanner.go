@@ -86,17 +86,20 @@ func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r 
 		return
 	}
 
-	report, err := h.measureRealityScan(ctx, server, opts)
+	report, capability, err := h.measureRealityScanWithCapability(ctx, server, opts)
 	// A scan deadline may already have elapsed. Give the final authoritative
 	// observation its own short budget without detaching from the HTTP request.
-	h.writeScanOutcome(w, r, server.ID, report, err)
+	h.writeScanOutcome(w, r, server.ID, report, capability, err)
 }
 
 // writeScanOutcome reports the authoritative observation after a scan attempt:
 // provider absence and an unavailable deployment-host path are their own
 // outcomes, a failed measurement stays explicit, and only a completed scan
-// returns its report.
-func (h *Handlers) writeScanOutcome(w http.ResponseWriter, r *http.Request, serverID int64, report *scanner.ScanReport, err error) {
+// returns its report. The normalized capability observation is retained on
+// the explicit failure reports so a host whose Python helper cannot start is
+// still diagnosable; provider absence still wins and publishes no host
+// diagnosis.
+func (h *Handlers) writeScanOutcome(w http.ResponseWriter, r *http.Request, serverID int64, report *scanner.ScanReport, capability *scanner.HostCapabilityReport, err error) {
 	readCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	absent, readErr := h.db.IsServerProviderAbsent(readCtx, serverID)
@@ -106,7 +109,9 @@ func (h *Handlers) writeScanOutcome(w http.ResponseWriter, r *http.Request, serv
 	case readErr != nil:
 		h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeFailed, "provider_observation_unavailable"))
 	case errors.Is(err, scanner.ErrDeploymentProbeUnavailable):
-		h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeUnavailable, "server_measurement_unavailable"))
+		unavailable := scanReport(scanner.OutcomeUnavailable, "server_measurement_unavailable")
+		unavailable.HostCapability = capability
+		h.writeScanReport(w, r, serverID, unavailable)
 	case err != nil:
 		h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeFailed, "scan_failed"))
 	default:
@@ -184,17 +189,31 @@ func scanRequestOptions(req ScanRealitySNIRequest) (ScanRealitySNIRequest, []str
 }
 
 func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server, opts scanner.ScannerOptions) (*scanner.ScanReport, error) {
+	report, _, err := h.measureRealityScanWithCapability(ctx, server, opts)
+	return report, err
+}
+
+// measureRealityScanWithCapability runs the scan and separately returns the
+// normalized capability observation snapshot so the HTTP outcome writer can
+// attach it to an explicit failure response. Direct callers keep the original
+// single-report contract: the successful report and the managed-inventory
+// failure report already carry HostCapability internally.
+func (h *Handlers) measureRealityScanWithCapability(
+	ctx context.Context,
+	server *models.Server,
+	opts scanner.ScannerOptions,
+) (*scanner.ScanReport, *scanner.HostCapabilityReport, error) {
 	// This scan owns one serial connection generation. Whole-scan cancellation
 	// closes the current transport; one candidate's timeout cancels only its
 	// own helper invocation, with the capacity owner transferring the slot to
 	// bounded peer retirement before the next candidate is admitted. The
 	// helper source arrives on stdin and creates no temporary files.
-	lane, report, err := newScanSSHLane(ctx, h, server)
+	lane, report, err := newScanSSHLane(ctx, h, server, opts.EngineProfile, opts.Timeout)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if report != nil {
-		return report, nil
+		return report, report.HostCapability, nil
 	}
 	defer lane.close()
 	stop := context.AfterFunc(ctx, lane.close)
@@ -207,6 +226,7 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 	lane.mu.Unlock()
 
 	opts.Deployment = lane.deploymentProbe()
+	opts.CapabilityTracker = lane.capability
 	opts.AdmitCandidate = lane.admitCandidate
 	opts.Excluded = excluded
 	// The connection admits one helper session at a time; candidates are
@@ -216,7 +236,8 @@ func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server
 	// happens on the deployment host as part of the same native helper, so no
 	// panel-side resolver or tunnel dial is configured for this scan.
 	opts.Concurrency = maxDeploymentSessionsPerConnection
-	return scanner.ScanSNI(ctx, endpoint.Addr(), opts)
+	scanReport, scanErr := scanner.ScanSNI(ctx, endpoint.Addr(), opts)
+	return scanReport, lane.capability.Snapshot(), scanErr
 }
 
 func scanConfigList(setting string) []string {

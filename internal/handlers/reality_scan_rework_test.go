@@ -285,7 +285,11 @@ func TestScanRealitySNITransientSessionRefusalRecovers(t *testing.T) {
 		return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
 	})
 	fixture.setSessionCap(1)
-	fixture.refuseNextSession()
+	// OPEN 1 is the scan-start capability observation; refuse one candidate
+	// admission attempt so the transient refusal is recovered on admission.
+	fixture.refuseSessionOpens(func(connID, open int) bool {
+		return connID == 1 && open == 2
+	})
 	server := registerScanSSHServer(t, db, sshAddr, signer)
 	inventory, err := scanner.AdmitTargets([]string{"one.example.test", "two.example.test"}, nil)
 	if err != nil {
