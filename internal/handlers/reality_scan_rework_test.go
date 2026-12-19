@@ -59,7 +59,7 @@ func TestScanRealitySNIManagedHostnameDeploymentViewExclusions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+	report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, Concurrency: 2, Timeout: 2 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 	})
 	if scanErr != nil || report == nil || len(report.Results) != 2 {
@@ -234,7 +234,7 @@ func TestScanRealitySNISessionCapHeldBatchKeepsValidCandidates(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+		report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{ObservationSamples: 1,
 			Inventory: inventory, Concurrency: 3, Timeout: 3 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 		})
 		done <- result{report: report, err: scanErr}
@@ -295,7 +295,7 @@ func TestScanRealitySNITransientSessionRefusalRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{
+	report, scanErr := h.measureRealityScan(t.Context(), server, scanner.ScannerOptions{ObservationSamples: 1,
 		Inventory: inventory, Concurrency: 2, Timeout: 3 * time.Second, GeoDB: geodb.NewGeoDBFromRanges(nil),
 	})
 	if scanErr != nil || report == nil || report.Outcome != scanner.OutcomeMeasured || len(report.Results) != 2 {

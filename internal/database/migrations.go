@@ -76,6 +76,9 @@ func (d *DB) runMigrationsLocked(ctx context.Context) error {
 	if err := d.migrateSNICatalog(ctx); err != nil {
 		return err
 	}
+	if err := d.migrateSNIEvidenceCache(ctx); err != nil {
+		return err
+	}
 	return d.migratePeerLifecycle(ctx)
 }
 

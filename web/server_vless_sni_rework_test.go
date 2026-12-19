@@ -282,7 +282,7 @@ func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
     assert.strictEqual(row.textContent.indexOf('X25519 ✗'), -1, 'a connect failure must not claim measured X25519 failure');
     assert.strictEqual(row.textContent.indexOf('ALPN — ✗'), -1, 'a connect failure must not claim measured ALPN failure');
     assert(row.textContent.indexOf('Duration: Not measured') !== -1, 'no handshake duration was measured');
-    assert(row.textContent.indexOf('Probe attempts: 1') !== -1, 'the attempt that ran is counted');
+    assert(row.textContent.indexOf('Probe attempts: 3') !== -1, 'the attempt that ran is counted for the bounded observations');
     assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
         'the report meta must not present a probe-attempt aggregate as a per-candidate count');
     assert.strictEqual(useButtons().length, 0, 'an inconclusive candidate offers no selection');
@@ -350,7 +350,7 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     assert.strictEqual(row.textContent.indexOf('ALPN Not measured'), -1,
         'observed ALPN must not be rendered as Not measured');
     assert(/Duration: \d+ ms/.test(row.textContent), 'a completed handshake carries a numeric duration, including 0 ms');
-    assert(row.textContent.indexOf('Probe attempts: 2') !== -1, 'the retry is counted truthfully');
+    assert(row.textContent.indexOf('Probe attempts: 6') !== -1, 'the retry attempts are counted truthfully across the bounded observations');
     assert(row.textContent.indexOf('X25519 retry inconclusive') !== -1,
         'the row keeps the safe inconclusive retry reason');
     assert.strictEqual(row.textContent.indexOf('without X25519 support'), -1,
@@ -406,7 +406,7 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
         'the row reason is the measured ALPN rejection');
     assert.strictEqual(row.textContent.indexOf('without X25519 support'), -1,
         'a measured ALPN rejection must not be shown as missing X25519 support');
-    assert(row.textContent.indexOf('Probe attempts: 1') !== -1, 'the single X25519 handshake is counted truthfully');
+    assert(row.textContent.indexOf('Probe attempts: 3') !== -1, 'the X25519 handshake attempts are counted truthfully across the bounded observations');
     assert.strictEqual(useButtons().length, 0, 'a measured rejection row offers no selection');
 
     console.log('VLESS_SNI_ALPN_RETRY_PASS');

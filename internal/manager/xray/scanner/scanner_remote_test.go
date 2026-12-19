@@ -149,12 +149,20 @@ func TestScanSNIDeploymentHostScope(t *testing.T) {
 	if got := strings.Join(report.Results[0].ResolvedIPs, ","); got != "2600::9" {
 		t.Fatalf("ResolvedIPs = %q, want the deployment resolver answer 2600::9", got)
 	}
+	// Successful next-fastest observed addresses are only reported; the
+	// measured deployment resolver answer is the only address tested, once
+	// per bounded observation sample.
 	got := deployment.measuredAddresses()
-	if len(got) != 1 || got[0] != netip.MustParseAddr("2600::9") {
-		t.Fatalf("measured addresses = %v, want only the deployment resolver answer", got)
+	if len(got) == 0 || len(got) != observationSamples {
+		t.Fatalf("measured addresses = %v, want %d bounded observations of the deployment resolver answer", got, observationSamples)
 	}
-	if got[0] == scanFixtureAddress {
-		t.Fatal("the old panel-side fixture address was measured instead of the deployment resolver answer")
+	for _, address := range got {
+		if address != netip.MustParseAddr("2600::9") {
+			t.Fatalf("measured address = %s, want the deployment resolver answer 2600::9", address)
+		}
+		if address == scanFixtureAddress {
+			t.Fatal("the old panel-side fixture address was measured instead of the deployment resolver answer")
+		}
 	}
 	if report.Results[0].Addresses[0].Origin != OriginDeploymentHost {
 		t.Fatalf("observation origin = %q, want %q", report.Results[0].Addresses[0].Origin, OriginDeploymentHost)

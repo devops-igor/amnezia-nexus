@@ -20,11 +20,12 @@ func TestDeploymentScanHonorsCandidateTimeout(t *testing.T) {
 	}
 	start := time.Now()
 	report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), ScannerOptions{
-		Concurrency: 1,
-		Timeout:     100 * time.Millisecond,
-		Inventory:   testInventory(t, scanFixtureDomain),
-		GeoDB:       scanFixtureGeoDB(),
-		Deployment:  deployment,
+		Concurrency:        1,
+		Timeout:            100 * time.Millisecond,
+		Inventory:          testInventory(t, scanFixtureDomain),
+		GeoDB:              scanFixtureGeoDB(),
+		Deployment:         deployment,
+		ObservationSamples: 1,
 	})
 	if err != nil || report == nil || len(report.Results) != 1 {
 		t.Fatalf("timeout report=%+v err=%v", report, err)

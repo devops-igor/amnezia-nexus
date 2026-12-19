@@ -219,8 +219,8 @@ func TestScanRealitySNIHTTPMissingPythonManagedInventory(t *testing.T) {
 		if len(fixture.capabilityCommands()) != 1 || len(commands) < 4 || commands[0] != scanner.HostCapabilityCommand {
 			t.Fatalf("commands = %v, want capability first, then managed exclusion resolve, candidate resolve and measure", commands)
 		}
-		if fixture.countMode("measure") != 1 || len(fixture.capabilityCommands()) != 1 {
-			t.Fatalf("commands=%v, want one capability observation and one candidate measurement", fixture.rawCommandsSnapshot())
+		if fixture.countMode("measure") != 3 || len(fixture.capabilityCommands()) != 1 {
+			t.Fatalf("commands=%v, want one capability observation and the default three-observation candidate measurement series", fixture.rawCommandsSnapshot())
 		}
 	})
 }

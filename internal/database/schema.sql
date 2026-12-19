@@ -313,3 +313,43 @@ CREATE TABLE IF NOT EXISTS sni_catalog_entries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sni_catalog_entries_hostname ON sni_catalog_entries(hostname);
+
+-- Scoped, bounded-retention scan evidence cache.
+--
+-- One row exists per (server, engine profile, deployment host, network
+-- context, domain) and only for positively validated compatible evidence with
+-- a positive bounded observation sample. Rows carry observed_at and expires_at;
+-- a row past expires_at is reported stale and is pruned on the next write.
+-- Configuration changes (profile, host, scan/resolver context) select a new
+-- scope key, so old rows are never read for the changed configuration.
+CREATE TABLE IF NOT EXISTS sni_evidence_cache (
+    server_id INTEGER NOT NULL,
+    engine_profile TEXT NOT NULL,
+    deployment_host TEXT NOT NULL,
+    network_context TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    status TEXT NOT NULL,
+    compatibility TEXT NOT NULL,
+    resolved_ips TEXT NOT NULL,
+    tls13 INTEGER NOT NULL,
+    curve TEXT NOT NULL DEFAULT '',
+    x25519 INTEGER NOT NULL,
+    alpn TEXT NOT NULL DEFAULT '',
+    alpn_h2 INTEGER NOT NULL,
+    negotiation_measured INTEGER NOT NULL,
+    cert_chain_bytes INTEGER,
+    pq_capable INTEGER,
+    group_unobserved INTEGER NOT NULL,
+    observation_count INTEGER NOT NULL,
+    success_count INTEGER NOT NULL,
+    success_rate REAL NOT NULL,
+    median_ms INTEGER,
+    min_ms INTEGER,
+    max_ms INTEGER,
+    measured_at TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (server_id, engine_profile, deployment_host, network_context, domain)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sni_evidence_cache_expires_at ON sni_evidence_cache(expires_at);
