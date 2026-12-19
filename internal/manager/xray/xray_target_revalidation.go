@@ -264,6 +264,14 @@ var deploymentHostEvidenceScopes = map[string]struct{}{
 	"ssh_tunneled_proximity":    {},
 }
 
+// ValidateTargetScanEvidence applies the install-time scan evidence admission
+// gate: identity, bounded freshness, partial evidence and positive observation
+// sample requirements, compatibility class and resolved address list. It is
+// the same validation revalidation runs before any deployment-host probe.
+func ValidateTargetScanEvidence(target string, evidence *models.VLESSTargetScanEvidence) error {
+	return validateTargetEvidence(target, evidence)
+}
+
 // validateTargetEvidence rejects evidence that cannot be compared: wrong
 // domain, an origin other than the deployment host, a malformed measurement
 // time, stale evidence past its expiry (or the bounded freshness window),
@@ -318,14 +326,16 @@ func validateTargetEvidenceUsability(evidence *models.VLESSTargetScanEvidence) e
 	return nil
 }
 
-// evidenceHasPositiveObservationSample accepts legacy evidence that predates
-// observation counts; when a count is present it must include a positive
-// observation.
+// evidenceHasPositiveObservationSample accepts truly legacy evidence that
+// predates the Phase 5 observation counters (both counters omitted). Once the
+// payload claims observation samples, at least one observation and one
+// positive sample within the observation count are required; an explicitly
+// supplied zero or missing counter is refused.
 func evidenceHasPositiveObservationSample(evidence *models.VLESSTargetScanEvidence) bool {
-	if evidence.ObservationCount <= 0 {
+	if !evidence.ObservationSamplesSpecified() {
 		return true
 	}
-	return evidence.SuccessCount > 0 && evidence.SuccessCount <= evidence.ObservationCount
+	return evidence.ObservationCount > 0 && evidence.SuccessCount > 0 && evidence.SuccessCount <= evidence.ObservationCount
 }
 
 // validateTargetEvidenceFreshness refuses stale evidence: an explicit expiry

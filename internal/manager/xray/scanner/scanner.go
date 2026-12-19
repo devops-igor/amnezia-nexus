@@ -447,6 +447,12 @@ type scanOutcomeCounts struct {
 func countScanOutcomes(results []ScanResult) scanOutcomeCounts {
 	var counts scanOutcomeCounts
 	for _, r := range results {
+		// Partial evidence never counts as compatible or conclusive; a fully
+		// canceled row keeps its existing failed-report classification.
+		if r.Status == "partial_evidence" || (r.Partial && r.Status != "canceled") {
+			counts.partialEvidence++
+			continue
+		}
 		switch r.Compatibility {
 		case CompatibilityCompatible:
 			counts.compatible++
@@ -456,9 +462,6 @@ func countScanOutcomes(results []ScanResult) scanOutcomeCounts {
 		}
 		if r.Status == "rejected_destination" {
 			counts.conclusive++
-		}
-		if r.Status == "partial_evidence" {
-			counts.partialEvidence++
 		}
 	}
 	return counts

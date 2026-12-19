@@ -37,13 +37,17 @@ const VLESS_SNI_REJECTED_STATUS_BADGES = {
     rejected_destination: 'badge-warn',
 };
 
+// Compatibility class wins over a representative sample: a cut-short series
+// (partial) must never render as a fully validated compatible row or inflate
+// the compatible count, even when a retained sample negotiated successfully.
 function vlessSniResultClass(result) {
     const compatibility = (result && typeof result.compatibility === 'string') ? result.compatibility : '';
     if (compatibility !== '' && Object.prototype.hasOwnProperty.call(VLESS_SNI_COMPATIBILITY_CLASSES, compatibility)) {
+        if (compatibility === 'compatible' && result && result.partial === true) return 'inconclusive';
         return VLESS_SNI_COMPATIBILITY_CLASSES[compatibility].resultClass;
     }
     const status = (result && typeof result.status === 'string') ? result.status : '';
-    if (status === 'ok') return 'compatible';
+    if (status === 'ok') return (result && result.partial === true) ? 'inconclusive' : 'compatible';
     // A partial observation retained good per-IP samples but did not establish
     // the full resolved destination. It is visible diagnostic evidence only:
     // never a compatible choice and never a conclusive rejection, even when

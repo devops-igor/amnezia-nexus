@@ -264,8 +264,150 @@ func TestScanSNIRepeatedObservationsCancelStopsAndSettles(t *testing.T) {
 	if !row.Partial || row.Recommended {
 		t.Fatalf("canceled row partial=%t recommended=%t, want partial and never recommended", row.Partial, row.Recommended)
 	}
-	if row.SuccessCount != 1 || row.ObservationCount != 2 || row.MedianMS == nil || *row.MedianMS != 10 {
-		t.Fatalf("canceled evidence count=%d success=%d median=%v, want the completed observation plus the interruption marker", row.ObservationCount, row.SuccessCount, row.MedianMS)
+	if row.SuccessCount != 1 || row.ObservationCount != 1 || row.SampleCount != 1 || row.SuccessRate != 1 ||
+		row.MedianMS == nil || *row.MedianMS != 10 {
+		t.Fatalf("canceled evidence count=%d success=%d sample=%d rate=%v median=%v, want the one issued observation only",
+			row.ObservationCount, row.SuccessCount, row.SampleCount, row.SuccessRate, row.MedianMS)
+	}
+	if report.Outcome != OutcomeFailed {
+		t.Fatalf("canceled series outcome = %s, want the existing failed classification", report.Outcome)
+	}
+}
+
+func TestScanSNIRepeatedObservationsTerminalUnprovenEndsSeries(t *testing.T) {
+	unknown, err := parseMeasureReply(
+		[]byte(`{"status":"tls_failed","family":"ipv4","failure":"tls_unavailable","attempts":1,"connect_ms":4,"measured_at":"2026-12-19T15:00:00Z"}`),
+		scanFixtureAddress,
+	)
+	if err != nil {
+		t.Fatalf("parse terminal helper reply: %v", err)
+	}
+	if measurementCompatibility(EngineProfileLegacy, unknown) != CompatibilityUnknownCapability {
+		t.Fatalf("terminal observation class = %q, want unknown capability", measurementCompatibility(EngineProfileLegacy, unknown))
+	}
+	cases := []struct {
+		name        string
+		terminalAt  int
+		wantCalls   int
+		wantPartial bool
+		wantOutcome Outcome
+	}{
+		{name: "terminal first stops further measurement", terminalAt: 0, wantCalls: 1, wantPartial: true, wantOutcome: OutcomePartial},
+		{name: "terminal after a positive sample preserves unknown", terminalAt: 1, wantCalls: 2, wantPartial: true, wantOutcome: OutcomePartial},
+		{name: "terminal on the last planned sample stays unknown", terminalAt: 2, wantCalls: 3, wantPartial: false, wantOutcome: OutcomeFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			deployment := &stubDeployment{
+				measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
+					calls++
+					if calls == tc.terminalAt+1 {
+						return unknown, nil
+					}
+					return successfulObservation(address, 4, 6, observationTime()), nil
+				},
+			}
+			options := stubScanOptions(t, deployment, scanFixtureDomain)
+			options.ObservationSamples = 0
+			report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), options)
+			if err != nil || report == nil || len(report.Results) != 1 {
+				t.Fatalf("ScanSNI report=%+v err=%v", report, err)
+			}
+			row := report.Results[0]
+			if calls != tc.wantCalls {
+				t.Fatalf("measurement calls = %d, want %d (no measurement after the terminal observation)", calls, tc.wantCalls)
+			}
+			if row.Status == "ok" || row.Compatibility != CompatibilityUnknownCapability || row.Compatibility.Rejected() ||
+				row.Recommended || EvidenceEligible(row) {
+				t.Fatalf("row = %+v, want preserved terminal unknown evidence that is never eligible", row)
+			}
+			if row.Partial != tc.wantPartial {
+				t.Fatalf("row.Partial = %t, want %t", row.Partial, tc.wantPartial)
+			}
+			if report.Outcome != tc.wantOutcome {
+				t.Fatalf("report outcome = %s, want %s", report.Outcome, tc.wantOutcome)
+			}
+			if len(row.Addresses) != 1 || row.Addresses[0].Status != "tls_failed" ||
+				row.Addresses[0].Failure != "tls_unavailable" {
+				t.Fatalf("row addresses = %+v, want the terminal tls_unavailable evidence retained", row.Addresses)
+			}
+		})
+	}
+
+	t.Run("healthy three-sample control still recommends", func(t *testing.T) {
+		calls := 0
+		deployment := &stubDeployment{
+			measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
+				calls++
+				return successfulObservation(address, 4, 6, observationTime()), nil
+			},
+		}
+		options := stubScanOptions(t, deployment, scanFixtureDomain)
+		options.ObservationSamples = 0
+		report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), options)
+		if err != nil || report == nil || len(report.Results) != 1 {
+			t.Fatalf("ScanSNI report=%+v err=%v", report, err)
+		}
+		row := report.Results[0]
+		if calls != observationSamples || report.Outcome != OutcomeMeasured || row.Status != "ok" ||
+			row.Compatibility != CompatibilityCompatible || !row.Recommended || row.Partial ||
+			row.ObservationCount != observationSamples || row.SuccessCount != observationSamples {
+			t.Fatalf("healthy control calls=%d report=%+v row=%+v", calls, report, row)
+		}
+	})
+}
+
+func TestScanSNIRepeatedObservationsCutShortAfterPositiveIsPartial(t *testing.T) {
+	tests := []struct {
+		name     string
+		cutShort bool
+	}{
+		{name: "complete series positive control", cutShort: false},
+		{name: "deadline after one positive observation is partial and inconclusive", cutShort: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			deployment := &stubDeployment{
+				measure: func(_ context.Context, _ string, address netip.Addr, _ time.Duration) (AddressMeasurement, error) {
+					calls++
+					if tc.cutShort && calls == 2 {
+						return AddressMeasurement{}, context.DeadlineExceeded
+					}
+					return successfulObservation(address, 4, 6, observationTime()), nil
+				},
+			}
+			options := stubScanOptions(t, deployment, scanFixtureDomain)
+			options.ObservationSamples = 0
+			report, err := ScanSNI(context.Background(), netip.MustParseAddr("127.0.0.1"), options)
+			if err != nil || report == nil || len(report.Results) != 1 {
+				t.Fatalf("ScanSNI report=%+v err=%v", report, err)
+			}
+			row := report.Results[0]
+			if !tc.cutShort {
+				if calls != observationSamples || report.Outcome != OutcomeMeasured || row.Status != "ok" ||
+					row.Compatibility != CompatibilityCompatible || !row.Recommended || row.Partial ||
+					row.ObservationCount != observationSamples || row.SuccessCount != observationSamples {
+					t.Fatalf("complete control calls=%d report=%+v row=%+v", calls, report, row)
+				}
+				return
+			}
+			if calls != 2 {
+				t.Fatalf("measurement calls = %d, want 2 (positive then interrupted)", calls)
+			}
+			if report.Outcome != OutcomePartial {
+				t.Fatalf("cut-short report outcome = %s, want partial", report.Outcome)
+			}
+			if row.Status == "ok" || row.Compatibility == CompatibilityCompatible || row.Compatibility.Rejected() ||
+				!row.Partial || row.Recommended || EvidenceEligible(row) {
+				t.Fatalf("cut-short row = %+v, want partial inconclusive evidence never recommended", row)
+			}
+			if row.ObservationCount != 2 || row.SuccessCount != 1 || row.SuccessRate != 0.5 || row.SampleCount != 2 {
+				t.Fatalf("cut-short counts obs=%d success=%d rate=%v sample=%d, want two attempted observations with one positive",
+					row.ObservationCount, row.SuccessCount, row.SuccessRate, row.SampleCount)
+			}
+		})
 	}
 }
 

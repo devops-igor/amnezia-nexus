@@ -296,7 +296,7 @@ func measureDeploymentAddresses(ctx, parent context.Context, domain string, addr
 			series = append(series, addressObservationSeries{
 				measurement:  aggregateObservationSeries(opts.EngineProfile, result.observations),
 				observations: result.observations,
-				incomplete:   result.stop || len(result.observations) != planned,
+				incomplete:   result.incomplete,
 			})
 		}
 		if result.cause != nil {
@@ -317,28 +317,39 @@ type addressSeriesResult struct {
 	cause        error
 	canceled     bool
 	stop         bool
+	// incomplete marks a series stopped before its full planned sample count
+	// was observed (interruption, deadline, error or terminal unproven result).
+	incomplete bool
 }
 
 func measureAddressObservations(ctx, parent context.Context, domain string, address netip.Addr, deadline time.Time, hasDeadline bool, planned int, opts ScannerOptions) addressSeriesResult {
 	observations := make([]AddressMeasurement, 0, planned)
 	for performed := 0; performed < planned; performed++ {
 		if parent.Err() != nil {
-			observations = append(observations, interruptedAddress(address, "canceled", "measurement canceled"))
-			return addressSeriesResult{observations: observations, canceled: true, stop: true}
+			observations = append(observations, unissuedInterruption(address, "canceled", "measurement canceled"))
+			return addressSeriesResult{observations: observations, canceled: true, stop: true, incomplete: true}
 		}
 		timeout, ok := remainingMeasureTimeout(opts.Timeout, deadline, hasDeadline)
 		if !ok {
-			observations = append(observations, interruptedAddress(address, "unavailable", "deployment-host measurement timed out"))
-			return addressSeriesResult{observations: observations, stop: true}
+			observations = append(observations, unissuedInterruption(address, "unavailable", "deployment-host measurement timed out"))
+			return addressSeriesResult{observations: observations, stop: true, incomplete: true}
 		}
 		measurement, err := opts.Deployment.Measure(ctx, domain, address, timeout, opts.EngineProfile)
 		if err != nil {
 			return handleMeasurementError(observations, ctx, parent, address, err)
 		}
 		if !validMeasurementIdentity(address, measurement) {
-			return addressSeriesResult{observations: observations, cause: fmt.Errorf("%w: helper observation does not match the admitted address", ErrDeploymentProbeUnavailable), stop: true}
+			return addressSeriesResult{observations: observations, cause: fmt.Errorf("%w: helper observation does not match the admitted address", ErrDeploymentProbeUnavailable), stop: true, incomplete: true}
 		}
 		observations = append(observations, measurement)
+		// A terminal unproven observation (the helper cannot perform the
+		// required TLS observation) ends measurement of this address. Its
+		// evidence stays in the series, so a preceding positive sample cannot
+		// turn the address into a recommendation. Other admitted addresses may
+		// still be measured.
+		if terminalUnprovenObservation(measurement) {
+			return addressSeriesResult{observations: observations, incomplete: performed+1 < planned}
+		}
 	}
 	return addressSeriesResult{observations: observations}
 }
@@ -363,25 +374,25 @@ func validMeasurementIdentity(address netip.Addr, measurement AddressMeasurement
 
 func handleMeasurementError(observations []AddressMeasurement, ctx, parent context.Context, address netip.Addr, err error) addressSeriesResult {
 	if errors.Is(err, ssh.ErrProviderAbsent) || errors.Is(err, ErrDeploymentProbeUnavailable) {
-		return addressSeriesResult{observations: observations, cause: err, stop: true}
+		return addressSeriesResult{observations: observations, cause: err, stop: true, incomplete: true}
 	}
 	if errors.Is(err, ssh.ErrSessionUnavailable) {
 		observations = append(observations, interruptedAddress(address, "unavailable", deploymentSessionUnavailableReason))
-		return addressSeriesResult{observations: observations, stop: true}
+		return addressSeriesResult{observations: observations, stop: true, incomplete: true}
 	}
 	if parent.Err() != nil {
 		observations = append(observations, interruptedAddress(address, "canceled", "measurement canceled"))
-		return addressSeriesResult{observations: observations, canceled: true, stop: true}
+		return addressSeriesResult{observations: observations, canceled: true, stop: true, incomplete: true}
 	}
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 		observations = append(observations, interruptedAddress(address, "unavailable", "deployment-host measurement timed out"))
-		return addressSeriesResult{observations: observations, stop: true}
+		return addressSeriesResult{observations: observations, stop: true, incomplete: true}
 	}
 	if errors.Is(err, context.Canceled) {
 		observations = append(observations, interruptedAddress(address, "canceled", "measurement canceled"))
-		return addressSeriesResult{observations: observations, canceled: true, stop: true}
+		return addressSeriesResult{observations: observations, canceled: true, stop: true, incomplete: true}
 	}
-	return addressSeriesResult{observations: observations, cause: fmt.Errorf("%w: deployment helper failed", ErrDeploymentProbeUnavailable), stop: true}
+	return addressSeriesResult{observations: observations, cause: fmt.Errorf("%w: deployment helper failed", ErrDeploymentProbeUnavailable), stop: true, incomplete: true}
 }
 
 func interruptedAddress(address netip.Addr, status, reason string) AddressMeasurement {
@@ -393,6 +404,26 @@ func interruptedAddress(address netip.Addr, status, reason string) AddressMeasur
 		Attempts: 1,
 		Reason:   reason,
 	}
+}
+
+// unissuedInterruption records that the series stopped before another Measure
+// call was issued. It keeps the diagnostic address row without counting a
+// sample or a probe attempt that never happened.
+func unissuedInterruption(address netip.Addr, status, reason string) AddressMeasurement {
+	measurement := interruptedAddress(address, status, reason)
+	measurement.Attempts = 0
+	measurement.UnissuedInterruption = true
+	return measurement
+}
+
+// terminalUnprovenObservation reports a helper failure that declares the
+// required TLS observation could not be performed (for example a below-3.13
+// client-certificate request or truncated deciding exchange). Repeating that
+// address cannot establish its capability, so the series must not measure it
+// again and their aggregated evidence stays unknown rather than positive.
+func terminalUnprovenObservation(measurement AddressMeasurement) bool {
+	return measurement.Status == "tls_failed" &&
+		failureCompatibility[measurement.Failure] == CompatibilityUnknownCapability
 }
 
 func countAttempts(measurements []AddressMeasurement) int {

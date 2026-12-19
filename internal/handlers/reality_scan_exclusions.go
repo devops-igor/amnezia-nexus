@@ -77,7 +77,7 @@ func (h *Handlers) resolveManagedScanHosts(ctx context.Context, managed []string
 
 func (h *Handlers) scanPanelHosts(ctx context.Context) ([]string, error) {
 	var hosts []string
-	if h.cfg.Host != "" {
+	if h.cfg != nil && h.cfg.Host != "" {
 		hosts = append(hosts, h.cfg.Host)
 	}
 	vpnConfig, err := h.db.GetVPNConfig(ctx)

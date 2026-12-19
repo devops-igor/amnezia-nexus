@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"strings"
@@ -138,13 +139,17 @@ func TestRevalidateSelectedTarget_RefusesStalePartialAndSamplelessEvidence(t *te
 			rootCAs: rootCAs,
 		}
 		median, minMS, maxMS := int64(20), int64(10), int64(30)
-		evidence := evidenceWithFreshness(domain, now, now.Add(5*time.Minute))
+		evidence := evidenceWithFreshness(domain, now, now.Add(models.SNIEvidenceTTL))
 		evidence.ObservationCount = 3
 		evidence.SuccessCount = 3
 		evidence.SuccessRate = 1
 		evidence.MedianMS = &median
 		evidence.MinMS = &minMS
 		evidence.MaxMS = &maxMS
+		// Host observation clock skewed two minutes earlier than the panel
+		// anchor: admission anchors to scanned_at (the panel observation
+		// time), never to the host measured_at.
+		evidence.MeasuredAt = now.Add(-2 * time.Minute).Format(time.RFC3339Nano)
 		if err := revalidateSelectedTarget(context.Background(), serverHost, targetScope(domain), evidence, env); err != nil {
 			t.Fatalf("fresh complete evidence refused: %v", err)
 		}
@@ -152,4 +157,125 @@ func TestRevalidateSelectedTarget_RefusesStalePartialAndSamplelessEvidence(t *te
 			t.Fatalf("resolver calls = %d, want 1", calls)
 		}
 	})
+}
+
+func TestValidateTargetScanEvidence_AuthorshipAnchorAndClockControls(t *testing.T) {
+	const domain = "anchor.example.net"
+	now := time.Now().UTC()
+	anchor := now.Add(-time.Minute)
+	hostClock := anchor.Add(-2 * time.Minute)
+
+	evidence := compatibleTargetEvidence(domain, []string{"11.0.0.1"})
+	evidence.ScannedAt = anchor.Format(time.RFC3339Nano)
+	evidence.MeasuredAt = hostClock.Format(time.RFC3339Nano)
+	evidence.ExpiresAt = anchor.Add(models.SNIEvidenceTTL).Format(time.RFC3339Nano)
+	evidence.ObservationCount, evidence.SuccessCount, evidence.SuccessRate = 3, 3, 1
+
+	if err := ValidateTargetScanEvidence(domain, evidence); err != nil {
+		t.Fatalf("panel-anchored evidence with earlier host clock rejected: %v", err)
+	}
+	hostAnchored := *evidence
+	hostAnchored.ScannedAt = evidence.MeasuredAt
+	if err := ValidateTargetScanEvidence(domain, &hostAnchored); err == nil ||
+		!strings.Contains(err.Error(), "outside the bounded freshness window") {
+		t.Fatalf("host-clock anchor error = %v, want out-of-window refusal", err)
+	}
+	stale := *evidence
+	stale.ExpiresAt = now.Add(-time.Second).Format(time.RFC3339Nano)
+	if err := ValidateTargetScanEvidence(domain, &stale); err == nil ||
+		!strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale control error = %v, want stale refusal", err)
+	}
+	outOfWindow := *evidence
+	outOfWindow.ExpiresAt = anchor.Add(models.SNIEvidenceTTL + time.Minute).Format(time.RFC3339Nano)
+	if err := ValidateTargetScanEvidence(domain, &outOfWindow); err == nil ||
+		!strings.Contains(err.Error(), "outside the bounded freshness window") {
+		t.Fatalf("out-of-window control error = %v, want out-of-window refusal", err)
+	}
+}
+
+// TestValidateTargetScanEvidence_ExplicitZeroSamplesVersusOmittedLegacy proves
+// the real JSON decoder distinguishes truly omitted legacy counters from an
+// explicitly sample-less Phase 5 payload, while retaining a valid positive and
+// the existing positive-observation-count failure control.
+func TestValidateTargetScanEvidence_ExplicitZeroSamplesVersusOmittedLegacy(t *testing.T) {
+	const domain = "samples.example.net"
+	base := compatibleTargetEvidence(domain, []string{"11.0.0.1"})
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	payload["scanned_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	delete(payload, "observation_count")
+	delete(payload, "success_count")
+	if _, ok := payload["observation_count"]; ok {
+		t.Fatal("fixture unexpectedly included observation_count")
+	}
+
+	decode := func() (*models.VLESSTargetScanEvidence, error) {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var evidence models.VLESSTargetScanEvidence
+		if err := json.Unmarshal(body, &evidence); err != nil {
+			t.Fatalf("decode evidence: %v", err)
+		}
+		return &evidence, ValidateTargetScanEvidence(domain, &evidence)
+	}
+
+	if _, err := decode(); err != nil {
+		t.Fatalf("omitted legacy counters rejected: %v", err)
+	}
+	payload["observation_count"], payload["success_count"] = 3, 3
+	if _, err := decode(); err != nil {
+		t.Fatalf("valid Phase 5 positive rejected: %v", err)
+	}
+	payload["observation_count"], payload["success_count"] = 3, 0
+	if _, err := decode(); err == nil || !strings.Contains(err.Error(), "no positive observation sample") {
+		t.Fatalf("positive observation count with zero successes error = %v, want sample refusal", err)
+	}
+	payload["observation_count"], payload["success_count"] = 0, 0
+	if _, err := decode(); err == nil || !strings.Contains(err.Error(), "no positive observation sample") {
+		t.Fatalf("explicit zero sample error = %v, want sample refusal", err)
+	}
+	payload["observation_count"], payload["success_count"] = 0, 3
+	if _, err := decode(); err == nil || !strings.Contains(err.Error(), "no positive observation sample") {
+		t.Fatalf("zero observations with positive successes error = %v, want sample refusal", err)
+	}
+	delete(payload, "success_count")
+	payload["observation_count"] = 3
+	if _, err := decode(); err == nil || !strings.Contains(err.Error(), "no positive observation sample") {
+		t.Fatalf("missing success counter error = %v, want sample refusal", err)
+	}
+	// The nested install wire decoder must preserve the same distinction.
+	delete(payload, "observation_count")
+	delete(payload, "success_count")
+	payload["observation_count"], payload["success_count"] = 0, 0
+	nestedBody, err := json.Marshal(map[string]any{
+		"protocol": "vless",
+		"port":     "443",
+		"vless_options": map[string]any{
+			"server_name":   domain,
+			"scan_evidence": payload,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request models.InstallProtocolRequest
+	if err := json.Unmarshal(nestedBody, &request); err != nil {
+		t.Fatalf("decode nested install request: %v", err)
+	}
+	if request.VLESSOptions == nil || request.VLESSOptions.ScanEvidence == nil {
+		t.Fatal("nested scan evidence was not decoded")
+	}
+	if err := ValidateTargetScanEvidence(domain, request.VLESSOptions.ScanEvidence); err == nil ||
+		!strings.Contains(err.Error(), "no positive observation sample") {
+		t.Fatalf("nested explicit-zero evidence error = %v, want sample refusal", err)
+	}
 }

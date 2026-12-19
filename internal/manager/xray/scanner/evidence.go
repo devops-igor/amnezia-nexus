@@ -49,9 +49,15 @@ func observationSuccessful(profile string, measurement AddressMeasurement) bool 
 // It counts observations and positive results, keeps the latest observation
 // time and computes median/min/max over positive observation durations.
 func summarizeObservationSeries(profile string, observations []AddressMeasurement, incomplete bool) observationSummary {
-	summary := observationSummary{ObservationCount: len(observations), Partial: incomplete}
+	summary := observationSummary{Partial: incomplete}
 	durations := make([]int64, 0, len(observations))
 	for _, measurement := range observations {
+		if measurement.UnissuedInterruption {
+			// A marker appended before another Measure call is not an
+			// observed sample: it stays diagnostic only.
+			continue
+		}
+		summary.ObservationCount++
 		if !measurement.MeasuredAt.IsZero() && measurement.MeasuredAt.After(summary.MeasuredAt) {
 			summary.MeasuredAt = measurement.MeasuredAt.UTC()
 		}
@@ -158,6 +164,9 @@ func aggregateObservationSeries(profile string, observations []AddressMeasuremen
 	aggregated := representative
 	attempts := 0
 	for _, measurement := range observations {
+		if measurement.UnissuedInterruption {
+			continue
+		}
 		attempts += measurement.Attempts
 		if !measurement.MeasuredAt.IsZero() && measurement.MeasuredAt.After(aggregated.MeasuredAt) {
 			aggregated.MeasuredAt = measurement.MeasuredAt.UTC()
@@ -176,6 +185,12 @@ func selectSeriesRepresentative(profile string, observations []AddressMeasuremen
 		func(measurement AddressMeasurement) bool {
 			return measurement.Status == "ok" && missingRequiredEvidence(profile, measurement) != ""
 		},
+		// Unproven evidence stays representative even beside a positive
+		// sample: a terminal helper refusal, an interrupted observation or
+		// an inconclusive attribution must not be dropped into compatibility.
+		func(measurement AddressMeasurement) bool {
+			return unprovenObservation(profile, measurement)
+		},
 	}
 	for _, check := range checks {
 		if representative, ok := firstMatchingObservation(observations, check); ok {
@@ -191,6 +206,14 @@ func selectSeriesRepresentative(profile string, observations []AddressMeasuremen
 		}
 	}
 	return observations[0]
+}
+
+// unprovenObservation reports an observation that established no capability
+// verdict (unknown capability): a terminal helper limitation, an interrupted or
+// unattributed exchange, or a completed handshake with a required criterion
+// unmeasured. It is preserved over positive samples rather than dropped.
+func unprovenObservation(profile string, measurement AddressMeasurement) bool {
+	return measurementCompatibility(profile, measurement) == CompatibilityUnknownCapability
 }
 
 func firstMatchingObservation(observations []AddressMeasurement, matches func(AddressMeasurement) bool) (AddressMeasurement, bool) {

@@ -260,6 +260,48 @@ type VLESSTargetScanEvidence struct {
 	MinMS            *int64  `json:"min_ms,omitempty"`
 	MaxMS            *int64  `json:"max_ms,omitempty"`
 	Partial          bool    `json:"partial,omitempty"`
+	// observationCountSet and successCountSet preserve whether the wire
+	// payload supplied the Phase 5 observation counters. An omitted counter
+	// (legacy evidence) is distinct from an explicit zero or otherwise
+	// non-positive sample claim.
+	observationCountSet bool
+	successCountSet     bool
+}
+
+// UnmarshalJSON records whether the Phase 5 observation counters were present
+// in the payload, so an explicitly sample-less record cannot be mistaken for
+// legacy evidence that omitted them.
+func (e *VLESSTargetScanEvidence) UnmarshalJSON(data []byte) error {
+	type alias VLESSTargetScanEvidence
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*e = VLESSTargetScanEvidence(decoded)
+	for key := range raw {
+		switch {
+		case strings.EqualFold(key, "observation_count"):
+			e.observationCountSet = true
+		case strings.EqualFold(key, "success_count"):
+			e.successCountSet = true
+		}
+	}
+	return nil
+}
+
+// ObservationSamplesSpecified reports whether this record carries an
+// observation-sample claim: either counter was present in the decoded payload
+// or a counter is nonzero. Truly legacy evidence omits both counters and
+// retains the earlier bounded-freshness admission path.
+func (e *VLESSTargetScanEvidence) ObservationSamplesSpecified() bool {
+	if e == nil {
+		return false
+	}
+	return e.observationCountSet || e.successCountSet || e.ObservationCount != 0 || e.SuccessCount != 0
 }
 
 // VLESSInstallOptions defines installation parameters specific to VLESS+REALITY.

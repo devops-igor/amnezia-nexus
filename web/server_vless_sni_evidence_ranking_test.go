@@ -107,6 +107,57 @@ func TestVlessSniEvidenceRankingPresentation(t *testing.T) {
 `, "VLESS_SNI_EVIDENCE_RANKING_PASS")
 }
 
+// TestVlessSniCutShortReportRendersPartialInconclusive proves a cut-short scan
+// report renders as partial, does not count its retained positive sample as a
+// fully validated compatible row in the summary, and offers no selection.
+func TestVlessSniCutShortReportRendersPartialInconclusive(t *testing.T) {
+	runVlessSniScript(t, `
+(async () => {
+    resetScan();
+    w.openInstallModal('vless');
+    const report = sshReport([
+        okResult('complete.example.net', {
+            compatibility: 'compatible', recommended: false,
+            median_ms: 12, observation_count: 3, success_count: 3, success_rate: 1, sample_count: 3,
+        }),
+        okResult('cut-short.example.net', {
+            compatibility: 'compatible', partial: true,
+            median_ms: 7, observation_count: 2, success_count: 1, success_rate: 0.5, sample_count: 2,
+        }),
+    ]);
+    report.outcome = 'partial';
+    pendingImpl = function(url) {
+        if (url.indexOf('/reality/scan-sni') !== -1) {
+            return Promise.resolve(jsonResponse(200, report));
+        }
+        throw new Error('unexpected request ' + url);
+    };
+
+    await w.scanRealitySNI();
+
+    assert.strictEqual(region.dataset.state, 'partial', 'a cut-short report is partial, never complete');
+    const complete = rowFor('complete.example.net');
+    const cut = rowFor('cut-short.example.net');
+    assert(complete && cut, 'both rows must remain visible');
+    assert.strictEqual(complete.dataset.resultClass, 'compatible', 'a complete compatible row stays compatible');
+    assert.strictEqual(cut.dataset.resultClass, 'inconclusive', 'a cut-short row is inconclusive even with a retained positive sample');
+    assert.strictEqual(cut.dataset.partial, 'true', 'the partial marker stays exposed');
+    assert.strictEqual(cut.querySelector('button[data-sni-select]'), null, 'the cut-short row offers no selection');
+    assert.strictEqual(useButtons().length, 1, 'only the complete compatible row offers selection');
+    assert(statusEl.textContent.indexOf('1 compatible, 0 rejected, 1 inconclusive') !== -1,
+        'the success summary must not count the cut-short row as compatible: ' + statusEl.textContent);
+    assert.strictEqual(w.selectVlessSniCandidate('cut-short.example.net'), false,
+        'direct selection of cut-short evidence is refused');
+
+    console.log('VLESS_SNI_CUT_SHORT_PARTIAL_PASS');
+    process.exit(0);
+})().catch(function(err) {
+    console.error((err && err.stack) || err);
+    process.exit(1);
+});
+`, "VLESS_SNI_CUT_SHORT_PARTIAL_PASS")
+}
+
 // TestVlessSniStaleCachedReportIsNotSelectable proves a cached report whose
 // evidence has expired is rendered stale and offers no selection.
 func TestVlessSniStaleCachedReportIsNotSelectable(t *testing.T) {

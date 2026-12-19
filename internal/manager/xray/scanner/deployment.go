@@ -206,6 +206,11 @@ type AddressMeasurement struct {
 	CurveInconclusive bool   `json:"curve_inconclusive,omitempty"`
 	Attempts          int    `json:"attempts,omitempty"`
 	Reason            string `json:"reason,omitempty"`
+	// UnissuedInterruption marks an interruption marker appended before any
+	// Measure call was issued (pre-measure cancellation or deadline). Such a
+	// marker is carried only for the partial diagnostic row: it never enters
+	// the observed reliability denominator or the probe-attempt counter.
+	UnissuedInterruption bool `json:"-"`
 }
 
 // DeploymentProbe performs bounded DNS and TLS observations inside the
