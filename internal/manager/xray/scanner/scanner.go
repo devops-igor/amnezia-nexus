@@ -218,6 +218,9 @@ type ScanReport struct {
 	Cached  bool         `json:"cached,omitempty"`
 	Stale   bool         `json:"stale,omitempty"`
 	Results []ScanResult `json:"results"`
+	// HostCapability is the additive scan-start capability readout of the
+	// deployment host; nil when the probe did not offer the observation.
+	HostCapability *HostCapabilityReport `json:"host_capability,omitempty"`
 }
 
 // CandidateAdmission is the capacity owner's readiness answer for the next
@@ -229,6 +232,10 @@ type CandidateAdmission struct {
 	Release             func()
 	Excluded            []netip.Prefix
 	UnsupportedFamilies []string
+	// TransportGeneration identifies the session generation this admission
+	// measures on, when the lane supplies one. The capability observation is
+	// fenced against it so a positive never crosses generations.
+	TransportGeneration string
 }
 
 // ScannerOptions configures the worker pool and candidate selection.
@@ -269,6 +276,11 @@ type ScannerOptions struct {
 	// The tunneled revalidation path performs one bounded fresh probe per
 	// address regardless.
 	ObservationSamples int
+	// CapabilityTracker, when set, is the already-performed host capability
+	// observation for this scan. ScanSNI reuses its single observation and
+	// generation fence instead of observing a second time; callers that must
+	// observe before Python-dependent setup share the same tracker here.
+	CapabilityTracker *HostCapabilityTracker
 }
 
 // calculateProximityScore has moved to evidence.go.
@@ -289,26 +301,16 @@ func ScanSNI(ctx context.Context, serverIP netip.Addr, opts ScannerOptions) (*Sc
 	if err := prepareScannerOptions(&opts); err != nil {
 		return nil, err
 	}
+	tracker := opts.CapabilityTracker
+	if tracker == nil {
+		tracker = beginHostCapabilityObservation(ctx, opts)
+	}
+	opts.AdmitCandidate = tracker.wrapAdmission(opts.AdmitCandidate)
 	results, err := probeCandidates(ctx, serverIP.Unmap(), opts)
 	if err != nil {
 		return nil, err
 	}
-	serverASN, serverCountry, _ := opts.GeoDB.Lookup(serverIP.AsSlice())
-	RankScanResults(results)
-	scope := "ssh_tunneled_proximity"
-	if opts.Deployment != nil {
-		scope = ScopeDeploymentHost
-	}
-	return &ScanReport{
-		Outcome:       scanOutcome(results),
-		Scope:         scope,
-		EngineProfile: opts.EngineProfile,
-		ScannedAt:     time.Now().UTC(),
-		ServerIP:      serverIP.String(),
-		ServerCountry: serverCountry,
-		ServerASN:     serverASN,
-		Results:       results,
-	}, nil
+	return assembleScanReport(serverIP, opts, results, tracker), nil
 }
 
 func prepareScannerOptions(opts *ScannerOptions) error {

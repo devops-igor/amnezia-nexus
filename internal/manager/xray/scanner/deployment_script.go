@@ -26,16 +26,14 @@ import sys
 import time
 from datetime import datetime, timezone
 
+` + pythonTLSOfferCheckSource + `
 MAX_ANSWERS = 64
 DEFAULT_PORT = 443
 DEFAULT_TIMEOUT_MS = 5000
 MAX_TIMEOUT_MS = 30000
 HELPER_LIFESPAN_GRACE_MS = 200
 X25519_GROUP_ID = 0x001D
-HYBRID_GROUP_ID = 0x11EC
 PROFILES = ("legacy", "modern_pq")
-# ALPN offer built into both the Python TLS context and the host openssl client.
-OFFERED_ALPN_PROTOCOLS = ("h2", "http/1.1")
 # Effective ClientHello offer per profile, compared with the ClientHello the
 # host client actually sent: classical X25519 only, or hybrid plus fallback.
 OPENSSL_PROFILE_OFFERS = {
@@ -217,135 +215,6 @@ def has_native_chain_api():
 `
 
 const deploymentProbeTailSource = `
-
-def build_tls_context(min_version, curve):
-    context = ssl.create_default_context()
-    context.minimum_version = min_version
-    context.set_alpn_protocols(list(OFFERED_ALPN_PROTOCOLS))
-    if curve:
-        context.set_ecdh_curve(curve)
-    return context
-
-
-def parse_client_hello(handshake):
-    # Parse one TLS ClientHello handshake message into the offer fields the
-    # profile comparison needs: offered groups, supported versions, ALPN list
-    # and SNI name. Missing or malformed fields stay None.
-    if len(handshake) < 4 or handshake[0] != 1: return None
-    body = handshake[4:4 + int.from_bytes(handshake[1:4], "big")]
-    if len(body) < 35: return None
-    offer = {"groups": None, "alpn": None, "versions": None, "server_name": None}
-    cipher_end = 35 + body[34]
-    if cipher_end + 2 > len(body): return None
-    compressed = cipher_end + 2 + int.from_bytes(body[cipher_end:cipher_end + 2], "big")
-    if compressed >= len(body):
-        return None
-    position = compressed + 1 + body[compressed]
-    if position + 2 > len(body):
-        return None
-    end = min(len(body), position + 2 + int.from_bytes(body[position:position + 2], "big"))
-    position += 2
-    while position + 4 <= end:
-        kind = int.from_bytes(body[position:position + 2], "big")
-        size = int.from_bytes(body[position + 2:position + 4], "big")
-        extension = body[position + 4:position + 4 + size]
-        position += 4 + size
-        if len(extension) != size:
-            return None
-        if kind == 10 and len(extension) >= 2:
-            total = int.from_bytes(extension[:2], "big")
-            if total % 2 or 2 + total > len(extension):
-                return None
-            offer["groups"] = [int.from_bytes(extension[i:i + 2], "big") for i in range(2, 2 + total, 2)]
-        elif kind == 43 and len(extension) >= 2:
-            total = extension[0]
-            if total % 2 or 1 + total > len(extension):
-                return None
-            offer["versions"] = [int.from_bytes(extension[i:i + 2], "big") for i in range(1, 1 + total, 2)]
-        elif kind == 16 and len(extension) >= 2:
-            total = int.from_bytes(extension[:2], "big")
-            if 2 + total > len(extension):
-                return None
-            protocols = []
-            index = 2
-            while index < 2 + total:
-                length = extension[index]
-                index += 1
-                if length == 0 or index + length > 2 + total:
-                    return None
-                try:
-                    protocols.append(extension[index:index + length].decode("ascii"))
-                except UnicodeDecodeError:
-                    return None
-                index += length
-            offer["alpn"] = protocols
-        elif kind == 0 and len(extension) >= 2:
-            total = int.from_bytes(extension[:2], "big")
-            if 2 + total > len(extension):
-                return None
-            index = 2
-            while index + 3 <= 2 + total:
-                name_kind = extension[index]
-                length = int.from_bytes(extension[index + 1:index + 3], "big")
-                index += 3
-                if index + length > 2 + total:
-                    return None
-                if name_kind == 0:
-                    try:
-                        offer["server_name"] = extension[index:index + length].decode("ascii")
-                    except UnicodeDecodeError:
-                        return None
-                    break
-                index += length
-    return offer
-
-
-def client_hello_groups(context, host):
-    # Ask this exact context which groups it puts in its ClientHello, through
-    # in-memory BIOs: no socket, no file and no network traffic. No peer
-    # answers, so the expected outcome is the handshake waiting for input.
-    outgoing = ssl.MemoryBIO()
-    try:
-        stream = context.wrap_bio(ssl.MemoryBIO(), outgoing, server_hostname=host)
-        try:
-            stream.do_handshake()
-        except (ssl.SSLError, ValueError):
-            pass
-        data = outgoing.read()
-    except (ssl.SSLError, ValueError, AttributeError):
-        return None
-    handshake = bytearray()
-    offset = 0
-    while offset + 5 <= len(data):
-        length = int.from_bytes(data[offset + 3:offset + 5], "big")
-        if offset + 5 + length > len(data):
-            break
-        if data[offset] == 22:
-            handshake += data[offset + 5:offset + 5 + length]
-            if len(handshake) >= 4 and len(handshake) >= 4 + int.from_bytes(handshake[1:4], "big"):
-                break
-        offset += 5 + length
-    offer = parse_client_hello(bytes(handshake))
-    return None if offer is None else offer["groups"]
-
-
-def host_offers_hybrid_group(host):
-    # Python's ssl module cannot name or enumerate TLS groups, and the
-    # effective OpenSSL configuration (for example a system_default Groups
-    # policy) can drop the hybrid group from the default client list even on
-    # OpenSSL 3.5+. The version is only a necessary precondition: observe the
-    # ClientHello the effective context builds and require the hybrid group
-    # on the wire. Without that proof modern_pq stays unknown capability.
-    info = getattr(ssl, "OPENSSL_VERSION_INFO", None)
-    if not (isinstance(info, tuple) and info[:2] >= (3, 5)):
-        return False
-    try:
-        context = build_tls_context(ssl.TLSVersion.TLSv1_3, None)
-    except (ssl.SSLError, ValueError, AttributeError):
-        return False
-    groups = client_hello_groups(context, host)
-    return groups is not None and HYBRID_GROUP_ID in groups
-
 
 def connect_and_handshake(host, address, family, port, deadline, curve, min_version):
     outcome = {"connected": False}

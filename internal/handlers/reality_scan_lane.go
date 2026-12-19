@@ -23,6 +23,10 @@ import (
 type scanSSHLane struct {
 	h      *Handlers
 	server *models.Server
+	// capability is the one scan-start observation, performed before the
+	// Python-dependent exclusion resolution so a deployment host without a
+	// usable Python helper still produces the diagnostic on every response.
+	capability *scanner.HostCapabilityTracker
 
 	mu      sync.Mutex
 	closed  bool
@@ -56,7 +60,13 @@ type scanActiveCandidate struct {
 	prepared *ssh.PreparedSession
 }
 
-func newScanSSHLane(ctx context.Context, h *Handlers, server *models.Server) (*scanSSHLane, *scanner.ScanReport, error) {
+func newScanSSHLane(
+	ctx context.Context,
+	h *Handlers,
+	server *models.Server,
+	configuredProfile string,
+	timeout time.Duration,
+) (*scanSSHLane, *scanner.ScanReport, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	client, err := ssh.DialFromServer(dialCtx, server, h.db)
 	cancel()
@@ -78,22 +88,96 @@ func newScanSSHLane(ctx context.Context, h *Handlers, server *models.Server) (*s
 	}
 	gen := &scanSSHGeneration{id: 1, client: client, raw: raw, gate: ssh.NewSessionGate(1), endpoint: endpoint}
 	lane := &scanSSHLane{h: h, server: server, current: gen}
-	excluded, unsupported, err := h.scanExclusions(ctx, endpoint.Addr(), lane.generationProbe(gen))
-	if err != nil {
-		gen.close()
-		return nil, scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), nil
+	report, err := lane.establishScanStart(ctx, configuredProfile, timeout)
+	if report != nil || err != nil {
+		return nil, report, err
 	}
-	gen.excluded = excluded
-	gen.unsupported = unsupported
 	return lane, nil, nil
 }
 
+// establishScanStart performs the one bounded capability observation and
+// resolves complete managed exclusions before any candidate is admitted. When
+// an inconclusive preflight retires the initial transport generation, the
+// permitted same-endpoint replacement rebuilds those exclusions once.
+func (l *scanSSHLane) establishScanStart(
+	ctx context.Context,
+	configuredProfile string,
+	timeout time.Duration,
+) (*scanner.ScanReport, error) {
+	gen := l.current
+	probe, _ := l.deploymentProbe().(scanner.HostCapabilityProbe)
+	l.capability = scanner.BeginHostCapabilityObservation(ctx, configuredProfile, timeout, probe)
+	if err := l.resolveGenerationExclusions(ctx, gen); err != nil {
+		if !gen.gate.Retired() || ctx.Err() != nil {
+			gen.close()
+			return l.managedInventoryFailureReport(), nil
+		}
+		if _, recoverErr := l.recoverGeneration(ctx, gen); recoverErr != nil {
+			if errors.Is(recoverErr, ssh.ErrProviderAbsent) {
+				return nil, recoverErr
+			}
+			return l.managedInventoryFailureReport(), nil
+		}
+	}
+	return nil, nil
+}
+
+func (l *scanSSHLane) managedInventoryFailureReport() *scanner.ScanReport {
+	report := scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable")
+	report.HostCapability = l.capability.Snapshot()
+	return report
+}
+
+// resolveGenerationExclusions resolves the complete managed inventory view on
+// one transport generation and records it before any candidate is admitted.
+func (l *scanSSHLane) resolveGenerationExclusions(ctx context.Context, gen *scanSSHGeneration) error {
+	excluded, unsupported, err := l.h.scanExclusions(ctx, gen.endpoint.Addr(), l.generationProbe(gen))
+	if err != nil {
+		return err
+	}
+	gen.excluded = excluded
+	gen.unsupported = unsupported
+	return nil
+}
+
 func (l *scanSSHLane) deploymentProbe() scanner.DeploymentProbe {
-	return scanner.NewSSHDeploymentProbe(func(ctx context.Context, command, script string) (string, string, int, error) {
+	probe := scanner.NewSSHDeploymentProbe(func(ctx context.Context, command, script string) (string, string, int, error) {
 		return l.execCurrent(ctx, command, script)
 	}).WithHostCommandRunner(func(ctx context.Context, command string) (string, string, int, error) {
 		return l.runShellCurrent(ctx, command)
 	})
+	return scanLaneDeploymentProbe{probe: probe, lane: l}
+}
+
+// scanLaneDeploymentProbe binds the capability observation to the session
+// generation the scan started on while keeping every probe call on the same
+// lane exec path, login and PATH the measurement helper uses.
+type scanLaneDeploymentProbe struct {
+	probe *scanner.SSHDeploymentProbe
+	lane  *scanSSHLane
+}
+
+func (p scanLaneDeploymentProbe) Resolve(ctx context.Context, domain string) (scanner.ResolveObservation, error) {
+	return p.probe.Resolve(ctx, domain)
+}
+
+func (p scanLaneDeploymentProbe) Measure(ctx context.Context, domain string, address netip.Addr, timeout time.Duration, profile string) (scanner.AddressMeasurement, error) {
+	return p.probe.Measure(ctx, domain, address, timeout, profile)
+}
+
+func (p scanLaneDeploymentProbe) ObserveCapabilities(ctx context.Context) (scanner.HostCapabilityObservation, error) {
+	observation, err := p.probe.ObserveCapabilities(ctx)
+	observation.TransportGeneration = p.lane.currentGenerationLabel()
+	return observation, err
+}
+
+func (l *scanSSHLane) currentGenerationLabel() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.current == nil {
+		return ""
+	}
+	return fmt.Sprint(l.current.id)
 }
 
 func (l *scanSSHLane) generationProbe(gen *scanSSHGeneration) scanner.DeploymentProbe {
@@ -248,7 +332,12 @@ func (l *scanSSHLane) installAdmission(ctx context.Context, gen *scanSSHGenerati
 	unsupported := append([]string(nil), gen.unsupported...)
 	l.mu.Unlock()
 	release := func() { l.releaseCandidate(gen) }
-	return scanner.CandidateAdmission{Release: release, Excluded: excluded, UnsupportedFamilies: unsupported}, nil
+	return scanner.CandidateAdmission{
+		Release:             release,
+		Excluded:            excluded,
+		UnsupportedFamilies: unsupported,
+		TransportGeneration: fmt.Sprint(gen.id),
+	}, nil
 }
 
 func classifyAdmissionOpenFailure(ctx context.Context, err error) error {
@@ -370,8 +459,7 @@ func (l *scanSSHLane) replacementTransport(ctx context.Context, client *ssh.Clie
 }
 
 func (l *scanSSHLane) applyReplacementExclusions(ctx context.Context, replacement *scanSSHGeneration) error {
-	excluded, unsupported, err := l.h.scanExclusions(ctx, replacement.endpoint.Addr(), l.generationProbe(replacement))
-	if err != nil {
+	if err := l.resolveGenerationExclusions(ctx, replacement); err != nil {
 		if errors.Is(err, ssh.ErrProviderAbsent) {
 			return err
 		}
@@ -380,8 +468,6 @@ func (l *scanSSHLane) applyReplacementExclusions(ctx context.Context, replacemen
 		}
 		return fmt.Errorf("%w: recovery managed inventory unavailable", scanner.ErrDeploymentProbeUnavailable)
 	}
-	replacement.excluded = excluded
-	replacement.unsupported = unsupported
 	return nil
 }
 
@@ -397,6 +483,7 @@ func (l *scanSSHLane) installReplacement(ctx context.Context, replacement *scanS
 	}
 	l.current = replacement
 	l.mu.Unlock()
+	l.capability.FenceTransportGeneration(fmt.Sprint(replacement.id))
 	return replacement, nil
 }
 

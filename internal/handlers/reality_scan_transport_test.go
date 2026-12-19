@@ -73,8 +73,12 @@ func TestScanRealitySNIServerSideMeasurement(t *testing.T) {
 	if fixture.countMode("resolve") != 1 || fixture.countMode("measure") != 1 {
 		t.Fatalf("helper commands = %v, want one resolve and one measure", fixture.commandsSnapshot())
 	}
-	if fixture.sessionChannels.Load() != 2 || fixture.otherChannels.Load() != 0 {
-		t.Fatalf("SSH channels session=%d other=%d, want only exec sessions", fixture.sessionChannels.Load(), fixture.otherChannels.Load())
+	if fixture.sessionChannels.Load() != 3 || fixture.otherChannels.Load() != 0 {
+		t.Fatalf("SSH channels session=%d other=%d, want one capability observation plus resolve/measure exec sessions",
+			fixture.sessionChannels.Load(), fixture.otherChannels.Load())
+	}
+	if len(fixture.capabilityCommands()) != 1 {
+		t.Fatalf("capability commands = %v, want exactly one scan-start observation", fixture.capabilityCommands())
 	}
 	var measureCommand string
 	for _, command := range fixture.commandsSnapshot() {

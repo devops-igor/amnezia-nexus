@@ -316,9 +316,11 @@ func TestScanRealitySNILaneRetirementAndAdmission(t *testing.T) {
 			return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
 		})
 		fixture.setSessionCap(1)
-		for range deploymentSessionAttempts {
-			fixture.refuseNextSession()
-		}
+		// The scan-start capability observation is session OPEN 1; candidate A's
+		// admission attempts are OPENs 2..4 and exhaust the bounded retry window.
+		fixture.refuseSessionOpens(func(connID, open int) bool {
+			return connID == 1 && open >= 2 && open <= 1+deploymentSessionAttempts
+		})
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 		inventory, err := scanner.AdmitTargets([]string{"a.example.test", "b.example.test"}, nil)
 		if err != nil {
@@ -367,10 +369,11 @@ func TestScanRealitySNILaneRetirementAndAdmission(t *testing.T) {
 			return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
 		})
 		fixture.setSessionCap(1)
-		// Connection 1's second session OPEN is A's measurement: leave it
-		// unanswered past A's candidate budget, then drop the transport.
+		// Connection 1's OPENs 1..3 are the capability observation, A's resolve
+		// and A's measurement: leave the measurement OPEN unanswered past A's
+		// candidate budget, then drop the transport.
 		fixture.loseOpenReply(func(connID, open int) (time.Duration, bool) {
-			return 900 * time.Millisecond, connID == 1 && open == 2
+			return 900 * time.Millisecond, connID == 1 && open == 3
 		})
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 		inventory, err := scanner.AdmitTargets([]string{"a.example.test", "b.example.test"}, nil)
