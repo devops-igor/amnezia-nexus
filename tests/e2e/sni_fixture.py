@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 ZONE = "sni-fixture.test"
 OK_HOST, BADCERT_HOST = "sni-ok.sni-fixture.test", "sni-badcert.sni-fixture.test"
@@ -37,6 +37,11 @@ DEAD_ADDRESS, REFUSED_ADDRESS = "203.0.114.12", "203.0.113.10"
 LOCAL_ADDRESSES = (OK_ADDRESS, BADCERT_ADDRESS, DEAD_ADDRESS)
 DNS_ADDRESS, LISTEN_PORT, INTERFACE = "127.0.0.90", 443, "nexus-sni0"
 NAMESERVER_FILE = "/etc/resolv.conf"
+# A GitHub-hosted Ubuntu runner points /etc/resolv.conf at the systemd-resolved
+# loopback stub, which itself names no routable server. systemd-resolved records
+# the real upstreams in its own file and keeps serving the stub address.
+SYSTEMD_UPSTREAM_FILE = "/run/systemd/resolve/resolv.conf"
+SYSTEMD_STUB_ADDRESSES = ("127.0.0.53", "127.0.0.54")
 HOST_CA_CERT = "/usr/local/share/ca-certificates/nexus-sni-fixture-ca.crt"
 RESOLV_CONTENT = f"nameserver {DNS_ADDRESS}\noptions timeout:2 attempts:2\n"
 STATE_DIR = Path(os.environ.get("SNI_FIXTURE_DIR", str(Path.home() / "sni-fixture")))
@@ -291,12 +296,54 @@ def _servers_in(content: str) -> List[str]:
     ]
 
 
-def stub_resolv_conf() -> None:
+def _read_text(path: str) -> Optional[str]:
+    """Return one resolver file's text, or None when it cannot be read."""
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _loopback(server: str) -> bool:
+    """Return whether one nameserver address is a loopback literal."""
+    return server.startswith("127.") or server == "::1"
+
+
+def resolver_upstreams(
+    primary: str, read: Optional[Callable[[str], Optional[str]]] = None
+) -> List[str]:
+    """Return the forwardable upstreams behind one runner resolver file.
+
+    A GitHub-hosted Ubuntu runner points /etc/resolv.conf at the
+    systemd-resolved loopback stub, so the primary file names no routable
+    server. systemd-resolved records the real upstreams in its own resolver
+    file, and the stub address itself stays a live local forwarder. Candidates
+    are therefore the non-loopback servers the primary file names, then the
+    servers systemd-resolved recorded, then that stub address. The fixture's
+    own stub address is never a candidate, and an empty result means the
+    caller must fail closed.
+    """
+    reader = _read_text if read is None else read
+    servers = [server for server in _servers_in(primary) if server != DNS_ADDRESS]
+    upstreams = [server for server in servers if not _loopback(server)]
+    if any(server in SYSTEMD_STUB_ADDRESSES for server in servers):
+        recorded = reader(SYSTEMD_UPSTREAM_FILE) or ""
+        for server in _servers_in(recorded):
+            if server != DNS_ADDRESS and not _loopback(server) and server not in upstreams:
+                upstreams.append(server)
+        for server in servers:
+            if server in SYSTEMD_STUB_ADDRESSES and server not in upstreams:
+                upstreams.append(server)
+    return upstreams
+
+
+def stub_resolv_conf() -> Dict[str, object]:
     """Point the runner's resolver at the fixture and save the previous state.
 
     Fails closed before writing anything when the previous resolver named no
-    forwardable nameserver: the responder relays non-fixture queries to it so
-    the host's own lookups (the install path's image pull) keep working.
+    forwardable upstream: the responder relays non-fixture queries to it so
+    the host's own lookups (the install path's image pull) keep working. The
+    resolver layout that was found is returned for the evidence record.
     """
     path = Path(NAMESERVER_FILE)
     backup: Dict[str, object]
@@ -308,15 +355,20 @@ def stub_resolv_conf() -> None:
         backup = {"symlink": None, "content": content}
     else:
         raise FixtureUnavailable(f"{NAMESERVER_FILE} is missing; refusing to stub the resolver")
-    upstreams = [s for s in _servers_in(content) if not (s.startswith("127.") or s == "::1")]
+    servers = _servers_in(content)
+    upstreams = resolver_upstreams(content)
     if not upstreams:
-        raise FixtureUnavailable(f"{NAMESERVER_FILE} names no upstream resolver; refusing to stub")
+        raise FixtureUnavailable(
+            f"{NAMESERVER_FILE} names no forwardable upstream resolver "
+            f"(servers={servers!r}, link={backup['symlink']!r}); refusing to stub"
+        )
     backup["upstreams"] = upstreams
     BACKUP_PATH.write_text(json.dumps(backup, indent=2) + "\n", encoding="utf-8")
     staged = STATE_DIR / "resolv.conf.fixture"
     staged.write_text(RESOLV_CONTENT, encoding="utf-8")
     _sudo(["rm", "-f", NAMESERVER_FILE])
     _sudo(["install", "-m", "644", str(staged), NAMESERVER_FILE])
+    return {"servers": servers, "upstreams": upstreams, "link": backup["symlink"]}
 
 
 def restore_resolv_conf() -> str:
@@ -511,30 +563,97 @@ def serve() -> int:
     return 0
 
 
+RESPONDER_TERM_TIMEOUT, RESPONDER_KILL_TIMEOUT = 5.0, 2.0
+
+
+def _send_signal(pid: int, signum: int) -> None:
+    """Send one signal to one pid; signal 0 is the existence probe."""
+    os.kill(pid, signum)
+
+
+def _pid_cmdline(pid: int) -> Optional[List[str]]:
+    """Return the argv of one live process, or None when it cannot be read."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
+
+
+def _is_responder_argv(argv: List[str]) -> bool:
+    """Return whether one argv is this fixture's serve command."""
+    return argv[-2:] == ["tests.e2e.sni_fixture", "serve"]
+
+
+def _signal_responder(pid: int, raw: str, sig: str) -> str:
+    """Signal the responder, through sudo when another user owns it.
+
+    Returns "direct" or "sudo" for a delivered signal, "gone" when the pid no
+    longer exists, and "error:..." when neither path could deliver it.
+    """
+    try:
+        _send_signal(pid, signal.SIGKILL if sig == "KILL" else signal.SIGTERM)
+        return "direct"
+    except ProcessLookupError:
+        return "gone"
+    except PermissionError:
+        result = _sudo(["kill", f"-{sig}", raw], check=False)
+        if result.returncode == 0:
+            return "sudo"
+        message = (result.stderr or "").strip()[:120] or f"exit {result.returncode}"
+        return f"error:sudo-kill-{sig}:{message}"
+
+
+def _wait_for_exit(pid: int, timeout: float) -> bool:
+    """Wait for one pid to disappear; EPERM means it still exists."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            _send_signal(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
 def _terminate_responders() -> str:
-    """Stop the responder process named by the pid file, if it is running."""
+    """Stop the responder named by the pid file, whatever owns it.
+
+    The workflow starts ``serve`` through passwordless sudo, so an
+    unprivileged cleanup cannot signal it directly and a ``kill(pid, 0)``
+    probe raises EPERM for as long as it lives. A foreign owner is therefore
+    signalled through sudo and its exit is observed as the pid disappearing;
+    the pid file stays in place until the process is gone so a later cleanup
+    can retry.
+    """
     if not PID_PATH.is_file():
         return "not-running"
     raw = PID_PATH.read_text(encoding="utf-8").strip()
-    PID_PATH.unlink(missing_ok=True)
     if not raw.isdigit():
+        PID_PATH.unlink(missing_ok=True)
         return "invalid-pid-file"
     pid = int(raw)
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
+    observed = _pid_cmdline(pid)
+    if observed is not None and not _is_responder_argv(observed):
+        PID_PATH.unlink(missing_ok=True)
+        return f"stale-pid:{pid}"
+    delivered = _signal_responder(pid, raw, "TERM")
+    if delivered == "gone":
+        PID_PATH.unlink(missing_ok=True)
         return "already-exited"
-    except PermissionError:
-        _sudo(["kill", "-TERM", raw], check=False)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return f"terminated:{pid}"
-        time.sleep(0.1)
-    _sudo(["kill", "-KILL", raw], check=False)
-    return f"killed:{pid}"
+    if delivered.startswith("error:"):
+        return delivered
+    if _wait_for_exit(pid, RESPONDER_TERM_TIMEOUT):
+        PID_PATH.unlink(missing_ok=True)
+        return f"terminated:{pid}:{delivered}"
+    delivered = _signal_responder(pid, raw, "KILL")
+    if delivered == "gone" or _wait_for_exit(pid, RESPONDER_KILL_TIMEOUT):
+        PID_PATH.unlink(missing_ok=True)
+        return f"killed:{pid}:{delivered}"
+    return f"still-running:{pid}:{delivered}"
 
 
 def cleanup() -> Dict[str, str]:
@@ -550,19 +669,25 @@ def cleanup() -> Dict[str, str]:
     def drop_interface() -> str:
         if _run(["ip", "link", "show", INTERFACE], check=False).returncode != 0:
             return "already-removed"
-        _sudo(["ip", "link", "del", INTERFACE], check=False)
+        _sudo(["ip", "link", "del", INTERFACE])
         return "removed"
 
     def drop_ca() -> str:
-        _sudo(["rm", "-f", HOST_CA_CERT], check=False)
-        _sudo(["update-ca-certificates", "--fresh"], check=False)
+        _sudo(["rm", "-f", HOST_CA_CERT])
+        _sudo(["update-ca-certificates", "--fresh"])
+        return "removed"
+
+    def drop_state() -> str:
+        shutil.rmtree(STATE_DIR, ignore_errors=True)
+        if STATE_DIR.exists():
+            raise FixtureUnavailable(f"{STATE_DIR} could not be removed")
         return "removed"
 
     step("resolv_conf", restore_resolv_conf)
     step("responders", _terminate_responders)
     step("interface", drop_interface)
     step("host_ca", drop_ca)
-    step("state_dir", lambda: shutil.rmtree(STATE_DIR, ignore_errors=True) or "removed")
+    step("state_dir", drop_state)
     return steps
 
 
@@ -601,8 +726,10 @@ def main(argv: List[str]) -> int:
     if command == "serve":
         return serve()
     if command == "cleanup":
-        print(json.dumps({"cleanup": cleanup()}, sort_keys=True))
-        return 0
+        steps = cleanup()
+        print(json.dumps({"cleanup": steps}, sort_keys=True))
+        failed = any(value.startswith(("error:", "still-running:")) for value in steps.values())
+        return 1 if failed else 0
     print("usage: python3 -m tests.e2e.sni_fixture prepare|serve|cleanup", file=sys.stderr)
     return 2
 

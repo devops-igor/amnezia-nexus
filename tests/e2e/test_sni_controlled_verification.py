@@ -9,10 +9,12 @@ contacted. The pure fixture cases at the end need no browser or runner state.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
 import struct
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -205,23 +207,36 @@ def _no_xray(page: Page, token: str, sid: int) -> None:
 @pytest.fixture(scope="module")
 def live_fixture() -> Any:
     """Own the runner resolver for this module and restore everything after."""
-    fixture.require_prepared()
-    fixture.stub_resolv_conf()
     try:
+        fixture.require_prepared()
+        resolver = fixture.stub_resolv_conf()
         routes = fixture.phase_guard()
         fixture.assert_host_resolution()
         fixture.write_records(fixture.default_records())
-        _evidence_add(
-            "fixture",
-            hosts=list(fixture.FIXTURE_HOSTS),
-            records=fixture.read_records(),
-            routes=routes,
-            local_addresses=list(fixture.LOCAL_ADDRESSES),
-            negative_control=fixture.REFUSED_ADDRESS,
-            tested_source_sha=os.environ.get("E2E_TESTED_SOURCE_SHA", ""),
-            tested_image=os.environ.get("E2E_TESTED_IMAGE_LABEL", ""),
-            github_run_id=os.environ.get("GITHUB_RUN_ID", ""),
-        )
+    except Exception as exc:
+        # A setup failure is never hidden: record what teardown restored and
+        # why setup stopped, then let the fixture error as before.
+        steps = fixture.cleanup()
+        with contextlib.suppress(OSError):
+            _evidence_add(
+                "teardown",
+                steps=steps,
+                setup_error=f"{type(exc).__name__}: {exc}"[:300],
+            )
+        raise
+    _evidence_add(
+        "fixture",
+        hosts=list(fixture.FIXTURE_HOSTS),
+        records=fixture.read_records(),
+        routes=routes,
+        resolver=resolver,
+        local_addresses=list(fixture.LOCAL_ADDRESSES),
+        negative_control=fixture.REFUSED_ADDRESS,
+        tested_source_sha=os.environ.get("E2E_TESTED_SOURCE_SHA", ""),
+        tested_image=os.environ.get("E2E_TESTED_IMAGE_LABEL", ""),
+        github_run_id=os.environ.get("GITHUB_RUN_ID", ""),
+    )
+    try:
         yield fixture
     finally:
         _evidence_add("teardown", steps=fixture.cleanup())
@@ -633,3 +648,148 @@ def test_fixture_route_guard_and_tools_fail_closed(monkeypatch: Any) -> None:
     monkeypatch.setattr(fixture.shutil, "which", lambda name: None)
     with pytest.raises(fixture.FixtureUnavailable):
         fixture.require_runner()
+
+
+def test_fixture_resolver_layout_yields_a_forwardable_upstream() -> None:
+    """A loopback-only runner resolver resolves its real upstream; gaps fail closed."""
+    stub = "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n"
+    files = {fixture.SYSTEMD_UPSTREAM_FILE: "nameserver 168.63.129.16\nsearch openstacklocal\n"}
+    assert fixture.resolver_upstreams(stub, files.get) == ["168.63.129.16", "127.0.0.53"]
+    assert fixture.resolver_upstreams(stub, lambda _path: None) == ["127.0.0.53"]
+    assert fixture.resolver_upstreams(stub, lambda _path: "nameserver 127.0.0.53\n") == [
+        "127.0.0.53"
+    ]
+    real = "nameserver 198.51.100.53\nnameserver 198.51.100.54\n"
+    assert fixture.resolver_upstreams(real, files.get) == ["198.51.100.53", "198.51.100.54"]
+    mixed = f"nameserver {fixture.DNS_ADDRESS}\n{stub}"
+    assert fixture.resolver_upstreams(mixed, files.get) == ["168.63.129.16", "127.0.0.53"]
+    for content in (
+        "",
+        "nameserver ::1\n",
+        "nameserver 127.0.0.1\n",
+        f"nameserver {fixture.DNS_ADDRESS}\n",
+    ):
+        assert fixture.resolver_upstreams(content, files.get) == [], content
+
+
+def test_fixture_stub_resolv_conf_refuses_without_a_forwarder(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Nothing is written and no host command runs when no upstream exists."""
+    resolv = tmp_path / "resolv.conf"
+    resolv.write_text("nameserver 127.0.0.1\n", encoding="utf-8")
+    monkeypatch.setattr(fixture, "NAMESERVER_FILE", str(resolv))
+    monkeypatch.setattr(fixture, "BACKUP_PATH", tmp_path / "resolv.conf.bak")
+    monkeypatch.setattr(fixture, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(fixture, "_read_text", lambda _path: None)
+
+    def forbidden(cmd: List[str], check: bool = True) -> Any:
+        raise AssertionError(f"no host command may run before the check: {cmd}")
+
+    monkeypatch.setattr(fixture, "_sudo", forbidden)
+    with pytest.raises(fixture.FixtureUnavailable) as raised:
+        fixture.stub_resolv_conf()
+    assert "127.0.0.1" in str(raised.value)
+    assert not (tmp_path / "resolv.conf.bak").exists()
+    assert resolv.read_text(encoding="utf-8") == "nameserver 127.0.0.1\n"
+
+
+def test_fixture_cleanup_signals_a_sudo_owned_responder(monkeypatch: Any, tmp_path: Path) -> None:
+    """Teardown stops a root responder through sudo and reports how it did."""
+    pid_file = tmp_path / "serve.pid"
+    pid_file.write_text("4321\n", encoding="utf-8")
+    monkeypatch.setattr(fixture, "PID_PATH", pid_file)
+    monkeypatch.setattr(
+        fixture, "_pid_cmdline", lambda pid: ["python3", "-m", "tests.e2e.sni_fixture", "serve"]
+    )
+    monkeypatch.setattr(fixture, "RESPONDER_TERM_TIMEOUT", 0.05)
+    monkeypatch.setattr(fixture, "RESPONDER_KILL_TIMEOUT", 0.05)
+    alive = {"value": True}
+    sudo_calls: List[List[str]] = []
+
+    def send(pid: int, signum: int) -> None:
+        if not alive["value"]:
+            raise ProcessLookupError(pid)
+        raise PermissionError(1, "Operation not permitted")
+
+    def sudo(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
+        sudo_calls.append(cmd)
+        if cmd[:2] == ["kill", "-TERM"]:
+            alive["value"] = False
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(fixture, "_send_signal", send)
+    monkeypatch.setattr(fixture, "_sudo", sudo)
+    assert fixture._terminate_responders() == "terminated:4321:sudo"
+    assert sudo_calls == [["kill", "-TERM", "4321"]]
+    assert not pid_file.exists()
+
+
+def test_fixture_cleanup_keeps_the_pid_file_when_sudo_cannot_signal(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """A failed sudo kill is reported as an error and can be retried."""
+    pid_file = tmp_path / "serve.pid"
+    pid_file.write_text("4321\n", encoding="utf-8")
+    monkeypatch.setattr(fixture, "PID_PATH", pid_file)
+    monkeypatch.setattr(fixture, "_pid_cmdline", lambda pid: None)
+    monkeypatch.setattr(fixture, "RESPONDER_TERM_TIMEOUT", 0.05)
+
+    def send(pid: int, signum: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    def sudo(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(cmd, 1, "", "sudo: a password is required\n")
+
+    monkeypatch.setattr(fixture, "_send_signal", send)
+    monkeypatch.setattr(fixture, "_sudo", sudo)
+    result = fixture._terminate_responders()
+    assert result.startswith("error:sudo-kill-TERM:sudo: a password is required"), result
+    assert pid_file.exists(), "the pid file must stay so a later cleanup can retry"
+
+
+def test_fixture_cleanup_never_signals_a_reused_pid(monkeypatch: Any, tmp_path: Path) -> None:
+    """A pid file whose pid is not the responder is dropped, not signalled."""
+    pid_file = tmp_path / "serve.pid"
+    pid_file.write_text("4321\n", encoding="utf-8")
+    monkeypatch.setattr(fixture, "PID_PATH", pid_file)
+    monkeypatch.setattr(fixture, "_pid_cmdline", lambda pid: ["/usr/bin/python3", "something"])
+
+    def forbidden(pid: int, signum: int) -> None:
+        raise AssertionError(f"no signal may be sent to a reused pid ({pid}, {signum})")
+
+    monkeypatch.setattr(fixture, "_send_signal", forbidden)
+    assert fixture._terminate_responders() == "stale-pid:4321"
+    assert not pid_file.exists()
+
+
+def test_fixture_cleanup_main_reports_failed_restoration(
+    monkeypatch: Any, tmp_path: Path, capsys: Any
+) -> None:
+    """The CLI exit code reflects a restoration failure; no host state is read."""
+    pid_file = tmp_path / "serve.pid"
+    pid_file.write_text("4321\n", encoding="utf-8")
+    monkeypatch.setattr(fixture, "PID_PATH", pid_file)
+    monkeypatch.setattr(fixture, "_pid_cmdline", lambda pid: None)
+    monkeypatch.setattr(fixture, "RESPONDER_TERM_TIMEOUT", 0.05)
+
+    def send(pid: int, signum: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    def sudo(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
+        if cmd[0] == "kill":
+            return subprocess.CompletedProcess(cmd, 1, "", "denied\n")
+        raise fixture.FixtureUnavailable(f"sudo command failed: {cmd}")
+
+    monkeypatch.setattr(fixture, "_send_signal", send)
+    monkeypatch.setattr(fixture, "_sudo", sudo)
+    monkeypatch.setattr(fixture, "restore_resolv_conf", lambda: "already-restored")
+    monkeypatch.setattr(
+        fixture, "_run", lambda cmd, check=True: subprocess.CompletedProcess(cmd, 1)
+    )
+    monkeypatch.setattr(fixture, "STATE_DIR", tmp_path / "state")
+    (tmp_path / "state").mkdir()
+
+    assert fixture.main(["sni_fixture", "cleanup"]) == 1
+    written = capsys.readouterr().out
+    assert "error:sudo-kill-TERM" in written and '"cleanup"' in written

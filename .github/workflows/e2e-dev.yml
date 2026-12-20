@@ -188,9 +188,11 @@ jobs:
 
       - name: Start Controlled SNI Fixture Responders
         # The authoritative DNS responder and the two TLS listeners serve the
-        # fixture zone for the suite's lifetime. The last lifecycle suite stubs
-        # the runner resolver for its own module and restores it in teardown;
-        # the post-test teardown step below repeats the cleanup defensively.
+        # fixture zone for the suite's lifetime. It runs as root, so the pid it
+        # writes is owned by root: the fixture's cleanup signals it through sudo
+        # and records how; the last lifecycle suite stubs the runner resolver
+        # for its own module and restores it in teardown, and the post-test
+        # teardown step below repeats the cleanup defensively.
         run: |
           sudo -n env HOME="${HOME}" python3 -m tests.e2e.sni_fixture serve \
             > "${HOME}/sni-fixture/serve.log" 2>&1 &
@@ -206,6 +208,7 @@ jobs:
             cat "${HOME}/sni-fixture/serve.log" >&2 || true
             exit 1
           fi
+          echo "Controlled SNI fixture responder pid: $(cat "${HOME}/sni-fixture/serve.pid")"
 
       - name: Run Playwright E2E Lifecycle Suite
         run: |
@@ -504,7 +507,17 @@ jobs:
         if: always()
         run: |
           echo "==> Restoring the runner resolver/trust store and removing the controlled SNI fixture..."
-          python3 -m tests.e2e.sni_fixture cleanup || true
+          # The responders were started under sudo, so the fixture's cleanup
+          # signals them through sudo when it does not own them and reports
+          # every restoration step: `resolv_conf`, `responders`, `interface`,
+          # `host_ca`, `state_dir`. Record a failed restoration, keep tearing
+          # the rest of the runner down, and fail this step at the end rather
+          # than hiding the result behind `|| true`.
+          SNI_CLEANUP_FAILED=0
+          if ! python3 -m tests.e2e.sni_fixture cleanup; then
+            echo "Error: the controlled SNI fixture teardown reported a failure; continuing the remaining teardown." >&2
+            SNI_CLEANUP_FAILED=1
+          fi
           echo "==> Cleaning qualification subject process and network namespaces..."
           if [ -f test-artifacts/runtime/subject.pid ]; then
             SUBJECT_PID=$(cat test-artifacts/runtime/subject.pid 2>/dev/null || true)
@@ -538,5 +551,9 @@ jobs:
           if [ -n "$RUNNING_CONTAINERS" ]; then
             echo "Warning: Leftover containers detected, removing..."
             docker rm -f $RUNNING_CONTAINERS || true
+          fi
+          if [ "$SNI_CLEANUP_FAILED" -ne 0 ]; then
+            echo "Error: the controlled SNI fixture teardown failed; see the cleanup result above." >&2
+            exit 1
           fi
           echo "==> Post-test teardown complete. DEV server is completely stopped and clean."
