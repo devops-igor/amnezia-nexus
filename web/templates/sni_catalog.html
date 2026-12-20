@@ -115,6 +115,16 @@
         min-width: 0;
         overflow-wrap: anywhere;
     }
+    /* The confirmed-refusal notice appends the refresh failure detail, which
+       ends with the unbreakable SNI_CATALOG_REFRESH_ENABLED token. The shared
+       .settings-notice keeps overflow-wrap: normal, so at 320px that token
+       crossed the notice border. Allowing breaks inside a word on this card's
+       notices keeps the complete message and detail inside the notice box at
+       narrow widths; wider layouts are unchanged because a word breaks only
+       when it cannot fit on the current line. */
+    #sniCatalogCard .settings-notice {
+        overflow-wrap: anywhere;
+    }
 </style>
 <div class="settings-grid">
     <div class="card settings-section-card settings-card-stacked" id="sniCatalogCard" data-sni-catalog data-reference-only="true" data-refresh-enabled="{{ if .sni_catalog_refresh_enabled }}true{{ else }}false{{ end }}" aria-labelledby="sniCatalogTitle">

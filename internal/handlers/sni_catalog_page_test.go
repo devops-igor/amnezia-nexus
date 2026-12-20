@@ -682,6 +682,12 @@ func TestSNICatalogPageStylesGuardNarrowTableAndButtonWrap(t *testing.T) {
 		require(sel, "min-width", "0")
 		require(sel, "overflow-wrap", "anywhere")
 	}
+	// The confirmed-refusal notice appends the refresh failure detail, whose
+	// unbreakable SNI_CATALOG_REFRESH_ENABLED token crosses the shared
+	// notice border at 320px under overflow-wrap: normal. This page-scoped
+	// rule keeps that full text inside the notice without touching the shared
+	// notice contract.
+	require("#sniCatalogCard .settings-notice", "overflow-wrap", "anywhere")
 
 	// The shared component rules this page overrides must stay as shipped, so
 	// the page-scoped override remains additive instead of masking a shared edit.
@@ -704,6 +710,23 @@ func TestSNICatalogPageStylesGuardNarrowTableAndButtonWrap(t *testing.T) {
 	shared(".btn", "white-space", "nowrap")
 	shared(".data-table th", "white-space", "nowrap")
 	shared(".data-table td", "vertical-align", "middle")
+
+	// The notice wrap fix belongs to the catalog card only: the shared
+	// .settings-notice rule must keep its shipped wrapping behavior.
+	settingsBytes, err := web.StaticFS.ReadFile("static/css/settings.css")
+	if err != nil {
+		t.Fatalf("read shared settings.css: %v", err)
+	}
+	settingsRules := parseSNICatalogCSS(string(settingsBytes))
+	for _, rule := range settingsRules {
+		for _, sel := range rule.selectors {
+			if sel == ".settings-notice" {
+				if wrap, ok := rule.decls["overflow-wrap"]; ok {
+					t.Errorf("shared .settings-notice declares overflow-wrap: %s; the catalog fix must stay page-scoped", wrap)
+				}
+			}
+		}
+	}
 
 	// A non-admin render receives neither the card nor its page-local style.
 	for _, role := range []models.UserRole{models.RoleSupport, models.RoleUser} {
