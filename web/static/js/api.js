@@ -186,6 +186,18 @@
             throw err;
         }
 
+        // Opt-in provenance for callers that require a panel-declared JSON
+        // success body: positive only when a normal 2xx JSON read succeeded
+        // under the exact application/json media-type token. The 204 shortcut,
+        // text fallback and read failures never qualify. Default callers keep
+        // receiving the parsed body unchanged.
+        if (options.structuredSuccessProvenance === true) {
+            return {
+                data: data,
+                structuredSuccessProvenance: panelJsonBody && mediaTypeToken(contentType) === 'application/json',
+            };
+        }
+
         return data;
     }
 

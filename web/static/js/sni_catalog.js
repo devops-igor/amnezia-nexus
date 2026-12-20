@@ -642,15 +642,36 @@
             return { country: country, snapshot: snapshot };
         }
 
-        function assertRefreshBody(payload) {
-            if (!payload || typeof payload !== 'object') {
+        function isRefreshCount(value) {
+            return typeof value === 'number' && isFinite(value) &&
+                Math.floor(value) === value && value >= 0 && value <= 9007199254740991;
+        }
+
+        function assertRefreshBody(payload, request) {
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
                 throw malformedError();
             }
-            if (typeof payload.country !== 'string' || !payload.country ||
-                typeof payload.snapshot !== 'string' || !payload.snapshot ||
-                typeof payload.imported !== 'number' || !isFinite(payload.imported) ||
-                typeof payload.skipped !== 'number' || !isFinite(payload.skipped)) {
+            if (typeof payload.country !== 'string' || !/^[a-z]{2}$/.test(payload.country) ||
+                payload.country !== request.country) {
                 throw malformedError();
+            }
+            if (typeof payload.snapshot !== 'string' || !validSnapshot(payload.snapshot)) {
+                throw malformedError();
+            }
+            if (request.snapshot && payload.snapshot !== request.snapshot) {
+                throw malformedError();
+            }
+            if (!isRefreshCount(payload.imported) || !isRefreshCount(payload.skipped)) {
+                throw malformedError();
+            }
+            if (payload.reference_only !== true) {
+                throw malformedError();
+            }
+            var requiredStrings = ['source_url', 'imported_at', 'attribution', 'bucket_note', 'country_note'];
+            for (var i = 0; i < requiredStrings.length; i += 1) {
+                if (typeof payload[requiredStrings[i]] !== 'string') {
+                    throw malformedError();
+                }
             }
         }
 
@@ -744,11 +765,20 @@
             if (!root.API || typeof root.API.post !== 'function') {
                 request = Promise.reject(new Error('API client unavailable'));
             } else {
-                request = root.API.post(REFRESH_ENDPOINT, payload, { silent: true, structuredErrorProvenance: true });
+                request = root.API.post(REFRESH_ENDPOINT, payload, {
+                    silent: true,
+                    structuredErrorProvenance: true,
+                    structuredSuccessProvenance: true
+                });
             }
 
-            request.then(function (body) {
-                assertRefreshBody(body);
+            request.then(function (acknowledgement) {
+                if (!acknowledgement || typeof acknowledgement !== 'object' || Array.isArray(acknowledgement) ||
+                    acknowledgement.structuredSuccessProvenance !== true) {
+                    throw malformedError();
+                }
+                var body = acknowledgement.data;
+                assertRefreshBody(body, params);
                 refreshForm.setAttribute('data-state', 'success');
                 setText(refreshError, '');
                 setClass(refreshStatus, 'settings-notice-success', true);
