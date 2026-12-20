@@ -489,6 +489,7 @@ func TestSNICatalogTranslationKeysCoverAllLocales(t *testing.T) {
 		"sni_catalog_refresh_success", "sni_catalog_refresh_search_again",
 		"sni_catalog_refresh_failed", "sni_catalog_refresh_stale",
 		"sni_catalog_refresh_disabled_now", "sni_catalog_refresh_invalid",
+		"sni_catalog_refresh_unconfirmed",
 	}
 	placeholderRe := regexp.MustCompile(`\{[a-z_]+\}`)
 	dictionaries := map[string]map[string]string{}
@@ -536,6 +537,20 @@ func TestSNICatalogTranslationKeysCoverAllLocales(t *testing.T) {
 	if dictionaries["en"]["sni_catalog_freshness_current"] == dictionaries["en"]["sni_catalog_freshness_stale"] ||
 		dictionaries["en"]["sni_catalog_freshness_stale"] == dictionaries["en"]["sni_catalog_freshness_unknown"] {
 		t.Error("freshness labels must be distinct states")
+	}
+	for _, lang := range languages {
+		if dictionaries[lang]["sni_catalog_refresh_unconfirmed"] == dictionaries[lang]["sni_catalog_refresh_failed"] {
+			t.Errorf("%s.json unconfirmed outcome copy must differ from the confirmed no-write copy", lang)
+		}
+	}
+	// The unconfirmed outcome must not promise that stored data is unchanged
+	// and must direct the operator to check storage with an explicit Search.
+	unconfirmed := dictionaries["en"]["sni_catalog_refresh_unconfirmed"]
+	if !strings.Contains(unconfirmed, "may have changed") || !strings.Contains(unconfirmed, "Search") {
+		t.Errorf("en.json unconfirmed copy must state the catalog may have changed and direct the operator to Search: %q", unconfirmed)
+	}
+	if strings.Contains(unconfirmed, "catalog and the results above are unchanged") {
+		t.Errorf("en.json unconfirmed copy must not claim the stored catalog is unchanged: %q", unconfirmed)
 	}
 }
 

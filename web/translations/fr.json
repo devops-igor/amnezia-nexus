@@ -1266,5 +1266,6 @@
   "sni_catalog_refresh_failed": "L'actualisation du catalogue a échoué. Le catalogue stocké et les résultats ci-dessus sont inchangés.",
   "sni_catalog_refresh_stale": "L'instantané demandé a été refusé car obsolète ou antérieur à l'instantané stocké. Le catalogue stocké et les résultats ci-dessus sont inchangés.",
   "sni_catalog_refresh_disabled_now": "L'actualisation du catalogue est désactivée sur ce panneau, aucune requête n'a donc été envoyée. Le catalogue stocké et les résultats ci-dessus sont inchangés.",
-  "sni_catalog_refresh_invalid": "La demande d'actualisation a été rejetée comme invalide. Le catalogue stocké et les résultats ci-dessus sont inchangés."
+  "sni_catalog_refresh_invalid": "La demande d'actualisation a été rejetée comme invalide. Le catalogue stocké et les résultats ci-dessus sont inchangés.",
+  "sni_catalog_refresh_unconfirmed": "L'issue de l'actualisation n'a pas pu être confirmée : le catalogue stocké a peut-être changé. Lancez la recherche pour vérifier ce qui est stocké ; les résultats affichés ci-dessus n'ont pas été mis à jour."
 }

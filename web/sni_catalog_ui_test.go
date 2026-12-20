@@ -109,6 +109,11 @@ function jsonResponse(status, payload) {
     text: function() { return Promise.resolve(text); }
   });
 }
+function rawResponse(status, headers, text) {
+  return Promise.resolve({ status: status, ok: status >= 200 && status < 300, statusText: '',
+    clone: function() { return this; }, headers: { get: function(name) { return headers[String(name).toLowerCase()] || ''; } },
+    json: function() { return Promise.reject(new SyntaxError('unreadable body')); }, text: function() { return Promise.resolve(text); } });
+}
 function deferred() {
   let res, rej;
   const promise = new Promise(function(resolve, reject) { res = resolve; rej = reject; });
@@ -176,6 +181,11 @@ function freshCatalog(stale) {
     country: 'ru', snapshot: '202611', source_url: 'https://cache.invalid/ru/202611.csv.gz',
     imported_at: '2026-11-20T12:00:00Z', entry_count: 1, stale: stale === true
   }];
+}
+function staleEntryPayload() {
+  return searchPayload([{ country: 'ru', origin: 'https://old.example', hostname: 'old.example', popularity_bucket: 5000, snapshot: '202610', source_url: 'https://cache.invalid/ru/202610.csv.gz', imported_at: '2026-10-20T12:00:00Z' }], 1, {
+    catalog: [{ country: 'ru', snapshot: '202610', source_url: 'https://cache.invalid/ru/202610.csv.gz', imported_at: '2026-10-20T12:00:00Z', entry_count: 1, stale: true }],
+    attribution: 'Prior attribution', bucket_note: 'Prior bucket note', country_note: 'Prior country note' });
 }
 function preservedResultsSignature() {
   return JSON.stringify({
@@ -793,31 +803,150 @@ await attemptRefresh('upstream failure', function() {
 }, 'sni_catalog_refresh_failed: upstream unavailable', false);
 assert.equal(fetchCalls.length, baselineFetches + 2);
 
+await attemptRefresh('admin forbidden refusal', function() {
+  return jsonResponse(403, { error: 'forbidden', detail: 'Admin privileges required' });
+}, 'sni_catalog_refresh_failed: Admin privileges required', false);
+assert.equal(fetchCalls.length, baselineFetches + 3);
+
 await attemptRefresh('malformed success', function() {
   return jsonResponse(200, { country: 'ru' });
-}, 'sni_catalog_refresh_failed', false);
-assert.equal(fetchCalls.length, baselineFetches + 3);
+}, 'sni_catalog_refresh_unconfirmed', false);
+assert.equal(fetchCalls.length, baselineFetches + 4);
 
 await attemptRefresh('network failure', function() {
   return Promise.reject(new TypeError('Failed to fetch'));
-}, 'sni_catalog_refresh_failed: Failed to fetch', false);
-assert.equal(fetchCalls.length, baselineFetches + 4);
+}, 'sni_catalog_refresh_unconfirmed', false);
+assert.equal(fetchCalls.length, baselineFetches + 5);
 
 await attemptRefresh('invalid parameter', function() {
   return jsonResponse(400, { error: 'invalid_parameter', detail: 'snapshot must be a YYYYMM month' });
 }, 'sni_catalog_refresh_invalid: snapshot must be a YYYYMM month', false);
-assert.equal(fetchCalls.length, baselineFetches + 5);
+assert.equal(fetchCalls.length, baselineFetches + 6);
 
 await attemptRefresh('disabled flip', function() {
   return jsonResponse(403, { error: 'sni_catalog_disabled', detail: 'disabled; set SNI_CATALOG_REFRESH_ENABLED' });
 }, 'sni_catalog_refresh_disabled_now: disabled; set SNI_CATALOG_REFRESH_ENABLED', true);
-assert.equal(fetchCalls.length, baselineFetches + 6);
+assert.equal(fetchCalls.length, baselineFetches + 7);
 
 // Once the flip happened no later programmatic submit can POST again.
 submit('sniCatalogRefreshForm');
 await settle();
-assert.equal(fetchCalls.length, baselineFetches + 6, 'disabled refresh must not send another POST');
+assert.equal(fetchCalls.length, baselineFetches + 7, 'disabled refresh must not send another POST');
 assert.notEqual(d.activeElement, d.body);
+`)
+}
+
+const sniCatalogCommittedRefreshScenario = `
+function storedPayload() {
+  if (stored === '202611') {
+    return searchPayload([freshEntry()], 1, { catalog: freshCatalog(false) });
+  }
+  return staleEntryPayload();
+}
+let stored = '202610';
+responder = function(entry) {
+  assert.equal(entry.method, 'GET');
+  return jsonResponse(200, storedPayload());
+};
+$('sniCatalogQuery').value = 'example';
+submit('sniCatalogSearchForm');
+await settle();
+assert.equal(fetchCalls.length, 1);
+assert.equal($('sniCatalogRows').children.length, 1);
+assert.equal($('sniCatalogStaleNotice').textContent, 'sni_catalog_stale_notice'); assert.equal($('sniCatalogDataNotes').hidden, false);
+const before = preservedResultsSignature();
+const baseline = fetchCalls.length;
+responder = function(entry) {
+  assert.equal(entry.method, 'POST');
+  assert.equal(new URL(entry.url, 'https://nexus.invalid').pathname, '/api/admin/sni-catalog/refresh');
+  stored = '202611'; // the server committed before the acknowledgement was lost
+  __POST_RESPONDER__
+};
+$('sniCatalogRefreshCountry').value = 'ru';
+$('sniCatalogRefreshSnapshot').value = '202611';
+$('sniCatalogRefreshBtn').focus();
+submit('sniCatalogRefreshForm');
+await settle();
+assert.equal(fetchCalls.length, baseline + 1, 'exactly one POST after an unconfirmed outcome');
+assert.equal($('sniCatalogRefreshError').textContent, 'sni_catalog_refresh_unconfirmed');
+assert.equal($('sniCatalogRefreshStatus').textContent, '');
+assert.equal($('sniCatalogRefreshSearchHint').hidden, true);
+assert.equal($('sniCatalogRefreshForm').getAttribute('data-state'), 'error');
+assert.deepEqual(['sniCatalogRefreshCountry', 'sniCatalogRefreshSnapshot', 'sniCatalogRefreshBtn'].map(function(id) { return $(id).disabled; }), [false, false, false], 'refresh controls are restored');
+assert.equal($('sniCatalogRefreshSpinner').classList.contains('hidden'), true);
+assert.equal(d.activeElement, $('sniCatalogRefreshBtn'), 'focus returns to the refresh button');
+assert.equal(preservedResultsSignature(), before, 'prior rows, summary, stale notice and notes stay unchanged');
+await settle();
+assert.equal(fetchCalls.length, baseline + 1, 'no automatic GET or retry after an unconfirmed outcome');
+responder = function(entry) {
+  assert.equal(entry.method, 'GET');
+  return jsonResponse(200, storedPayload());
+};
+submit('sniCatalogSearchForm');
+await settle();
+assert.equal(fetchCalls.length, baseline + 2, 'only an explicit Search reads storage');
+assert.equal(fetchCalls[fetchCalls.length - 1].method, 'GET');
+assert.equal($('sniCatalogResults').getAttribute('data-state'), 'results');
+assert.equal($('sniCatalogRows').children[0].getAttribute('data-hostname'), 'fresh.example');
+assert.equal($('sniCatalogRows').children[0].getAttribute('data-snapshot'), '202611');
+assert.equal($('sniCatalogRefreshError').textContent, 'sni_catalog_refresh_unconfirmed', 'the explicit Search does not rewrite the refresh outcome');
+`
+
+func TestSNICatalogRefreshCommitThenUnconfirmedAck(t *testing.T) {
+	cases := []struct{ name, postResponder string }{
+		{"fetch rejects", "return Promise.reject(new TypeError('Failed to fetch'));"},
+		{"unreadable 200 body", "return rawResponse(200, { 'content-type': 'application/json' }, '');"},
+		{"malformed 200 body", "return jsonResponse(200, { country: 'ru' });"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runSNICatalogScenario(t, true, strings.Replace(sniCatalogCommittedRefreshScenario, "__POST_RESPONDER__", tc.postResponder, 1))
+		})
+	}
+}
+
+func TestSNICatalogRefreshUnknownAcknowledgementsAreUnconfirmed(t *testing.T) {
+	runSNICatalogScenario(t, true, `
+responder = function(entry) {
+  return jsonResponse(200, staleEntryPayload());
+};
+$('sniCatalogQuery').value = 'example';
+submit('sniCatalogSearchForm');
+await settle();
+assert.equal(fetchCalls.length, 1);
+const before = preservedResultsSignature();
+async function attemptUnconfirmed(label, factory) {
+  const count = fetchCalls.length;
+  responder = factory;
+  $('sniCatalogRefreshCountry').value = 'ru';
+  $('sniCatalogRefreshSnapshot').value = '202610';
+  submit('sniCatalogRefreshForm');
+  await settle();
+  assert.equal(fetchCalls.length, count + 1, label + ': exactly one POST');
+  assert.equal(fetchCalls[fetchCalls.length - 1].method, 'POST');
+  assert.equal($('sniCatalogRefreshError').textContent, 'sni_catalog_refresh_unconfirmed', label + ': unconfirmed copy');
+  assert.equal($('sniCatalogRefreshStatus').textContent, '', label + ': status cleared');
+  assert.equal($('sniCatalogRefreshSearchHint').hidden, true, label + ': no success search hint');
+  assert.equal($('sniCatalogRefreshForm').getAttribute('data-state'), 'error', label + ': form state');
+  assert.equal($('sniCatalogRefreshForm').hasAttribute('aria-busy'), false, label + ': idle');
+  ['sniCatalogRefreshCountry', 'sniCatalogRefreshSnapshot', 'sniCatalogRefreshBtn'].forEach(function(id) {
+    assert.equal($(id).disabled, false, label + ': ' + id + ' enabled');
+  });
+  assert.equal($('sniCatalogRefreshSpinner').classList.contains('hidden'), true, label + ': spinner hidden');
+  assert.equal(preservedResultsSignature(), before, label + ': prior DOM preserved');
+  await settle();
+  assert.equal(fetchCalls.length, count + 1, label + ': no automatic GET or retry');
+}
+const arms = [
+  ['database_error 500', function() { return jsonResponse(500, { error: 'database_error', detail: 'Failed to store SNI catalog snapshot' }); }],
+  ['500 with refresh_failed code', function() { return jsonResponse(500, { error: 'sni_catalog_refresh_failed', detail: 'status/code mismatch' }); }],
+  ['502 HTML proxy page', function() { return rawResponse(502, { 'content-type': 'text/html' }, '<html><head><title>502 Bad Gateway</title></head></html>'); }],
+  ['502 unreadable JSON body', function() { return rawResponse(502, { 'content-type': 'application/json' }, ''); }],
+  ['timeout abort', function() { return Promise.reject(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' })); }]
+];
+for (const arm of arms) {
+  await attemptUnconfirmed(arm[0], arm[1]);
+}
 `)
 }
 

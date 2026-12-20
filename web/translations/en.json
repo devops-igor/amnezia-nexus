@@ -1266,5 +1266,6 @@
   "sni_catalog_refresh_failed": "Catalog refresh failed. The stored catalog and the results above are unchanged.",
   "sni_catalog_refresh_stale": "The requested snapshot was refused as stale or older than the stored snapshot. The stored catalog and the results above are unchanged.",
   "sni_catalog_refresh_disabled_now": "Catalog refresh is disabled on this panel, so no request was made. The stored catalog and the results above are unchanged.",
-  "sni_catalog_refresh_invalid": "The refresh request was rejected as invalid. The stored catalog and the results above are unchanged."
+  "sni_catalog_refresh_invalid": "The refresh request was rejected as invalid. The stored catalog and the results above are unchanged.",
+  "sni_catalog_refresh_unconfirmed": "The refresh outcome could not be confirmed: the stored catalog may have changed. Submit Search to check what is stored; the results shown above were not updated."
 }

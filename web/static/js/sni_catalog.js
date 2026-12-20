@@ -9,13 +9,27 @@
  * no timer or polling. The only endpoints it may call are the catalog search
  * GET and, only when the server-rendered card says refresh is enabled, the
  * catalog refresh POST. A successful refresh never triggers another request:
- * the operator searches again explicitly.
+ * the operator searches again explicitly. Only a structured refusal that
+ * precedes the store commit is reported as leaving the stored catalog
+ * unchanged; a lost or unreadable acknowledgement is reported as unconfirmed.
  */
 (function (root) {
     'use strict';
 
     var SEARCH_ENDPOINT = '/api/admin/sni-catalog/search';
     var REFRESH_ENDPOINT = '/api/admin/sni-catalog/refresh';
+
+    // Structured refresh refusals that the handler and store return before any
+    // write can commit. The HTTP status is paired with each code so an
+    // unreadable body, a proxy page or an unexpected status is never treated
+    // as proof that the stored catalog is unchanged.
+    var REFRESH_REFUSALS = {
+        invalid_parameter: { status: 400, key: 'sni_catalog_refresh_invalid' },
+        forbidden: { status: 403, key: 'sni_catalog_refresh_failed' },
+        sni_catalog_disabled: { status: 403, key: 'sni_catalog_refresh_disabled_now' },
+        stale_snapshot: { status: 409, key: 'sni_catalog_refresh_stale' },
+        sni_catalog_refresh_failed: { status: 502, key: 'sni_catalog_refresh_failed' }
+    };
 
     var searchSequence = 0;
     var searchInFlight = false;
@@ -638,22 +652,33 @@
             }
         }
 
+        function refreshRefusalOf(err) {
+            if (!err || err.malformed || typeof err.status !== 'number') {
+                return null;
+            }
+            if (!err.data || typeof err.data !== 'object' || typeof err.data.error !== 'string') {
+                return null;
+            }
+            if (!Object.prototype.hasOwnProperty.call(REFRESH_REFUSALS, err.data.error)) {
+                return null;
+            }
+            var refusal = REFRESH_REFUSALS[err.data.error];
+            return refusal.status === err.status ? refusal : null;
+        }
+
         function handleRefreshFailure(err) {
-            var code = '';
-            if (err && err.data && typeof err.data === 'object' && typeof err.data.error === 'string') {
-                code = err.data.error;
-            }
-            var key = 'sni_catalog_refresh_failed';
-            if (code === 'stale_snapshot') {
-                key = 'sni_catalog_refresh_stale';
-            } else if (code === 'sni_catalog_disabled') {
-                key = 'sni_catalog_refresh_disabled_now';
-            } else if (code === 'invalid_parameter') {
-                key = 'sni_catalog_refresh_invalid';
-            }
             refreshForm.setAttribute('data-state', 'error');
-            setRefreshError(composeFailure(translate(key), detailOf(err)));
-            if (code === 'sni_catalog_disabled') {
+            var refusal = refreshRefusalOf(err);
+            if (!refusal) {
+                // Transport failure, unreadable or malformed response, or an
+                // acknowledgement this client cannot prove preceded the write:
+                // the snapshot may already be stored, so report the outcome as
+                // unconfirmed and leave checking storage to an explicit Search.
+                setRefreshError(translate('sni_catalog_refresh_unconfirmed'));
+                return;
+            }
+            setRefreshError(composeFailure(translate(refusal.key), detailOf(err)));
+            if (err.data.error === 'sni_catalog_disabled') {
                 refreshDisabledState();
             }
         }

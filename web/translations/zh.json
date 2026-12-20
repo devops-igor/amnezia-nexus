@@ -1266,5 +1266,6 @@
   "sni_catalog_refresh_failed": "目录刷新失败。已存储的目录和上方结果未改变。",
   "sni_catalog_refresh_stale": "请求的快照因过旧或早于已存储的快照而被拒绝。已存储的目录和上方结果未改变。",
   "sni_catalog_refresh_disabled_now": "此面板已禁用目录刷新，因此未发送请求。已存储的目录和上方结果未改变。",
-  "sni_catalog_refresh_invalid": "刷新请求因无效而被拒绝。已存储的目录和上方结果未改变。"
+  "sni_catalog_refresh_invalid": "刷新请求因无效而被拒绝。已存储的目录和上方结果未改变。",
+  "sni_catalog_refresh_unconfirmed": "无法确认刷新结果：已存储的目录可能已改变。请提交搜索以检查存储内容；上方显示的结果未更新。"
 }
