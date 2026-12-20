@@ -47,6 +47,7 @@ var portalPages = []portalPage{
 	{Template: "users.html", TitleIsSectionTitle: true, TitleIsFirstHeading: true},
 	{Template: "vpn.html", TitleIsSectionTitle: true, TitleIsFirstHeading: true},
 	{Template: "routing.html", TitleIsSectionTitle: true, TitleIsFirstHeading: true},
+	{Template: "sni_catalog.html", TitleIsSectionTitle: true, TitleIsFirstHeading: true},
 	{Template: "leaderboard.html", TitleIsSectionTitle: true, TitleIsFirstHeading: true},
 	{
 		Template:            "my_connections.html",
@@ -64,7 +65,11 @@ var portalPages = []portalPage{
 
 func portalTemplateFuncMap() template.FuncMap {
 	return withAssetURL(template.FuncMap{
-		"_":            func(key string, args ...any) string { return key },
+		"_": func(key string, args ...any) string { return key },
+		"replace": func(s, old, new any) string {
+			return strings.ReplaceAll(fmt.Sprint(s), fmt.Sprint(old), fmt.Sprint(new))
+		},
+		"safe_html":    func(s any) template.HTML { return template.HTML(fmt.Sprint(s)) },
 		"has_role":     func(u any, roles ...string) bool { return true },
 		"is_admin":     func(u any) bool { return true },
 		"json":         func(v any) (string, error) { return "{}", nil },

@@ -168,6 +168,19 @@ func (h *Handlers) RoutingPageHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// SNICatalogPageHandler renders the admin-only CrUX reference catalog page.
+// The catalog is reference data only: this handler passes no catalog rows, no
+// target configuration and no probe path to the template. It only reports
+// whether the owner enabled manual refresh, read from the existing server-side
+// switch, so the page can show the disabled controls and explanation without
+// probing the refresh API.
+func (h *Handlers) SNICatalogPageHandler(w http.ResponseWriter, r *http.Request) {
+	_ = RenderTemplate(w, r, h.db, "sni_catalog.html", map[string]any{
+		"active_page":                 "sni_catalog",
+		"sni_catalog_refresh_enabled": h.sniCatalogRefreshEnabled(),
+	})
+}
+
 // SanitizedServerForUser represents a safe server view for regular panel users.
 type SanitizedServerForUser struct {
 	ID        int64                      `json:"id"`

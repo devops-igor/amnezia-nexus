@@ -1,0 +1,236 @@
+{{ define "title_extra" }} — {{ _ "sni_catalog_title" }}{{ end }}
+{{ define "content" }}
+<h1 class="section-title">
+    <span class="icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-book"></use></svg></span>
+    {{ _ "sni_catalog_title" }}
+</h1>
+
+{{ if is_admin .current_user }}
+<style>
+    /* Page-local rules only. Every selector is scoped to the catalog card so no
+       shared component changes. The hidden attribute is forced here because the
+       display rules of .empty-state and .table-container outrank the browser's
+       own [hidden] treatment. */
+    #sniCatalogCard [hidden] {
+        display: none !important;
+    }
+    /* The results table scrolls inside its wrapper, but the shared table is
+       auto-laid-out with nowrap headers, which lets the provenance and origin
+       columns collapse and stretches rows to several viewport heights at narrow
+       widths. A page-scoped fixed layout with a minimum table width and column
+       tracks gives every column a readable floor; the wrapper then scrolls
+       horizontally while the document width stays at the viewport. */
+    #sniCatalogCard #sniCatalogTable {
+        table-layout: fixed;
+        min-width: 960px;
+    }
+    #sniCatalogCard #sniCatalogTable th,
+    #sniCatalogCard #sniCatalogTable td {
+        vertical-align: top;
+    }
+    #sniCatalogCard #sniCatalogTable th {
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    /* Fixed table layout reads its column tracks from the first row. */
+    #sniCatalogCard #sniCatalogTable th:nth-child(1) {
+        width: 30%;
+    }
+    #sniCatalogCard #sniCatalogTable th:nth-child(2) {
+        width: 10%;
+    }
+    #sniCatalogCard #sniCatalogTable th:nth-child(3) {
+        width: 11%;
+    }
+    #sniCatalogCard #sniCatalogTable th:nth-child(4) {
+        width: 14%;
+    }
+    #sniCatalogCard #sniCatalogTable th:nth-child(5) {
+        width: 35%;
+    }
+    #sniCatalogCard .sni-catalog-section + .sni-catalog-section {
+        margin-block-start: var(--space-lg);
+    }
+    #sniCatalogCard .sni-catalog-origin {
+        display: block;
+        color: var(--text-secondary);
+        overflow-wrap: anywhere;
+        unicode-bidi: isolate;
+    }
+    #sniCatalogCard .sni-catalog-hostname,
+    #sniCatalogCard .sni-catalog-country,
+    #sniCatalogCard .sni-catalog-bucket,
+    #sniCatalogCard .sni-catalog-snapshot,
+    #sniCatalogCard .sni-catalog-source,
+    #sniCatalogCard .sni-catalog-imported {
+        overflow-wrap: anywhere;
+        unicode-bidi: isolate;
+    }
+    #sniCatalogCard .sni-catalog-source {
+        display: block;
+        color: var(--text-secondary);
+    }
+    #sniCatalogCard .sni-catalog-freshness {
+        margin-inline-start: var(--space-xs);
+    }
+    #sniCatalogCard .sni-catalog-notes {
+        margin-block-start: var(--space-md);
+    }
+    #sniCatalogCard .sni-catalog-note {
+        margin: 0 0 var(--space-xs);
+        font-size: 0.85rem;
+        color: var(--text-secondary);
+    }
+    #sniCatalogCard .sni-catalog-note-label {
+        margin-inline-end: var(--space-xs);
+        font-weight: 600;
+        color: var(--text-primary);
+    }
+    #sniCatalogCard .sni-catalog-note-value {
+        overflow-wrap: anywhere;
+        unicode-bidi: isolate;
+    }
+    /* The shared empty state paints its body copy with --text-muted, which is
+       below 4.5:1 on a card in both themes; this page's empty description is
+       information the operator reads, so it takes the secondary token. */
+    #sniCatalogCard .empty-state,
+    #sniCatalogCard .empty-state .empty-desc {
+        color: var(--text-secondary);
+    }
+    /* The shared button rule keeps a label on one line, so a long translated
+       label such as the French search button text overflows the button's own
+       padding at 320px. On this card the two submit buttons may shrink to the
+       card and wrap their label inside the existing button box; the settings
+       button scale's floor height still applies, so the control grows instead
+       of clipping the label. The focus outline is drawn outside the button box
+       and is not clipped by the button's own overflow. */
+    #sniCatalogCard #sniCatalogSearchBtn,
+    #sniCatalogCard #sniCatalogRefreshBtn {
+        max-width: 100%;
+        white-space: normal;
+        text-align: start;
+    }
+    #sniCatalogCard #sniCatalogSearchBtnText,
+    #sniCatalogCard #sniCatalogRefreshBtnText {
+        min-width: 0;
+        overflow-wrap: anywhere;
+    }
+    /* The confirmed-refusal notice appends the refresh failure detail, which
+       ends with the unbreakable SNI_CATALOG_REFRESH_ENABLED token. The shared
+       .settings-notice keeps overflow-wrap: normal, so at 320px that token
+       crossed the notice border. Allowing breaks inside a word on this card's
+       notices keeps the complete message and detail inside the notice box at
+       narrow widths; wider layouts are unchanged because a word breaks only
+       when it cannot fit on the current line. */
+    #sniCatalogCard .settings-notice {
+        overflow-wrap: anywhere;
+    }
+</style>
+<div class="settings-grid">
+    <div class="card settings-section-card settings-card-stacked" id="sniCatalogCard" data-sni-catalog data-reference-only="true" data-refresh-enabled="{{ if .sni_catalog_refresh_enabled }}true{{ else }}false{{ end }}" aria-labelledby="sniCatalogTitle">
+        <div class="settings-card-header settings-card-header-split">
+            <div class="settings-inline">
+                <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-book"></use></svg>
+                <h2 class="card-title" id="sniCatalogTitle" tabindex="-1">{{ _ "sni_catalog_card_title" }}</h2>
+            </div>
+            <span id="sniCatalogReferenceBadge" class="badge badge-info">{{ _ "sni_catalog_reference_badge" }}</span>
+        </div>
+
+        <p id="sniCatalogReferenceNotice" class="settings-notice settings-notice-warning" dir="auto">{{ replace (_ "sni_catalog_reference_notice") "REALITY_SCAN_DOMAINS" `<code dir="ltr">REALITY_SCAN_DOMAINS</code>` | safe_html }}</p>
+
+        <section class="sni-catalog-section" aria-labelledby="sniCatalogSearchHeading">
+            <h3 class="settings-subheading" id="sniCatalogSearchHeading">{{ _ "sni_catalog_search_heading" }}</h3>
+            <p class="form-hint">{{ _ "sni_catalog_search_hint" }}</p>
+
+            <form id="sniCatalogSearchForm" novalidate data-state="idle">
+                <div class="settings-field-pair">
+                    <div class="form-group">
+                        <label class="form-label" for="sniCatalogQuery">{{ _ "sni_catalog_query_label" }}</label>
+                        <input type="search" class="form-input" id="sniCatalogQuery" name="q" maxlength="128" autocomplete="off" spellcheck="false" placeholder="{{ _ "sni_catalog_query_placeholder" }}" aria-describedby="sniCatalogQueryHint">
+                        <p class="form-hint" id="sniCatalogQueryHint">{{ _ "sni_catalog_query_hint" }}</p>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="sniCatalogCountry">{{ _ "sni_catalog_country_label" }}</label>
+                        <input type="text" class="form-input" id="sniCatalogCountry" name="country" maxlength="2" autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="text" placeholder="{{ _ "sni_catalog_country_placeholder" }}" aria-describedby="sniCatalogCountryHint">
+                        <p class="form-hint" id="sniCatalogCountryHint">{{ _ "sni_catalog_country_hint" }}</p>
+                    </div>
+                </div>
+                <div class="settings-button-row">
+                    <button type="submit" class="btn btn-primary" id="sniCatalogSearchBtn">
+                        <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-search"></use></svg>
+                        <span id="sniCatalogSearchBtnText">{{ _ "sni_catalog_search_btn" }}</span>
+                        <span class="spinner hidden" id="sniCatalogSearchSpinner" aria-hidden="true"></span>
+                    </button>
+                </div>
+            </form>
+
+            <div id="sniCatalogResults" data-state="idle" data-prior-results="false" aria-busy="false">
+                <p id="sniCatalogSummary" class="form-hint" role="status" aria-live="polite" aria-atomic="true">{{ _ "sni_catalog_idle_hint" }}</p>
+                <p id="sniCatalogSearchError" class="settings-notice settings-notice-danger" role="alert"></p>
+                <p id="sniCatalogStaleNotice" class="settings-notice settings-notice-warning" role="status" aria-live="polite"></p>
+                <p id="sniCatalogTruncatedHint" class="form-hint" hidden>{{ _ "sni_catalog_truncated_hint" }}</p>
+
+                <div id="sniCatalogTableWrap" class="table-container" hidden>
+                    <table id="sniCatalogTable" class="data-table" aria-label="{{ _ "sni_catalog_table_label" }}">
+                        <thead>
+                            <tr>
+                                <th scope="col">{{ _ "sni_catalog_col_origin" }}</th>
+                                <th scope="col">{{ _ "sni_catalog_col_country" }}</th>
+                                <th scope="col">{{ _ "sni_catalog_col_bucket" }}</th>
+                                <th scope="col">{{ _ "sni_catalog_col_snapshot" }}</th>
+                                <th scope="col">{{ _ "sni_catalog_col_provenance" }}</th>
+                            </tr>
+                        </thead>
+                        <tbody id="sniCatalogRows"></tbody>
+                    </table>
+                </div>
+
+                <div id="sniCatalogEmpty" class="empty-state" hidden>
+                    <p class="empty-title" id="sniCatalogEmptyTitle"></p>
+                    <p class="empty-desc" id="sniCatalogEmptyDesc"></p>
+                </div>
+
+                <div id="sniCatalogDataNotes" class="sni-catalog-notes" hidden>
+                    <p class="sni-catalog-note"><span class="sni-catalog-note-label">{{ _ "sni_catalog_attribution_label" }}</span><span class="sni-catalog-note-value" id="sniCatalogAttribution" dir="auto"></span></p>
+                    <p class="sni-catalog-note"><span class="sni-catalog-note-label">{{ _ "sni_catalog_bucket_note_label" }}</span><span class="sni-catalog-note-value" id="sniCatalogBucketNote" dir="auto"></span></p>
+                    <p class="sni-catalog-note"><span class="sni-catalog-note-label">{{ _ "sni_catalog_country_note_label" }}</span><span class="sni-catalog-note-value" id="sniCatalogCountryNote" dir="auto"></span></p>
+                </div>
+            </div>
+        </section>
+
+        <section class="sni-catalog-section" aria-labelledby="sniCatalogRefreshHeading">
+            <h3 class="settings-subheading" id="sniCatalogRefreshHeading">{{ _ "sni_catalog_refresh_heading" }}</h3>
+            <p class="form-hint" id="sniCatalogRefreshHint">{{ _ "sni_catalog_refresh_hint" }}</p>
+            <p class="form-hint" id="sniCatalogRefreshDisabledHint"{{ if .sni_catalog_refresh_enabled }} hidden{{ end }}>{{ replace (_ "sni_catalog_refresh_disabled") "SNI_CATALOG_REFRESH_ENABLED=true" `<code dir="ltr">SNI_CATALOG_REFRESH_ENABLED=true</code>` | safe_html }}</p>
+
+            <form id="sniCatalogRefreshForm" novalidate data-state="{{ if .sni_catalog_refresh_enabled }}idle{{ else }}disabled{{ end }}">
+                <div class="settings-field-pair">
+                    <div class="form-group">
+                        <label class="form-label" for="sniCatalogRefreshCountry">{{ _ "sni_catalog_refresh_country_label" }}</label>
+                        <input type="text" class="form-input" id="sniCatalogRefreshCountry" name="country" maxlength="2" autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="text" aria-describedby="sniCatalogRefreshCountryHint sniCatalogRefreshHint{{ if not .sni_catalog_refresh_enabled }} sniCatalogRefreshDisabledHint{{ end }}"{{ if not .sni_catalog_refresh_enabled }} disabled{{ end }}>
+                        <p class="form-hint" id="sniCatalogRefreshCountryHint">{{ _ "sni_catalog_refresh_country_hint" }}</p>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="sniCatalogRefreshSnapshot">{{ _ "sni_catalog_refresh_snapshot_label" }}</label>
+                        <input type="text" class="form-input" id="sniCatalogRefreshSnapshot" name="snapshot" maxlength="6" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="sniCatalogRefreshSnapshotHint sniCatalogRefreshHint{{ if not .sni_catalog_refresh_enabled }} sniCatalogRefreshDisabledHint{{ end }}"{{ if not .sni_catalog_refresh_enabled }} disabled{{ end }}>
+                        <p class="form-hint" id="sniCatalogRefreshSnapshotHint">{{ _ "sni_catalog_refresh_snapshot_hint" }}</p>
+                    </div>
+                </div>
+                <div class="settings-button-row">
+                    <button type="submit" class="btn btn-secondary" id="sniCatalogRefreshBtn"{{ if not .sni_catalog_refresh_enabled }} disabled{{ end }}>
+                        <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"></use></svg>
+                        <span id="sniCatalogRefreshBtnText">{{ _ "sni_catalog_refresh_btn" }}</span>
+                        <span class="spinner hidden" id="sniCatalogRefreshSpinner" aria-hidden="true"></span>
+                    </button>
+                </div>
+            </form>
+
+            <p id="sniCatalogRefreshStatus" class="settings-notice" role="status" aria-live="polite" aria-atomic="true"></p>
+            <p id="sniCatalogRefreshError" class="settings-notice settings-notice-danger" role="alert"></p>
+            <p id="sniCatalogRefreshSearchHint" class="form-hint" hidden>{{ _ "sni_catalog_refresh_search_again" }}</p>
+        </section>
+    </div>
+</div>
+<script src="{{ asset_url "/static/js/sni_catalog.js" }}"></script>
+{{ end }}
+{{ end }}

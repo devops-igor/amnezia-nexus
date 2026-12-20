@@ -199,6 +199,24 @@ suites = [
 ]
 
 [[surface]]
+name = "sni-catalog"
+label = "the CrUX reference catalog page (/sni-catalog)"
+pages = ["/sni-catalog"]
+sources = [
+  "web/templates/sni_catalog.html",
+  "web/static/js/sni_catalog.js",
+]
+suites = []
+reason = """\
+No Playwright suite covers this page yet. Its deterministic coverage is the Go
+handler/RBAC rendering tests and the Go-driven JSDOM controller/fetch-state
+suite in web/sni_catalog_ui_test.go, which asserts zero requests on load, the
+two permitted catalog endpoints, every search/refresh state and the
+no-selection separation from authorized targets. A change here is not yet
+gated by a browser run; record a suite here when one is added.
+"""
+
+[[surface]]
 name = "vpn"
 label = "the VPN page (/vpn)"
 pages = ["/vpn", "/vpn#overview", "/vpn#backends", "/vpn#diagnostics"]
