@@ -326,7 +326,8 @@ def test_catalog_is_reference_only_and_cannot_authorize(
     page.fill("#sniCatalogQuery", fixture.OK_HOST)
     page.click("#sniCatalogSearchBtn")
     page.wait_for_function(
-        "() => document.getElementById('sniCatalogResults').getAttribute('data-state') !== 'idle'"
+        "() => { const s = document.getElementById('sniCatalogResults').getAttribute('data-state');"
+        " return s !== 'idle' && s !== 'loading'; }"
     )
     api_calls = [url for url in requests if "/api/" in url]
     assert api_calls, "the catalog search form issued no request"
