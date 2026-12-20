@@ -9,9 +9,11 @@
  * no timer or polling. The only endpoints it may call are the catalog search
  * GET and, only when the server-rendered card says refresh is enabled, the
  * catalog refresh POST. A successful refresh never triggers another request:
- * the operator searches again explicitly. Only a structured refusal that
- * precedes the store commit is reported as leaving the stored catalog
- * unchanged; a lost or unreadable acknowledgement is reported as unconfirmed.
+ * the operator searches again explicitly. Only a structured panel JSON refusal
+ * that precedes the store commit is reported as leaving the stored catalog
+ * unchanged; a lost, unreadable or non-envelope acknowledgement is reported as
+ * unconfirmed, and the success-only Search hint belongs to the acknowledged
+ * attempt only.
  */
 (function (root) {
     'use strict';
@@ -652,11 +654,24 @@
             }
         }
 
+        function isPanelErrorEnvelope(data) {
+            if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                return false;
+            }
+            return Object.prototype.hasOwnProperty.call(data, 'error') &&
+                typeof data.error === 'string' &&
+                Object.prototype.hasOwnProperty.call(data, 'detail') &&
+                typeof data.detail === 'string';
+        }
+
         function refreshRefusalOf(err) {
             if (!err || err.malformed || typeof err.status !== 'number') {
                 return null;
             }
-            if (!err.data || typeof err.data !== 'object' || typeof err.data.error !== 'string') {
+            if (err.structuredErrorProvenance !== true) {
+                return null;
+            }
+            if (!isPanelErrorEnvelope(err.data)) {
                 return null;
             }
             if (!Object.prototype.hasOwnProperty.call(REFRESH_REFUSALS, err.data.error)) {
@@ -695,6 +710,10 @@
             if (refreshInFlight) {
                 return;
             }
+            // A new admitted attempt owns the outcome surface: clear the
+            // previous attempt's success-only guidance before validation and
+            // the POST. Only a validated acknowledged success shows it again.
+            setHidden(refreshSearchHint, true);
             var params = validateRefresh();
             if (!params) {
                 return;
@@ -725,7 +744,7 @@
             if (!root.API || typeof root.API.post !== 'function') {
                 request = Promise.reject(new Error('API client unavailable'));
             } else {
-                request = root.API.post(REFRESH_ENDPOINT, payload, { silent: true });
+                request = root.API.post(REFRESH_ENDPOINT, payload, { silent: true, structuredErrorProvenance: true });
             }
 
             request.then(function (body) {

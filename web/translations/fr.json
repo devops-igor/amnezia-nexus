@@ -1253,7 +1253,7 @@
   "sni_catalog_bucket_note_label": "Note sur la catégorie de popularité",
   "sni_catalog_country_note_label": "Note sur le pays",
   "sni_catalog_refresh_heading": "Actualiser un instantané pays",
-  "sni_catalog_refresh_hint": "L'actualisation télécharge un instantané pays depuis le cache CrUX et remplace les entrées conservées de ce pays. Une actualisation échouée laisse le catalogue existant inchangé. Rien ne s'actualise automatiquement.",
+  "sni_catalog_refresh_hint": "L'actualisation tente de remplacer les entrées conservées d'un pays par un instantané du cache CrUX. Rien ne s'actualise automatiquement.",
   "sni_catalog_refresh_country_label": "Code pays",
   "sni_catalog_refresh_country_hint": "Code à deux lettres en minuscules obligatoire, par exemple ru.",
   "sni_catalog_refresh_snapshot_label": "Mois de l'instantané (facultatif)",
@@ -1265,7 +1265,7 @@
   "sni_catalog_refresh_search_again": "Relancez la recherche pour charger les entrées actualisées dans les résultats ci-dessus ; rien n'est rechargé automatiquement.",
   "sni_catalog_refresh_failed": "L'actualisation du catalogue a échoué. Le catalogue stocké et les résultats ci-dessus sont inchangés.",
   "sni_catalog_refresh_stale": "L'instantané demandé a été refusé car obsolète ou antérieur à l'instantané stocké. Le catalogue stocké et les résultats ci-dessus sont inchangés.",
-  "sni_catalog_refresh_disabled_now": "L'actualisation du catalogue est désactivée sur ce panneau, aucune requête n'a donc été envoyée. Le catalogue stocké et les résultats ci-dessus sont inchangés.",
+  "sni_catalog_refresh_disabled_now": "Le panneau a refusé cette requête car l'actualisation du catalogue est désactivée. Cette requête n'a pas modifié le catalogue stocké ni les résultats affichés ci-dessus.",
   "sni_catalog_refresh_invalid": "La demande d'actualisation a été rejetée comme invalide. Le catalogue stocké et les résultats ci-dessus sont inchangés.",
   "sni_catalog_refresh_unconfirmed": "L'issue de l'actualisation n'a pas pu être confirmée : le catalogue stocké a peut-être changé. Lancez la recherche pour vérifier ce qui est stocké ; les résultats affichés ci-dessus n'ont pas été mis à jour."
 }

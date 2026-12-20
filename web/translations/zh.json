@@ -1253,7 +1253,7 @@
   "sni_catalog_bucket_note_label": "热门度分桶说明",
   "sni_catalog_country_note_label": "国家/地区说明",
   "sni_catalog_refresh_heading": "刷新国家/地区快照",
-  "sni_catalog_refresh_hint": "刷新会从 CrUX 缓存下载一个国家/地区快照，并替换该国家/地区保留的条目。刷新失败会保持现有目录不变。不会自动刷新任何内容。",
+  "sni_catalog_refresh_hint": "刷新会尝试用 CrUX 缓存中的一个国家/地区快照替换该国家/地区保留的条目。不会自动刷新任何内容。",
   "sni_catalog_refresh_country_label": "国家/地区代码",
   "sni_catalog_refresh_country_hint": "必填的小写两个字母代码，例如 ru。",
   "sni_catalog_refresh_snapshot_label": "快照月份（可选）",
@@ -1265,7 +1265,7 @@
   "sni_catalog_refresh_search_again": "再次搜索以将刷新后的条目加载到上方结果；不会自动重新加载任何内容。",
   "sni_catalog_refresh_failed": "目录刷新失败。已存储的目录和上方结果未改变。",
   "sni_catalog_refresh_stale": "请求的快照因过旧或早于已存储的快照而被拒绝。已存储的目录和上方结果未改变。",
-  "sni_catalog_refresh_disabled_now": "此面板已禁用目录刷新，因此未发送请求。已存储的目录和上方结果未改变。",
+  "sni_catalog_refresh_disabled_now": "此面板已拒绝此请求，因为目录刷新已禁用。此请求未更改已存储的目录或上方显示的结果。",
   "sni_catalog_refresh_invalid": "刷新请求因无效而被拒绝。已存储的目录和上方结果未改变。",
   "sni_catalog_refresh_unconfirmed": "无法确认刷新结果：已存储的目录可能已改变。请提交搜索以检查存储内容；上方显示的结果未更新。"
 }

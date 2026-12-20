@@ -1253,7 +1253,7 @@
   "sni_catalog_bucket_note_label": "Popularity bucket note",
   "sni_catalog_country_note_label": "Country note",
   "sni_catalog_refresh_heading": "Refresh a country snapshot",
-  "sni_catalog_refresh_hint": "Refreshing downloads one country snapshot from the CrUX cache and replaces that country’s retained entries. A failed refresh leaves the existing catalog unchanged. Nothing refreshes automatically.",
+  "sni_catalog_refresh_hint": "Refresh attempts to replace one country’s retained entries with a snapshot from the CrUX cache. Nothing refreshes automatically.",
   "sni_catalog_refresh_country_label": "Country code",
   "sni_catalog_refresh_country_hint": "Required lowercase two-letter code, for example ru.",
   "sni_catalog_refresh_snapshot_label": "Snapshot month (optional)",
@@ -1265,7 +1265,7 @@
   "sni_catalog_refresh_search_again": "Search again to load the refreshed entries into the results above; nothing is reloaded automatically.",
   "sni_catalog_refresh_failed": "Catalog refresh failed. The stored catalog and the results above are unchanged.",
   "sni_catalog_refresh_stale": "The requested snapshot was refused as stale or older than the stored snapshot. The stored catalog and the results above are unchanged.",
-  "sni_catalog_refresh_disabled_now": "Catalog refresh is disabled on this panel, so no request was made. The stored catalog and the results above are unchanged.",
+  "sni_catalog_refresh_disabled_now": "The panel refused this request because catalog refresh is disabled. This request did not change the stored catalog or the results shown above.",
   "sni_catalog_refresh_invalid": "The refresh request was rejected as invalid. The stored catalog and the results above are unchanged.",
   "sni_catalog_refresh_unconfirmed": "The refresh outcome could not be confirmed: the stored catalog may have changed. Submit Search to check what is stored; the results shown above were not updated."
 }

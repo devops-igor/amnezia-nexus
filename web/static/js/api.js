@@ -50,6 +50,15 @@
     }
 
     /**
+     * Extract the declared media-type token, ignoring parameters such as charset.
+     * @param {string} contentType
+     * @returns {string}
+     */
+    function mediaTypeToken(contentType) {
+        return String(contentType || '').split(';')[0].trim().toLowerCase();
+    }
+
+    /**
      * Core universal request handler
      * @param {string} url
      * @param {Object} [options={}]
@@ -133,6 +142,7 @@
         }
 
         let data;
+        let panelJsonBody = false;
         const contentType = res.headers.get('content-type') || '';
 
         if (res.status === 204) {
@@ -141,6 +151,7 @@
             try {
                 if (contentType.includes('application/json')) {
                     data = await res.json();
+                    panelJsonBody = true;
                 } else {
                     const text = await res.text();
                     try {
@@ -165,6 +176,13 @@
             const err = new Error(errorMsg);
             err.status = res.status;
             err.data = data;
+            // Opt-in provenance for callers that require a panel-declared JSON
+            // envelope: positive only when the normal JSON body read succeeded
+            // under the exact application/json media-type token. The text
+            // fallback and read failures never qualify.
+            if (options.structuredErrorProvenance === true && panelJsonBody && mediaTypeToken(contentType) === 'application/json') {
+                err.structuredErrorProvenance = true;
+            }
             throw err;
         }
 
