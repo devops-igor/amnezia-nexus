@@ -247,7 +247,8 @@ if pytest "$REPO_ROOT/tests/e2e/test_users.py" \
           "$REPO_ROOT/tests/e2e/test_vpn_diagnostics.py" \
           "$REPO_ROOT/tests/e2e/test_vpn_health_surface.py" \
           "$REPO_ROOT/tests/e2e/test_traffic.py" \
-          "$REPO_ROOT/tests/e2e/test_multiprotocol_server.py" -v -m e2e "$@"; then
+          "$REPO_ROOT/tests/e2e/test_multiprotocol_server.py" \
+          "$REPO_ROOT/tests/e2e/test_sni_controlled_verification.py" -v -m e2e "$@"; then
     STAGE3_STATUS="PASSED"
     echo "==> Stage 3 PASSED: All functional E2E tests succeeded."
 else

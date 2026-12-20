@@ -128,6 +128,9 @@ suites = [
   "tests/e2e/test_onboard.py",
   "tests/e2e/test_connections.py",
   "tests/e2e/test_traffic.py",
+  # The controlled SNI verification suite (#1135) drives this page's REALITY
+  # scan, explicit target selection and VLESS install against a real deployment.
+  "tests/e2e/test_sni_controlled_verification.py",
 ]
 
 [[surface]]
@@ -206,15 +209,13 @@ sources = [
   "web/templates/sni_catalog.html",
   "web/static/js/sni_catalog.js",
 ]
-suites = []
-reason = """\
-No Playwright suite covers this page yet. Its deterministic coverage is the Go
-handler/RBAC rendering tests and the Go-driven JSDOM controller/fetch-state
-suite in web/sni_catalog_ui_test.go, which asserts zero requests on load, the
-two permitted catalog endpoints, every search/refresh state and the
-no-selection separation from authorized targets. A change here is not yet
-gated by a browser run; record a suite here when one is added.
-"""
+suites = [
+  "tests/e2e/test_sni_controlled_verification.py",
+]
+# The controller's fetch states and its separation from authorized targets stay
+# covered pre-merge by the Go-driven JSDOM suite in web/sni_catalog_ui_test.go.
+# The lifecycle suite above adds the live reference-only page check (#1135),
+# which needs the deployed panel and the controlled fixture target.
 
 [[surface]]
 name = "vpn"

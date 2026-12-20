@@ -1,0 +1,634 @@
+"""Controlled SNI finder verification against a real deployment (issue #1135).
+
+Runs on the ephemeral hosted Lifecycle E2E runner, where ``tests/e2e/sni_fixture.py``
+provides the authorized target: an authoritative ``sni-fixture.test`` zone and
+TLS responders on locally bound literals. Every assertion is against the real
+panel and its deployment host; nothing is mocked and no public target is
+contacted. The pure fixture cases at the end need no browser or runner state.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import struct
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import pytest
+from playwright.sync_api import Page, expect
+
+from tests.e2e import sni_fixture as fixture
+from tests.e2e.conftest import api_get, api_post
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+EVIDENCE_DIR = Path(
+    os.environ.get("E2E_SNI_EVIDENCE_DIR", str(REPO_ROOT / "test-artifacts" / "sni-verification"))
+)
+EVIDENCE_PATH = EVIDENCE_DIR / "evidence.json"
+SCAN_FIELDS = (
+    "domain",
+    "status",
+    "compatibility",
+    "resolved_ips",
+    "scope",
+    "engine_profile",
+    "scanned_at",
+    "measured_at",
+    "expires_at",
+    "tls13",
+    "alpn",
+    "alpn_h2",
+    "x25519",
+    "cert_chain_bytes",
+    "reason",
+    "sample_count",
+    "observation_count",
+    "success_count",
+)
+
+
+def _iso(moment: datetime) -> str:
+    """Format one UTC instant in the RFC 3339 form the API emits."""
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _ts(value: str) -> datetime:
+    """Parse one API RFC 3339 timestamp."""
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _code(body: Any) -> str:
+    """Return the structured error code of one API response body."""
+    return str(body.get("error") or "") if isinstance(body, dict) else ""
+
+
+def _detail(body: Any) -> str:
+    """Return the operator-visible detail of one API error body."""
+    return str(body.get("detail") or "") if isinstance(body, dict) else ""
+
+
+def _evidence_add(test: str, **fields: Any) -> None:
+    """Merge one check's closed, non-secret result fields into the evidence file."""
+    data: Dict[str, Any] = {}
+    if EVIDENCE_PATH.is_file():
+        try:
+            data = json.loads(EVIDENCE_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+    entry = {"test": test, "recorded_at": _iso(datetime.now(timezone.utc))}
+    entry.update(fields)
+    data["zone"] = fixture.ZONE
+    data["checks"] = [c for c in data.get("checks", []) if c.get("test") != test] + [entry]
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    temp = EVIDENCE_PATH.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temp, EVIDENCE_PATH)
+
+
+def _report_subset(report: Any) -> Dict[str, Any]:
+    """Return only the closed allowlist of scan-report fields for evidence."""
+    if not isinstance(report, dict):
+        return {}
+    subset = {k: report[k] for k in ("outcome", "reason", "scope", "engine_profile") if k in report}
+    subset["results"] = [
+        {k: row[k] for k in SCAN_FIELDS if k in row}
+        for row in report.get("results") or []
+        if isinstance(row, dict)
+    ]
+    return subset
+
+
+def _server_id(page: Page) -> int:
+    """Return the deployed server's id; a missing server fails the run."""
+    result = api_get(page, "/api/servers")
+    servers = result if isinstance(result, list) else (result or {}).get("servers", [])
+    assert servers, "GET /api/servers returned no server; the controlled scan needs one"
+    return int(servers[0]["id"])
+
+
+def _scan(page: Page, token: str, sid: int, domains: Any = None) -> Tuple[int, Any]:
+    """POST one scan request; ``domains is None`` scans the configured inventory."""
+    payload: Dict[str, Any] = {} if domains is None else {"domains": domains}
+    result = api_post(page, f"/api/servers/{sid}/reality/scan-sni", payload, token, timeout=120_000)
+    return result["status"], result["body"]
+
+
+def _row(report: Any, domain: str) -> Dict[str, Any]:
+    """Return one candidate's row from a scan report, failing when it is absent."""
+    rows = {
+        str(row.get("domain", "")).lower(): row
+        for row in (report or {}).get("results") or []
+        if isinstance(row, dict)
+    }
+    assert domain in rows, f"scan report carries no result for {domain}: {sorted(rows)}"
+    return rows[domain]
+
+
+def _evidence_from_report(report: Dict[str, Any], domain: str) -> Dict[str, Any]:
+    """Build the install evidence exactly as the server page's JS does."""
+    row = _row(report, domain)
+    evidence: Dict[str, Any] = {
+        "domain": row["domain"],
+        "resolved_ips": list(row.get("resolved_ips") or []),
+        "scanned_at": report.get("scanned_at") or "",
+        "scope": report.get("scope") or "",
+        "status": row["status"],
+        "tls13": row.get("tls13") is True,
+        "x25519": row.get("x25519") is True,
+        "alpn_h2": row.get("alpn_h2") is True,
+        "negotiation_measured": row.get("negotiation_measured") is True,
+        "compatibility": row.get("compatibility") or "",
+        "engine_profile": row.get("engine_profile") or report.get("engine_profile") or "",
+    }
+    for key in ("measured_at", "expires_at"):
+        if row.get(key):
+            evidence[key] = row[key]
+    for key in ("observation_count", "success_count", "median_ms", "min_ms", "max_ms"):
+        if isinstance(row.get(key), (int, float)):
+            evidence[key] = row[key]
+    if isinstance(row.get("success_rate"), (int, float)):
+        evidence["success_rate"] = row["success_rate"]
+    if isinstance(row.get("cert_chain_bytes"), int) and row["cert_chain_bytes"] > 0:
+        evidence["cert_chain_bytes"] = row["cert_chain_bytes"]
+    return evidence
+
+
+def _install_body(server_name: str, evidence: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the VLESS install body carrying one scan evidence record."""
+    options: Dict[str, Any] = {
+        "server_name": server_name,
+        "port": "443",
+        "flow": "xtls-rprx-vision",
+        "scan_evidence": evidence,
+    }
+    return {"protocol": "vless", "port": "443", "vless_options": options}
+
+
+def _install(page: Page, token: str, sid: int, body: Dict[str, Any]) -> Tuple[int, Any]:
+    """POST one install request for the deployed server."""
+    result = api_post(page, f"/api/servers/{sid}/install", body, token, timeout=180_000)
+    return result["status"], result["body"]
+
+
+def _uninstall(page: Page, token: str, sid: int) -> Tuple[int, Any]:
+    """POST one VLESS uninstall request for the deployed server."""
+    result = api_post(
+        page, f"/api/servers/{sid}/uninstall", {"protocol": "vless"}, token, timeout=180_000
+    )
+    return result["status"], result["body"]
+
+
+def _protocols(page: Page, token: str, sid: int) -> Dict[str, Any]:
+    """Return the deployment host's fresh per-protocol container state."""
+    result = api_post(page, f"/api/servers/{sid}/check", {}, token, timeout=60_000)
+    body = result["body"]
+    assert result["status"] == 200 and isinstance(body, dict), f"check failed: {result}"
+    return body.get("protocols") or {}
+
+
+def _awg_healthy(page: Page, token: str, sid: int) -> None:
+    """Assert the unrelated AWG protocol still runs on the deployment host."""
+    awg = _protocols(page, token, sid).get("awg") or {}
+    assert awg.get("container_running") is True, f"unrelated AWG protocol is down: {awg!r}"
+
+
+def _no_xray(page: Page, token: str, sid: int) -> None:
+    """Assert no Xray container exists after a preflight refusal."""
+    vless = _protocols(page, token, sid).get("vless") or {}
+    assert vless.get("container_running") is not True, f"an Xray container runs: {vless!r}"
+    assert vless.get("container_state") in (None, "absent"), f"Xray container state: {vless!r}"
+
+
+@pytest.fixture(scope="module")
+def live_fixture() -> Any:
+    """Own the runner resolver for this module and restore everything after."""
+    fixture.require_prepared()
+    fixture.stub_resolv_conf()
+    try:
+        routes = fixture.phase_guard()
+        fixture.assert_host_resolution()
+        fixture.write_records(fixture.default_records())
+        _evidence_add(
+            "fixture",
+            hosts=list(fixture.FIXTURE_HOSTS),
+            records=fixture.read_records(),
+            routes=routes,
+            local_addresses=list(fixture.LOCAL_ADDRESSES),
+            negative_control=fixture.REFUSED_ADDRESS,
+            tested_source_sha=os.environ.get("E2E_TESTED_SOURCE_SHA", ""),
+            tested_image=os.environ.get("E2E_TESTED_IMAGE_LABEL", ""),
+            github_run_id=os.environ.get("GITHUB_RUN_ID", ""),
+        )
+        yield fixture
+    finally:
+        _evidence_add("teardown", steps=fixture.cleanup())
+
+
+@pytest.mark.e2e
+def test_scan_positive_from_deployment_host(
+    authenticated_page: Page, csrf_token: str, live_fixture: Any
+) -> None:
+    """A real scan of the controlled target carries deployment-host evidence."""
+    live_fixture.phase_guard()
+    page, sid = authenticated_page, _server_id(authenticated_page)
+    status, report = _scan(page, csrf_token, sid, [fixture.OK_HOST])
+    _evidence_add(
+        "scan_positive", http_status=status, error=_code(report), report=_report_subset(report)
+    )
+    assert status == 200, f"scan returned {status}: {report}"
+    assert (report["outcome"], report["scope"], report["engine_profile"]) == (
+        "measured",
+        "deployment_host_native",
+        "legacy",
+    ), report
+    now, scanned_at = datetime.now(timezone.utc), _ts(report["scanned_at"])
+    assert abs((now - scanned_at).total_seconds()) < 300, report["scanned_at"]
+    row = _row(report, fixture.OK_HOST)
+    assert row["resolved_ips"] == [fixture.OK_ADDRESS], row
+    assert (row["status"], row["compatibility"]) == ("ok", "compatible"), row
+    assert row["negotiation_measured"] and row["tls13"] is True, row
+    assert (row["alpn"], row["alpn_h2"], row["x25519"]) == ("h2", True, True), row
+    assert row["sample_count"] >= 1 and row["observation_count"] >= 1, row
+    assert 1 <= row["success_count"] <= row["observation_count"], row
+    assert abs((now - _ts(row["measured_at"])).total_seconds()) < 300, row
+    expires_at = _ts(row["expires_at"])
+    assert expires_at > now and (expires_at - scanned_at).total_seconds() <= 605, row
+    origin = row["addresses"][0]["origin"]
+    assert origin == "deployment_host", f"measurement origin is {origin!r}"
+    persisted = api_get(page, f"/api/servers/{sid}/reality/scan-evidence")
+    assert (persisted.get("cached"), persisted.get("outcome")) == (True, "measured"), persisted
+    cached = _row(persisted, fixture.OK_HOST)
+    for key in ("status", "compatibility", "resolved_ips", "tls13", "alpn", "alpn_h2", "x25519"):
+        assert cached.get(key) == row.get(key), f"persisted evidence changed {key}"
+    assert cached["observation_count"] >= 1 and cached["success_count"] >= 1, cached
+    assert _ts(cached["expires_at"]) > now, cached
+
+
+@pytest.mark.e2e
+def test_scan_reports_refusals_and_failures_honestly(
+    authenticated_page: Page, csrf_token: str, live_fixture: Any
+) -> None:
+    """Every fixture name is classified, and an unmeasured value stays absent."""
+    live_fixture.phase_guard()
+    page, sid = authenticated_page, _server_id(authenticated_page)
+    status, report = _scan(page, csrf_token, sid)
+    _evidence_add(
+        "scan_classification",
+        http_status=status,
+        error=_code(report),
+        report=_report_subset(report),
+    )
+    assert status == 200 and report["outcome"] == "partial", report
+    assert report["scope"] == "deployment_host_native", report
+    scanned = {row["domain"] for row in report["results"]}
+    assert scanned == set(fixture.FIXTURE_HOSTS), f"inventory mismatch: {sorted(scanned)}"
+    assert _row(report, fixture.OK_HOST)["compatibility"] == "compatible"
+    assert _row(report, fixture.MOVED_HOST)["status"] == "ok"
+    bad = _row(report, fixture.BADCERT_HOST)
+    assert (bad["status"], bad["compatibility"]) == ("tls_failed", "certificate_failure"), bad
+    assert bad.get("cert_failure_kind") == "hostname" and not bad.get("negotiation_measured"), bad
+    dead = _row(report, fixture.DEAD_HOST)
+    assert (dead["status"], dead["compatibility"]) == ("tls_failed", "transport_failure"), dead
+    assert not dead.get("negotiation_measured"), dead
+    refused = _row(report, fixture.REFUSED_HOST)
+    assert refused["status"] == "rejected_destination", refused
+    assert "not permitted" in refused.get("reason", "").lower(), refused
+    assert not refused.get("compatibility"), refused
+    for row in (bad, dead, refused):
+        for absent in ("rtt_ms", "median_ms", "min_ms", "max_ms", "alpn"):
+            assert absent not in row, f"{row['domain']} reported unmeasured {absent}: {row}"
+    assert bad["sample_count"] >= 1 and dead["sample_count"] >= 1
+    status, empty = _scan(page, csrf_token, sid, [])
+    _evidence_add("scan_empty_inventory", http_status=status, report=_report_subset(empty))
+    assert status == 200 and empty["outcome"] == "unavailable", empty
+    assert (empty["reason"], empty["results"]) == ("no_authorized_targets", []), empty
+
+
+@pytest.mark.e2e
+def test_catalog_is_reference_only_and_cannot_authorize(
+    authenticated_page: Page, base_url: str, csrf_token: str, live_fixture: Any
+) -> None:
+    """Browsing and searching the catalog probes nothing and authorizes nothing."""
+    live_fixture.phase_guard()
+    page, sid = authenticated_page, _server_id(authenticated_page)
+    requests: List[str] = []
+    page.on("request", lambda request: requests.append(request.url))
+    page.goto(f"{base_url}/sni-catalog")
+    page.wait_for_load_state("networkidle")
+    card = page.locator("#sniCatalogCard")
+    expect(card).to_have_attribute("data-reference-only", "true")
+    expect(card).to_have_attribute("data-refresh-enabled", "false")
+    expect(page.locator("#sniCatalogRefreshBtn")).to_be_disabled()
+    expect(card).not_to_contain_text("Use this target")
+    page.fill("#sniCatalogQuery", fixture.OK_HOST)
+    page.click("#sniCatalogSearchBtn")
+    page.wait_for_function(
+        "() => document.getElementById('sniCatalogResults').getAttribute('data-state') !== 'idle'"
+    )
+    api_calls = [url for url in requests if "/api/" in url]
+    assert api_calls, "the catalog search form issued no request"
+    for url in api_calls:
+        assert "/api/admin/sni-catalog/search" in url, f"unexpected catalog API call: {url}"
+    for url in requests:
+        assert "scan-sni" not in url and "install" not in url, f"catalog page probed: {url}"
+    search = api_get(page, f"/api/admin/sni-catalog/search?q={fixture.OK_HOST}")
+    assert (search.get("reference_only"), search.get("entries")) == (True, []), search
+    refresh = api_post(page, "/api/admin/sni-catalog/refresh", {"country": "ru"}, csrf_token)
+    assert refresh["status"] == 403 and _code(refresh["body"]) == "sni_catalog_disabled", refresh
+    status, body = _scan(page, csrf_token, sid, ["not-authorized.sni-fixture.test"])
+    _evidence_add("unauthorized_target", http_status=status, error=_code(body))
+    assert status == 403 and _code(body) == "unauthorized_scan_target", body
+
+
+@pytest.mark.e2e
+def test_ui_selection_and_manual_value_preservation_live(
+    authenticated_page: Page, base_url: str, live_fixture: Any
+) -> None:
+    """The modal never adopts a scan result and keeps a manually typed target."""
+    live_fixture.phase_guard()
+    page, sid = authenticated_page, _server_id(authenticated_page)
+    scans: List[Any] = []
+    installs: List[str] = []
+
+    def record(request: Any) -> None:
+        if request.method != "POST":
+            return
+        if request.url.endswith("/reality/scan-sni"):
+            try:
+                scans.append(request.post_data_json)
+            except Exception:
+                scans.append(None)
+        elif request.url.split("/")[-1] == "install":
+            installs.append(request.url)
+
+    page.on("request", record)
+    page.goto(f"{base_url}/server/{sid}")
+    page.wait_for_load_state("networkidle")
+    page.evaluate("openInstallModal('vless')")
+    modal = page.locator("#installModal")
+    expect(modal).to_be_visible()
+    region, scan_btn = modal.locator("#vlessScanRegion"), modal.locator("#vlessScanBtn")
+    sni_input = modal.locator("#installVlessSni")
+    ok_row = modal.locator(f'#vlessScanResults li[data-domain="{fixture.OK_HOST}"]')
+
+    def live_scan() -> None:
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/reality/scan-sni")
+        ) as answered:
+            scan_btn.click()
+        assert answered.value.status == 200, f"UI scan status {answered.value.status}"
+        expect(scan_btn).to_be_enabled(timeout=30_000)
+        expect(region).to_have_attribute("data-state", "partial", timeout=30_000)
+
+    expect(sni_input).to_have_value("gateway.icloud.com")
+    try:
+        live_scan()
+        expect(sni_input).to_have_value("gateway.icloud.com")
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(
+            len(fixture.FIXTURE_HOSTS)
+        )
+        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(2)
+        modal.locator("#installBtn").click()
+        expect(modal.locator("#installForm")).to_be_visible()
+        assert installs == [], "an untouched prefill dispatched an install request"
+        modal.locator(f'button[data-sni-select="{fixture.OK_HOST}"]').click()
+        expect(sni_input).to_have_value(fixture.OK_HOST)
+        expect(ok_row).to_have_attribute("data-selected", "true")
+        sni_input.fill("manual.sni-fixture.test")
+        expect(ok_row).to_have_attribute("data-selected", "false")
+        live_scan()
+        expect(sni_input).to_have_value("manual.sni-fixture.test")
+        assert len(scans) == 2 and all(not (body or {}) for body in scans), scans
+        _evidence_add("ui_selection", live_scans=len(scans), manual_value_kept=True)
+    finally:
+        modal.locator(".modal-close").click()
+        expect(modal).not_to_be_visible()
+
+
+@pytest.mark.e2e
+def test_preflight_refuses_changed_dns(
+    authenticated_page: Page, csrf_token: str, live_fixture: Any
+) -> None:
+    """A record flipped after the scan makes the install refuse safely."""
+    live_fixture.phase_guard()
+    page, sid = authenticated_page, _server_id(authenticated_page)
+    status, report = _scan(page, csrf_token, sid, [fixture.MOVED_HOST])
+    assert status == 200 and report["outcome"] == "measured", report
+    evidence = _evidence_from_report(report, fixture.MOVED_HOST)
+    assert evidence["resolved_ips"] == [fixture.OK_ADDRESS], evidence
+    assert evidence["compatibility"] == "compatible", evidence
+    fixture.flip_record(fixture.MOVED_HOST, fixture.DEAD_ADDRESS)
+    try:
+        status, body = _install(page, csrf_token, sid, _install_body(fixture.MOVED_HOST, evidence))
+    finally:
+        fixture.flip_record(fixture.MOVED_HOST, fixture.OK_ADDRESS)
+    _evidence_add(
+        "changed_dns_refusal",
+        http_status=status,
+        error=_code(body),
+        detail=_detail(body)[:240],
+        report=_report_subset(report),
+    )
+    assert (status, _code(body)) == (409, "target_revalidation_failed"), body
+    detail = _detail(body)
+    assert fixture.MOVED_HOST in detail, f"refusal detail does not name the target: {detail!r}"
+    assert any(
+        marker in detail
+        for marker in ("changed since the scan", "resolved address set changed", "incompatible")
+    ), detail
+    _no_xray(page, csrf_token, sid)
+    _awg_healthy(page, csrf_token, sid)
+    restored_status, restored = _scan(page, csrf_token, sid, [fixture.MOVED_HOST])
+    assert restored_status == 200, restored
+    assert _row(restored, fixture.MOVED_HOST)["resolved_ips"] == [fixture.OK_ADDRESS], restored
+
+
+def _evidence_variants(base: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any], str]]:
+    """Return (variant, evidence, expected detail phrase) for each A7 case."""
+    stale = {k: v for k, v in base.items() if k not in ("expires_at", "measured_at")}
+    stale["scanned_at"] = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    return [
+        ("partial", {**base, "partial": True}, "partial"),
+        (
+            "scope",
+            {**base, "scope": "panel_side_proximity"},
+            "not measured from the deployment host",
+        ),
+        ("stale", stale, "stale"),
+        (
+            "no_positive_sample",
+            {**base, "observation_count": 1, "success_count": 0},
+            "positive observation sample",
+        ),
+        (
+            "compatibility",
+            {**base, "compatibility": "protocol_incompatible"},
+            "compatibility class",
+        ),
+        ("empty_resolved_ips", {**base, "resolved_ips": []}, "no resolved address set"),
+    ]
+
+
+@pytest.mark.e2e
+def test_preflight_refuses_unknown_evidence(
+    authenticated_page: Page, csrf_token: str, live_fixture: Any
+) -> None:
+    """Every crafted evidence variant is refused with its named reason."""
+    live_fixture.phase_guard()
+    page, sid = authenticated_page, _server_id(authenticated_page)
+    status, report = _scan(page, csrf_token, sid, [fixture.OK_HOST])
+    assert status == 200 and report["outcome"] == "measured", report
+    base = _evidence_from_report(report, fixture.OK_HOST)
+    outcomes: List[Dict[str, Any]] = []
+    for name, evidence, expected in _evidence_variants(base):
+        status, body = _install(page, csrf_token, sid, _install_body(fixture.OK_HOST, evidence))
+        outcomes.append(
+            {
+                "variant": name,
+                "http_status": status,
+                "error": _code(body),
+                "detail": _detail(body)[:200],
+            }
+        )
+        assert (status, _code(body)) == (409, "target_revalidation_failed"), f"{name}: {body}"
+        assert expected in _detail(body).lower(), f"{name}: detail {_detail(body)!r}"
+    _evidence_add("unknown_evidence_matrix", variants=outcomes, report=_report_subset(report))
+    _no_xray(page, csrf_token, sid)
+    _awg_healthy(page, csrf_token, sid)
+
+
+@pytest.mark.e2e
+def test_controlled_target_installs_and_unrelated_protocol_survives(
+    authenticated_page: Page, csrf_token: str, live_fixture: Any
+) -> None:
+    """The controlled target installs, AWG keeps running, then it is removed."""
+    live_fixture.phase_guard()
+    page, sid = authenticated_page, _server_id(authenticated_page)
+    _awg_healthy(page, csrf_token, sid)
+    status, report = _scan(page, csrf_token, sid, [fixture.OK_HOST])
+    assert status == 200 and report["outcome"] == "measured", report
+    evidence = _evidence_from_report(report, fixture.OK_HOST)
+    installed = False
+    try:
+        status, body = _install(page, csrf_token, sid, _install_body(fixture.OK_HOST, evidence))
+        _evidence_add(
+            "positive_install",
+            http_status=status,
+            error=_code(body),
+            detail=_detail(body)[:240],
+            report=_report_subset(report),
+        )
+        assert status == 200, f"the controlled target was not installed: {status} {body}"
+        installed = True
+        vless = _protocols(page, csrf_token, sid).get("vless") or {}
+        assert vless.get("container_running") is True, f"installed Xray is not running: {vless!r}"
+        _awg_healthy(page, csrf_token, sid)
+    finally:
+        if installed:
+            removed_status, removed_body = _uninstall(page, csrf_token, sid)
+            _evidence_add(
+                "positive_uninstall", http_status=removed_status, error=_code(removed_body)
+            )
+            assert removed_status == 200, f"uninstall failed: {removed_status} {removed_body}"
+    _no_xray(page, csrf_token, sid)
+    _awg_healthy(page, csrf_token, sid)
+
+
+def _query(name: str, qtype: int) -> bytes:
+    """Build one DNS query packet for an absolute name and type."""
+    labels = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00"
+    return (
+        struct.pack("!HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + labels + struct.pack("!HH", qtype, 1)
+    )
+
+
+def _read_name(data: bytes, offset: int) -> Tuple[str, int]:
+    """Decode one uncompressed DNS name and return it with the next offset."""
+    labels = []
+    while data[offset]:
+        length = data[offset]
+        labels.append(data[offset + 1 : offset + 1 + length].decode("ascii"))
+        offset += 1 + length
+    return ".".join(labels) + ".", offset + 1
+
+
+def _parse_reply(reply: bytes) -> Tuple[int, int, int, List[Tuple[str, int, bytes]]]:
+    """Return (flags, question_count, answer_count, records) of one reply."""
+    _qid, flags, questions, answers, authority, _extra = struct.unpack("!HHHHHH", reply[:12])
+    offset = _read_name(reply, 12)[1] + 4
+    records = []
+    for _ in range(answers + authority):
+        owner, offset = _read_name(reply, offset)
+        rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", reply[offset : offset + 10])
+        records.append((owner, rtype, reply[offset + 10 : offset + 10 + rdlen]))
+        offset += 10 + rdlen
+    return flags, questions, answers, records
+
+
+def _reply(name: str, qtype: int, records: Dict[str, List[str]]) -> bytes:
+    """Build the fixture's reply for one query and require that it answered."""
+    reply = fixture.build_dns_reply(_query(name, qtype), records)
+    assert reply is not None, f"no reply was built for {name}"
+    return reply
+
+
+def test_fixture_dns_answers_only_locals_and_proves_aaaa_negative() -> None:
+    """The zone answers A locally, AAAA with an SOA, and refuses foreign names."""
+    records = fixture.default_records()
+    flags, questions, answers, rows = _parse_reply(_reply(fixture.OK_HOST, 1, records))
+    assert flags & 0x8400 == 0x8400 and questions == 1 and answers == 1 and len(rows) == 1
+    assert (rows[0][0], rows[0][1]) == (fixture.OK_HOST + ".", 1)
+    assert socket.inet_ntoa(rows[0][2]) == fixture.OK_ADDRESS
+    flags, _q, answers, rows = _parse_reply(_reply(fixture.OK_HOST, 28, records))
+    assert (
+        flags & 0x000F == 0 and answers == 0 and (rows[0][0], rows[0][1]) == (fixture.ZONE + ".", 6)
+    )
+    flags, _q, answers, rows = _parse_reply(_reply("unknown." + fixture.ZONE, 1, records))
+    assert flags & 0x000F == 3 and answers == 0 and rows[0][1] == 6
+    with pytest.raises(LookupError):
+        fixture.build_dns_reply(_query("elsewhere.example.com", 1), records)
+
+
+def test_fixture_records_refuse_answers_off_the_local_set() -> None:
+    """Only the local literals and the one negative control may be answered."""
+    default = fixture.default_records()
+    assert fixture.validate_records(default) == default
+    for bad in (
+        {fixture.OK_HOST: ["8.8.8.8"]},
+        {fixture.DEAD_HOST: [fixture.REFUSED_ADDRESS]},
+        {fixture.REFUSED_HOST: ["198.51.100.10"]},
+        {"host.example.com": [fixture.OK_ADDRESS]},
+        {fixture.OK_HOST: []},
+    ):
+        with pytest.raises(ValueError):
+            fixture.validate_records(bad)
+    flipped = {**default, fixture.MOVED_HOST: [fixture.DEAD_ADDRESS]}
+    assert fixture.validate_records(flipped)[fixture.MOVED_HOST] == [fixture.DEAD_ADDRESS]
+
+
+def test_fixture_route_guard_and_tools_fail_closed(monkeypatch: Any) -> None:
+    """A non-local literal or a missing tool stops the fixture, never weakens it."""
+
+    class _Out:
+        def __init__(self, text: str) -> None:
+            self.returncode, self.stdout, self.stderr = 0, text, ""
+
+    def local(cmd: List[str], check: bool = True) -> _Out:
+        return _Out(f"local {cmd[-1]} dev nexus-sni0 table local")
+
+    def routed(cmd: List[str], check: bool = True) -> _Out:
+        if cmd[-1] == fixture.DEAD_ADDRESS:
+            return _Out("via 10.0.0.1 dev eth0 src 10.0.0.5 uid 1000")
+        return _Out(f"local {cmd[-1]} dev nexus-sni0 table local")
+
+    monkeypatch.setattr(fixture, "_run", local)
+    assert set(fixture.assert_local_routes()) == set(fixture.LOCAL_ADDRESSES)
+    monkeypatch.setattr(fixture, "_run", routed)
+    with pytest.raises(fixture.FixtureUnavailable):
+        fixture.assert_local_routes()
+    monkeypatch.setattr(fixture.shutil, "which", lambda name: None)
+    with pytest.raises(fixture.FixtureUnavailable):
+        fixture.require_runner()

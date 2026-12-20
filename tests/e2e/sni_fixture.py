@@ -1,0 +1,611 @@
+"""Controlled SNI target for the hosted Lifecycle E2E runner (issue #1135).
+
+Serves one RFC 2606 ``sni-fixture.test`` zone from a stub resolver and TLS 1.3 /
+ALPN ``h2`` listeners on policy-passing literals bound as /32 addresses on a
+dummy interface, so the kernel's local route table delivers every connection and
+no packet leaves the host. ``203.0.113.10`` is the policy-refused negative
+control: answered by the zone, never bound, refused by ``DestinationAllowed``.
+Standard library only (plus the ``openssl`` CLI for the per-run test CA). Every
+host mutation is confined to the disposable runner, restores what it saved and
+fails closed before serving or stubbing anything it cannot prove.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+ZONE = "sni-fixture.test"
+OK_HOST, BADCERT_HOST = "sni-ok.sni-fixture.test", "sni-badcert.sni-fixture.test"
+DEAD_HOST, MOVED_HOST = "sni-dead.sni-fixture.test", "sni-moved.sni-fixture.test"
+REFUSED_HOST = "sni-refused.sni-fixture.test"
+FIXTURE_HOSTS = (OK_HOST, BADCERT_HOST, DEAD_HOST, MOVED_HOST, REFUSED_HOST)
+OK_ADDRESS, BADCERT_ADDRESS = "203.0.114.10", "203.0.114.11"
+DEAD_ADDRESS, REFUSED_ADDRESS = "203.0.114.12", "203.0.113.10"
+LOCAL_ADDRESSES = (OK_ADDRESS, BADCERT_ADDRESS, DEAD_ADDRESS)
+DNS_ADDRESS, LISTEN_PORT, INTERFACE = "127.0.0.90", 443, "nexus-sni0"
+NAMESERVER_FILE = "/etc/resolv.conf"
+HOST_CA_CERT = "/usr/local/share/ca-certificates/nexus-sni-fixture-ca.crt"
+RESOLV_CONTENT = f"nameserver {DNS_ADDRESS}\noptions timeout:2 attempts:2\n"
+STATE_DIR = Path(os.environ.get("SNI_FIXTURE_DIR", str(Path.home() / "sni-fixture")))
+PKI_DIR = STATE_DIR / "pki"
+RECORDS_PATH, BUNDLE_PATH = STATE_DIR / "records.json", STATE_DIR / "ca-bundle.pem"
+BACKUP_PATH, PID_PATH, READY_PATH = (
+    STATE_DIR / "resolv.conf.bak",
+    STATE_DIR / "serve.pid",
+    STATE_DIR / "ready",
+)
+
+
+class FixtureUnavailable(RuntimeError):
+    """The disposable-runner preconditions for this fixture are not met."""
+
+
+def default_records() -> Dict[str, List[str]]:
+    """Return the fixture zone answers: four local names and one control."""
+    return {
+        OK_HOST: [OK_ADDRESS],
+        BADCERT_HOST: [BADCERT_ADDRESS],
+        DEAD_HOST: [DEAD_ADDRESS],
+        MOVED_HOST: [OK_ADDRESS],
+        REFUSED_HOST: [REFUSED_ADDRESS],
+    }
+
+
+def validate_records(records: object) -> Dict[str, List[str]]:
+    """Refuse any answer outside the fixture set; only the control is special.
+
+    The responder and the record writer share this validation, so a record file
+    can never make the zone answer a name the fixture does not own or an
+    address outside the locally bound set.
+    """
+    if not isinstance(records, dict):
+        raise ValueError("records must be an object of name -> address list")
+    validated: Dict[str, List[str]] = {}
+    for name, answers in records.items():
+        key = str(name).strip().rstrip(".").lower()
+        if not (key == ZONE or key.endswith("." + ZONE)):
+            raise ValueError(f"record {name!r} is outside the fixture zone {ZONE}")
+        if not isinstance(answers, list) or not answers:
+            raise ValueError(f"record {key} must carry at least one address")
+        for value in answers:
+            if not isinstance(value, str) or not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", value):
+                raise ValueError(f"record {key} answer {value!r} is not an IPv4 literal")
+            if value in LOCAL_ADDRESSES or (key == REFUSED_HOST and value == REFUSED_ADDRESS):
+                continue
+            raise ValueError(f"record {key} answer {value} is outside the local fixture set")
+        validated[key] = list(answers)
+    return validated
+
+
+def read_records() -> Dict[str, List[str]]:
+    """Read and validate the current record file."""
+    return validate_records(json.loads(RECORDS_PATH.read_text(encoding="utf-8")))
+
+
+def write_records(records: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    """Validate and atomically replace the record file the responder reads."""
+    validated = validate_records(records)
+    temp = RECORDS_PATH.with_suffix(".tmp")
+    temp.write_text(json.dumps(validated, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temp, RECORDS_PATH)
+    return validated
+
+
+def flip_record(host: str, address: str) -> Dict[str, List[str]]:
+    """Point one fixture name at another address (the changed-DNS case)."""
+    records = read_records()
+    records[host.strip().rstrip(".").lower()] = [address]
+    return write_records(records)
+
+
+def _parse_question(packet: bytes) -> Optional[Tuple[int, int, str, int, int]]:
+    """Return (id, flags, name, qtype, question_end) for one IN question."""
+    if len(packet) < 12 or struct.unpack("!H", packet[4:6])[0] != 1:
+        return None
+    qid, flags = struct.unpack("!HH", packet[:4])
+    offset, labels = 12, []
+    while True:
+        if offset >= len(packet):
+            return None
+        length = packet[offset]
+        offset += 1
+        if length == 0:
+            break
+        if length > 63 or offset + length > len(packet):
+            return None
+        labels.append(packet[offset : offset + length].decode("ascii", "replace"))
+        offset += length
+    if offset + 4 > len(packet):
+        return None
+    qtype, qclass = struct.unpack("!HH", packet[offset : offset + 4])
+    return (qid, flags, ".".join(labels).lower(), qtype, offset + 4) if qclass == 1 else None
+
+
+def _encode_name(name: str) -> bytes:
+    labels = [part.encode("ascii") for part in name.rstrip(".").lower().split(".")]
+    return b"".join(bytes([len(part)]) + part for part in labels) + b"\x00"
+
+
+def _soa_record() -> bytes:
+    """Return the zone SOA record that proves a terminal negative answer."""
+    rdata = (
+        _encode_name("ns." + ZONE)
+        + _encode_name("hostmaster." + ZONE)
+        + struct.pack("!IIIII", 1, 3600, 600, 86400, 300)
+    )
+    return _encode_name(ZONE) + struct.pack("!HHIH", 6, 1, 300, len(rdata)) + rdata
+
+
+def build_dns_reply(packet: bytes, records: Dict[str, List[str]]) -> Optional[bytes]:
+    """Answer one in-zone query from ``records``; raise LookupError off-zone.
+
+    ``AAAA`` (any type other than A) is NOERROR with the zone SOA in the
+    authority section and no answers: the terminal negative answer the
+    deployment-host resolver requires. An unknown in-zone name is NXDOMAIN with
+    the same SOA. Neither reply carries a delegation (NS) record.
+    """
+    parsed = _parse_question(packet)
+    if parsed is None:
+        return None
+    qid, flags, name, qtype, question_end = parsed
+    if not (name == ZONE or name.endswith("." + ZONE)):
+        raise LookupError(name)
+    rcode, answers, authority = 0, [], []
+    if name not in records:
+        rcode, authority = 3, [_soa_record()]
+    elif qtype == 1:
+        owner = _encode_name(name)
+        answers = [
+            owner + struct.pack("!HHIH", 1, 1, 300, 4) + socket.inet_aton(address)
+            for address in records[name]
+        ]
+    else:
+        authority = [_soa_record()]
+    header = struct.pack(
+        "!HHHHHH", qid, 0x8400 | (flags & 0x0100) | rcode, 1, len(answers), len(authority), 0
+    )
+    return header + packet[12:question_end] + b"".join(answers) + b"".join(authority)
+
+
+def _run(cmd: List[str], check: bool = True):
+    """Run one host command with a bounded timeout."""
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if check and result.returncode != 0:
+        raise FixtureUnavailable(
+            f"{cmd[0]} exited {result.returncode}: {(result.stderr or '').strip()[:200]}"
+        )
+    return result
+
+
+def _sudo(cmd: List[str], check: bool = True):
+    """Run one host command through passwordless sudo."""
+    return _run(["sudo", "-n", *cmd], check=check)
+
+
+def require_runner() -> None:
+    """Fail closed unless sudo, openssl, ip and the DNS utility are available."""
+    if _run(["sudo", "-n", "true"], check=False).returncode != 0:
+        raise FixtureUnavailable("passwordless sudo is unavailable; the fixture refuses to run")
+    missing = [name for name in ("openssl", "ip", "host") if not shutil.which(name)]
+    if missing:
+        raise FixtureUnavailable("missing tools on the runner: " + ", ".join(missing))
+
+
+def assert_local_routes() -> Dict[str, str]:
+    """Assert every fixture literal is a local address; return the route lines."""
+    observed: Dict[str, str] = {}
+    for address in LOCAL_ADDRESSES:
+        lines = _run(["ip", "route", "get", address]).stdout.strip().splitlines()
+        line = lines[0].strip() if lines else ""
+        if not line.startswith(f"local {address} "):
+            raise FixtureUnavailable(
+                f"{address} is not bound locally (ip route get: {line!r}); "
+                "refusing to serve a non-local address"
+            )
+        observed[address] = line
+    return observed
+
+
+def ensure_local_addresses() -> None:
+    """Create the dummy interface and bind the three /32 literals locally."""
+    if _run(["ip", "link", "show", INTERFACE], check=False).returncode != 0:
+        _sudo(["ip", "link", "add", INTERFACE, "type", "dummy"])
+        _sudo(["ip", "link", "set", INTERFACE, "up"])
+    for address in LOCAL_ADDRESSES:
+        _sudo(["ip", "addr", "replace", f"{address}/32", "dev", INTERFACE])
+    assert_local_routes()
+
+
+def _openssl(args: List[str]) -> None:
+    """Run one openssl subcommand and fail closed on any error."""
+    _run(["openssl", *args])
+
+
+def generate_pki() -> List[str]:
+    """Generate the per-run EC P-256 test CA and the two server certificates."""
+    PKI_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(PKI_DIR, 0o700)
+    ca_key, ca_cert = PKI_DIR / "ca.key", PKI_DIR / "ca.pem"
+    args = ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+    args += ["-keyout", str(ca_key), "-out", str(ca_cert), "-days", "1"]
+    args += ["-subj", "/CN=nexus-sni-fixture-ca", "-addext", "basicConstraints=critical,CA:TRUE"]
+    args += ["-addext", "keyUsage=critical,keyCertSign,cRLSign"]
+    _openssl(args)
+    leaves = ["ca"]
+    for label, names in (("leaf_ok", (OK_HOST, MOVED_HOST)), ("leaf_wrong", ("wrong." + ZONE,))):
+        key, csr, cert, ext = (PKI_DIR / f"{label}.{s}" for s in ("key", "csr", "pem", "ext"))
+        _openssl(
+            ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(key)]
+        )
+        _openssl(["req", "-new", "-key", str(key), "-subj", f"/CN={names[0]}", "-out", str(csr)])
+        ext.write_text(
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
+            "extendedKeyUsage=serverAuth\nsubjectAltName="
+            + ",".join(f"DNS:{name}" for name in names)
+            + "\n",
+            encoding="utf-8",
+        )
+        _openssl(
+            [
+                "x509",
+                "-req",
+                "-in",
+                str(csr),
+                "-CA",
+                str(ca_cert),
+                "-CAkey",
+                str(ca_key),
+                "-CAcreateserial",
+                "-out",
+                str(cert),
+                "-days",
+                "1",
+                "-extfile",
+                str(ext),
+            ]
+        )
+        os.chmod(key, 0o600)
+        leaves += [label, f"{label}_key"]
+    return leaves
+
+
+def _servers_in(content: str) -> List[str]:
+    """Return the nameservers one resolver file names."""
+    return [
+        line.split()[1]
+        for line in content.splitlines()
+        if line.split()[:1] == ["nameserver"] and len(line.split()) >= 2
+    ]
+
+
+def stub_resolv_conf() -> None:
+    """Point the runner's resolver at the fixture and save the previous state.
+
+    Fails closed before writing anything when the previous resolver named no
+    forwardable nameserver: the responder relays non-fixture queries to it so
+    the host's own lookups (the install path's image pull) keep working.
+    """
+    path = Path(NAMESERVER_FILE)
+    backup: Dict[str, object]
+    if path.is_symlink():
+        content = Path(os.path.realpath(path)).read_text(encoding="utf-8")
+        backup = {"symlink": os.readlink(path), "content": ""}
+    elif path.is_file():
+        content = path.read_text(encoding="utf-8")
+        backup = {"symlink": None, "content": content}
+    else:
+        raise FixtureUnavailable(f"{NAMESERVER_FILE} is missing; refusing to stub the resolver")
+    upstreams = [s for s in _servers_in(content) if not (s.startswith("127.") or s == "::1")]
+    if not upstreams:
+        raise FixtureUnavailable(f"{NAMESERVER_FILE} names no upstream resolver; refusing to stub")
+    backup["upstreams"] = upstreams
+    BACKUP_PATH.write_text(json.dumps(backup, indent=2) + "\n", encoding="utf-8")
+    staged = STATE_DIR / "resolv.conf.fixture"
+    staged.write_text(RESOLV_CONTENT, encoding="utf-8")
+    _sudo(["rm", "-f", NAMESERVER_FILE])
+    _sudo(["install", "-m", "644", str(staged), NAMESERVER_FILE])
+
+
+def restore_resolv_conf() -> str:
+    """Restore the saved resolver state once; return what was done."""
+    if not BACKUP_PATH.is_file():
+        return "already-restored"
+    backup = json.loads(BACKUP_PATH.read_text(encoding="utf-8"))
+    _sudo(["rm", "-f", NAMESERVER_FILE], check=False)
+    if backup.get("symlink"):
+        _sudo(["ln", "-s", str(backup["symlink"]), NAMESERVER_FILE])
+        BACKUP_PATH.unlink(missing_ok=True)
+        return f"symlink:{backup['symlink']}"
+    staged = STATE_DIR / "resolv.conf.restore"
+    staged.write_text(str(backup.get("content", "")), encoding="utf-8")
+    _sudo(["install", "-m", "644", str(staged), NAMESERVER_FILE])
+    BACKUP_PATH.unlink(missing_ok=True)
+    return "content"
+
+
+def assert_resolver_points_at_fixture() -> None:
+    """Fail closed unless the runner's resolver is the fixture's stub."""
+    path = Path(NAMESERVER_FILE)
+    servers = _servers_in(path.read_text(encoding="utf-8")) if path.is_file() else []
+    if servers != [DNS_ADDRESS]:
+        raise FixtureUnavailable(
+            f"{NAMESERVER_FILE} names {servers!r}, not the fixture resolver {DNS_ADDRESS}"
+        )
+
+
+def _host_query(name: str, family: str, server: Optional[str] = None) -> str:
+    """Run the deployment host's own resolver utility for one family."""
+    cmd = ["host", "-v", "-t", family, name + "."] + ([server] if server else [])
+    return _run(cmd, check=False).stdout
+
+
+def assert_host_resolution() -> None:
+    """Prove the deployment host's resolver sees both families as required."""
+    a_out = _host_query(OK_HOST, "A")
+    if "status: NOERROR" not in a_out or "ANSWER: 1" not in a_out or OK_ADDRESS not in a_out:
+        raise FixtureUnavailable(f"resolver did not return the fixture A record: {a_out[-300:]!r}")
+    aaaa_out = _host_query(OK_HOST, "AAAA").replace("\t", " ")
+    if (
+        "status: NOERROR" not in aaaa_out
+        or "ANSWER: 0" not in aaaa_out
+        or "AUTHORITY: 1" not in aaaa_out
+        or " SOA " not in aaaa_out
+    ):
+        raise FixtureUnavailable(
+            f"resolver did not prove the AAAA terminal negative: {aaaa_out[-300:]!r}"
+        )
+
+
+def _load_context(cert: Path, key: Path) -> ssl.SSLContext:
+    """Build one TLS 1.3 / ALPN h2 server context for a fixture leaf."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.set_alpn_protocols(["h2", "http/1.1"])
+    context.load_cert_chain(str(cert), str(key))
+    return context
+
+
+def _answer_tls(conn: socket.socket, context: ssl.SSLContext) -> None:
+    """Complete one handshake, answer a plain HTTP/1.1 GET, then close."""
+    try:
+        conn.settimeout(5)
+        with context.wrap_socket(conn, server_side=True) as tls:
+            tls.settimeout(5)
+            if tls.recv(512).startswith(b"GET "):
+                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    except (OSError, ssl.SSLError):
+        pass
+    finally:
+        conn.close()
+
+
+def _serve_tls(address: str, context: ssl.SSLContext, stop: threading.Event) -> None:
+    """Listen on one locally bound literal until the stop event fires."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # SO_REUSEPORT lets the installed REALITY inbound bind its wildcard :443
+    # beside this specific-address listener; Linux still delivers connections
+    # addressed to this literal to this socket.
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    sock.bind((address, LISTEN_PORT))
+    sock.listen(16)
+    sock.settimeout(0.5)
+    try:
+        while not stop.is_set():
+            try:
+                conn, _peer = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_answer_tls, args=(conn, context), daemon=True).start()
+    finally:
+        sock.close()
+
+
+def _forward(packet: bytes) -> Optional[bytes]:
+    """Relay one non-fixture query to the resolver the host had before."""
+    backup = json.loads(BACKUP_PATH.read_text(encoding="utf-8")) if BACKUP_PATH.is_file() else {}
+    for address in backup.get("upstreams", []):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream:
+                upstream.settimeout(2.0)
+                upstream.sendto(packet, (address, 53))
+                return upstream.recvfrom(4096)[0]
+        except OSError:
+            continue
+    return None
+
+
+def _serve_dns(stop: threading.Event) -> None:
+    """Answer the fixture zone authoritatively and relay unrelated queries."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((DNS_ADDRESS, 53))
+    sock.settimeout(0.5)
+    try:
+        while not stop.is_set():
+            try:
+                packet, peer = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                reply = build_dns_reply(packet, read_records())
+            except LookupError:
+                reply = _forward(packet)
+            except Exception:
+                parsed = _parse_question(packet)
+                reply = None
+                if parsed is not None:
+                    header = struct.pack("!HHHHHH", parsed[0], 0x8200, 1, 0, 0, 0)
+                    reply = header + packet[12 : parsed[4]]
+            if reply:
+                try:
+                    sock.sendto(reply, peer)
+                except OSError:
+                    continue
+    finally:
+        sock.close()
+
+
+def prepare() -> Dict[str, object]:
+    """Prepare the disposable runner: routes, PKI, CA stores and records."""
+    require_runner()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_local_addresses()
+    leaves = generate_pki()
+    system = Path("/etc/ssl/certs/ca-certificates.crt").read_text(encoding="utf-8")
+    bundled = system.rstrip("\n") + "\n" + (PKI_DIR / "ca.pem").read_text(encoding="utf-8")
+    BUNDLE_PATH.write_text(bundled, encoding="utf-8")
+    os.chmod(BUNDLE_PATH, 0o644)
+    _sudo(["install", "-m", "644", str(PKI_DIR / "ca.pem"), HOST_CA_CERT])
+    _sudo(["update-ca-certificates"])
+    write_records(default_records())
+    return {"routes": assert_local_routes(), "bundle": str(BUNDLE_PATH), "pki": leaves}
+
+
+def serve() -> int:
+    """Run the authoritative DNS responder and TLS listeners until signalled."""
+    require_runner()
+    routes = assert_local_routes()
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
+    signal.signal(signal.SIGINT, lambda _signum, _frame: stop.set())
+    ok_ctx = _load_context(PKI_DIR / "leaf_ok.pem", PKI_DIR / "leaf_ok.key")
+    wrong_ctx = _load_context(PKI_DIR / "leaf_wrong.pem", PKI_DIR / "leaf_wrong.key")
+    threads = [
+        threading.Thread(target=_serve_dns, args=(stop,), daemon=True),
+        threading.Thread(target=_serve_tls, args=(OK_ADDRESS, ok_ctx, stop), daemon=True),
+        threading.Thread(target=_serve_tls, args=(BADCERT_ADDRESS, wrong_ctx, stop), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    # The explicit-server query proves the responder before the stub resolver
+    # exists; the stub itself is installed by the test module's fixture.
+    probe = _host_query(OK_HOST, "A", server=DNS_ADDRESS)
+    if OK_ADDRESS not in probe:
+        stop.set()
+        raise FixtureUnavailable(f"fixture DNS responder did not answer: {probe[-200:]!r}")
+    PID_PATH.write_text(str(os.getpid()) + "\n", encoding="utf-8")
+    READY_PATH.write_text(json.dumps(routes) + "\n", encoding="utf-8")
+    while not stop.wait(0.5):
+        pass
+    READY_PATH.unlink(missing_ok=True)
+    for thread in threads:
+        thread.join(timeout=2)
+    return 0
+
+
+def _terminate_responders() -> str:
+    """Stop the responder process named by the pid file, if it is running."""
+    if not PID_PATH.is_file():
+        return "not-running"
+    raw = PID_PATH.read_text(encoding="utf-8").strip()
+    PID_PATH.unlink(missing_ok=True)
+    if not raw.isdigit():
+        return "invalid-pid-file"
+    pid = int(raw)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "already-exited"
+    except PermissionError:
+        _sudo(["kill", "-TERM", raw], check=False)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return f"terminated:{pid}"
+        time.sleep(0.1)
+    _sudo(["kill", "-KILL", raw], check=False)
+    return f"killed:{pid}"
+
+
+def cleanup() -> Dict[str, str]:
+    """Restore every host mutation in the documented order; idempotent."""
+    steps: Dict[str, str] = {}
+
+    def step(name: str, action) -> None:
+        try:
+            steps[name] = str(action())
+        except Exception as exc:  # cleanup reports, never raises
+            steps[name] = f"error:{exc}"
+
+    def drop_interface() -> str:
+        if _run(["ip", "link", "show", INTERFACE], check=False).returncode != 0:
+            return "already-removed"
+        _sudo(["ip", "link", "del", INTERFACE], check=False)
+        return "removed"
+
+    def drop_ca() -> str:
+        _sudo(["rm", "-f", HOST_CA_CERT], check=False)
+        _sudo(["update-ca-certificates", "--fresh"], check=False)
+        return "removed"
+
+    step("resolv_conf", restore_resolv_conf)
+    step("responders", _terminate_responders)
+    step("interface", drop_interface)
+    step("host_ca", drop_ca)
+    step("state_dir", lambda: shutil.rmtree(STATE_DIR, ignore_errors=True) or "removed")
+    return steps
+
+
+def require_prepared() -> None:
+    """Fail closed unless prepare+serve produced everything the tests need."""
+    require_runner()
+    for path in (
+        RECORDS_PATH,
+        BUNDLE_PATH,
+        PKI_DIR / "ca.pem",
+        PKI_DIR / "leaf_ok.pem",
+        Path(HOST_CA_CERT),
+        READY_PATH,
+        PID_PATH,
+    ):
+        if not path.exists():
+            raise FixtureUnavailable(f"prepared fixture artifact {path} is missing")
+    assert_local_routes()
+
+
+def phase_guard() -> Dict[str, str]:
+    """Re-assert the fixture invariants before one test phase."""
+    routes = assert_local_routes()
+    assert_resolver_points_at_fixture()
+    if not Path(HOST_CA_CERT).is_file():
+        raise FixtureUnavailable("the fixture CA is no longer in the host trust store")
+    return routes
+
+
+def main(argv: List[str]) -> int:
+    """CLI entry point: prepare | serve | cleanup."""
+    command = argv[1] if len(argv) > 1 else ""
+    if command == "prepare":
+        print(json.dumps({"prepare": prepare()}, sort_keys=True))
+        return 0
+    if command == "serve":
+        return serve()
+    if command == "cleanup":
+        print(json.dumps({"cleanup": cleanup()}, sort_keys=True))
+        return 0
+    print("usage: python3 -m tests.e2e.sni_fixture prepare|serve|cleanup", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

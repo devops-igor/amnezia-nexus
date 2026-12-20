@@ -74,6 +74,23 @@ jobs:
         run: |
           docker build -t "ghcr.io/devops-igor/amnezia-nexus:pr-${{ github.event.pull_request.number || 'manual' }}" .
 
+      - name: Prepare Controlled SNI Fixture
+        # Disposable-runner fixture for issue #1135 (controlled SNI verification):
+        # a dummy interface carrying three policy-passing /32 literals, a per-run
+        # test CA trusted by the runner's OpenSSL store and mounted into the panel
+        # as a read-only bundle, and the pinned Xray image pre-pulled before the
+        # test module stubs the runner's resolver.
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -qq
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -qq bind9-host bind9-dnsutils
+          XRAY_IMAGE="$(sed -n 's/.*XrayLegacyImage *= *"\([^"]*\)".*/\1/p' internal/manager/xray/xray.go)"
+          if [ -z "${XRAY_IMAGE}" ]; then
+            echo "Error: could not read the pinned Xray image reference from xray.go" >&2
+            exit 1
+          fi
+          docker pull "${XRAY_IMAGE}"
+          python3 -m tests.e2e.sni_fixture prepare
+
       - name: Clean-Slate Deployment
         run: |
           docker rm -f amnezia-awg2 2>/dev/null || true
@@ -88,6 +105,7 @@ jobs:
           fi
           PR_TAG="pr-${{ github.event.pull_request.number || 'manual' }}"
           sed -i "s|image: ghcr.io/devops-igor/amnezia-nexus:.*|image: ghcr.io/devops-igor/amnezia-nexus:${PR_TAG}|" ~/docker-compose.yaml
+          SCAN_DOMAINS="sni-ok.sni-fixture.test,sni-badcert.sni-fixture.test,sni-dead.sni-fixture.test,sni-moved.sni-fixture.test,sni-refused.sni-fixture.test"
           cat << EOF > ~/docker-compose.override.yaml
           services:
             amnezia-panel:
@@ -95,6 +113,10 @@ jobs:
               environment:
                 - E2E_TESTING=true
                 - GIGAHOST_CALL_TIMING=1
+                - REALITY_SCAN_DOMAINS=${SCAN_DOMAINS}
+                - SSL_CERT_FILE=/e2e/sni-ca-bundle.pem
+              volumes:
+                - ${HOME}/sni-fixture/ca-bundle.pem:/e2e/sni-ca-bundle.pem:ro
           EOF
           cd ~ && docker compose up -d
           echo "Waiting for panel health endpoint..."
@@ -133,6 +155,23 @@ jobs:
             echo "Error: GIGAHOST_CALL_TIMING is not enabled inside container" >&2
             exit 1
           fi
+          # The controlled SNI fixture (issue #1135) only works if the panel
+          # process actually received the authorized inventory and the CA bundle
+          # path: assert both arrived before the suite can pass a vacuous scan.
+          echo "Verifying controlled SNI fixture wiring inside container..."
+          if [ "$(docker exec amnezia-panel printenv REALITY_SCAN_DOMAINS)" != "${SCAN_DOMAINS}" ]; then
+            echo "Error: REALITY_SCAN_DOMAINS is not the fixture inventory inside container" >&2
+            exit 1
+          fi
+          if [ "$(docker exec amnezia-panel printenv SSL_CERT_FILE)" != "/e2e/sni-ca-bundle.pem" ]; then
+            echo "Error: SSL_CERT_FILE is not the fixture CA bundle inside container" >&2
+            exit 1
+          fi
+          echo "Verifying controlled SNI fixture CA bundle is mounted..."
+          if ! docker exec amnezia-panel test -s /e2e/sni-ca-bundle.pem; then
+            echo "Error: the fixture CA bundle is not mounted inside the container" >&2
+            exit 1
+          fi
 
       - name: Naive Caddy preflight
         # Verify the exact image the installer will pull, including that it still
@@ -146,6 +185,27 @@ jobs:
             exit 1
           fi
           NAIVE_CADDY_IMAGE="${IMAGE}@${DIGEST}" ./scripts/preflight_naive_caddy.sh
+
+      - name: Start Controlled SNI Fixture Responders
+        # The authoritative DNS responder and the two TLS listeners serve the
+        # fixture zone for the suite's lifetime. The last lifecycle suite stubs
+        # the runner resolver for its own module and restores it in teardown;
+        # the post-test teardown step below repeats the cleanup defensively.
+        run: |
+          sudo -n env HOME="${HOME}" python3 -m tests.e2e.sni_fixture serve \
+            > "${HOME}/sni-fixture/serve.log" 2>&1 &
+          for i in $(seq 1 30); do
+            if [ -f "${HOME}/sni-fixture/ready" ]; then
+              echo "Controlled SNI fixture responders ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+          if [ ! -f "${HOME}/sni-fixture/ready" ]; then
+            echo "Error: the controlled SNI fixture responders did not become ready" >&2
+            cat "${HOME}/sni-fixture/serve.log" >&2 || true
+            exit 1
+          fi
 
       - name: Run Playwright E2E Lifecycle Suite
         run: |
@@ -247,6 +307,15 @@ jobs:
         with:
           name: e2e-lifecycle-diagnostics-${{ github.run_id }}
           path: test-artifacts/e2e-diagnostics/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload Controlled SNI Verification Evidence
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-sni-verification-${{ github.run_id }}
+          path: test-artifacts/sni-verification/
           retention-days: 14
           if-no-files-found: warn
 
@@ -434,6 +503,8 @@ jobs:
       - name: Post-Test Teardown, Docker Prune & Restoration Invariant
         if: always()
         run: |
+          echo "==> Restoring the runner resolver/trust store and removing the controlled SNI fixture..."
+          python3 -m tests.e2e.sni_fixture cleanup || true
           echo "==> Cleaning qualification subject process and network namespaces..."
           if [ -f test-artifacts/runtime/subject.pid ]; then
             SUBJECT_PID=$(cat test-artifacts/runtime/subject.pid 2>/dev/null || true)
