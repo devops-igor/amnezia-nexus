@@ -204,6 +204,49 @@ def _no_xray(page: Page, token: str, sid: int) -> None:
     assert vless.get("container_state") in (None, "absent"), f"Xray container state: {vless!r}"
 
 
+XRAY_STATE_FIELDS = ("container_running", "container_state", "status_unknown")
+
+
+def _xray_summary(protocols: Dict[str, Any]) -> Dict[str, Any]:
+    """Return only the closed Xray container fields /check reported."""
+    vless = protocols.get("vless")
+    if not isinstance(vless, dict):
+        return {}
+    return {key: vless[key] for key in XRAY_STATE_FIELDS if key in vless}
+
+
+@pytest.mark.e2e
+def test_protocol_baseline_has_no_xray(
+    authenticated_page: Page, csrf_token: str, live_fixture: Any
+) -> None:
+    """Start from no Xray container whether or not an earlier Stage 3 suite installed VLESS."""
+    live_fixture.phase_guard()
+    page, sid = authenticated_page, _server_id(authenticated_page)
+    before = _xray_summary(_protocols(page, csrf_token, sid))
+    clean_baseline = before.get("container_running") is not True and before.get(
+        "container_state"
+    ) in (None, "absent")
+    action, uninstall_status, uninstall_body = "none", None, None
+    if not clean_baseline:
+        action = "uninstall_vless"
+        uninstall_status, uninstall_body = _uninstall(page, csrf_token, sid)
+    after = _xray_summary(_protocols(page, csrf_token, sid))
+    _evidence_add(
+        "protocol_baseline",
+        action=action,
+        uninstall_http_status=uninstall_status,
+        uninstall_error=_code(uninstall_body),
+        before=before,
+        after=after,
+    )
+    if action == "uninstall_vless":
+        assert (
+            uninstall_status == 200
+        ), f"baseline VLESS uninstall failed: {uninstall_status} {uninstall_body}"
+    _no_xray(page, csrf_token, sid)
+    _awg_healthy(page, csrf_token, sid)
+
+
 @pytest.fixture(scope="module")
 def live_fixture() -> Any:
     """Own the runner resolver for this module and restore everything after."""
