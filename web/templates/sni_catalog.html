@@ -14,6 +14,40 @@
     #sniCatalogCard [hidden] {
         display: none !important;
     }
+    /* The results table scrolls inside its wrapper, but the shared table is
+       auto-laid-out with nowrap headers, which lets the provenance and origin
+       columns collapse and stretches rows to several viewport heights at narrow
+       widths. A page-scoped fixed layout with a minimum table width and column
+       tracks gives every column a readable floor; the wrapper then scrolls
+       horizontally while the document width stays at the viewport. */
+    #sniCatalogCard #sniCatalogTable {
+        table-layout: fixed;
+        min-width: 960px;
+    }
+    #sniCatalogCard #sniCatalogTable th,
+    #sniCatalogCard #sniCatalogTable td {
+        vertical-align: top;
+    }
+    #sniCatalogCard #sniCatalogTable th {
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    /* Fixed table layout reads its column tracks from the first row. */
+    #sniCatalogCard #sniCatalogTable th:nth-child(1) {
+        width: 30%;
+    }
+    #sniCatalogCard #sniCatalogTable th:nth-child(2) {
+        width: 10%;
+    }
+    #sniCatalogCard #sniCatalogTable th:nth-child(3) {
+        width: 11%;
+    }
+    #sniCatalogCard #sniCatalogTable th:nth-child(4) {
+        width: 14%;
+    }
+    #sniCatalogCard #sniCatalogTable th:nth-child(5) {
+        width: 35%;
+    }
     #sniCatalogCard .sni-catalog-section + .sni-catalog-section {
         margin-block-start: var(--space-lg);
     }
@@ -62,6 +96,24 @@
     #sniCatalogCard .empty-state,
     #sniCatalogCard .empty-state .empty-desc {
         color: var(--text-secondary);
+    }
+    /* The shared button rule keeps a label on one line, so a long translated
+       label such as the French search button text overflows the button's own
+       padding at 320px. On this card the two submit buttons may shrink to the
+       card and wrap their label inside the existing button box; the settings
+       button scale's floor height still applies, so the control grows instead
+       of clipping the label. The focus outline is drawn outside the button box
+       and is not clipped by the button's own overflow. */
+    #sniCatalogCard #sniCatalogSearchBtn,
+    #sniCatalogCard #sniCatalogRefreshBtn {
+        max-width: 100%;
+        white-space: normal;
+        text-align: start;
+    }
+    #sniCatalogCard #sniCatalogSearchBtnText,
+    #sniCatalogCard #sniCatalogRefreshBtnText {
+        min-width: 0;
+        overflow-wrap: anywhere;
     }
 </style>
 <div class="settings-grid">

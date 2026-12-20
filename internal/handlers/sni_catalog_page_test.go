@@ -538,3 +538,163 @@ func TestSNICatalogTranslationKeysCoverAllLocales(t *testing.T) {
 		t.Error("freshness labels must be distinct states")
 	}
 }
+
+// sniCatalogCSSRule is one parsed declaration block from the page-local style
+// or from a shared stylesheet, with its selector list split and its declarations
+// reduced to property/value pairs.
+type sniCatalogCSSRule struct {
+	selectors []string
+	decls     map[string]string
+}
+
+var sniCatalogCSSComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
+
+func parseSNICatalogCSS(src string) []sniCatalogCSSRule {
+	src = sniCatalogCSSComment.ReplaceAllString(src, "")
+	var rules []sniCatalogCSSRule
+	for _, chunk := range strings.Split(src, "}") {
+		open := strings.Index(chunk, "{")
+		if open < 0 {
+			continue
+		}
+		prelude := strings.TrimSpace(chunk[:open])
+		body := strings.TrimSpace(chunk[open+1:])
+		rule := sniCatalogCSSRule{decls: map[string]string{}}
+		for _, rawSel := range strings.Split(prelude, ",") {
+			if sel := strings.Join(strings.Fields(rawSel), " "); sel != "" {
+				rule.selectors = append(rule.selectors, sel)
+			}
+		}
+		for _, decl := range strings.Split(body, ";") {
+			decl = strings.TrimSpace(decl)
+			if decl == "" {
+				continue
+			}
+			kv := strings.SplitN(decl, ":", 2)
+			if len(kv) != 2 {
+				continue
+			}
+			prop := strings.ToLower(strings.TrimSpace(kv[0]))
+			val := strings.Join(strings.Fields(kv[1]), " ")
+			rule.decls[prop] = val
+		}
+		rules = append(rules, rule)
+	}
+	return rules
+}
+
+func sniCatalogDecl(rules []sniCatalogCSSRule, selector, prop string) (string, bool) {
+	for _, rule := range rules {
+		for _, sel := range rule.selectors {
+			if sel == selector {
+				if val, ok := rule.decls[prop]; ok {
+					return val, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// TestSNICatalogPageStylesGuardNarrowTableAndButtonWrap pins the page-scoped
+// style block that keeps the results table readable at 320 and 390 pixels and
+// lets translated button labels wrap. It fails if the rules disappear, drift
+// into a shared selector, or the shared table/button rules they override stop
+// carrying the properties the override is written against.
+func TestSNICatalogPageStylesGuardNarrowTableAndButtonWrap(t *testing.T) {
+	h, _, _ := setupTestHandlers(t)
+	body := renderSNICatalogPageFor(t, h, models.RoleAdmin)
+
+	doc := parseSettingsDocument(t, body)
+	var pageStyles []string
+	walkLive(doc, func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "style" {
+			if text := textOf(n); strings.Contains(text, "#sniCatalogCard") {
+				pageStyles = append(pageStyles, text)
+			}
+		}
+	})
+	if len(pageStyles) != 1 {
+		t.Fatalf("rendered page has %d page-local style blocks mentioning #sniCatalogCard, want 1", len(pageStyles))
+	}
+	rules := parseSNICatalogCSS(pageStyles[0])
+	if len(rules) == 0 {
+		t.Fatal("the page-local style block parsed to no rules")
+	}
+
+	// Every selector in the emitted page-local style stays scoped to the card,
+	// so no shared table, button or component selector can be added here.
+	for _, rule := range rules {
+		if len(rule.selectors) == 0 {
+			t.Error("page-local style contains a rule with no selector")
+		}
+		for _, sel := range rule.selectors {
+			if !strings.HasPrefix(sel, "#sniCatalogCard") {
+				t.Errorf("page-local style selector %q is not scoped to #sniCatalogCard", sel)
+			}
+		}
+	}
+
+	require := func(selector, prop, want string) {
+		t.Helper()
+		got, ok := sniCatalogDecl(rules, selector, prop)
+		if !ok {
+			t.Errorf("page-local style has no rule declaring %s for %q", prop, selector)
+			return
+		}
+		if got != want {
+			t.Errorf("%s { %s: %s }, want %s", selector, prop, got, want)
+		}
+	}
+
+	require("#sniCatalogCard #sniCatalogTable", "table-layout", "fixed")
+	require("#sniCatalogCard #sniCatalogTable", "min-width", "960px")
+	require("#sniCatalogCard #sniCatalogTable th", "vertical-align", "top")
+	require("#sniCatalogCard #sniCatalogTable td", "vertical-align", "top")
+	require("#sniCatalogCard #sniCatalogTable th", "white-space", "normal")
+	require("#sniCatalogCard #sniCatalogTable th", "overflow-wrap", "anywhere")
+	for i, want := range map[int]string{1: "30%", 2: "10%", 3: "11%", 4: "14%", 5: "35%"} {
+		sel := "#sniCatalogCard #sniCatalogTable th:nth-child(" + string(rune('0'+i)) + ")"
+		require(sel, "width", want)
+	}
+
+	for _, sel := range []string{"#sniCatalogCard #sniCatalogSearchBtn", "#sniCatalogCard #sniCatalogRefreshBtn"} {
+		require(sel, "max-width", "100%")
+		require(sel, "white-space", "normal")
+		require(sel, "text-align", "start")
+	}
+	for _, sel := range []string{"#sniCatalogCard #sniCatalogSearchBtnText", "#sniCatalogCard #sniCatalogRefreshBtnText"} {
+		require(sel, "min-width", "0")
+		require(sel, "overflow-wrap", "anywhere")
+	}
+
+	// The shared component rules this page overrides must stay as shipped, so
+	// the page-scoped override remains additive instead of masking a shared edit.
+	sharedBytes, err := web.StaticFS.ReadFile("static/css/components.css")
+	if err != nil {
+		t.Fatalf("read shared components.css: %v", err)
+	}
+	sharedRules := parseSNICatalogCSS(string(sharedBytes))
+	shared := func(selector, prop, want string) {
+		t.Helper()
+		got, ok := sniCatalogDecl(sharedRules, selector, prop)
+		if !ok {
+			t.Errorf("shared components.css lost %s on %q", prop, selector)
+			return
+		}
+		if got != want {
+			t.Errorf("shared %s { %s: %s }, want %s", selector, prop, got, want)
+		}
+	}
+	shared(".btn", "white-space", "nowrap")
+	shared(".data-table th", "white-space", "nowrap")
+	shared(".data-table td", "vertical-align", "middle")
+
+	// A non-admin render receives neither the card nor its page-local style.
+	for _, role := range []models.UserRole{models.RoleSupport, models.RoleUser} {
+		other := renderSNICatalogPageFor(t, h, role)
+		if strings.Contains(other, "#sniCatalogCard #sniCatalogTable") {
+			t.Errorf("%s received the page-local catalog style block", role)
+		}
+	}
+}
