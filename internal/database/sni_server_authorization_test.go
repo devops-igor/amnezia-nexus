@@ -56,8 +56,19 @@ func TestSNIServerAuthorizationsAuthorizeRevokeAndProvenance(t *testing.T) {
 	serverA := createAuthorizationTestServer(t, db, "server-a")
 	serverB := createAuthorizationTestServer(t, db, "server-b")
 	firstAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	entries := []models.SNICatalogEntry{sniCatalogEntry("ru", "mail.ru", 1000), sniCatalogEntry("ru", "www.google.com", 1000)}
+	for _, snap := range []models.SNICatalogSnapshot{sniCatalogSnapshot("ru", "202611", firstAt, 2), sniCatalogSnapshot("de", "202612", firstAt, 2)} {
+		if err := db.ReplaceSNICatalogSnapshot(ctx, snap, entries); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grant := func(id int64, domain, country, month string, at time.Time) (models.SNIServerAuthorization, bool, error) {
+		return db.AuthorizeSNIServerDomain(ctx, SNIServerAuthorizationRequest{
+			ServerID: id, ServerHost: "192.0.2.10", Domain: domain, Country: country, Snapshot: month, MaxTargets: 32, AuthorizedAt: at,
+		})
+	}
 
-	record, created, err := db.AuthorizeSNIServerDomain(ctx, serverA, "Mail.RU", "ru", "202611", firstAt)
+	record, created, err := grant(serverA, "Mail.RU", "ru", "202611", firstAt)
 	if err != nil {
 		t.Fatalf("authorize mail.ru: %v", err)
 	}
@@ -72,7 +83,7 @@ func TestSNIServerAuthorizationsAuthorizeRevokeAndProvenance(t *testing.T) {
 	// Re-authorizing the same domain is idempotent: the stored record keeps
 	// its original provenance and authorized_at.
 	laterAt := firstAt.Add(2 * time.Hour)
-	again, createdAgain, err := db.AuthorizeSNIServerDomain(ctx, serverA, "mail.ru", "de", "202612", laterAt)
+	again, createdAgain, err := grant(serverA, "mail.ru", "de", "202612", laterAt)
 	if err != nil {
 		t.Fatalf("re-authorize mail.ru: %v", err)
 	}
@@ -83,7 +94,7 @@ func TestSNIServerAuthorizationsAuthorizeRevokeAndProvenance(t *testing.T) {
 		t.Fatalf("repeat authorization changed record: got %+v, want %+v", again, record)
 	}
 
-	if _, _, err := db.AuthorizeSNIServerDomain(ctx, serverA, "www.google.com", "ru", "202611", laterAt); err != nil {
+	if _, _, err := grant(serverA, "www.google.com", "ru", "202611", laterAt); err != nil {
 		t.Fatalf("authorize www.google.com: %v", err)
 	}
 	listA, err := db.ListSNIServerAuthorizations(ctx, serverA)
@@ -105,7 +116,7 @@ func TestSNIServerAuthorizationsAuthorizeRevokeAndProvenance(t *testing.T) {
 	if len(listB) != 0 {
 		t.Fatalf("server-b authorizations = %+v, want empty", listB)
 	}
-	if _, created, err := db.AuthorizeSNIServerDomain(ctx, serverB, "mail.ru", "ru", "202611", firstAt); err != nil || !created {
+	if _, created, err := grant(serverB, "mail.ru", "ru", "202611", firstAt); err != nil || !created {
 		t.Fatalf("authorize mail.ru for server-b: created=%v err=%v", created, err)
 	}
 
@@ -134,10 +145,9 @@ func TestSNIServerAuthorizationsAuthorizeRevokeAndProvenance(t *testing.T) {
 		t.Fatalf("server-b authorizations after server-a revoke = %+v", listB)
 	}
 
-	// An unknown server is refused by the foreign key rather than silently
-	// storing an orphan authorization.
-	if _, _, err := db.AuthorizeSNIServerDomain(ctx, 999999, "mail.ru", "ru", "202611", firstAt); err == nil {
-		t.Fatal("authorize for unknown server succeeded, want foreign key error")
+	// An unknown server cannot acquire an orphan authorization.
+	if _, _, err := grant(999999, "mail.ru", "ru", "202611", firstAt); !errors.Is(err, ErrSNIServerCandidateChanged) {
+		t.Fatalf("authorize for unknown server: %v", err)
 	}
 
 	// Invalid identity/provenance input is refused explicitly.
@@ -151,7 +161,7 @@ func TestSNIServerAuthorizationsAuthorizeRevokeAndProvenance(t *testing.T) {
 		{"empty country", serverA, "mail.ru", "", "202611"},
 		{"empty snapshot", serverA, "mail.ru", "ru", ""},
 	} {
-		if _, _, err := db.AuthorizeSNIServerDomain(ctx, tc.serverID, tc.domain, tc.country, tc.snapshot, firstAt); !errors.Is(err, ErrSNIServerAuthorizationInvalid) {
+		if _, _, err := grant(tc.serverID, tc.domain, tc.country, tc.snapshot, firstAt); !errors.Is(err, ErrSNIServerAuthorizationInvalid) {
 			t.Errorf("%s: error = %v, want ErrSNIServerAuthorizationInvalid", tc.name, err)
 		}
 	}
@@ -163,21 +173,55 @@ func TestSNIServerAuthorizationsAuthorizeRevokeAndProvenance(t *testing.T) {
 	}
 }
 
+func TestSNIServerAuthorizationsRefuseStaleCandidateAndHost(t *testing.T) {
+	db, _ := setupTestDB(t)
+	ctx := t.Context()
+	serverID := createAuthorizationTestServer(t, db, "selected-server")
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	entries := []models.SNICatalogEntry{sniCatalogEntry("ru", "mail.ru", 1000)}
+	if err := db.ReplaceSNICatalogSnapshot(ctx, sniCatalogSnapshot("ru", "202612", at, 1), entries); err != nil {
+		t.Fatal(err)
+	}
+	req := SNIServerAuthorizationRequest{ServerID: serverID, ServerHost: "192.0.2.10", Domain: "mail.ru",
+		Country: "ru", Snapshot: "202611", MaxTargets: 32, AuthorizedAt: at}
+	if _, _, err := db.AuthorizeSNIServerDomain(ctx, req); !errors.Is(err, ErrSNIServerCandidateChanged) {
+		t.Fatalf("authorize from replaced snapshot: %v", err)
+	}
+	if err := db.UpdateServer(ctx, serverID, map[string]any{"host": "192.0.2.11"}); err != nil {
+		t.Fatal(err)
+	}
+	req.Snapshot = "202612"
+	if _, _, err := db.AuthorizeSNIServerDomain(ctx, req); !errors.Is(err, ErrSNIServerCandidateChanged) {
+		t.Fatalf("authorize from replaced server address: %v", err)
+	}
+	if rows, generation, err := db.SNIServerAuthorizations(ctx, serverID); err != nil || len(rows) != 0 || generation != 0 {
+		t.Fatalf("refused grants changed state: %+v generation %d err %v", rows, generation, err)
+	}
+	req.ServerHost = "192.0.2.11"
+	if record, created, err := db.AuthorizeSNIServerDomain(ctx, req); err != nil || !created || record.Snapshot != "202612" {
+		t.Fatalf("current candidate control: %+v created=%v err=%v", record, created, err)
+	}
+}
+
 func TestSNIServerAuthorizationsMigrationAndCascade(t *testing.T) {
 	db, _ := setupTestDB(t)
 	ctx := context.Background()
 	serverID := createAuthorizationTestServer(t, db, "migration-server")
 	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if err := db.ReplaceSNICatalogSnapshot(ctx, sniCatalogSnapshot("ru", "202611", at, 1), []models.SNICatalogEntry{sniCatalogEntry("ru", "mail.ru", 1000)}); err != nil {
+		t.Fatal(err)
+	}
 
-	// A database that predates the table gets it from the additive migration,
-	// and running the migration again is idempotent.
-	if _, err := db.sqlDB.ExecContext(ctx, `DROP TABLE sni_server_authorizations`); err != nil {
+	// Simulate a database that predates the additive tables.
+	if _, err := db.sqlDB.ExecContext(ctx, `DROP TABLE sni_server_authorizations; DROP TABLE sni_server_authorization_generations`); err != nil {
 		t.Fatalf("drop table to simulate pre-migration database: %v", err)
 	}
 	if err := db.migrateSNIServerAuthorizations(ctx); err != nil {
 		t.Fatalf("migrate sni server authorizations: %v", err)
 	}
-	if _, _, err := db.AuthorizeSNIServerDomain(ctx, serverID, "mail.ru", "ru", "202611", at); err != nil {
+	if _, _, err := db.AuthorizeSNIServerDomain(ctx, SNIServerAuthorizationRequest{
+		ServerID: serverID, ServerHost: "192.0.2.10", Domain: "mail.ru", Country: "ru", Snapshot: "202611", MaxTargets: 32, AuthorizedAt: at,
+	}); err != nil {
 		t.Fatalf("authorize after migration: %v", err)
 	}
 	if err := db.migrateSNIServerAuthorizations(ctx); err != nil {

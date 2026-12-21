@@ -24,9 +24,8 @@ type scanSSHLane struct {
 	h       *Handlers
 	server  *models.Server
 	profile string
-	// configuredDomains is the canonical configured authorized scan set
-	// captured at admission; it anchors the reusable evidence scope.
-	configuredDomains []string
+	// authorization is captured before any probe and anchors reusable evidence.
+	authorization scanAuthorizationSet
 	// capability is the one scan-start observation, performed before the
 	// Python-dependent exclusion resolution so a deployment host without a
 	// usable Python helper still produces the diagnostic on every response.
@@ -79,7 +78,7 @@ func newScanSSHLane(
 	server *models.Server,
 	configuredProfile string,
 	timeout time.Duration,
-	configuredDomains []string,
+	authorization scanAuthorizationSet,
 ) (*scanSSHLane, *scanner.ScanReport, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	client, err := ssh.DialFromServer(dialCtx, server, h.db)
@@ -109,7 +108,7 @@ func newScanSSHLane(
 		fingerprint: client.CapturedFingerprint(), sshUser: client.GetUser(),
 	}
 	lane := &scanSSHLane{
-		h: h, server: server, profile: profile, configuredDomains: configuredDomains, current: gen,
+		h: h, server: server, profile: profile, authorization: authorization, current: gen,
 	}
 	report, err := lane.establishScanStart(ctx, configuredProfile, timeout)
 	if report != nil || err != nil {
@@ -398,11 +397,12 @@ func (l *scanSSHLane) generationAdmissionScope(gen *scanSSHGeneration) (models.S
 		return models.SNIEvidenceScope{}, false
 	}
 	networkContext, err := sniEvidenceNetworkContextValue(sniEvidenceContextFields{
-		authorizedDomains:  l.configuredDomains,
-		excludedPrefixes:   canonicalPrefixStrings(gen.excluded),
-		sshEndpoint:        actualEndpoint,
-		sshUser:            gen.sshUser,
-		sshHostFingerprint: fingerprint,
+		authorizedDomains:       l.authorization.domains,
+		authorizationGeneration: l.authorization.generation,
+		excludedPrefixes:        canonicalPrefixStrings(gen.excluded),
+		sshEndpoint:             actualEndpoint,
+		sshUser:                 gen.sshUser,
+		sshHostFingerprint:      fingerprint,
 	})
 	if err != nil {
 		return models.SNIEvidenceScope{}, false
@@ -416,7 +416,7 @@ func (l *scanSSHLane) generationAdmissionScope(gen *scanSSHGeneration) (models.S
 }
 
 func (l *scanSSHLane) hasConfigurableGenerationScope(gen *scanSSHGeneration) bool {
-	return l != nil && l.server != nil && gen != nil && gen.literalExclusions && len(l.configuredDomains) > 0
+	return l != nil && l.server != nil && gen != nil && gen.literalExclusions && len(l.authorization.domains) > 0
 }
 
 // authenticatedGenerationIdentity proves the dialed peer equals the configured

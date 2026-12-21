@@ -20,6 +20,10 @@ func (d *DB) migrateSNIServerAuthorizations(ctx context.Context) error {
 			PRIMARY KEY (server_id, domain),
 			FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
 		)`,
+		`CREATE TABLE IF NOT EXISTS sni_server_authorization_generations (
+			server_id INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+			generation INTEGER NOT NULL
+		)`,
 	}
 	for _, query := range queries {
 		if _, err := d.sqlDB.ExecContext(ctx, query); err != nil {

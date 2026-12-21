@@ -560,6 +560,24 @@ func TestSNIWorkflowReadLimitAndServerValidation(t *testing.T) {
 	}
 }
 
+func grantSNIWorkflowFixtureDomain(t *testing.T, db *database.DB, server *models.Server, domain string) {
+	t.Helper()
+	snapshot := models.SNICatalogSnapshot{Country: "ru", Snapshot: "202611", ImportedAt: sniCatalogHandlerNow}
+	var entries []models.SNICatalogEntry
+	for _, hostname := range []string{"mail.ru", "yandex.ru", "other.example.test"} {
+		entries = append(entries, models.SNICatalogEntry{Hostname: hostname, PopularityBucket: 1000})
+	}
+	if err := db.ReplaceSNICatalogSnapshot(t.Context(), snapshot, entries); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.AuthorizeSNIServerDomain(t.Context(), database.SNIServerAuthorizationRequest{
+		ServerID: server.ID, ServerHost: server.Host, Domain: domain, Country: snapshot.Country, Snapshot: snapshot.Snapshot,
+		MaxTargets: scanner.MaxCandidates, AuthorizedAt: sniCatalogHandlerNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSNIWorkflowScanAdmissionUsesUnionAndRevokeRemovesTarget(t *testing.T) {
 	h, db, cfg := setupTestHandlers(t)
 	cfg.RealityScanDomains = "global.example.test"
@@ -569,8 +587,8 @@ func TestSNIWorkflowScanAdmissionUsesUnionAndRevokeRemovesTarget(t *testing.T) {
 	admit := func(domains []string) (*httptest.ResponseRecorder, scanner.ScannerOptions, []string, bool) {
 		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/reality/scan-sni", server.ID), nil)
 		w := httptest.NewRecorder()
-		opts, configured, ok := h.admitScanOptions(w, req, server.ID, ScanRealitySNIRequest{}, domains)
-		return w, opts, configured, ok
+		opts, authorization, ok := h.admitScanOptions(w, req, server.ID, ScanRealitySNIRequest{}, domains)
+		return w, opts, authorization.domains, ok
 	}
 
 	_, opts, configured, ok := admit(nil)
@@ -582,13 +600,8 @@ func TestSNIWorkflowScanAdmissionUsesUnionAndRevokeRemovesTarget(t *testing.T) {
 		t.Fatalf("unauthorized request before authorize = ok %v status %d body %s", ok, w.Code, w.Body.String())
 	}
 
-	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	if _, _, err := db.AuthorizeSNIServerDomain(t.Context(), server.ID, "mail.ru", "ru", "202611", at); err != nil {
-		t.Fatalf("authorize mail.ru: %v", err)
-	}
-	if _, _, err := db.AuthorizeSNIServerDomain(t.Context(), other.ID, "other.example.test", "ru", "202611", at); err != nil {
-		t.Fatalf("authorize other server domain: %v", err)
-	}
+	grantSNIWorkflowFixtureDomain(t, db, server, "mail.ru")
+	grantSNIWorkflowFixtureDomain(t, db, other, "other.example.test")
 	_, opts, configured, ok = admit(nil)
 	if !ok || opts.Inventory.Empty() || len(configured) != 2 ||
 		configured[0] != "global.example.test" || configured[1] != "mail.ru" {
@@ -631,14 +644,13 @@ func TestSNIWorkflowEvidenceScopeTracksAuthorizedSet(t *testing.T) {
 	cfg.RealityScanDomains = "global.example.test"
 	server := testEvidenceServer(t, db, "192.0.2.10")
 	profile := scanner.EngineProfileLegacy
-	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 	base := mustEvidenceScope(t, h, server, profile)
 	if _, verified, err := h.sniEvidenceScope(t.Context(), server, profile); err != nil || !verified {
 		t.Fatalf("base scope verified=%v err=%v", verified, err)
 	}
 	now := time.Now().UTC()
-	record := evidenceRecordFromResult(eligibleEvidenceResult("mail.ru"), now, now.Add(scanner.EvidenceTTL))
+	record := evidenceRecordFromResult(eligibleEvidenceResult("global.example.test"), now, now.Add(scanner.EvidenceTTL))
 	if err := db.ReplaceSNIEvidence(t.Context(), base, []models.SNIEvidenceRecord{record}, now); err != nil {
 		t.Fatalf("seed base-scope evidence: %v", err)
 	}
@@ -647,13 +659,11 @@ func TestSNIWorkflowEvidenceScopeTracksAuthorizedSet(t *testing.T) {
 	if err := json.Unmarshal(baseline.Body.Bytes(), &baselineReport); err != nil {
 		t.Fatalf("decode baseline evidence: %v", err)
 	}
-	if len(baselineReport.Results) != 1 || baselineReport.Results[0].Domain != "mail.ru" {
+	if len(baselineReport.Results) != 1 || baselineReport.Results[0].Domain != "global.example.test" {
 		t.Fatalf("baseline evidence report = %+v", baselineReport)
 	}
 
-	if _, _, err := db.AuthorizeSNIServerDomain(t.Context(), server.ID, "mail.ru", "ru", "202611", at); err != nil {
-		t.Fatalf("authorize mail.ru: %v", err)
-	}
+	grantSNIWorkflowFixtureDomain(t, db, server, "mail.ru")
 	authorizedScope := mustEvidenceScope(t, h, server, profile)
 	if authorizedScope == base || authorizedScope.NetworkContext == base.NetworkContext {
 		t.Fatalf("authorize did not change the evidence scope: base=%+v authorized=%+v", base, authorizedScope)
@@ -680,9 +690,7 @@ func TestSNIWorkflowEvidenceScopeTracksAuthorizedSet(t *testing.T) {
 	if _, err := db.RevokeSNIServerDomain(t.Context(), server.ID, "mail.ru"); err != nil {
 		t.Fatalf("revoke mail.ru: %v", err)
 	}
-	if _, _, err := db.AuthorizeSNIServerDomain(t.Context(), server.ID, "yandex.ru", "ru", "202611", at); err != nil {
-		t.Fatalf("authorize yandex.ru: %v", err)
-	}
+	grantSNIWorkflowFixtureDomain(t, db, server, "yandex.ru")
 	otherScope := mustEvidenceScope(t, h, server, profile)
 	if otherScope == base || otherScope == authorizedScope {
 		t.Fatalf("different authorized set produced the same scope: %+v", otherScope)
@@ -699,8 +707,20 @@ func TestSNIWorkflowEvidenceScopeTracksAuthorizedSet(t *testing.T) {
 	if _, err := db.RevokeSNIServerDomain(t.Context(), server.ID, "yandex.ru"); err != nil {
 		t.Fatalf("revoke yandex.ru: %v", err)
 	}
-	if restored := mustEvidenceScope(t, h, server, profile); restored != base {
-		t.Fatalf("revoking the only authorization did not restore the base scope: got %+v want %+v", restored, base)
+	if restored := mustEvidenceScope(t, h, server, profile); restored == base {
+		t.Fatal("revoking the last grant reactivated the previous global-only evidence scope")
+	}
+	if err := db.ReplaceSNIEvidence(t.Context(), authorizedScope, []models.SNIEvidenceRecord{record}, now); err != nil {
+		t.Fatal(err)
+	}
+	grantSNIWorkflowFixtureDomain(t, db, server, "mail.ru")
+	readded := realityEvidenceRequest(t, h, fmt.Sprint(server.ID))
+	var report scanner.ScanReport
+	if err := json.Unmarshal(readded.Body.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Reason != "no_cached_evidence" || len(report.Results) > 0 {
+		t.Fatalf("re-authorization resurfaced retired evidence: %+v", report)
 	}
 }
 
@@ -731,9 +751,9 @@ func TestSNICatalogImportAndSearchDoNotAuthorize(t *testing.T) {
 	// authorization exists, and the authorized control is admitted.
 	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/servers/%d/reality/scan-sni", server.ID), nil)
 	rec := httptest.NewRecorder()
-	_, configured, ok := h.admitScanOptions(rec, req, server.ID, ScanRealitySNIRequest{}, []string{"mail.ru"})
-	if ok || rec.Code != http.StatusForbidden || len(configured) != 0 {
-		t.Fatalf("catalog-only admission = ok %v status %d configured %v", ok, rec.Code, configured)
+	_, authorization, ok := h.admitScanOptions(rec, req, server.ID, ScanRealitySNIRequest{}, []string{"mail.ru"})
+	if ok || rec.Code != http.StatusForbidden || len(authorization.domains) != 0 {
+		t.Fatalf("catalog-only admission = ok %v status %d configured %v", ok, rec.Code, authorization.domains)
 	}
 	rec = httptest.NewRecorder()
 	opts, _, ok := h.admitScanOptions(rec, httptest.NewRequest(http.MethodPost, "/", nil), server.ID, ScanRealitySNIRequest{}, nil)

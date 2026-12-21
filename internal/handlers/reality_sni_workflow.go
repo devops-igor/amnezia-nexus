@@ -8,9 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -114,39 +116,19 @@ func (h *Handlers) AuthorizeRealitySNIDomainHandler(w http.ResponseWriter, r *ht
 	if !h.requireSNICatalogAdmin(w, r) {
 		return
 	}
-	serverID, err := parseServerID(r)
-	if err != nil {
-		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
-		return
-	}
-	domain, ok := h.decodeSniAuthorizationDomain(w, r)
+	ctx, cancel := context.WithTimeout(r.Context(), sniWorkflowWriteTimeout)
+	defer cancel()
+	server, domain, ok := h.sniWorkflowRequestServer(w, r, ctx)
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), sniWorkflowWriteTimeout)
-	defer cancel()
-	server, err := h.db.GetServer(ctx, serverID)
-	if err != nil || server == nil {
-		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
+	grant, ok := h.sniWorkflowGrantRequest(w, ctx, server, domain)
+	if !ok {
 		return
 	}
-	country := h.sniWorkflowServerCountry(server)
-	if country == "" {
-		h.JSONError(w, http.StatusNotFound, "sni_candidate_not_found", "Server country is unknown; no retained catalog candidate can be authorized")
-		return
-	}
-	entry, found, err := h.db.LookupSNICatalogEntry(ctx, country, domain)
+	record, created, err := h.db.AuthorizeSNIServerDomain(ctx, grant)
 	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read SNI catalog entry")
-		return
-	}
-	if !found {
-		h.JSONError(w, http.StatusNotFound, "sni_candidate_not_found", "Domain is not a candidate in the retained country snapshot")
-		return
-	}
-	record, created, err := h.db.AuthorizeSNIServerDomain(ctx, server.ID, domain, entry.Country, entry.Snapshot, h.sniCatalogEvaluatedAt())
-	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to store scan authorization")
+		h.writeSNIGrantError(w, err)
 		return
 	}
 	h.audit(r, "server.reality_sni_authorize", map[string]any{
@@ -156,12 +138,7 @@ func (h *Handlers) AuthorizeRealitySNIDomainHandler(w http.ResponseWriter, r *ht
 		"snapshot":  record.Snapshot,
 		"created":   created,
 	})
-	state, err := h.sniWorkflowState(ctx, server, sniCatalogDefaultLimit)
-	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read SNI workflow state")
-		return
-	}
-	h.JSON(w, http.StatusOK, state)
+	h.writeSNIWorkflowState(w, ctx, server)
 }
 
 // RevokeRealitySNIDomainHandler handles
@@ -175,20 +152,10 @@ func (h *Handlers) RevokeRealitySNIDomainHandler(w http.ResponseWriter, r *http.
 	if !h.requireSNICatalogAdmin(w, r) {
 		return
 	}
-	serverID, err := parseServerID(r)
-	if err != nil {
-		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
-		return
-	}
-	domain, ok := h.decodeSniAuthorizationDomain(w, r)
-	if !ok {
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), sniWorkflowWriteTimeout)
 	defer cancel()
-	server, err := h.db.GetServer(ctx, serverID)
-	if err != nil || server == nil {
-		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
+	server, domain, ok := h.sniWorkflowRequestServer(w, r, ctx)
+	if !ok {
 		return
 	}
 	removed, err := h.db.RevokeSNIServerDomain(ctx, server.ID, domain)
@@ -201,6 +168,85 @@ func (h *Handlers) RevokeRealitySNIDomainHandler(w http.ResponseWriter, r *http.
 		"domain":    domain,
 		"removed":   removed,
 	})
+	h.writeSNIWorkflowState(w, ctx, server)
+}
+
+// sniWorkflowRequestServer parses the server id, validates the named domain
+// from the request body and loads the server row. It writes the error
+// response itself and reports false when any step fails.
+func (h *Handlers) sniWorkflowRequestServer(w http.ResponseWriter, r *http.Request, ctx context.Context) (*models.Server, string, bool) {
+	serverID, err := parseServerID(r)
+	if err != nil {
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
+		return nil, "", false
+	}
+	domain, ok := h.decodeSniAuthorizationDomain(w, r)
+	if !ok {
+		return nil, "", false
+	}
+	server, err := h.db.GetServer(ctx, serverID)
+	if err != nil || server == nil {
+		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
+		return nil, "", false
+	}
+	return server, domain, true
+}
+
+// sniWorkflowGrantRequest checks the client-facing preconditions. The store
+// rechecks catalog membership, server address and capacity before committing.
+func (h *Handlers) sniWorkflowGrantRequest(w http.ResponseWriter, ctx context.Context, server *models.Server, domain string) (database.SNIServerAuthorizationRequest, bool) {
+	if _, err := scanner.NormalizedAuthorizedTargets([]string{domain}); err != nil {
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Domain is not a supported scan hostname")
+		return database.SNIServerAuthorizationRequest{}, false
+	}
+	entry, ok := h.sniWorkflowCatalogCandidate(w, ctx, server, domain)
+	if !ok {
+		return database.SNIServerAuthorizationRequest{}, false
+	}
+	global, err := h.globalScanDomains()
+	if err != nil {
+		h.JSONError(w, http.StatusConflict, "invalid_authorized_inventory", "The configured global scan inventory is invalid")
+		return database.SNIServerAuthorizationRequest{}, false
+	}
+	return database.SNIServerAuthorizationRequest{
+		ServerID: server.ID, ServerHost: server.Host, Domain: domain, Country: entry.Country, Snapshot: entry.Snapshot,
+		GlobalDomains: global, MaxTargets: scanner.MaxCandidates, AuthorizedAt: h.sniCatalogEvaluatedAt(),
+	}, true
+}
+
+func (h *Handlers) writeSNIGrantError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, database.ErrSNIServerCandidateChanged):
+		h.JSONError(w, http.StatusConflict, "sni_candidate_changed", "The server address or catalog candidate changed; reload SNI workflow state")
+	case errors.Is(err, database.ErrSNIServerAuthorizationLimit):
+		h.JSONError(w, http.StatusConflict, "sni_authorization_limit", "The authorized scan inventory is full")
+	default:
+		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to store scan authorization")
+	}
+}
+
+// sniWorkflowCatalogCandidate resolves the named domain against the server's
+// retained country snapshot, refusing an unknown country or a domain that is
+// not an exact candidate of that snapshot.
+func (h *Handlers) sniWorkflowCatalogCandidate(w http.ResponseWriter, ctx context.Context, server *models.Server, domain string) (models.SNICatalogEntry, bool) {
+	country := h.sniWorkflowServerCountry(server)
+	if country == "" {
+		h.JSONError(w, http.StatusNotFound, "sni_candidate_not_found", "Server country is unknown; no retained catalog candidate can be authorized")
+		return models.SNICatalogEntry{}, false
+	}
+	entry, found, err := h.db.LookupSNICatalogEntry(ctx, country, domain)
+	if err != nil {
+		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read SNI catalog entry")
+		return models.SNICatalogEntry{}, false
+	}
+	if !found {
+		h.JSONError(w, http.StatusNotFound, "sni_candidate_not_found", "Domain is not a candidate in the retained country snapshot")
+		return models.SNICatalogEntry{}, false
+	}
+	return entry, true
+}
+
+func (h *Handlers) writeSNIWorkflowState(w http.ResponseWriter, ctx context.Context, server *models.Server) {
 	state, err := h.sniWorkflowState(ctx, server, sniCatalogDefaultLimit)
 	if err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read SNI workflow state")
@@ -249,52 +295,42 @@ func (h *Handlers) decodeSniAuthorizationDomain(w http.ResponseWriter, r *http.R
 // bounded to the current retained country snapshot in the existing catalog
 // order.
 func (h *Handlers) sniWorkflowState(ctx context.Context, server *models.Server, limit int) (sniWorkflowState, error) {
-	state := sniWorkflowState{
-		ServerName:     server.Name,
-		Country:        h.sniWorkflowServerCountry(server),
-		RefreshEnabled: h.sniCatalogRefreshEnabled(),
-		Candidates:     []sniWorkflowCandidate{},
-		Limit:          limit,
-	}
 	authorized, err := h.db.ListSNIServerAuthorizations(ctx, server.ID)
 	if err != nil {
 		return sniWorkflowState{}, err
 	}
-	state.Authorized = authorized
-	localSet := make(map[string]struct{}, len(authorized))
-	for _, record := range authorized {
-		localSet[record.Domain] = struct{}{}
-	}
+	globalDomains, globalErr := h.globalScanDomains()
+	effective, admissionErr := effectiveScanDomains(globalDomains, authorized)
 
-	globalDomains, globalOK := h.configuredAuthorizedScanDomains()
-	if !globalOK {
-		globalDomains = nil
+	state := sniWorkflowState{
+		ServerName:            server.Name,
+		Country:               h.sniWorkflowServerCountry(server),
+		RefreshEnabled:        h.sniCatalogRefreshEnabled(),
+		Candidates:            []sniWorkflowCandidate{},
+		Limit:                 limit,
+		Authorized:            authorized,
+		GlobalAuthorizedCount: len(globalDomains),
+		ScanEligible:          globalErr == nil && admissionErr == nil && len(effective) > 0,
 	}
-	globalSet := make(map[string]struct{}, len(globalDomains))
-	for _, domain := range globalDomains {
-		globalSet[domain] = struct{}{}
-	}
-	state.GlobalAuthorizedCount = len(globalDomains)
-	state.ScanEligible = len(authorized) > 0 || len(globalDomains) > 0
-
 	if state.Country == "" {
 		return state, nil
 	}
-	snapshots, err := h.db.GetSNICatalogSnapshots(ctx)
+	retained, entries, total, err := h.db.ReadSNICountryCatalog(ctx, state.Country, limit)
 	if err != nil {
 		return sniWorkflowState{}, err
-	}
-	var retained *models.SNICatalogSnapshot
-	for i := range snapshots {
-		if snapshots[i].Country == state.Country {
-			retained = &snapshots[i]
-			break
-		}
 	}
 	if retained == nil {
 		return state, nil
 	}
-	state.Snapshot = &sniWorkflowSnapshot{
+	state.Snapshot = h.sniWorkflowSnapshotView(*retained)
+	state.Total = total
+	state.Candidates = sniWorkflowCandidates(entries, authorized, globalDomains)
+	state.Count = len(state.Candidates)
+	return state, nil
+}
+
+func (h *Handlers) sniWorkflowSnapshotView(retained models.SNICatalogSnapshot) *sniWorkflowSnapshot {
+	return &sniWorkflowSnapshot{
 		Month:          retained.Snapshot,
 		Stale:          snicatalog.SnapshotStale(retained.Snapshot, h.sniCatalogEvaluatedAt()),
 		FreshnessKnown: snicatalog.ValidSnapshot(retained.Snapshot),
@@ -302,25 +338,24 @@ func (h *Handlers) sniWorkflowState(ctx context.Context, server *models.Server, 
 		ImportedAt:     retained.ImportedAt,
 		Attribution:    snicatalog.Attribution,
 	}
-	entries, total, err := h.db.SearchSNICatalog(ctx, "", state.Country, limit)
-	if err != nil {
-		return sniWorkflowState{}, err
-	}
-	state.Total = total
+}
+
+func sniWorkflowCandidates(entries []models.SNICatalogEntry, local []models.SNIServerAuthorization, global []string) []sniWorkflowCandidate {
+	candidates := make([]sniWorkflowCandidate, 0, len(entries))
 	for _, entry := range entries {
-		_, local := localSet[entry.Hostname]
-		_, global := globalSet[entry.Hostname]
-		state.Candidates = append(state.Candidates, sniWorkflowCandidate{
+		authorized := slices.ContainsFunc(local, func(record models.SNIServerAuthorization) bool {
+			return record.Domain == entry.Hostname
+		})
+		candidates = append(candidates, sniWorkflowCandidate{
 			Hostname:         entry.Hostname,
 			Origin:           entry.Origin,
 			PopularityBucket: entry.PopularityBucket,
 			Snapshot:         entry.Snapshot,
-			Authorized:       local,
-			GlobalAuthorized: global,
+			Authorized:       authorized,
+			GlobalAuthorized: slices.Contains(global, entry.Hostname),
 		})
 	}
-	state.Count = len(state.Candidates)
-	return state, nil
+	return candidates
 }
 
 // sniWorkflowServerCountry resolves the server's country from the existing
@@ -352,47 +387,4 @@ func (h *Handlers) sniWorkflowServerCountry(server *models.Server) string {
 		return ""
 	}
 	return country
-}
-
-// serverAuthorizedScanDomains returns this server's explicit persisted
-// authorization domains in deterministic order. They join the global
-// REALITY_SCAN_DOMAINS list at scan admission and in the evidence-cache scope.
-func (h *Handlers) serverAuthorizedScanDomains(ctx context.Context, serverID int64) ([]string, error) {
-	if h == nil || h.db == nil {
-		return nil, errors.New("scan authorization store unavailable")
-	}
-	records, err := h.db.ListSNIServerAuthorizations(ctx, serverID)
-	if err != nil {
-		return nil, err
-	}
-	domains := make([]string, 0, len(records))
-	for _, record := range records {
-		domains = append(domains, record.Domain)
-	}
-	return domains, nil
-}
-
-// effectiveAuthorizedScanDomains is the normalized union of the global
-// REALITY_SCAN_DOMAINS list and this server's explicit authorizations, which
-// is the effective admission set and evidence-scope identity.
-func (h *Handlers) effectiveAuthorizedScanDomains(ctx context.Context, server *models.Server) ([]string, bool) {
-	if server == nil {
-		return nil, false
-	}
-	global, ok := h.configuredAuthorizedScanDomains()
-	if !ok {
-		return nil, false
-	}
-	local, err := h.serverAuthorizedScanDomains(ctx, server.ID)
-	if err != nil {
-		return nil, false
-	}
-	combined := make([]string, 0, len(global)+len(local))
-	combined = append(combined, global...)
-	combined = append(combined, local...)
-	names, err := scanner.NormalizedAuthorizedTargets(combined)
-	if err != nil {
-		return nil, false
-	}
-	return names, true
 }

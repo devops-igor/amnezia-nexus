@@ -70,11 +70,12 @@ func scanDeploymentHost(raw string) (netip.Addr, string, bool) {
 }
 
 type sniEvidenceContextFields struct {
-	authorizedDomains  []string
-	excludedPrefixes   []string
-	sshEndpoint        string
-	sshUser            string
-	sshHostFingerprint string
+	authorizedDomains       []string
+	authorizationGeneration int64
+	excludedPrefixes        []string
+	sshEndpoint             string
+	sshUser                 string
+	sshHostFingerprint      string
 }
 
 // sniEvidenceNetworkContextValue is the single v3 network-context digest. The
@@ -82,17 +83,19 @@ type sniEvidenceContextFields struct {
 // changes only with the named admission and deployment-identity inputs.
 func sniEvidenceNetworkContextValue(fields sniEvidenceContextFields) (string, error) {
 	payload, err := json.Marshal(struct {
-		AuthorizedDomains  []string `json:"authorized_domains"`
-		ExcludedPrefixes   []string `json:"excluded_prefixes"`
-		SSHEndpoint        string   `json:"ssh_endpoint"`
-		SSHUser            string   `json:"ssh_user"`
-		SSHHostFingerprint string   `json:"ssh_host_fingerprint"`
+		AuthorizedDomains       []string `json:"authorized_domains"`
+		AuthorizationGeneration int64    `json:"authorization_generation,omitempty"`
+		ExcludedPrefixes        []string `json:"excluded_prefixes"`
+		SSHEndpoint             string   `json:"ssh_endpoint"`
+		SSHUser                 string   `json:"ssh_user"`
+		SSHHostFingerprint      string   `json:"ssh_host_fingerprint"`
 	}{
-		AuthorizedDomains:  sortedUniqueStrings(fields.authorizedDomains),
-		ExcludedPrefixes:   sortedUniqueStrings(fields.excludedPrefixes),
-		SSHEndpoint:        fields.sshEndpoint,
-		SSHUser:            fields.sshUser,
-		SSHHostFingerprint: fields.sshHostFingerprint,
+		AuthorizedDomains:       sortedUniqueStrings(fields.authorizedDomains),
+		AuthorizationGeneration: fields.authorizationGeneration,
+		ExcludedPrefixes:        sortedUniqueStrings(fields.excludedPrefixes),
+		SSHEndpoint:             fields.sshEndpoint,
+		SSHUser:                 fields.sshUser,
+		SSHHostFingerprint:      fields.sshHostFingerprint,
 	})
 	if err != nil {
 		return "", err
@@ -131,17 +134,13 @@ func (h *Handlers) sniEvidenceNetworkContext(ctx context.Context, server *models
 // the context unverified or returns the existing error.
 func (h *Handlers) sniEvidenceAdmissionFields(ctx context.Context, server *models.Server) (sniEvidenceContextFields, bool, error) {
 	var fields sniEvidenceContextFields
-	verified := true
-	// The effective authorized set is the global REALITY_SCAN_DOMAINS list plus
-	// this server's explicit authorizations, so authorizing or revoking a
-	// candidate selects a different scope key and stale-scope evidence is never
-	// reused.
-	effective, ok := h.effectiveAuthorizedScanDomains(ctx, server)
-	if ok {
-		fields.authorizedDomains = effective
-	} else {
-		verified = false
+	authorization, err := h.scanAuthorization(ctx, server.ID)
+	if err != nil && !errors.Is(err, scanner.ErrInvalidConfiguration) {
+		return fields, false, err
 	}
+	verified := err == nil
+	fields.authorizedDomains = authorization.domains
+	fields.authorizationGeneration = authorization.generation
 	deploymentIP, endpoint, identityVerified := scanServerScopeIdentity(server)
 	fields.sshEndpoint = endpoint
 	fields.sshUser = effectiveSSHUser(server.SSHUser)
@@ -174,18 +173,6 @@ func (h *Handlers) sniEvidenceHostFingerprint(ctx context.Context, serverID int6
 	}
 	fingerprint, ok := canonicalSSHHostFingerprint(stored)
 	return fingerprint, ok, nil
-}
-
-func (h *Handlers) configuredAuthorizedScanDomains() ([]string, bool) {
-	var configured []string
-	if h != nil && h.cfg != nil {
-		configured = scanConfigList(h.cfg.RealityScanDomains)
-	}
-	names, err := scanner.NormalizedAuthorizedTargets(configured)
-	if err != nil {
-		return nil, false
-	}
-	return names, true
 }
 
 // effectiveSSHUser is the SSH login the lane dials with: the configured user
