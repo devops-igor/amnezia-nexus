@@ -601,3 +601,22 @@ def test_country_suite_establishes_xray_free_baseline_before_scanning() -> None:
     for name, node in scanning.items():
         args = [arg.arg for arg in node.args.args]
         assert "xray_free_baseline" in args, f"{name} scans without the xray-free baseline"
+
+
+def test_country_suite_evidence_cache_expectations_match_evidence_eligibility() -> None:
+    """Failure-only scans assert 0 cache rows; positive compatible scans assert persistence."""
+    source = (REPO_ROOT / COUNTRY_SUITE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = {
+        node.name: ast.get_source_segment(source, node) or ""
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    failure = functions["test_permission_attestation_and_revocation_scan_admission"]
+    assert '["sni_evidence_cache"] == 0' in failure
+    assert '["sni_evidence_cache"] >= 1' not in failure
+    assert '"tls_failed", "transport_failure"' in failure
+    assert '"no_cached_evidence"' in failure
+    positive = functions["test_country_catalog_context_scan_admission_and_license_gate"]
+    assert 'persisted.get("cached") is True' in positive
+    assert '["sni_evidence_cache"] >= 1' in positive

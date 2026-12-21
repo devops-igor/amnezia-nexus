@@ -467,6 +467,8 @@ def test_country_catalog_context_scan_admission_and_license_gate(
     persisted = api_get(page, f"/api/servers/{sid}/reality/scan-evidence")
     assert persisted.get("cached") is True, persisted
     assert _row(persisted, OK_HOST)["compatibility"] == "compatible"
+    # The compatible, non-partial result is EvidenceEligible and was persisted.
+    assert _server_row(country_env, sid)["sni_evidence_cache"] >= 1
     _evidence_add(
         "country_context_and_scan",
         country=state["country"],
@@ -536,7 +538,12 @@ def test_permission_attestation_and_revocation_scan_admission(
     assert {row["domain"] for row in report["results"]} == {REFERENCE_HOST}, report
     row = _row(report, REFERENCE_HOST)
     assert (row["status"], row["compatibility"]) == ("tls_failed", "transport_failure"), row
-    assert _server_row(country_env, sid)["sni_evidence_cache"] >= 1
+    # EvidenceEligible persists only non-partial ok/compatible results, so a
+    # failure-only scan writes no evidence-cache row and exposes no cached row.
+    assert _server_row(country_env, sid)["sni_evidence_cache"] == 0
+    persisted = api_get(page, f"/api/servers/{sid}/reality/scan-evidence")
+    assert persisted.get("reason") == "no_cached_evidence", persisted
+    assert persisted.get("results") == [], persisted
 
     # Revoking removes both the visible grant and scan admission.
     revoked = _revoke(page, csrf_token, sid, REFERENCE_HOST)
