@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"html/template"
 	"io/fs"
 	"regexp"
@@ -929,7 +930,12 @@ func TestServerTemplateGoRenderingFailClosed(t *testing.T) {
 			return s[start:end]
 		},
 		"has_role": func(u any, roles ...string) bool { return true },
-		"upper":    strings.ToUpper,
+		"is_admin": func(u any) bool { return true },
+		"replace": func(s, old, new any) string {
+			return strings.ReplaceAll(fmt.Sprint(s), fmt.Sprint(old), fmt.Sprint(new))
+		},
+		"safe_html": func(s any) template.HTML { return template.HTML(fmt.Sprint(s)) },
+		"upper":     strings.ToUpper,
 		"slice": func(s string, start, end int) string {
 			if start >= len(s) {
 				return ""

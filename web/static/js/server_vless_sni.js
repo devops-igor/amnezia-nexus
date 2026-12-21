@@ -115,6 +115,7 @@ const VLESS_SNI_STATES = {
     all_rejected: { messageKey: 'sni_scan_state_results', selectable: false },
     inconclusive: { messageKey: 'sni_scan_state_inconclusive', selectable: false },
     stale: { messageKey: 'sni_scan_state_stale', selectable: false },
+    authorization_changed: { messageKey: 'sni_scan_state_authorization_changed', selectable: false },
     partial: { messageKey: 'sni_scan_state_results', selectable: true },
     complete: { messageKey: 'sni_scan_state_results', selectable: true },
 };
@@ -348,6 +349,15 @@ function vlessSniResultRow(result, selectable) {
     badge.textContent = vlessSniLabel(classMeta.labelKey);
     head.appendChild(badge);
 
+    // The scanner's own recommendation marker, shown as an explicit badge
+    // without changing ranking or selection.
+    if (result && result.recommended === true) {
+        const recommendedBadge = document.createElement('span');
+        recommendedBadge.className = 'badge badge-info sni-scan-recommended';
+        recommendedBadge.textContent = vlessSniLabel('recommended');
+        head.appendChild(recommendedBadge);
+    }
+
     const usable = vlessSniResultUsable(result);
     if (selectable && usable) {
         const useBtn = document.createElement('button');
@@ -465,6 +475,12 @@ function vlessSniRenderMeta(metaEl, report) {
 
 function vlessSniRenderActions(actionsEl, state) {
     actionsEl.textContent = '';
+    if (state === 'authorization_changed' && typeof vlessSniWorkflowAllowsScan === 'function' && !vlessSniWorkflowAllowsScan()) {
+        // Authorization changed and nothing is eligible to scan: the primary
+        // scan control is already disabled by the workflow panel, so a retry
+        // here would be an action that cannot run.
+        return;
+    }
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'btn btn-secondary btn-sm';
@@ -491,8 +507,11 @@ function vlessSniRender(state, options) {
     const metaEl = vlessSniEl('vlessScanMeta');
     const actionsEl = vlessSniEl('vlessScanActions');
     const resultsEl = vlessSniEl('vlessScanResults');
-    const scanBtn = vlessSniEl('vlessScanBtn');
-    if (scanBtn) scanBtn.disabled = (state === 'loading');
+    const scanBtn = vlessSniEl('vlessScanRunBtn');
+    if (scanBtn) {
+        scanBtn.disabled = (state === 'loading') ||
+            (typeof vlessSniWorkflowAllowsScan === 'function' && !vlessSniWorkflowAllowsScan());
+    }
 
     if (state === 'idle') {
         region.hidden = true;
@@ -670,6 +689,19 @@ function vlessSniDiscardReport() {
     vlessSniReport = null;
 }
 
+// Authorization changes invalidate the probe scope a report was measured under.
+// Clear the report and any choice made from it, keeping a deliberate manual
+// target, and show the authorization_changed state when evidence was visible.
+function vlessSniAuthorizationChanged() {
+    const region = vlessSniEl('vlessScanRegion');
+    const visible = region && !region.hidden && vlessSniState !== 'idle';
+    vlessSniRetireRequest();
+    vlessSniDiscardReport();
+    if (visible) {
+        vlessSniRender('authorization_changed', {});
+    }
+}
+
 function cancelVlessSniScan() {
     if (vlessSniState !== 'loading') return;
     vlessSniRetireRequest();
@@ -689,6 +721,9 @@ function resetVlessSniScanEvidence() {
 }
 
 async function startVlessSniScan() {
+    if (typeof vlessSniWorkflowAllowsScan === 'function' && !vlessSniWorkflowAllowsScan()) {
+        return;
+    }
     vlessSniRetireRequest();
     const seq = vlessSniRequestSeq;
     const controller = (typeof AbortController === 'function') ? new AbortController() : null;

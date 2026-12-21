@@ -206,8 +206,12 @@ func TestQRTemplateExecution(t *testing.T) {
 		"str":          func(v any) string { return fmt.Sprint(v) },
 		"proto_title":  func(p any) string { return fmt.Sprint(p) },
 		"is_installed": func(v any) bool { return true },
-		"format_time":  func(t any) string { return "" },
-		"lower":        func(s any) string { return strings.ToLower(fmt.Sprint(s)) },
+		"replace": func(s, old, new any) string {
+			return strings.ReplaceAll(fmt.Sprint(s), fmt.Sprint(old), fmt.Sprint(new))
+		},
+		"safe_html":   func(s any) template.HTML { return template.HTML(fmt.Sprint(s)) },
+		"format_time": func(t any) string { return "" },
+		"lower":       func(s any) string { return strings.ToLower(fmt.Sprint(s)) },
 		"is_admin": func(u any) bool {
 			if m, ok := u.(map[string]any); ok {
 				if r, ok := m["Role"].(string); ok {

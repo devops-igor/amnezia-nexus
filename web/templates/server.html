@@ -108,6 +108,41 @@
     .sni-scan-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); }
     .sni-scan-item-meta { color: var(--text-muted); }
     .sni-scan-item-reason { color: var(--text-secondary); }
+
+    /* Country-aware Find Best SNIs workflow panel (#1141). Page-local and
+       scoped under #vlessSniPanel so no shared control changes. The panel sits
+       inside the existing install dialog; its rules only wrap long translated
+       labels, hostnames, origins, URLs and notices at narrow widths and keep
+       the forced hidden attribute authoritative. */
+    #vlessSniPanel[hidden], #vlessSniPanel [hidden] { display: none !important; }
+    #vlessSniPanel { margin-block-end: var(--space-sm); padding: var(--space-sm); border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-input); font-size: 0.85rem; min-inline-size: 0; }
+    #vlessSniPanel .sni-workflow-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-xs); margin-block-end: var(--space-xs); }
+    #vlessSniPanel .sni-workflow-title { margin: 0; font-size: 0.95rem; color: var(--text-primary); overflow-wrap: anywhere; }
+    #vlessSniPanel .sni-workflow-catalog-link { overflow-wrap: anywhere; }
+    #vlessSniPanel .sni-workflow-section { margin-block-start: var(--space-sm); min-inline-size: 0; }
+    #vlessSniPanel .sni-workflow-subtitle { margin: 0 0 var(--space-xs); font-size: 0.85rem; color: var(--text-secondary); overflow-wrap: anywhere; }
+    #vlessSniPanel .sni-workflow-meta { display: flex; flex-direction: column; gap: 2px; margin-block-end: var(--space-xs); }
+    #vlessSniPanel .sni-workflow-line { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-xs); min-inline-size: 0; }
+    #vlessSniPanel .sni-workflow-label { color: var(--text-secondary); overflow-wrap: anywhere; }
+    #vlessSniPanel .sni-workflow-value { min-inline-size: 0; overflow-wrap: anywhere; unicode-bidi: isolate; }
+    #vlessSniPanel .sni-workflow-mono { font-family: monospace; }
+    #vlessSniPanel .sni-workflow-status { margin: 0 0 var(--space-xs); color: var(--text-secondary); overflow-wrap: anywhere; }
+    #vlessSniPanel .sni-workflow-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); margin-block-start: var(--space-xs); }
+    #vlessSniPanel .sni-workflow-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-xs); }
+    #vlessSniPanel .sni-scan-item { min-inline-size: 0; }
+    #vlessSniPanel .sni-scan-item-head { flex-wrap: wrap; }
+    #vlessSniPanel .sni-scan-item-head strong,
+    #vlessSniPanel .sni-scan-item-meta,
+    #vlessSniPanel .sni-scan-meta,
+    #vlessSniPanel .sni-scan-item-reason { min-inline-size: 0; overflow-wrap: anywhere; unicode-bidi: isolate; }
+    /* Required metadata inside the panel takes the secondary role rather than
+       the muted token, which is below 4.5:1 on card and input surfaces. */
+    #vlessSniPanel .sni-scan-meta,
+    #vlessSniPanel .sni-scan-item-meta { color: var(--text-secondary); }
+    #vlessSniPanel code { unicode-bidi: isolate; overflow-wrap: anywhere; }
+    #vlessSniPanel .settings-notice { overflow-wrap: anywhere; margin-block: 0 var(--space-xs); }
+    #vlessSniPanel .btn,
+    #vlessSniPanel .sni-workflow-catalog-link { max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; text-align: start; }
 </style>
 {{ end }}
 
@@ -367,18 +402,72 @@
                 <div class="form-group">
                     <label class="form-label" style="display:flex; justify-content:space-between; align-items:center;">
                         Camouflage SNI / Target
-                        <button type="button" class="btn btn-secondary btn-sm" id="vlessScanBtn" onclick="scanRealitySNI()">
-                            <svg class="icon" style="width:12px;height:12px;margin-right:4px;"><use href="#icon-search"></use></svg> Find Best SNIs
+                        {{ if is_admin .current_user }}
+                        <button type="button" class="btn btn-secondary btn-sm" id="vlessScanBtn" aria-expanded="false" aria-controls="vlessSniPanel">
+                            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-search"></use></svg> {{ _ "sni_find_btn" }}
                         </button>
+                        {{ end }}
                     </label>
                     <input class="form-input" type="text" id="installVlessSni" value="gateway.icloud.com" placeholder="e.g. gateway.icloud.com">
                     <div class="form-hint">{{ _ "sni_target_hint" }}</div>
-                    <div id="vlessScanRegion" class="sni-scan-region" hidden>
-                        <div id="vlessScanStatus" class="sni-scan-status" role="status" aria-live="polite"></div>
-                        <div id="vlessScanMeta" class="sni-scan-meta"></div>
-                        <div id="vlessScanActions" class="sni-scan-actions"></div>
-                        <ul id="vlessScanResults" class="sni-scan-results" aria-live="polite"></ul>
+                    {{ if is_admin .current_user }}
+                    <div id="vlessSniPanel" class="sni-workflow-panel" hidden data-state="closed" data-country-state="unknown" data-snapshot-state="none" data-refresh-enabled="false" data-scan-eligible="false">
+                        <div class="sni-workflow-header">
+                            <h3 id="vlessSniPanelTitle" class="sni-workflow-title" tabindex="-1">{{ _ "sni_find_btn" }}</h3>
+                            <a class="sni-workflow-catalog-link" href="/sni-catalog">{{ _ "nav_sni_catalog" }}</a>
+                        </div>
+                        <p id="vlessSniPanelStatus" class="sni-workflow-status" role="status" aria-live="polite" aria-atomic="true"></p>
+                        <div id="vlessSniLoadActions" class="sni-workflow-actions" hidden>
+                            <button type="button" class="btn btn-secondary btn-sm" id="vlessSniLoadRetryBtn">{{ _ "deploy_retry_btn" }}</button>
+                        </div>
+                        <p id="vlessSniRefreshStatus" class="sni-workflow-status" role="status" aria-live="polite" aria-atomic="true"></p>
+                        <p id="vlessSniRefreshError" class="settings-notice settings-notice-danger" role="alert" hidden></p>
+                        <div id="vlessSniContext" class="sni-workflow-context" hidden>
+                            <p class="sni-workflow-line"><span class="sni-workflow-label">{{ _ "sni_server_country_label" }}</span> <span id="vlessSniCountryValue" class="sni-workflow-value" dir="ltr"></span><span id="vlessSniCountryUnknown" class="sni-workflow-value" hidden>{{ _ "sni_server_country_unknown" }}</span></p>
+                            <p id="vlessSniReferenceNotice" class="settings-notice settings-notice-warning" dir="auto">{{ replace (_ "sni_catalog_reference_notice") "REALITY_SCAN_DOMAINS" `<code dir="ltr">REALITY_SCAN_DOMAINS</code>` | safe_html }}</p>
+                        </div>
+                        <section id="vlessSniSnapshotSection" class="sni-workflow-section" hidden aria-labelledby="vlessSniCandidatesHeading">
+                            <div class="sni-workflow-meta">
+                                <p class="sni-workflow-line"><span class="sni-workflow-label">{{ _ "sni_catalog_col_snapshot" }}</span> <span id="vlessSniSnapshotMonth" class="sni-workflow-value" dir="ltr"></span> <span id="vlessSniSnapshotFreshness" class="badge badge-secondary"></span></p>
+                                <p class="sni-workflow-line"><span class="sni-workflow-label">{{ _ "sni_catalog_col_provenance" }}</span> <span id="vlessSniSnapshotSource" class="sni-workflow-value sni-workflow-mono" dir="ltr"></span> <time id="vlessSniSnapshotImported" class="sni-workflow-value" dir="ltr"></time></p>
+                                <p class="sni-workflow-line"><span class="sni-workflow-label">{{ _ "sni_catalog_attribution_label" }}</span> <span id="vlessSniAttribution" class="sni-workflow-value" dir="auto"></span></p>
+                            </div>
+                            <p id="vlessSniStaleNotice" class="settings-notice settings-notice-warning" hidden>{{ _ "sni_catalog_stale_notice" }}</p>
+                            <p id="vlessSniSummary" class="form-hint" role="status" aria-live="polite" aria-atomic="true"></p>
+                            <h4 id="vlessSniCandidatesHeading" class="sni-workflow-subtitle">{{ _ "sni_catalog_table_label" }}</h4>
+                            <ul id="vlessSniCandidates" class="sni-workflow-list" aria-labelledby="vlessSniCandidatesHeading"></ul>
+                            <p id="vlessSniNoCandidates" class="form-hint" hidden>{{ _ "sni_server_no_candidates" }}</p>
+                        </section>
+                        <section id="vlessSniNoSnapshot" class="sni-workflow-section" hidden>
+                            <h4 class="sni-workflow-subtitle">{{ _ "sni_catalog_empty_no_snapshot_title" }}</h4>
+                            <p id="vlessSniNoSnapshotDesc" class="form-hint"></p>
+                            <p id="vlessSniRefreshDisabled" class="form-hint" hidden>{{ replace (_ "sni_server_refresh_disabled") "SNI_CATALOG_REFRESH_ENABLED=true" `<code dir="ltr">SNI_CATALOG_REFRESH_ENABLED=true</code>` | safe_html }}</p>
+                            <div class="sni-workflow-actions">
+                                <button type="button" class="btn btn-secondary btn-sm" id="vlessSniRefreshBtn" hidden disabled>{{ _ "sni_server_refresh_btn" }}</button>
+                                <span class="spinner hidden" id="vlessSniRefreshSpinner" aria-hidden="true"></span>
+                            </div>
+                        </section>
+                        <section id="vlessSniAuthorizedSection" class="sni-workflow-section" hidden>
+                            <h4 id="vlessSniAuthHeading" class="sni-workflow-subtitle" tabindex="-1">{{ _ "sni_auth_section_heading" }}</h4>
+                            <ul id="vlessSniAuthorized" class="sni-workflow-list" aria-labelledby="vlessSniAuthHeading" hidden></ul>
+                            <p id="vlessSniAuthEmpty" class="form-hint" hidden></p>
+                            <p id="vlessSniAuthStatus" class="sni-workflow-status" role="status" aria-live="polite" aria-atomic="true"></p>
+                            <p id="vlessSniAuthError" class="settings-notice settings-notice-danger" role="alert" hidden></p>
+                        </section>
+                        <div id="vlessSniScanBlock" class="sni-workflow-section" hidden>
+                            <div class="sni-workflow-actions">
+                                <button type="button" class="btn btn-primary btn-sm" id="vlessScanRunBtn">{{ _ "sni_scan_authorized_btn" }}</button>
+                            </div>
+                            <p id="vlessScanScopeHint" class="form-hint">{{ replace (_ "sni_scan_scope_hint") "REALITY_SCAN_DOMAINS" `<code dir="ltr">REALITY_SCAN_DOMAINS</code>` | safe_html }}</p>
+                            <div id="vlessScanRegion" class="sni-scan-region" hidden>
+                                <div id="vlessScanStatus" class="sni-scan-status" role="status" aria-live="polite"></div>
+                                <div id="vlessScanMeta" class="sni-scan-meta"></div>
+                                <div id="vlessScanActions" class="sni-scan-actions"></div>
+                                <ul id="vlessScanResults" class="sni-scan-results" aria-live="polite"></ul>
+                            </div>
+                        </div>
                     </div>
+                    {{ end }}
                 </div>
                 <div class="form-group">
                     <label class="form-label">Flow / Obfuscation</label>
@@ -599,6 +688,9 @@
 <script src="{{ asset_url "/static/js/server_vless_sni.js" }}"></script>
 <script src="{{ asset_url "/static/js/server_actions.js" }}"></script>
 <script src="{{ asset_url "/static/js/server_telemetry.js" }}"></script>
+{{ if is_admin .current_user }}
+<script src="{{ asset_url "/static/js/server_sni_workflow.js" }}"></script>
+{{ end }}
 <script>
     // Server Page Telemetry Bootstrap
     const SERVER_ID = {{ .server_id }};
