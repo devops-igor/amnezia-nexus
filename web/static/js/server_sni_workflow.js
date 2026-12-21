@@ -947,15 +947,16 @@
         return !authInFlight && !!state && state.scan_eligible === true;
     }
 
-    // True while a grant mutation ended without an authoritative grant view.
-    // A report and a choice made from it were measured under the grant view the
-    // panel last published, so while the outcome is unconfirmed that consent is
-    // temporarily unusable for Install instead of being erased: a winning read
-    // that proves the grants unchanged restores it, while a changed grant,
-    // terminal read failure or collapse still retires the report. A deliberate
-    // manual target does not depend on the published grant view.
+    // True while a grant mutation is dispatched or ended without an
+    // authoritative grant view. A report and a choice made from it were
+    // measured under the grant view the panel last published, so from the
+    // confirmed POST dispatch through settlement that consent is temporarily
+    // unusable for Install instead of being erased: a winning read that proves
+    // the grants unchanged restores it, while a changed grant, terminal read
+    // failure or collapse still retires the report. A deliberate manual target
+    // does not depend on the published grant view.
     function reportConsentBlocked() {
-        return authorizationUnconfirmed;
+        return authInFlight || authorizationUnconfirmed;
     }
 
     root.initSniWorkflow = initSniWorkflow;
