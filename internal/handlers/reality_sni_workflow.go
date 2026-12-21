@@ -65,7 +65,8 @@ type sniWorkflowState struct {
 }
 
 type sniAuthorizationRequest struct {
-	Domain string `json:"domain"`
+	Domain              string `json:"domain"`
+	PermissionConfirmed bool   `json:"permission_confirmed"`
 }
 
 // RealitySNIWorkflowHandler handles GET /api/servers/{server_id}/reality/sni-workflow.
@@ -104,21 +105,27 @@ func (h *Handlers) RealitySNIWorkflowHandler(w http.ResponseWriter, r *http.Requ
 }
 
 // AuthorizeRealitySNIDomainHandler handles
-// POST /api/servers/{server_id}/reality/sni-authorizations {domain}.
+// POST /api/servers/{server_id}/reality/sni-authorizations
+// {domain, permission_confirmed}.
 //
-// It persists exactly one explicit authorization for the named candidate of
-// the server's retained country snapshot, with that snapshot's provenance.
-// It does not probe, scan, authorize any other domain, change the server's
-// SNI target or enable catalog refresh. An already authorized domain is
-// idempotent and keeps its original record. The response is the authoritative
-// updated workflow state.
+// It requires the operator's explicit permission attestation: a missing or
+// false permission_confirmed is refused with a typed 400 error and persists
+// nothing. It persists exactly one explicit authorization for the named
+// candidate of the server's retained country snapshot, with that snapshot's
+// provenance, the server's current host and verified SSH host fingerprint, and
+// the attestation marker. It does not probe, scan, authorize any other domain,
+// change the server's SNI target or enable catalog refresh. An already active
+// grant is idempotent and keeps its original record; a stale grant (legacy
+// unattested row or one bound to a previous host/fingerprint) is replaced and
+// advances the generation. The response is the authoritative updated workflow
+// state.
 func (h *Handlers) AuthorizeRealitySNIDomainHandler(w http.ResponseWriter, r *http.Request) {
 	if !h.requireSNICatalogAdmin(w, r) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), sniWorkflowWriteTimeout)
 	defer cancel()
-	server, domain, ok := h.sniWorkflowRequestServer(w, r, ctx)
+	server, domain, ok := h.sniWorkflowRequestServer(w, r, ctx, true)
 	if !ok {
 		return
 	}
@@ -132,11 +139,15 @@ func (h *Handlers) AuthorizeRealitySNIDomainHandler(w http.ResponseWriter, r *ht
 		return
 	}
 	h.audit(r, "server.reality_sni_authorize", map[string]any{
-		"server_id": server.ID,
-		"domain":    record.Domain,
-		"country":   record.Country,
-		"snapshot":  record.Snapshot,
-		"created":   created,
+		"server_id":            server.ID,
+		"domain":               record.Domain,
+		"country":              record.Country,
+		"snapshot":             record.Snapshot,
+		"server_host":          record.ServerHost,
+		"host_fingerprint":     record.HostFingerprint,
+		"permission_confirmed": record.PermissionConfirmed,
+		"authorized_at":        record.AuthorizedAt.UTC().Format(time.RFC3339),
+		"created":              created,
 	})
 	h.writeSNIWorkflowState(w, ctx, server)
 }
@@ -154,7 +165,7 @@ func (h *Handlers) RevokeRealitySNIDomainHandler(w http.ResponseWriter, r *http.
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), sniWorkflowWriteTimeout)
 	defer cancel()
-	server, domain, ok := h.sniWorkflowRequestServer(w, r, ctx)
+	server, domain, ok := h.sniWorkflowRequestServer(w, r, ctx, false)
 	if !ok {
 		return
 	}
@@ -172,16 +183,23 @@ func (h *Handlers) RevokeRealitySNIDomainHandler(w http.ResponseWriter, r *http.
 }
 
 // sniWorkflowRequestServer parses the server id, validates the named domain
-// from the request body and loads the server row. It writes the error
-// response itself and reports false when any step fails.
-func (h *Handlers) sniWorkflowRequestServer(w http.ResponseWriter, r *http.Request, ctx context.Context) (*models.Server, string, bool) {
+// and permission attestation from the request body and loads the server row.
+// requireAttestation is true only for authorization: a missing or false
+// permission_confirmed is refused with a typed 400 error before any server
+// lookup or write. It writes the error response itself and reports false when
+// any step fails.
+func (h *Handlers) sniWorkflowRequestServer(w http.ResponseWriter, r *http.Request, ctx context.Context, requireAttestation bool) (*models.Server, string, bool) {
 	serverID, err := parseServerID(r)
 	if err != nil {
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
 		return nil, "", false
 	}
-	domain, ok := h.decodeSniAuthorizationDomain(w, r)
+	req, ok := h.decodeSniAuthorizationRequest(w, r)
 	if !ok {
+		return nil, "", false
+	}
+	if requireAttestation && !req.PermissionConfirmed {
+		h.JSONError(w, http.StatusBadRequest, "permission_attestation_required", "Confirm that you have permission from the domain owner before authorizing a scan target")
 		return nil, "", false
 	}
 	server, err := h.db.GetServer(ctx, serverID)
@@ -189,11 +207,14 @@ func (h *Handlers) sniWorkflowRequestServer(w http.ResponseWriter, r *http.Reque
 		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
 		return nil, "", false
 	}
-	return server, domain, true
+	return server, req.Domain, true
 }
 
 // sniWorkflowGrantRequest checks the client-facing preconditions. The store
-// rechecks catalog membership, server address and capacity before committing.
+// rechecks catalog membership, server host, verified fingerprint and capacity
+// before committing. The handler loads the current verified SSH host
+// fingerprint; an absent known_hosts row records an empty fingerprint so a
+// later fingerprint change still requires re-authorization.
 func (h *Handlers) sniWorkflowGrantRequest(w http.ResponseWriter, ctx context.Context, server *models.Server, domain string) (database.SNIServerAuthorizationRequest, bool) {
 	if _, err := scanner.NormalizedAuthorizedTargets([]string{domain}); err != nil {
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Domain is not a supported scan hostname")
@@ -208,16 +229,23 @@ func (h *Handlers) sniWorkflowGrantRequest(w http.ResponseWriter, ctx context.Co
 		h.JSONError(w, http.StatusConflict, "invalid_authorized_inventory", "The configured global scan inventory is invalid")
 		return database.SNIServerAuthorizationRequest{}, false
 	}
+	fingerprint, err := h.db.GetKnownHostFingerprint(ctx, server.ID)
+	if err != nil {
+		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read server host fingerprint")
+		return database.SNIServerAuthorizationRequest{}, false
+	}
 	return database.SNIServerAuthorizationRequest{
-		ServerID: server.ID, ServerHost: server.Host, Domain: domain, Country: entry.Country, Snapshot: entry.Snapshot,
+		ServerID: server.ID, ServerHost: server.Host, HostFingerprint: fingerprint,
+		Domain: domain, Country: entry.Country, Snapshot: entry.Snapshot,
 		GlobalDomains: global, MaxTargets: scanner.MaxCandidates, AuthorizedAt: h.sniCatalogEvaluatedAt(),
+		PermissionConfirmed: true,
 	}, true
 }
 
 func (h *Handlers) writeSNIGrantError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, database.ErrSNIServerCandidateChanged):
-		h.JSONError(w, http.StatusConflict, "sni_candidate_changed", "The server address or catalog candidate changed; reload SNI workflow state")
+		h.JSONError(w, http.StatusConflict, "sni_candidate_changed", "The server host, verified SSH fingerprint or catalog candidate changed; reload SNI workflow state")
 	case errors.Is(err, database.ErrSNIServerAuthorizationLimit):
 		h.JSONError(w, http.StatusConflict, "sni_authorization_limit", "The authorized scan inventory is full")
 	default:
@@ -255,45 +283,47 @@ func (h *Handlers) writeSNIWorkflowState(w http.ResponseWriter, ctx context.Cont
 	h.JSON(w, http.StatusOK, state)
 }
 
-func (h *Handlers) decodeSniAuthorizationDomain(w http.ResponseWriter, r *http.Request) (string, bool) {
+func (h *Handlers) decodeSniAuthorizationRequest(w http.ResponseWriter, r *http.Request) (sniAuthorizationRequest, bool) {
 	if r.Body == nil || r.Body == http.NoBody {
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid request body")
-		return "", false
+		return sniAuthorizationRequest{}, false
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, sniWorkflowMaxBody))
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge):
 		h.JSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body is too large")
-		return "", false
+		return sniAuthorizationRequest{}, false
 	case err != nil:
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid request body")
-		return "", false
+		return sniAuthorizationRequest{}, false
 	}
 	var req sniAuthorizationRequest
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid request body")
-		return "", false
+		return sniAuthorizationRequest{}, false
 	}
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid request body")
-		return "", false
+		return sniAuthorizationRequest{}, false
 	}
 	domain, err := snicatalog.NormalizeHostname(req.Domain)
 	if err != nil {
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "domain must be a valid DNS hostname (no IP literal, URL, port or credentials)")
-		return "", false
+		return sniAuthorizationRequest{}, false
 	}
-	return domain, true
+	req.Domain = domain
+	return req, true
 }
 
 // sniWorkflowState assembles the server-scoped workflow read model from
-// retained state. authorized lists every persisted per-server record even when
-// the server's country or the retained snapshot changed, while candidates are
-// bounded to the current retained country snapshot in the existing catalog
-// order.
+// retained state. authorized lists only the active per-server records (stored
+// host and verified fingerprint match the current server and the permission
+// attestation is present); stale grants are hidden until explicit
+// re-authorization replaces them. Candidates are bounded to the current
+// retained country snapshot in the existing catalog order.
 func (h *Handlers) sniWorkflowState(ctx context.Context, server *models.Server, limit int) (sniWorkflowState, error) {
 	authorized, err := h.db.ListSNIServerAuthorizations(ctx, server.ID)
 	if err != nil {

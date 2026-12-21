@@ -64,7 +64,8 @@ func TestSNIServerAuthorizationsAuthorizeRevokeAndProvenance(t *testing.T) {
 	}
 	grant := func(id int64, domain, country, month string, at time.Time) (models.SNIServerAuthorization, bool, error) {
 		return db.AuthorizeSNIServerDomain(ctx, SNIServerAuthorizationRequest{
-			ServerID: id, ServerHost: "192.0.2.10", Domain: domain, Country: country, Snapshot: month, MaxTargets: 32, AuthorizedAt: at,
+			ServerID: id, ServerHost: "192.0.2.10", Domain: domain, Country: country, Snapshot: month,
+			MaxTargets: 32, AuthorizedAt: at, PermissionConfirmed: true,
 		})
 	}
 
@@ -76,7 +77,8 @@ func TestSNIServerAuthorizationsAuthorizeRevokeAndProvenance(t *testing.T) {
 		t.Fatal("first authorization reported created=false")
 	}
 	if record.ServerID != serverA || record.Domain != "mail.ru" || record.Country != "ru" ||
-		record.Snapshot != "202611" || !record.AuthorizedAt.Equal(firstAt) {
+		record.Snapshot != "202611" || !record.AuthorizedAt.Equal(firstAt) ||
+		record.ServerHost != "192.0.2.10" || record.HostFingerprint != "" || !record.PermissionConfirmed {
 		t.Fatalf("authorized record = %+v", record)
 	}
 
@@ -183,7 +185,7 @@ func TestSNIServerAuthorizationsRefuseStaleCandidateAndHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := SNIServerAuthorizationRequest{ServerID: serverID, ServerHost: "192.0.2.10", Domain: "mail.ru",
-		Country: "ru", Snapshot: "202611", MaxTargets: 32, AuthorizedAt: at}
+		Country: "ru", Snapshot: "202611", MaxTargets: 32, AuthorizedAt: at, PermissionConfirmed: true}
 	if _, _, err := db.AuthorizeSNIServerDomain(ctx, req); !errors.Is(err, ErrSNIServerCandidateChanged) {
 		t.Fatalf("authorize from replaced snapshot: %v", err)
 	}
@@ -220,7 +222,8 @@ func TestSNIServerAuthorizationsMigrationAndCascade(t *testing.T) {
 		t.Fatalf("migrate sni server authorizations: %v", err)
 	}
 	if _, _, err := db.AuthorizeSNIServerDomain(ctx, SNIServerAuthorizationRequest{
-		ServerID: serverID, ServerHost: "192.0.2.10", Domain: "mail.ru", Country: "ru", Snapshot: "202611", MaxTargets: 32, AuthorizedAt: at,
+		ServerID: serverID, ServerHost: "192.0.2.10", Domain: "mail.ru", Country: "ru", Snapshot: "202611",
+		MaxTargets: 32, AuthorizedAt: at, PermissionConfirmed: true,
 	}); err != nil {
 		t.Fatalf("authorize after migration: %v", err)
 	}
@@ -242,5 +245,237 @@ func TestSNIServerAuthorizationsMigrationAndCascade(t *testing.T) {
 	}
 	if len(records) != 0 {
 		t.Fatalf("authorizations survived server delete: %+v", records)
+	}
+}
+
+func seedSNIAuthorizationCatalog(t *testing.T, db *DB, domains ...string) time.Time {
+	t.Helper()
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	entries := make([]models.SNICatalogEntry, 0, len(domains))
+	for _, domain := range domains {
+		entries = append(entries, sniCatalogEntry("ru", domain, 1000))
+	}
+	if err := db.ReplaceSNICatalogSnapshot(t.Context(), sniCatalogSnapshot("ru", "202611", at, len(entries)), entries); err != nil {
+		t.Fatal(err)
+	}
+	return at
+}
+
+func TestSNIServerAuthorizationRequiresPermissionAttestation(t *testing.T) {
+	db, _ := setupTestDB(t)
+	ctx := t.Context()
+	serverID := createAuthorizationTestServer(t, db, "attestation-server")
+	at := seedSNIAuthorizationCatalog(t, db, "mail.ru")
+	req := SNIServerAuthorizationRequest{
+		ServerID: serverID, ServerHost: "192.0.2.10", Domain: "mail.ru", Country: "ru",
+		Snapshot: "202611", MaxTargets: 32, AuthorizedAt: at,
+	}
+
+	// Missing/false attestation is refused before any row or generation exists.
+	if _, created, err := db.AuthorizeSNIServerDomain(ctx, req); !errors.Is(err, ErrSNIServerAuthorizationInvalid) || created {
+		t.Fatalf("unattested authorize = created=%v err=%v, want invalid refusal", created, err)
+	}
+	if rows, generation, err := db.SNIServerAuthorizations(ctx, serverID); err != nil || len(rows) != 0 || generation != 0 {
+		t.Fatalf("unattested authorize changed state: %+v generation %d err %v", rows, generation, err)
+	}
+
+	// Missing host is refused explicitly.
+	req.PermissionConfirmed = true
+	req.ServerHost = ""
+	if _, _, err := db.AuthorizeSNIServerDomain(ctx, req); !errors.Is(err, ErrSNIServerAuthorizationInvalid) {
+		t.Fatalf("authorize without server host = %v, want ErrSNIServerAuthorizationInvalid", err)
+	}
+
+	// Explicit attestation succeeds and is recorded.
+	req.ServerHost = "192.0.2.10"
+	record, created, err := db.AuthorizeSNIServerDomain(ctx, req)
+	if err != nil || !created || !record.PermissionConfirmed || record.ServerHost != "192.0.2.10" {
+		t.Fatalf("attested authorize = %+v created=%v err=%v", record, created, err)
+	}
+}
+
+func TestSNIServerAuthorizationBindsHostAndFingerprint(t *testing.T) {
+	db, _ := setupTestDB(t)
+	ctx := t.Context()
+	serverA := createAuthorizationTestServer(t, db, "bound-a")
+	serverB := createAuthorizationTestServer(t, db, "bound-b")
+	serverC := createAuthorizationTestServer(t, db, "bound-c")
+	at := seedSNIAuthorizationCatalog(t, db, "mail.ru")
+	if err := db.SaveKnownHostFingerprint(ctx, serverA, "SHA256:aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveKnownHostFingerprint(ctx, serverB, "SHA256:bbb"); err != nil {
+		t.Fatal(err)
+	}
+	grant := func(serverID int64, host, fingerprint string) (models.SNIServerAuthorization, bool, error) {
+		return db.AuthorizeSNIServerDomain(ctx, SNIServerAuthorizationRequest{
+			ServerID: serverID, ServerHost: host, HostFingerprint: fingerprint, Domain: "mail.ru",
+			Country: "ru", Snapshot: "202611", MaxTargets: 32, AuthorizedAt: at, PermissionConfirmed: true,
+		})
+	}
+	active := func(serverID int64) ([]models.SNIServerAuthorization, int64) {
+		t.Helper()
+		rows, generation, err := db.SNIServerAuthorizations(ctx, serverID)
+		if err != nil {
+			t.Fatalf("read active grants for %d: %v", serverID, err)
+		}
+		return rows, generation
+	}
+
+	if _, created, err := grant(serverA, "192.0.2.10", "SHA256:aaa"); err != nil || !created {
+		t.Fatalf("grant server-a: created=%v err=%v", created, err)
+	}
+	if _, created, err := grant(serverB, "192.0.2.10", "SHA256:bbb"); err != nil || !created {
+		t.Fatalf("grant server-b: created=%v err=%v", created, err)
+	}
+	if rows, generation := active(serverA); len(rows) != 1 || rows[0].HostFingerprint != "SHA256:aaa" || generation != 1 {
+		t.Fatalf("server-a initial active = %+v generation %d", rows, generation)
+	}
+
+	// Host change deactivates the old grant without deleting it; another
+	// server's grant is unaffected.
+	if err := db.UpdateServer(ctx, serverA, map[string]any{"host": "192.0.2.11"}); err != nil {
+		t.Fatal(err)
+	}
+	if rows, generation := active(serverA); len(rows) != 0 || generation != 1 {
+		t.Fatalf("server-a active after host change = %+v generation %d, want none/1", rows, generation)
+	}
+	if rows, generation := active(serverB); len(rows) != 1 || generation != 1 {
+		t.Fatalf("server-b active after server-a host change = %+v generation %d", rows, generation)
+	}
+	if _, _, err := grant(serverA, "192.0.2.10", "SHA256:aaa"); !errors.Is(err, ErrSNIServerCandidateChanged) {
+		t.Fatalf("stale-host authorize error = %v, want ErrSNIServerCandidateChanged", err)
+	}
+	if rows, generation := active(serverA); len(rows) != 0 || generation != 1 {
+		t.Fatalf("stale-host refusal changed state: %+v generation %d", rows, generation)
+	}
+
+	// Explicit re-authorization replaces the stale row and advances generation.
+	replaced, created, err := grant(serverA, "192.0.2.11", "SHA256:aaa")
+	if err != nil || !created || replaced.ServerHost != "192.0.2.11" {
+		t.Fatalf("re-authorize server-a after host change = %+v created=%v err=%v", replaced, created, err)
+	}
+	if rows, generation := active(serverA); len(rows) != 1 || rows[0].ServerHost != "192.0.2.11" || generation != 2 {
+		t.Fatalf("server-a active after host re-auth = %+v generation %d", rows, generation)
+	}
+
+	// A verified fingerprint change also deactivates the grant until re-auth.
+	if err := db.SaveKnownHostFingerprint(ctx, serverA, "SHA256:ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, generation := active(serverA); len(rows) != 0 || generation != 2 {
+		t.Fatalf("server-a active after fingerprint change = %+v generation %d", rows, generation)
+	}
+	if _, _, err := grant(serverA, "192.0.2.11", "SHA256:aaa"); !errors.Is(err, ErrSNIServerCandidateChanged) {
+		t.Fatalf("stale-fingerprint authorize error = %v, want ErrSNIServerCandidateChanged", err)
+	}
+	if rows, generation := active(serverA); len(rows) != 0 || generation != 2 {
+		t.Fatalf("stale-fingerprint refusal changed state: %+v generation %d", rows, generation)
+	}
+	replaced, created, err = grant(serverA, "192.0.2.11", "SHA256:ccc")
+	if err != nil || !created || replaced.HostFingerprint != "SHA256:ccc" {
+		t.Fatalf("re-authorize server-a after fingerprint change = %+v created=%v err=%v", replaced, created, err)
+	}
+	if rows, generation := active(serverA); len(rows) != 1 || rows[0].HostFingerprint != "SHA256:ccc" || generation != 3 {
+		t.Fatalf("server-a active after fingerprint re-auth = %+v generation %d", rows, generation)
+	}
+
+	// A server with no known fingerprint binds the host with an empty
+	// fingerprint; a later fingerprint still requires re-authorization.
+	if _, created, err := grant(serverC, "192.0.2.10", ""); err != nil || !created {
+		t.Fatalf("grant server-c without fingerprint: created=%v err=%v", created, err)
+	}
+	if rows, generation := active(serverC); len(rows) != 1 || rows[0].HostFingerprint != "" || generation != 1 {
+		t.Fatalf("server-c active without fingerprint = %+v generation %d", rows, generation)
+	}
+	if err := db.SaveKnownHostFingerprint(ctx, serverC, "SHA256:ddd"); err != nil {
+		t.Fatal(err)
+	}
+	if rows, generation := active(serverC); len(rows) != 0 || generation != 1 {
+		t.Fatalf("server-c active after later fingerprint = %+v generation %d", rows, generation)
+	}
+	if _, _, err := grant(serverC, "192.0.2.10", ""); !errors.Is(err, ErrSNIServerCandidateChanged) {
+		t.Fatalf("empty-fingerprint authorize after known fingerprint = %v", err)
+	}
+	if _, created, err := grant(serverC, "192.0.2.10", "SHA256:ddd"); err != nil || !created {
+		t.Fatalf("re-authorize server-c with fingerprint: created=%v err=%v", created, err)
+	}
+	if rows, generation := active(serverC); len(rows) != 1 || rows[0].HostFingerprint != "SHA256:ddd" || generation != 2 {
+		t.Fatalf("server-c active after fingerprint re-auth = %+v generation %d", rows, generation)
+	}
+}
+
+func TestSNIServerAuthorizationMigrationAddsColumnsAndDeactivatesLegacyRows(t *testing.T) {
+	db, _ := setupTestDB(t)
+	ctx := t.Context()
+	serverID := createAuthorizationTestServer(t, db, "legacy-server")
+	at := seedSNIAuthorizationCatalog(t, db, "mail.ru")
+
+	// Simulate the pre-attestation/pre-host-binding schema with a legacy row.
+	if _, err := db.sqlDB.ExecContext(ctx, `DROP TABLE sni_server_authorizations`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sqlDB.ExecContext(ctx, `DROP TABLE sni_server_authorization_generations`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sqlDB.ExecContext(ctx, `CREATE TABLE sni_server_authorizations (
+		server_id INTEGER NOT NULL, domain TEXT NOT NULL, country TEXT NOT NULL, snapshot TEXT NOT NULL,
+		authorized_at TEXT NOT NULL, PRIMARY KEY (server_id, domain),
+		FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sqlDB.ExecContext(ctx, `CREATE TABLE sni_server_authorization_generations (
+		server_id INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE, generation INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sqlDB.ExecContext(ctx, `INSERT INTO sni_server_authorizations (server_id, domain, country, snapshot, authorized_at)
+		VALUES (?, 'mail.ru', 'ru', '202611', ?)`, serverID, formatTime(at)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sqlDB.ExecContext(ctx, `INSERT INTO sni_server_authorization_generations (server_id, generation) VALUES (?, 1)`, serverID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.migrateSNIServerAuthorizations(ctx); err != nil {
+		t.Fatalf("migrate legacy authorization table: %v", err)
+	}
+	if err := db.migrateSNIServerAuthorizations(ctx); err != nil {
+		t.Fatalf("repeat migrate legacy authorization table: %v", err)
+	}
+	// The legacy row is preserved but inactive: no stored attestation and no
+	// bound host/fingerprint, so it must not appear authorized.
+	rows, generation, err := db.SNIServerAuthorizations(ctx, serverID)
+	if err != nil || len(rows) != 0 || generation != 1 {
+		t.Fatalf("legacy row active after migration: %+v generation %d err %v", rows, generation, err)
+	}
+	var host, fingerprint string
+	var confirmed int
+	if err := db.sqlDB.QueryRowContext(ctx, `SELECT server_host, host_fingerprint, permission_confirmed
+		FROM sni_server_authorizations WHERE server_id = ? AND domain = 'mail.ru'`, serverID).
+		Scan(&host, &fingerprint, &confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if host != "" || fingerprint != "" || confirmed != 0 {
+		t.Fatalf("legacy row defaults = host %q fingerprint %q confirmed %d", host, fingerprint, confirmed)
+	}
+
+	// Explicit re-confirmation replaces the legacy row and advances generation.
+	record, created, err := db.AuthorizeSNIServerDomain(ctx, SNIServerAuthorizationRequest{
+		ServerID: serverID, ServerHost: "192.0.2.10", HostFingerprint: "", Domain: "mail.ru",
+		Country: "ru", Snapshot: "202611", MaxTargets: 32, AuthorizedAt: at, PermissionConfirmed: true,
+	})
+	if err != nil || !created || !record.PermissionConfirmed {
+		t.Fatalf("re-confirm legacy row = %+v created=%v err=%v", record, created, err)
+	}
+	rows, generation, err = db.SNIServerAuthorizations(ctx, serverID)
+	if err != nil || len(rows) != 1 || generation != 2 {
+		t.Fatalf("active after legacy re-confirm = %+v generation %d err %v", rows, generation, err)
+	}
+	var count int
+	if err := db.sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sni_server_authorizations WHERE server_id = ?`, serverID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("legacy re-confirm row count = %d, want 1", count)
 	}
 }

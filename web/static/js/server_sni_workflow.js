@@ -683,9 +683,14 @@
         setAuthStatus('');
         syncActions();
         var endpoint = def.path === 'revoke' ? 'sni-authorizations/revoke' : 'sni-authorizations';
+        var body = { domain: domain };
+        // The operator's confirmation dialog is the explicit permission
+        // attestation: only the confirmed authorize path sends it, never a
+        // default, a load or an automatic action.
+        if (action === 'authorize') body.permission_confirmed = true;
         var payload;
         try {
-            payload = await root.API.post(apiPath(endpoint), { domain: domain }, { silent: true });
+            payload = await root.API.post(apiPath(endpoint), body, { silent: true });
         } catch (err) {
             authInFlight = false;
             authorizationUnconfirmed = true;

@@ -129,7 +129,7 @@ func TestSNIWorkflow_RBACAndCSRF(t *testing.T) {
 	}
 
 	// CSRF: a POST without the double-submit token is refused before any write.
-	w = serve(newReq(http.MethodPost, authorizeURL, `{"domain":"example.com"}`, models.RoleAdmin, false))
+	w = serve(newReq(http.MethodPost, authorizeURL, `{"domain":"example.com","permission_confirmed":true}`, models.RoleAdmin, false))
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "CSRF") {
 		t.Fatalf("authorize without CSRF status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -148,7 +148,7 @@ func TestSNIWorkflow_RBACAndCSRF(t *testing.T) {
 		{"user", models.RoleUser, http.StatusForbidden},
 		{"support", models.RoleSupport, http.StatusForbidden},
 	} {
-		w = serve(newReq(http.MethodPost, authorizeURL, `{"domain":"example.com"}`, tc.role, true))
+		w = serve(newReq(http.MethodPost, authorizeURL, `{"domain":"example.com","permission_confirmed":true}`, tc.role, true))
 		if w.Code != tc.wantCode {
 			t.Errorf("%s authorize status = %d, want %d (body: %s)", tc.name, w.Code, tc.wantCode, w.Body.String())
 		}
@@ -162,7 +162,7 @@ func TestSNIWorkflow_RBACAndCSRF(t *testing.T) {
 	}
 
 	// Admin with CSRF authorizes the named candidate, and the record persists.
-	w = serve(newReq(http.MethodPost, authorizeURL, `{"domain":"example.com"}`, models.RoleAdmin, true))
+	w = serve(newReq(http.MethodPost, authorizeURL, `{"domain":"example.com","permission_confirmed":true}`, models.RoleAdmin, true))
 	if w.Code != http.StatusOK {
 		t.Fatalf("admin authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -195,9 +195,9 @@ func TestSNIWorkflow_RBACAndCSRF(t *testing.T) {
 		wantCode int
 	}{
 		{http.MethodGet, "/api/servers/abc/reality/sni-workflow", "", http.StatusBadRequest},
-		{http.MethodPost, "/api/servers/abc/reality/sni-authorizations", `{"domain":"example.com"}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/servers/abc/reality/sni-authorizations", `{"domain":"example.com","permission_confirmed":true}`, http.StatusBadRequest},
 		{http.MethodGet, "/api/servers/999999/reality/sni-workflow", "", http.StatusNotFound},
-		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations", `{"domain":"example.com"}`, http.StatusNotFound},
+		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations", `{"domain":"example.com","permission_confirmed":true}`, http.StatusNotFound},
 		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations/revoke", `{"domain":"example.com"}`, http.StatusNotFound},
 	} {
 		w := serve(newReq(tc.method, tc.path, tc.body, models.RoleAdmin, tc.method == http.MethodPost))

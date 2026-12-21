@@ -33,7 +33,8 @@ func TestSNIWorkflowScanUsesOnlyCurrentAuthorization(t *testing.T) {
 	server := registerScanSSHServer(t, db, addr, signer)
 	importRUCatalog(t, h)
 	id := fmt.Sprint(server.ID)
-	body := `{"domain":"yandex.ru"}`
+	body := `{"domain":"yandex.ru","permission_confirmed":true}`
+	revokeBody := `{"domain":"yandex.ru"}`
 
 	if w := realityScanRequest(t, h, id, `{"domains":["yandex.ru"]}`, false); w.Code != http.StatusForbidden {
 		t.Fatalf("catalog-only scan returned %d: %s", w.Code, w.Body)
@@ -66,7 +67,7 @@ func TestSNIWorkflowScanUsesOnlyCurrentAuthorization(t *testing.T) {
 	if w := realityEvidenceRequest(t, h, id); !strings.Contains(w.Body.String(), `"domain":"yandex.ru"`) {
 		t.Fatalf("GET evidence did not find the positive scan in the captured scope: %s", w.Body)
 	}
-	if w := callSNIWorkflow(t, h, http.MethodPost, revokePath(server.ID), body, server.ID, models.RoleAdmin); w.Code != http.StatusOK {
+	if w := callSNIWorkflow(t, h, http.MethodPost, revokePath(server.ID), revokeBody, server.ID, models.RoleAdmin); w.Code != http.StatusOK {
 		t.Fatalf("revoke returned %d: %s", w.Code, w.Body)
 	}
 	if w := realityScanRequest(t, h, id, `{"domains":["yandex.ru"]}`, false); w.Code != http.StatusForbidden {
@@ -95,10 +96,10 @@ func TestSNIWorkflowScanLimitCountsDistinctTargets(t *testing.T) {
 	post := func(body string) *httptest.ResponseRecorder {
 		return callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), body, server.ID, models.RoleAdmin)
 	}
-	if w := post(`{"domain":"mail.ru"}`); w.Code != http.StatusOK || !decodeSNIWorkflowState(t, w).ScanEligible {
+	if w := post(`{"domain":"mail.ru","permission_confirmed":true}`); w.Code != http.StatusOK || !decodeSNIWorkflowState(t, w).ScanEligible {
 		t.Fatalf("overlapping grant at capacity returned %d: %s", w.Code, w.Body)
 	}
-	if w := post(`{"domain":"yandex.ru"}`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"error":"sni_authorization_limit"`) {
+	if w := post(`{"domain":"yandex.ru","permission_confirmed":true}`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"error":"sni_authorization_limit"`) {
 		t.Fatalf("distinct grant over capacity returned %d: %s", w.Code, w.Body)
 	}
 	grants, generation, err := db.SNIServerAuthorizations(t.Context(), server.ID)

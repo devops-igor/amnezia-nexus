@@ -283,21 +283,21 @@ var sniWorkflowEnglishCopy = map[string]string{
 	"sni_server_refresh_btn":               "Refresh {country} snapshot",
 	"sni_server_refresh_disabled":          "Snapshot refresh is disabled: the owner must set SNI_CATALOG_REFRESH_ENABLED=true first. No snapshot was fetched.",
 	"sni_server_no_candidates":             "The retained snapshot has no reference candidates for this country.",
-	"sni_auth_section_heading":             "Authorized for this server",
+	"sni_auth_section_heading":             "Authorized for this server (operator-confirmed)",
 	"sni_auth_badge":                       "Authorized for scan",
 	"sni_auth_global_badge":                "Authorized in REALITY_SCAN_DOMAINS",
 	"sni_auth_authorize_btn":               "Authorize for scan",
 	"sni_auth_revoke_btn":                  "Revoke",
-	"sni_auth_confirm_title":               "Authorize scan target?",
-	"sni_auth_confirm_body":                "Authorize {domain} to be probed from server {server}? Scanning connects to this domain from that server and records the result as evidence. Nothing is scanned until you start a scan.",
+	"sni_auth_confirm_title":               "Confirm permission and authorize scan target?",
+	"sni_auth_confirm_body":                "Confirm that you have permission from the owner of {domain} to test that domain from server {server}. The portal records your confirmation and does not itself grant permission. Authorizing lets scans connect to {domain} from {server} and record the result as evidence; nothing is scanned until you start a scan.",
 	"sni_revoke_confirm_title":             "Revoke scan authorization?",
 	"sni_revoke_confirm_body":              "Revoke the local scan authorization for {domain} on server {server}? This removes only this server's local grant for {domain}; current scan results on this panel will be cleared and the SNI target field is not changed. If {domain} is also listed in REALITY_SCAN_DOMAINS, global authorization still allows scans to probe it. No scan starts automatically.",
-	"sni_auth_authorized":                  "Authorized {domain} for scanning from this server. No probe has run yet.",
+	"sni_auth_authorized":                  "Recorded your permission confirmation for {domain} on this server. The portal did not verify permission; no probe has run yet.",
 	"sni_auth_revoked":                     "Revoked the local scan authorization for {domain} on this server. If {domain} is also listed in REALITY_SCAN_DOMAINS, global authorization still allows it to be probed. No scan starts automatically.",
 	"sni_auth_failed":                      "Could not update scan authorization.",
 	"sni_auth_no_local":                    "No candidates are authorized for this server yet.",
 	"sni_auth_no_any":                      "No candidates are authorized for this server, and REALITY_SCAN_DOMAINS is empty. Authorize a candidate or configure REALITY_SCAN_DOMAINS.",
-	"sni_auth_provenance":                  "Authorized from {country} snapshot {snapshot}",
+	"sni_auth_provenance":                  "Operator-confirmed authorization from {country} snapshot {snapshot}; the portal records the confirmation and does not verify or grant permission",
 	"sni_scan_authorized_btn":              "Scan authorized candidates",
 	"sni_scan_scope_hint":                  "Scans use candidates authorized for this server plus domains configured in REALITY_SCAN_DOMAINS. Nothing is probed until you start a scan.",
 	"sni_scan_state_authorization_changed": "Authorization changed. Previous scan results were cleared; the target field is unchanged. Scan again to validate the current authorized candidates.",
@@ -881,7 +881,7 @@ func TestSNIWorkflowAuthorizationScanAndEligibilityStates(t *testing.T) {
   await until(function() { return $('vlessSniAuthStatus').textContent === tr('sni_auth_authorized', { domain: 'ref.example.net' }); }, 'authorize success');
   assert.strictEqual(fetchCalls.length, callsBeforeAuthorize + 1, 'A6: authorizing starts no scan or other request');
   assert.strictEqual(fetchCalls[callsBeforeAuthorize].url, '/api/servers/42/reality/sni-authorizations');
-  assert.deepStrictEqual(JSON.parse(fetchCalls[callsBeforeAuthorize].body), { domain: 'ref.example.net' });
+  assert.deepStrictEqual(JSON.parse(fetchCalls[callsBeforeAuthorize].body), { domain: 'ref.example.net', permission_confirmed: true });
   assert.strictEqual(scanPosts, 1, 'A6: no scan starts after authorizing');
   assert.strictEqual($('vlessSniAuthError').hidden, true);
   assert.strictEqual($('vlessSniScanBlock').hidden, false);

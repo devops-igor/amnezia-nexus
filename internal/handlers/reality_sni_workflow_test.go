@@ -280,7 +280,7 @@ func TestSNIWorkflowAuthorizeAndRevokePersistExplicitProvenance(t *testing.T) {
 	server := createSNIWorkflowServer(t, db, "edge-ru", "10.0.0.10")
 	requestsBefore := fixture.requests()
 
-	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"Yandex.RU."}`, server.ID, models.RoleAdmin)
+	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"Yandex.RU.","permission_confirmed":true}`, server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -308,7 +308,7 @@ func TestSNIWorkflowAuthorizeAndRevokePersistExplicitProvenance(t *testing.T) {
 
 	// Repeat authorization is idempotent and keeps the original timestamp.
 	h.sniCatalogNow = func() time.Time { return sniCatalogHandlerNow.Add(time.Hour) }
-	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"yandex.ru"}`, server.ID, models.RoleAdmin)
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"yandex.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("repeat authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -322,7 +322,7 @@ func TestSNIWorkflowAuthorizeAndRevokePersistExplicitProvenance(t *testing.T) {
 	}
 
 	// Authorizing a second candidate adds only that named candidate.
-	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru"}`, server.ID, models.RoleAdmin)
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize mail.ru status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -407,18 +407,18 @@ func TestSNIWorkflowAuthorizeRejectsInvalidAndUnknownInput(t *testing.T) {
 		{"unknown country", unknownCountry.ID, http.StatusNotFound},
 		{"no retained snapshot", deServer.ID, http.StatusNotFound},
 	} {
-		w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(tc.serverID), `{"domain":"mail.ru"}`, tc.serverID, models.RoleAdmin)
+		w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(tc.serverID), `{"domain":"mail.ru","permission_confirmed":true}`, tc.serverID, models.RoleAdmin)
 		if w.Code != tc.wantCode {
 			t.Errorf("%s authorize status = %d, want %d; body=%s", tc.name, w.Code, tc.wantCode, w.Body.String())
 		}
 	}
-	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), `{"domain":"not-in-catalog.ru"}`, ruServer.ID, models.RoleAdmin)
+	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), `{"domain":"not-in-catalog.ru","permission_confirmed":true}`, ruServer.ID, models.RoleAdmin)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown candidate status = %d, want 404; body=%s", w.Code, w.Body.String())
 	}
 
 	for _, role := range []models.UserRole{models.RoleSupport, models.RoleUser, ""} {
-		w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), `{"domain":"mail.ru"}`, ruServer.ID, role)
+		w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), `{"domain":"mail.ru","permission_confirmed":true}`, ruServer.ID, role)
 		if w.Code != http.StatusForbidden {
 			t.Errorf("authorize role %q status = %d, want 403", role, w.Code)
 		}
@@ -437,7 +437,7 @@ func TestSNIWorkflowAuthorizeRejectsInvalidAndUnknownInput(t *testing.T) {
 	}
 
 	// Control: the same valid request succeeds after every refusal.
-	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), `{"domain":"mail.ru"}`, ruServer.ID, models.RoleAdmin)
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), `{"domain":"mail.ru","permission_confirmed":true}`, ruServer.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("valid authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -448,18 +448,20 @@ func TestSNIWorkflowAuthorizeRejectsInvalidAndUnknownInput(t *testing.T) {
 	}
 }
 
-func TestSNIWorkflowAuthorizedRecordsSurviveCountryAndSnapshotChanges(t *testing.T) {
+func TestSNIWorkflowAuthorizedRecordsSurviveSnapshotChangesAndRequireReauthOnHostChange(t *testing.T) {
 	h, db, fixture := setupSNIWorkflowFixture(t, true)
 	importRUCatalog(t, h)
+	h.cfg.RealityScanDomains = ""
 	server := createSNIWorkflowServer(t, db, "edge-moving", "10.0.0.10")
 
-	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru"}`, server.ID, models.RoleAdmin)
+	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize status = %d body = %s", w.Code, w.Body.String())
 	}
 
-	// The server's detected country changes to one with no retained snapshot.
-	if err := db.UpdateServer(t.Context(), server.ID, map[string]any{"host": "10.0.1.10"}); err != nil {
+	// A server host change (replacement) deactivates the old grant: it is not
+	// admitted, not shown as authorized, and requires explicit re-authorization.
+	if err := db.UpdateServer(t.Context(), server.ID, map[string]any{"host": "10.0.0.11"}); err != nil {
 		t.Fatalf("update server host: %v", err)
 	}
 	w = callSNIWorkflow(t, h, http.MethodGet, workflowPath(server.ID), "", server.ID, models.RoleAdmin)
@@ -467,19 +469,32 @@ func TestSNIWorkflowAuthorizedRecordsSurviveCountryAndSnapshotChanges(t *testing
 		t.Fatalf("workflow after host change status = %d body = %s", w.Code, w.Body.String())
 	}
 	state := decodeSNIWorkflowState(t, w)
-	if state.Country != "de" || state.Snapshot != nil || len(state.Candidates) != 0 {
+	if state.Country != "ru" || state.Snapshot == nil {
 		t.Fatalf("state after host change = %+v", state)
 	}
-	if len(state.Authorized) != 1 || state.Authorized[0].Domain != "mail.ru" ||
-		state.Authorized[0].Country != "ru" || state.Authorized[0].Snapshot != "202611" || !state.ScanEligible {
-		t.Fatalf("authorized record did not survive country change: %+v scan_eligible=%v", state.Authorized, state.ScanEligible)
+	if len(state.Authorized) != 0 || state.ScanEligible {
+		t.Fatalf("stale host grant still authorized: %+v scan_eligible=%v", state.Authorized, state.ScanEligible)
+	}
+	if state.Candidates[0].Authorized {
+		t.Fatalf("stale host grant still flags candidate: %+v", state.Candidates[0])
+	}
+	if _, _, ok := h.admitScanOptions(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil),
+		server.ID, ScanRealitySNIRequest{}, []string{"mail.ru"}); ok {
+		t.Fatal("stale host grant was admitted for scanning")
+	}
+
+	// Explicit re-authorization on the new host replaces the stale row.
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
+	if w.Code != http.StatusOK {
+		t.Fatalf("re-authorize after host change status = %d body = %s", w.Code, w.Body.String())
+	}
+	if grants, generation, err := db.SNIServerAuthorizations(t.Context(), server.ID); err != nil ||
+		len(grants) != 1 || grants[0].ServerHost != "10.0.0.11" || generation != 2 {
+		t.Fatalf("grants after host re-authorization = %+v generation %d err %v", grants, generation, err)
 	}
 
 	// A newer retained snapshot replaces the candidates; the earlier
 	// authorization keeps its own provenance and still flags the same domain.
-	if err := db.UpdateServer(t.Context(), server.ID, map[string]any{"host": "10.0.0.10"}); err != nil {
-		t.Fatalf("restore server host: %v", err)
-	}
 	nextNow := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	h.sniCatalogNow = func() time.Time { return nextNow }
 	h.sniCatalogImporter.Now = func() time.Time { return nextNow }
@@ -508,7 +523,7 @@ func TestSNIWorkflowAuthorizedRecordsSurviveCountryAndSnapshotChanges(t *testing
 	}
 
 	// Authorizing a candidate of the new snapshot records the new provenance.
-	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"new.ru"}`, server.ID, models.RoleAdmin)
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"new.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize new.ru status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -570,9 +585,14 @@ func grantSNIWorkflowFixtureDomain(t *testing.T, db *database.DB, server *models
 	if err := db.ReplaceSNICatalogSnapshot(t.Context(), snapshot, entries); err != nil {
 		t.Fatal(err)
 	}
+	fingerprint, err := db.GetKnownHostFingerprint(t.Context(), server.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := db.AuthorizeSNIServerDomain(t.Context(), database.SNIServerAuthorizationRequest{
-		ServerID: server.ID, ServerHost: server.Host, Domain: domain, Country: snapshot.Country, Snapshot: snapshot.Snapshot,
-		MaxTargets: scanner.MaxCandidates, AuthorizedAt: sniCatalogHandlerNow,
+		ServerID: server.ID, ServerHost: server.Host, HostFingerprint: fingerprint,
+		Domain: domain, Country: snapshot.Country, Snapshot: snapshot.Snapshot,
+		MaxTargets: scanner.MaxCandidates, AuthorizedAt: sniCatalogHandlerNow, PermissionConfirmed: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +781,7 @@ func TestSNICatalogImportAndSearchDoNotAuthorize(t *testing.T) {
 		t.Fatalf("empty inventory admission = ok %v empty %v", ok, opts.Inventory.Empty())
 	}
 
-	if w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru"}`, server.ID, models.RoleAdmin); w.Code != http.StatusOK {
+	if w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin); w.Code != http.StatusOK {
 		t.Fatalf("explicit authorize control status = %d body = %s", w.Code, w.Body.String())
 	}
 	rec = httptest.NewRecorder()
@@ -776,7 +796,7 @@ func TestSNIWorkflowAuditEvents(t *testing.T) {
 	server := createSNIWorkflowServer(t, db, "edge-ru", "10.0.0.10")
 	capture := captureAudit(t)
 
-	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru"}`, server.ID, models.RoleAdmin)
+	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -785,7 +805,7 @@ func TestSNIWorkflowAuditEvents(t *testing.T) {
 		t.Fatalf("revoke status = %d body = %s", w.Code, w.Body.String())
 	}
 	// A refused authorization attempt must not emit a state-change audit event.
-	if w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru"}`, server.ID, models.RoleSupport); w.Code != http.StatusForbidden {
+	if w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleSupport); w.Code != http.StatusForbidden {
 		t.Fatalf("support authorize status = %d, want 403", w.Code)
 	}
 
@@ -805,8 +825,12 @@ func TestSNIWorkflowAuditEvents(t *testing.T) {
 	authorize := authorizeEvents[0]
 	if authorize["server_id"] != server.ID || authorize["domain"] != "mail.ru" ||
 		authorize["country"] != "ru" || authorize["snapshot"] != "202611" ||
-		authorize["created"] != true || authorize["actor"] != "admin-user" {
+		authorize["created"] != true || authorize["actor"] != "admin-user" ||
+		authorize["permission_confirmed"] != true || authorize["server_host"] != "10.0.0.10" {
 		t.Fatalf("authorize audit record = %+v", authorize)
+	}
+	if authorizedAt, _ := authorize["authorized_at"].(string); authorizedAt != sniCatalogHandlerNow.UTC().Format(time.RFC3339) {
+		t.Fatalf("authorize audit timestamp = %q, want %q", authorizedAt, sniCatalogHandlerNow.UTC().Format(time.RFC3339))
 	}
 	if len(revokeEvents) != 1 {
 		t.Fatalf("revoke audit events = %d, want 1", len(revokeEvents))
