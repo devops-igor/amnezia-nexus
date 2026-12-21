@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 from playwright.sync_api import Page, expect
@@ -349,12 +349,58 @@ def _awg_healthy(page: Page, csrf: str, sid: int) -> None:
     assert awg.get("container_running") is True, f"unrelated AWG protocol is down: {awg!r}"
 
 
+_BASELINE_RECORDED = False
+
+
+def _record_baseline(record: Dict[str, Any]) -> None:
+    """Persist the baseline record, keeping the initial normalization visible."""
+    global _BASELINE_RECORDED
+    if record.get("action") != "none" or not _BASELINE_RECORDED:
+        _evidence_add("protocol_baseline", **record)
+        _BASELINE_RECORDED = True
+
+
+def _establish_xray_free_baseline(page: Page, csrf: str, sid: int) -> Dict[str, Any]:
+    """Observe ``/check``, uninstall a present VLESS container, prove Xray absent."""
+
+    def uninstall() -> Tuple[int, str]:
+        result = api_post(
+            page,
+            f"/api/servers/{sid}/uninstall",
+            {"protocol": "vless"},
+            csrf,
+            timeout=180_000,
+        )
+        return result["status"], _code(result["body"])
+
+    record = sni_status.establish_baseline(lambda: _xray_observation(page, csrf, sid), uninstall)
+    _record_baseline(record)
+    return record
+
+
+@pytest.fixture
+def xray_free_baseline(
+    authenticated_page: Page, csrf_token: str, controlled_server: ControlledServer
+) -> Dict[str, Any]:
+    """Normalize the deployment host to no Xray container before the suite scans.
+
+    An earlier Stage 3 suite may leave a wildcard REALITY container on ``:443``;
+    without this baseline the country scan would reach it instead of a closed
+    port and the post-refusal ``/check`` would report it as running.
+    """
+    record = _establish_xray_free_baseline(authenticated_page, csrf_token, controlled_server.sid)
+    sni_status.require_baseline_absent(record, where="before the country workflow scan")
+    _awg_healthy(authenticated_page, csrf_token, controlled_server.sid)
+    return record
+
+
 @pytest.mark.e2e
 def test_country_catalog_context_scan_admission_and_license_gate(
     authenticated_page: Page,
     csrf_token: str,
     controlled_server: ControlledServer,
     country_env: CountryEnvironment,
+    xray_free_baseline: Dict[str, Any],
 ) -> None:
     """GeoDB country, retained snapshot provenance, reference rows, scan, license gate."""
     page, sid = authenticated_page, controlled_server.sid
@@ -437,6 +483,7 @@ def test_permission_attestation_and_revocation_scan_admission(
     csrf_token: str,
     controlled_server: ControlledServer,
     country_env: CountryEnvironment,
+    xray_free_baseline: Dict[str, Any],
 ) -> None:
     """Authorize needs explicit permission_confirmed; revoke removes admission."""
     page, sid = authenticated_page, controlled_server.sid
@@ -518,6 +565,7 @@ def test_ui_permission_confirmation_scan_selection_and_revocation(
     base_url: str,
     controlled_server: ControlledServer,
     country_env: CountryEnvironment,
+    xray_free_baseline: Dict[str, Any],
 ) -> None:
     """Browser workflow: confirm/cancel, explicit selection, manual kept, no auto-apply."""
     page, sid = authenticated_page, controlled_server.sid
@@ -720,6 +768,7 @@ def test_ui_selected_recommendation_preflight_refusal_is_safe(
     base_url: str,
     controlled_server: ControlledServer,
     country_env: CountryEnvironment,
+    xray_free_baseline: Dict[str, Any],
 ) -> None:
     """A selected recommendation refuses changed DNS safely and never auto-applies."""
     page, sid = authenticated_page, controlled_server.sid
@@ -784,6 +833,7 @@ def test_host_and_fingerprint_binding_require_explicit_reauthorization(
     csrf_token: str,
     controlled_server: ControlledServer,
     country_env: CountryEnvironment,
+    xray_free_baseline: Dict[str, Any],
 ) -> None:
     """A changed fingerprint or replacement host hides and excludes the old grant."""
     page, sid = authenticated_page, controlled_server.sid

@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import pytest
 
@@ -142,3 +142,81 @@ def test_oracle_matches_the_panel_container_state_contract() -> None:
     assert '"container_running"' in xray and '"container_state"' in xray
     for field in sni_status.XRAY_STATE_FIELDS:
         assert f'"{field}"' in handlers + xray
+
+
+def _scripted_baseline(states: List[Dict[str, Any]], uninstall_result: Any = (200, "")) -> Any:
+    """Build a baseline whose observe/uninstall calls are recorded in order."""
+    calls: List[str] = []
+    remaining = list(states)
+
+    def observe() -> Dict[str, Any]:
+        calls.append("observe")
+        return sni_status.xray_observation(_check(remaining.pop(0)))
+
+    def uninstall() -> Any:
+        calls.append("uninstall")
+        return uninstall_result
+
+    return calls, observe, uninstall
+
+
+def test_baseline_uninstalls_running_xray_in_observe_uninstall_observe_order() -> None:
+    """A running container is uninstalled after one observation and re-measured after."""
+    calls, observe, uninstall = _scripted_baseline([XRAY_RUNNING, XRAY_ABSENT])
+    record = sni_status.establish_baseline(observe, uninstall)
+    assert calls == ["observe", "uninstall", "observe"], calls
+    assert record == {
+        "action": "uninstall_vless",
+        "before_state": "running",
+        "before": dict(XRAY_RUNNING),
+        "after_state": "absent",
+        "after": dict(XRAY_ABSENT),
+        "uninstall_http_status": 200,
+        "uninstall_error": "",
+    }
+    sni_status.require_baseline_absent(record, "before the country workflow scan")
+
+
+def test_baseline_uninstalls_stopped_xray() -> None:
+    """A stopped container still exists, so the baseline removes it before proving absence."""
+    calls, observe, uninstall = _scripted_baseline([XRAY_STOPPED, XRAY_ABSENT])
+    record = sni_status.establish_baseline(observe, uninstall)
+    assert calls == ["observe", "uninstall", "observe"], calls
+    assert record["action"] == "uninstall_vless" and record["before_state"] == "stopped"
+    sni_status.require_baseline_absent(record, "before the country workflow scan")
+
+
+def test_baseline_leaves_absent_xray_alone() -> None:
+    """An already absent host is re-measured and never uninstalled."""
+    calls, observe, uninstall = _scripted_baseline([XRAY_ABSENT, XRAY_ABSENT])
+    record = sni_status.establish_baseline(observe, uninstall)
+    assert calls == ["observe", "observe"], calls
+    assert record["action"] == "none" and record["uninstall_http_status"] is None
+    assert record["after_state"] == "absent"
+    sni_status.require_baseline_absent(record, "before the country workflow scan")
+
+
+def test_baseline_refuses_unknown_without_mutation_or_second_observe() -> None:
+    """An unmeasured state is never uninstalled and cannot satisfy the baseline."""
+    for vless in (XRAY_UNKNOWN, {}):
+        calls, observe, uninstall = _scripted_baseline([vless])
+        record = sni_status.establish_baseline(observe, uninstall)
+        assert calls == ["observe"], calls
+        assert record["action"] == "refused_unknown" and record["after_state"] is None
+        with pytest.raises(AssertionError, match="refused an unmeasured"):
+            sni_status.require_baseline_absent(record, "before the country workflow scan")
+
+
+def test_baseline_fails_when_uninstall_or_post_observation_is_not_absent() -> None:
+    """Only an accepted uninstall plus an explicit absent re-observation passes."""
+    calls, observe, uninstall = _scripted_baseline([XRAY_RUNNING, XRAY_ABSENT], (500, "failed"))
+    record = sni_status.establish_baseline(observe, uninstall)
+    assert record["uninstall_http_status"] == 500 and record["uninstall_error"] == "failed"
+    with pytest.raises(AssertionError, match="uninstall failed"):
+        sni_status.require_baseline_absent(record, "before the country workflow scan")
+
+    calls, observe, uninstall = _scripted_baseline([XRAY_RUNNING, XRAY_STOPPED])
+    record = sni_status.establish_baseline(observe, uninstall)
+    assert calls == ["observe", "uninstall", "observe"], calls
+    with pytest.raises(AssertionError, match="absence was not observed"):
+        sni_status.require_baseline_absent(record, "before the country workflow scan")

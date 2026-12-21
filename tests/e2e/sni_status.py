@@ -16,7 +16,7 @@ the live suite asserts with.
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Callable, Dict, Tuple
 
 XRAY_STATE_FIELDS = ("container_running", "container_state", "status_unknown")
 XRAY_STATES = ("running", "stopped", "absent")
@@ -50,20 +50,24 @@ def xray_state(protocols: Dict[str, Any]) -> str:
     return "unknown"
 
 
-def baseline_action(protocols: Dict[str, Any]) -> str:
-    """Decide how the clean-protocol baseline may make Xray absent.
+def baseline_action_for_state(state: str) -> str:
+    """Decide how the clean-protocol baseline may make Xray absent from a state.
 
     ``none`` leaves an already absent Xray alone, ``uninstall_vless`` removes a
     known installed container (running or stopped) through the panel API, and
     ``refused_unknown`` forbids any mutation because the state was not
     measured.
     """
-    state = xray_state(protocols)
     if state == XRAY_ABSENT:
         return "none"
     if state in ("running", "stopped"):
         return "uninstall_vless"
     return "refused_unknown"
+
+
+def baseline_action(protocols: Dict[str, Any]) -> str:
+    """Decide how the clean-protocol baseline may make Xray absent."""
+    return baseline_action_for_state(xray_state(protocols))
 
 
 def xray_observation(protocols: Dict[str, Any]) -> Dict[str, Any]:
@@ -76,4 +80,59 @@ def require_xray_absent(observation: Dict[str, Any], where: str) -> None:
     assert observation.get("state") == XRAY_ABSENT, (
         f"Xray absence was not observed {where} "
         f"(state={observation.get('state')!r}): {observation.get('vless')!r}"
+    )
+
+
+def establish_baseline(
+    observe: Callable[[], Dict[str, Any]],
+    uninstall: Callable[[], Tuple[int, str]],
+) -> Dict[str, Any]:
+    """Normalize the deployment host to no Xray container and return evidence.
+
+    ``observe`` returns one closed observation from ``xray_observation``;
+    ``uninstall`` performs the panel VLESS uninstall and returns its HTTP
+    status and structured error code. The returned record is truthful about
+    what was observed: an already absent host is never uninstalled, an
+    unmeasured state is never mutated, and only a second observation after the
+    action can prove absence. Callers persist the record and assert on it.
+    """
+    before = observe()
+    before_state = before.get("state")
+    action = baseline_action_for_state(str(before_state))
+    record: Dict[str, Any] = {
+        "action": action,
+        "before_state": before_state,
+        "before": dict(before.get("vless") or {}),
+        "after_state": None,
+        "after": {},
+        "uninstall_http_status": None,
+        "uninstall_error": "",
+    }
+    if action == "refused_unknown":
+        return record
+    if action == "uninstall_vless":
+        status, error = uninstall()
+        record["uninstall_http_status"] = status
+        record["uninstall_error"] = error
+    after = observe()
+    record["after_state"] = after.get("state")
+    record["after"] = dict(after.get("vless") or {})
+    return record
+
+
+def require_baseline_absent(record: Dict[str, Any], where: str) -> None:
+    """Raise unless one baseline record proves Xray is absent afterwards."""
+    action = record.get("action")
+    assert action in ("none", "uninstall_vless"), (
+        f"baseline refused an unmeasured Xray state {where} "
+        f"(state={record.get('before_state')!r}): {record.get('before')!r}"
+    )
+    if action == "uninstall_vless":
+        assert record.get("uninstall_http_status") == 200, (
+            f"baseline VLESS uninstall failed {where}: "
+            f"{record.get('uninstall_http_status')} {record.get('uninstall_error')!r}"
+        )
+    assert record.get("after_state") == XRAY_ABSENT, (
+        f"Xray absence was not observed {where} after baseline "
+        f"(state={record.get('after_state')!r}): {record.get('after')!r}"
     )

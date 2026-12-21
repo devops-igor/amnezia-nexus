@@ -9,6 +9,7 @@ keeps the new suite hosted-only. No browser, container, sudo or network is used.
 
 from __future__ import annotations
 
+import ast
 import bisect
 import gzip
 import json
@@ -561,3 +562,42 @@ def test_workflow_and_lifecycle_wire_the_country_suite_hosted_only() -> None:
 
     ci = CI_WORKFLOW.read_text(encoding="utf-8")
     assert OFFLINE_SUITE in ci
+
+
+def test_country_suite_establishes_xray_free_baseline_before_scanning() -> None:
+    """Every scanning country test depends on the baseline fixture, which proves absence."""
+    source = (REPO_ROOT / COUNTRY_SUITE).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    baseline = functions["xray_free_baseline"]
+    assert any("fixture" in ast.unparse(d) for d in baseline.decorator_list)
+    baseline_args = [arg.arg for arg in baseline.args.args]
+    assert {"authenticated_page", "csrf_token", "controlled_server"} <= set(baseline_args)
+    baseline_calls = [ast.unparse(n.func) for n in ast.walk(baseline) if isinstance(n, ast.Call)]
+    assert "_establish_xray_free_baseline" in baseline_calls
+    assert "sni_status.require_baseline_absent" in baseline_calls
+    assert "_awg_healthy" in baseline_calls
+
+    establish = functions["_establish_xray_free_baseline"]
+    establish_calls = [ast.unparse(n.func) for n in ast.walk(establish) if isinstance(n, ast.Call)]
+    assert "sni_status.establish_baseline" in establish_calls
+    assert "_record_baseline" in establish_calls
+    establish_source = ast.get_source_segment(source, establish) or ""
+    assert '{"protocol": "vless"}' in establish_source
+    assert "/uninstall" in establish_source
+    record_source = ast.get_source_segment(source, functions["_record_baseline"]) or ""
+    assert "_evidence_add" in record_source and '"protocol_baseline"' in record_source
+
+    scanning = {
+        name: node
+        for name, node in functions.items()
+        if name.startswith("test_")
+        and (
+            "_scan(" in (ast.get_source_segment(source, node) or "")
+            or "#vlessScanRunBtn" in (ast.get_source_segment(source, node) or "")
+        )
+    }
+    assert scanning, "no scanning country tests found"
+    for name, node in scanning.items():
+        args = [arg.arg for arg in node.args.args]
+        assert "xray_free_baseline" in args, f"{name} scans without the xray-free baseline"
