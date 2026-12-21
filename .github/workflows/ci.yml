@@ -492,6 +492,7 @@ jobs:
             tests/test_e2e_skip_audit.py \
             tests/test_e2e_skip_policy.py \
             tests/test_e2e_sni_fixture_cleanup.py \
+            tests/test_e2e_sni_fixture_startup.py \
             tests/test_e2e_sni_fixture_validation.py \
             tests/test_e2e_sni_lifecycle_gate.py \
             tests/test_e2e_sni_xray_absence.py \
