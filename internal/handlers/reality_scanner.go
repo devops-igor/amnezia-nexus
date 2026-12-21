@@ -141,6 +141,14 @@ func (h *Handlers) admitScanOptions(w http.ResponseWriter, r *http.Request, serv
 	if h.cfg != nil {
 		authorized = scanConfigList(h.cfg.RealityScanDomains)
 	}
+	// This server's explicit authorizations join the global configured list:
+	// both are the effective admission inventory and the evidence-scope identity.
+	localAuthorized, localErr := h.serverAuthorizedScanDomains(r.Context(), serverID)
+	if localErr != nil {
+		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read scan authorizations")
+		return scanner.ScannerOptions{}, nil, false
+	}
+	authorized = append(authorized, localAuthorized...)
 	inventory, err := scanner.AdmitTargets(authorized, domains)
 	switch {
 	case errors.Is(err, scanner.ErrInvalidConfiguration):
@@ -198,7 +206,7 @@ func scanRequestOptions(req ScanRealitySNIRequest) (ScanRealitySNIRequest, []str
 
 func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server, opts scanner.ScannerOptions) (*scanner.ScanReport, error) {
 	configuredDomains := []string{}
-	if configured, ok := h.configuredAuthorizedScanDomains(); ok {
+	if configured, ok := h.effectiveAuthorizedScanDomains(ctx, server); ok {
 		configuredDomains = configured
 	}
 	report, _, _, err := h.measureRealityScanWithCapability(ctx, server, opts, configuredDomains)

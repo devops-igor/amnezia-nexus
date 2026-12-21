@@ -18,6 +18,7 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/captcha"
 	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/database"
+	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 	"github.com/devops-igor/amnezia-nexus/internal/manager"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
@@ -142,6 +143,10 @@ type Handlers struct {
 	// scanPanelLookup overrides the panel resolver used for managed scan
 	// exclusions. Nil selects the system resolver.
 	scanPanelLookup func(context.Context, string, string) ([]netip.Addr, error)
+	// sniGeoDB overrides the GeoDB table used to resolve a server's literal
+	// deployment IP to a country for the SNI workflow read. Nil selects the
+	// existing embedded GeoDB (geodb.DefaultGeoDB), which is the production path.
+	sniGeoDB *geodb.GeoDB
 }
 
 // lockUser serializes credential admission and user disabling; the lock is shared

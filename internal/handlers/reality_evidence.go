@@ -132,8 +132,13 @@ func (h *Handlers) sniEvidenceNetworkContext(ctx context.Context, server *models
 func (h *Handlers) sniEvidenceAdmissionFields(ctx context.Context, server *models.Server) (sniEvidenceContextFields, bool, error) {
 	var fields sniEvidenceContextFields
 	verified := true
-	if domains, ok := h.configuredAuthorizedScanDomains(); ok {
-		fields.authorizedDomains = domains
+	// The effective authorized set is the global REALITY_SCAN_DOMAINS list plus
+	// this server's explicit authorizations, so authorizing or revoking a
+	// candidate selects a different scope key and stale-scope evidence is never
+	// reused.
+	effective, ok := h.effectiveAuthorizedScanDomains(ctx, server)
+	if ok {
+		fields.authorizedDomains = effective
 	} else {
 		verified = false
 	}

@@ -124,6 +124,33 @@ func (d *DB) GetSNICatalogSnapshots(ctx context.Context) ([]models.SNICatalogSna
 	return snapshots, nil
 }
 
+// LookupSNICatalogEntry returns one exact imported catalog hostname with its
+// snapshot provenance, or found=false when the country snapshot holds no such
+// hostname. It is a read-only reference lookup used to validate an explicit
+// per-server authorization against the retained country snapshot.
+func (d *DB) LookupSNICatalogEntry(ctx context.Context, country, hostname string) (models.SNICatalogEntry, bool, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	var entry models.SNICatalogEntry
+	var importedAt string
+	err := d.sqlDB.QueryRowContext(ctx,
+		`SELECT e.country, e.hostname, e.popularity_bucket, s.snapshot, s.source_url, s.imported_at
+		 FROM sni_catalog_entries e
+		 JOIN sni_catalog_snapshots s ON s.country = e.country
+		 WHERE e.country = ? AND e.hostname = ?`, country, hostname).
+		Scan(&entry.Country, &entry.Hostname, &entry.PopularityBucket, &entry.Snapshot, &entry.SourceURL, &importedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return models.SNICatalogEntry{}, false, nil
+	}
+	if err != nil {
+		return models.SNICatalogEntry{}, false, fmt.Errorf("sni catalog: lookup entry %q in %q: %w", hostname, country, err)
+	}
+	entry.Origin = models.SNICatalogOriginForHostname(entry.Hostname)
+	entry.ImportedAt = parseTime(importedAt)
+	return entry, true, nil
+}
+
 // SearchSNICatalog returns imported origins matching a hostname substring and
 // optional country filter, ordered by country, popularity bucket and hostname.
 // It is a read-only reference lookup: callers must not treat a result as an

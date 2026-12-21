@@ -353,3 +353,20 @@ CREATE TABLE IF NOT EXISTS sni_evidence_cache (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sni_evidence_cache_expires_at ON sni_evidence_cache(expires_at);
+
+-- Explicit per-server scan target authorizations.
+--
+-- One row exists per (server, domain) only after an administrator explicitly
+-- authorized that named catalog hostname for that server. Country and
+-- snapshot record the retained catalog provenance the authorization was made
+-- from; the record survives later country/snapshot changes until revoked.
+-- Importing, searching or refreshing the catalog creates no row here.
+CREATE TABLE IF NOT EXISTS sni_server_authorizations (
+    server_id INTEGER NOT NULL,
+    domain TEXT NOT NULL,
+    country TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    authorized_at TEXT NOT NULL,
+    PRIMARY KEY (server_id, domain),
+    FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+);
