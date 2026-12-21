@@ -781,8 +781,10 @@ func TestVPNSessionsTransferredColumn(t *testing.T) {
 			if strings.TrimSpace(dict["vpn_col_transferred"]) == "" {
 				t.Errorf("%s missing vpn_col_transferred", lang)
 			}
-			if dict["vpn_col_transferred"] == dict["vpn_col_packet_loss"] {
-				t.Errorf("%s uses the dataplane-drops label for the Transferred column", lang)
+			// The retired dataplane-drops label no longer ships at all, so the
+			// Transferred column cannot be rendered with it in any locale.
+			if got, exists := dict["vpn_col_packet_loss"]; exists {
+				t.Errorf("%s still ships vpn_col_packet_loss = %q", lang, got)
 			}
 		}
 		if got := fixture.Locale("en")["vpn_col_transferred"]; got != "Transferred" {
@@ -864,8 +866,9 @@ w.eval(tablesCode);
     const headerCells = Array.from(w.document.querySelectorAll('#vpnSessionsTable thead th'));
     assert.strictEqual(headerCells.length, 5, 'the sessions table has 5 columns');
     assert.strictEqual(headerCells[3].textContent.trim(), w.translations['vpn_col_transferred'], 'header 3 is the localized Transferred label');
+    assert.strictEqual(w.translations['vpn_col_packet_loss'], undefined, 'the retired dataplane-drops label is not shipped');
     headerCells.forEach(function (th, i) {
-        assert.notStrictEqual(th.textContent.trim(), w.translations['vpn_col_packet_loss'], 'header ' + i + ' must not be the dataplane-drops column');
+        assert(th.textContent.trim() !== 'Dataplane drops', 'header ' + i + ' must not be the retired dataplane-drops column');
     });
 
     const rowByUser = {};

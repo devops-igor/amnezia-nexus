@@ -92,6 +92,17 @@ func TestVPNPageOverviewLoadsItsOwnDataAndSignals(t *testing.T) {
     assert.strictEqual(w.document.getElementById('vpn-sessions').textContent, '12', 'sessions signal rendered from the payload');
     assert.strictEqual(w.document.getElementById('vpn-session-mismatch').hidden, true, 'no mismatch row without a reported mismatch');
 
+    // 5. The fourth Overview card is Transferred: both cumulative directions from
+    //    the status sample, summed and passed through the shipped byte formatter.
+    const transferred = w.document.getElementById('vpn-signal-transferred-value');
+    assert.ok(transferred, 'the Transferred signal exists');
+    assert.strictEqual(transferred.textContent.replace(/ +/g, ' ').trim(), '3145728 B',
+        'rx_bytes + tx_bytes is rendered through the byte formatter');
+    assert.strictEqual(w.document.querySelector('[data-signal="drops"]'), null,
+        'the Dataplane drops card is retired');
+    assert.strictEqual(w.document.getElementById('vpn-signal-drops-value'), null,
+        'the drops value node is retired');
+
     console.log('PASS_OVERVIEW_LOAD');
 })().catch(e => { console.error(e); process.exit(1); });
 `,
@@ -144,6 +155,8 @@ func TestVPNPageOverviewConfigFailureFallback(t *testing.T) {
     // The signals are rendered from the status payload, which succeeded.
     assert.strictEqual(w.document.getElementById('vpn-sessions').textContent, '12',
         'sessions signal rendered despite the config failure');
+    assert.strictEqual(w.document.getElementById('vpn-signal-transferred-value').textContent, 'Not measured',
+        'a status sample without transfer counters stays not measured');
 
     console.log('PASS_OVERVIEW_CONFIG_FALLBACK');
 })().catch(e => { console.error(e); process.exit(1); });

@@ -516,7 +516,7 @@ func TestVPN955Acceptance04NotMeasuredVsMeasuredZero(t *testing.T) {
 		runVPNSignalAcceptance(t, `
 const el = id => document.getElementById(id);
 vpnRenderSignals(null);
-for (const id of ['vpn-signal-throughput-value', 'vpn-signal-drops-value', 'vpn-signal-backends-value', 'vpn-sessions']) {
+for (const id of ['vpn-signal-throughput-value', 'vpn-signal-transferred-value', 'vpn-signal-backends-value', 'vpn-sessions']) {
     assert.strictEqual(el(id).textContent, 'Not measured', id + ' reads not measured, not 0');
     assert(!/^\d/.test(el(id).textContent), id + ' must not print a number');
 }
@@ -525,7 +525,7 @@ vpnRenderSignals({
     drop_categories: { total_drops: 7, total_drop_rate_pps: 9.5 }
 });
 assert.strictEqual(el('vpn-signal-throughput-value').textContent, 'Not measured', 'absent rate flag means not measured');
-assert.strictEqual(el('vpn-signal-drops-value').textContent, 'Not measured', 'absent drop flag means not measured');
+assert.strictEqual(el('vpn-signal-transferred-value').textContent, 'Not measured', 'absent transfer counters mean not measured');
 `, "VPN955_04_SIGNALS_UNAVAILABLE_OK")
 
 		runVPNHealthAcceptance(t, "en", `
@@ -546,12 +546,9 @@ console.log('VPN955_04_UNAVAILABLE_OK');
 	t.Run("SampledZeroStaysNumeric", func(t *testing.T) {
 		runVPNSignalAcceptance(t, `
 const el = id => document.getElementById(id);
-vpnRenderSignals({
-    rates: { available: true, rx_bps: 0, tx_bps: 0 },
-    drop_categories: { rates_available: true, total_drops: 0, total_drop_rate_pps: 0 }
-});
+vpnRenderSignals({ rates: { available: true, rx_bps: 0, tx_bps: 0 }, rx_bytes: 0, tx_bytes: 0 });
 assert.strictEqual(el('vpn-signal-throughput-value').textContent.replace(/ +/g, ' ').trim(), '0 bps', 'sampled zero throughput stays numeric');
-assert.strictEqual(el('vpn-signal-drops-value').textContent.replace(/ +/g, ' ').trim(), '0.00 drops/s', 'sampled zero rate stays numeric');
+assert.strictEqual(el('vpn-signal-transferred-value').textContent.replace(/ +/g, ' ').trim(), '0', 'a sampled zero transfer total stays numeric');
 `, "VPN955_04_ZERO_SIGNALS_OK")
 
 		runVPNHealthAcceptance(t, "en", `
@@ -667,17 +664,11 @@ vpnRenderSignals({
 assert.strictEqual(el('vpn-session-mismatch').hidden, false, 'a reported mismatch is shown');
 assert(el('vpn-session-mismatch').textContent.includes('1'), 'the mismatch names the reported count');
 
-// 3. Current rate and cumulative total have distinct labels and units.
-vpnRenderSignals({
-    rates: { available: true, rx_bps: 800000, tx_bps: 0 },
-    drop_categories: { rates_available: true, total_drops: 48, total_drop_rate_pps: 1.25 }
-});
-const rateText = el('vpn-signal-drops-value').textContent.replace(/ +/g, ' ').trim();
-const totalText = el('vpn-signal-drops-sub').textContent;
-assert.strictEqual(rateText, '1.25 drops/s', 'the current rate carries a rate unit');
-assert(totalText.includes('48 drops since reset'), 'the cumulative total is labelled as a count since reset');
-assert(!totalText.includes('drops/s'), 'the cumulative total is not labelled as a rate');
-assert(totalText.includes('not end-to-end'), 'the dataplane scope is stated so it cannot read as end-to-end loss');
+// 3. The Overview's fourth card is Transferred: both cumulative directions are
+// summed and rendered through the shared byte formatter.
+Telemetry.formatBytes = (bytes) => (bytes / 1048576).toFixed(2) + ' MB';
+vpnRenderSignals({ rates: { available: true, rx_bps: 800000, tx_bps: 0 }, rx_bytes: 1048576, tx_bytes: 2097152 });
+assert.strictEqual(el('vpn-signal-transferred-value').textContent.replace(/ +/g, ' ').trim(), '3.00 MB', 'both cumulative directions are summed and formatted');
 `, "VPN955_05_SIGNALS_OK")
 	})
 
@@ -709,9 +700,9 @@ func TestVPN955Acceptance06LocalesThemesAndA11y(t *testing.T) {
 			"vpn_forwarder_health", "vpn_health_checking", "vpn_forwarder_unavailable",
 			"vpn_advanced_diagnostics", "vpn_close_diagnostics",
 			"vpn_diagnostics_traffic", "vpn_diagnostics_routing", "vpn_diagnostics_runtime",
-			"vpn_signal_backends", "vpn_diag_active_sessions", "vpn_col_packet_loss",
-			"vpn_signal_drops_since_reset", "vpn_diag_queue_above_50",
-			"vpn_dataplane_drops_scope", "vpn_diag_not_measured",
+			"vpn_signal_backends", "vpn_diag_active_sessions", "vpn_col_transferred",
+			"vpn_cumulative_totals", "vpn_diag_queue_above_50",
+			"vpn_diag_not_measured",
 			"vpn_diag_forward_p95_value", "vpn_diag_forward_p95_window",
 			"vpn_issue_inspect", "vpn_issue_inspect_session",
 			"vpn_issue_entity_missing_session", "vpn_issue_entity_missing_backend",
@@ -726,18 +717,16 @@ func TestVPN955Acceptance06LocalesThemesAndA11y(t *testing.T) {
 		}
 	})
 
-	t.Run("PacketLossRenamedEverywhere", func(t *testing.T) {
-		// The scoped name must not read as end-to-end loss in any locale.
-		// vpn_col_packet_loss still ships: it is the overview drop signal title and
-		// the shared column label. Its half of this contract is unchanged.
+	t.Run("RetiredDropCardCopyRemoved", func(t *testing.T) {
+		// The fourth Overview card is Transferred now, so the retired drops copy
+		// has no shipped consumer and must not linger in any bundle.
 		for _, lang := range []string{"en", "ru", "fr", "zh", "fa"} {
 			dict := fixture.Locale(lang)
-			if got := dict["vpn_col_packet_loss"]; strings.Contains(strings.ToLower(got), "packet loss") {
-				t.Errorf("%s still calls the column %q", lang, got)
+			for _, key := range []string{"vpn_col_packet_loss", "vpn_signal_drops_since_reset", "vpn_dataplane_drops_scope"} {
+				if got, exists := dict[key]; exists {
+					t.Errorf("%s still ships retired key %q = %q", lang, key, got)
+				}
 			}
-		}
-		if got := fixture.Locale("en")["vpn_col_packet_loss"]; got != "Dataplane drops" {
-			t.Errorf("en column label = %q, want %q", got, "Dataplane drops")
 		}
 	})
 

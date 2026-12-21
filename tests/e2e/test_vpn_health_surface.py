@@ -53,9 +53,14 @@ def test_vpn_overview_signals(authenticated_page: Page, base_url: str) -> None:
     expect(page.locator("#vpn-forwarder-card")).to_have_count(1)
     expect(page.locator("#vpn-diagnostics")).to_have_count(1)
     expect(page.locator("#vpn-diagnostics")).to_be_hidden()
-    assert ["backends", "sessions", "throughput", "drops"] == [
+    assert ["backends", "sessions", "throughput", "transferred"] == [
         signals.nth(i).get_attribute("data-signal") for i in range(4)
     ]
+    # The fourth card is Transferred; the retired Dataplane drops card and its
+    # nodes must not render anywhere on the page.
+    expect(page.locator('[data-signal="drops"]')).to_have_count(0)
+    expect(page.locator("#vpn-signal-drops-value")).to_have_count(0)
+    expect(page.locator("#vpn-signal-drops-sub")).to_have_count(0)
 
     # No retired KPI tile survives.
     for key in (
@@ -79,13 +84,23 @@ def test_vpn_overview_signals(authenticated_page: Page, base_url: str) -> None:
     rates = status_data.get("rates") or {}
     if rates.get("available") is not True:
         assert throughput_text == "Not measured"
-    drops_text = page.locator("#vpn-signal-drops-value").inner_text().strip()
-    drops = status_data.get("drop_categories") or {}
-    if drops.get("rates_available") is not True:
-        assert drops_text == "Not measured"
 
-    # The dataplane scope is stated so the number cannot read as end-to-end loss.
-    assert "not end-to-end" in page.locator("#vpn-signal-drops-sub").inner_text()
+    # The fourth Overview card is Transferred: the cumulative both-direction total
+    # from the status sample, formatted by the shipped byte formatter, or the
+    # explicit not-measured state when no usable counters are present.
+    expect(page.locator('[data-signal="transferred"] .stat-card-title')).to_have_text("Transferred")
+    transferred_value = page.locator("#vpn-signal-transferred-value")
+    rx_bytes = status_data.get("rx_bytes")
+    tx_bytes = status_data.get("tx_bytes")
+    if (
+        status_data.get("forwarder_available") is False
+        or not isinstance(rx_bytes, int)
+        or not isinstance(tx_bytes, int)
+    ):
+        expect(transferred_value).to_have_text("Not measured")
+    else:
+        expected = page.evaluate("(n) => Telemetry.formatBytes(n)", rx_bytes + tx_bytes)
+        expect(transferred_value).to_have_text(expected)
 
 
 @pytest.mark.e2e

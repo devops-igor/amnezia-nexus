@@ -36,7 +36,7 @@ SIGNAL_IDS = (
     "#vpn-signal-backends-value",
     "#vpn-sessions",
     "#vpn-signal-throughput-value",
-    "#vpn-signal-drops-value",
+    "#vpn-signal-transferred-value",
 )
 
 
