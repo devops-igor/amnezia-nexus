@@ -49,7 +49,7 @@ jobs:
 
       - name: Install Security Scanners
         run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
           go install golang.org/x/vuln/cmd/govulncheck@latest
 
       - name: Run gosec Security Scanner
