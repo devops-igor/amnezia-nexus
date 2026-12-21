@@ -186,6 +186,39 @@
 
     function focusPanelTitle() { focusEl(byId('vlessSniPanelTitle')); }
 
+    // True when the active element cannot carry focus any more: nothing,
+    // <body>, a detached row control or a control the busy transition just
+    // disabled. The panel heading also counts as parked, because the busy
+    // refresh transition moves focus there while its control is disabled.
+    function focusNeedsRestore() {
+        var active = doc().activeElement;
+        if (!active || active === doc().body || active === doc().documentElement) return true;
+        if (typeof doc().contains === 'function' && !doc().contains(active)) return true;
+        if (active === byId('vlessSniPanelTitle')) return true;
+        return active.disabled === true;
+    }
+
+    // Focus target after a refusal rebuilt every row: the rebuilt control for
+    // the same domain in whatever state the server reports, then the authorized
+    // heading, then the panel heading.
+    function focusAuthControl(domain) {
+        var actions = ['authorize', 'revoke'];
+        for (var i = 0; i < actions.length; i += 1) {
+            if (focusEl(findAuthControl(actions[i], domain))) return true;
+        }
+        if (focusEl(byId('vlessSniAuthHeading'))) return true;
+        return focusEl(byId('vlessSniPanelTitle'));
+    }
+
+    // Return focus once a refresh settles. A control that stays usable takes it
+    // back; a refusal that removes the control leaves it on the panel heading.
+    function restoreRefreshFocus() {
+        if (!focusNeedsRestore()) return;
+        var refreshBtn = byId('vlessSniRefreshBtn');
+        if (refreshBtn && refreshBtn.hidden !== true && refreshBtn.disabled !== true && focusEl(refreshBtn)) return;
+        focusPanelTitle();
+    }
+
     function hidePanelSections() {
         setHidden(byId('vlessSniContext'), true);
         setHidden(byId('vlessSniSnapshotSection'), true);
@@ -386,9 +419,17 @@
         var refreshBtn = byId('vlessSniRefreshBtn');
         if (refreshBtn) {
             var applicable = !!state && state.country !== '' && state.snapshot === null && state.refresh_enabled === true;
-            if (applicable) refreshBtn.textContent = translate('sni_server_refresh_btn', { country: state.country });
+            if (applicable) setText(byId('vlessSniRefreshBtnText'), translate('sni_server_refresh_btn', { country: state.country }));
             refreshBtn.hidden = !applicable;
             refreshBtn.disabled = !applicable || authInFlight || refreshInFlight;
+            // The spinner lives inside the button so it takes the shared
+            // .btn .spinner dimensions and animation; only an in-flight refresh
+            // shows it.
+            var spinner = byId('vlessSniRefreshSpinner');
+            if (spinner) {
+                if (refreshInFlight) spinner.classList.remove('hidden');
+                else spinner.classList.add('hidden');
+            }
         }
         var scanBtn = byId('vlessScanRunBtn');
         if (scanBtn) {
@@ -441,8 +482,7 @@
         setAuthError('');
         setRefreshStatus('');
         setRefreshError('');
-        var active = doc().activeElement;
-        if (!active || active === doc().body || active === doc().documentElement) focusEl(byId('vlessSniLoadRetryBtn'));
+        if (focusNeedsRestore()) focusEl(byId('vlessSniLoadRetryBtn'));
     }
 
     function fetchWorkflowState() {
@@ -503,7 +543,7 @@
         return null;
     }
 
-    async function reconcileAfterAuthFailure(err, session, beforeKey) {
+    async function reconcileAfterAuthFailure(err, session, beforeKey, domain) {
         var detail = detailOf(err);
         setAuthStatus('');
         setAuthError(composeFailure(translate('sni_auth_failed'), detail));
@@ -517,6 +557,10 @@
             setAuthError(composeFailure(translate('sni_auth_failed'), detail));
             if (changed && typeof root.vlessSniAuthorizationChanged === 'function') root.vlessSniAuthorizationChanged();
             syncActions();
+            // The refusal rebuilt every row, so the control the operator
+            // activated no longer exists. Restore focus on the rebuilt control
+            // for the same domain, or the authorized/panel heading.
+            if (focusNeedsRestore()) focusAuthControl(domain);
         } catch (reconcileErr) {
             if (session !== sessionSeq) return;
             showLoadError(detailOf(reconcileErr));
@@ -566,14 +610,14 @@
         } catch (err) {
             authInFlight = false;
             if (session !== sessionSeq) return;
-            await reconcileAfterAuthFailure(err, session, beforeKey);
+            await reconcileAfterAuthFailure(err, session, beforeKey, domain);
             return;
         }
         authInFlight = false;
         if (session !== sessionSeq) return;
         var parsed = parseWorkflowState(payload);
         if (!parsed) {
-            await reconcileAfterAuthFailure(malformedError(), session, beforeKey);
+            await reconcileAfterAuthFailure(malformedError(), session, beforeKey, domain);
             return;
         }
         commitAuthorizationState(parsed, action, domain);
@@ -641,11 +685,15 @@
         if (state.country === '' || state.snapshot !== null || state.refresh_enabled !== true) return;
         var session = sessionSeq;
         var country = state.country;
+        var refreshBtn = byId('vlessSniRefreshBtn');
+        var hadRefreshFocus = !!refreshBtn && doc().activeElement === refreshBtn;
         refreshInFlight = true;
         setRefreshError('');
         setRefreshStatus(translate('sni_catalog_refresh_busy', { country: country }));
-        var spinner = byId('vlessSniRefreshSpinner');
-        if (spinner) spinner.classList.remove('hidden');
+        // The control is disabled while the request is in flight, which would
+        // drop keyboard focus to <body>. Park it on the panel heading; success,
+        // removal and failure each decide where it belongs next.
+        if (hadRefreshFocus) focusPanelTitle();
         syncActions();
         var request;
         if (!root.API || typeof root.API.post !== 'function') request = Promise.reject(new Error('API client unavailable'));
@@ -658,7 +706,6 @@
             if (!ack || typeof ack !== 'object' || ack.structuredSuccessProvenance !== true) throw malformedError();
             assertRefreshBody(ack.data, country);
             refreshInFlight = false;
-            if (spinner) spinner.classList.add('hidden');
             setRefreshStatus(translate('sni_catalog_refresh_success', {
                 country: ack.data.country, snapshot: ack.data.snapshot,
                 imported: ack.data.imported, skipped: ack.data.skipped
@@ -669,9 +716,9 @@
         } catch (err) {
             if (session !== sessionSeq) return;
             refreshInFlight = false;
-            if (spinner) spinner.classList.add('hidden');
             handleRefreshFailure(err);
             syncActions();
+            restoreRefreshFocus();
         }
     }
 

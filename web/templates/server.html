@@ -443,8 +443,7 @@
                             <p id="vlessSniNoSnapshotDesc" class="form-hint"></p>
                             <p id="vlessSniRefreshDisabled" class="form-hint" hidden>{{ replace (_ "sni_server_refresh_disabled") "SNI_CATALOG_REFRESH_ENABLED=true" `<code dir="ltr">SNI_CATALOG_REFRESH_ENABLED=true</code>` | safe_html }}</p>
                             <div class="sni-workflow-actions">
-                                <button type="button" class="btn btn-secondary btn-sm" id="vlessSniRefreshBtn" hidden disabled>{{ _ "sni_server_refresh_btn" }}</button>
-                                <span class="spinner hidden" id="vlessSniRefreshSpinner" aria-hidden="true"></span>
+                                <button type="button" class="btn btn-secondary btn-sm" id="vlessSniRefreshBtn" hidden disabled><span id="vlessSniRefreshBtnText">{{ _ "sni_server_refresh_btn" }}</span><span class="spinner hidden" id="vlessSniRefreshSpinner" aria-hidden="true"></span></button>
                             </div>
                         </section>
                         <section id="vlessSniAuthorizedSection" class="sni-workflow-section" hidden>
