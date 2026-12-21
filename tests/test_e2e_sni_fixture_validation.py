@@ -11,6 +11,7 @@ host mutation.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -18,9 +19,42 @@ from typing import Any, Dict, List, Optional, Set
 import pytest
 
 from tests.e2e import sni_fixture as fixture
+from tests.e2e import sni_listeners
 
 RESPONDER_ARGV = ["python3", "-m", "tests.e2e.sni_fixture", "serve"]
 REAL_VERIFIED_RESPONDER_PID = fixture._verified_responder_pid
+PROC_HEADER = (
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+    "   uid  timeout inode\n"
+)
+
+
+def _proc_line(address: str, port: int, *, datagram: bool = False, state: str = "0A") -> str:
+    """Format one /proc/net socket row for the requested endpoint."""
+    raw = "0" * 32 if address == "::" else "".join(
+        f"{int(part):02X}" for part in reversed(address.split("."))
+    )
+    return (
+        f"   0: {raw}:{port:04X} 00000000:0000 {state} 00000000:00000000 "
+        f"00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0\n"
+    )
+
+
+def _empty_tables() -> Dict[str, str]:
+    """Return one header-only kernel socket table per protocol family."""
+    return {name: PROC_HEADER for name in sni_listeners.PROC_NET_TABLES}
+
+
+def _fixture_listener_tables() -> Dict[str, str]:
+    """Return kernel socket tables showing every listener serve() starts."""
+    return {
+        "tcp": PROC_HEADER
+        + _proc_line(fixture.OK_ADDRESS, fixture.LISTEN_PORT)
+        + _proc_line(fixture.BADCERT_ADDRESS, fixture.LISTEN_PORT),
+        "tcp6": PROC_HEADER,
+        "udp": PROC_HEADER + _proc_line(fixture.DNS_ADDRESS, 53, datagram=True, state="07"),
+        "udp6": PROC_HEADER,
+    }
 
 
 def _ownership_data(
@@ -55,8 +89,9 @@ class ValidateHost:
             "ip": "/usr/sbin/ip",
             "host": "/usr/bin/host",
         }
-        self.port_problem: Optional[str] = None
-        self.ports_checked: List[Any] = []
+        self.proc_tables: Dict[str, str] = _empty_tables()
+        self.proc_errors: Set[str] = set()
+        self.proc_reads: List[str] = []
         self.commands: List[List[str]] = []
         self.sudo_calls: List[List[str]] = []
         self.responder_pid: Optional[int] = None
@@ -74,7 +109,7 @@ class ValidateHost:
         monkeypatch.setattr(fixture, "_run", self.run)
         monkeypatch.setattr(fixture, "_sudo", self.sudo)
         monkeypatch.setattr(fixture.shutil, "which", lambda name: self.tools.get(name))
-        monkeypatch.setattr(fixture, "_port_conflict", self.port_conflict)
+        monkeypatch.setattr(sni_listeners, "_read_table", self.read_table)
         monkeypatch.setattr(fixture, "_verified_responder_pid", self.verified_responder_pid)
         return self
 
@@ -96,9 +131,12 @@ class ValidateHost:
         self.sudo_calls.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    def port_conflict(self, address: str, port: int, datagram: bool, share: bool) -> Optional[str]:
-        self.ports_checked.append((address, port, datagram, share))
-        return self.port_problem
+    def read_table(self, name: str) -> str:
+        """Return one synthetic kernel socket table, or refuse it like a broker."""
+        self.proc_reads.append(name)
+        if name in self.proc_errors:
+            raise OSError(13, "Permission denied")
+        return self.proc_tables.get(name, PROC_HEADER)
 
     def verified_responder_pid(self) -> Optional[int]:
         return self.responder_pid
@@ -150,7 +188,7 @@ def test_validate_fails_closed_with_exact_reason_and_no_mutation(
         "interface": f"interface {fixture.INTERFACE} already exists",
         "address": f"fixture address {fixture.OK_ADDRESS} is already bound",
         "ca": "already exists and is not fixture-owned",
-        "ports": "port bindability check failed",
+        "ports": "port occupancy check failed",
     }[failure]
     if failure == "sudo":
         host.sudo_ok = False
@@ -168,7 +206,7 @@ def test_validate_fails_closed_with_exact_reason_and_no_mutation(
     elif failure == "ca":
         host.host_ca.write_text("foreign-ca\n", encoding="utf-8")
     elif failure == "ports":
-        host.port_problem = "127.0.0.90:53 is not bindable: Address already in use"
+        host.proc_tables["tcp"] = PROC_HEADER + _proc_line("0.0.0.0", fixture.LISTEN_PORT)
 
     with pytest.raises(fixture.FixtureUnavailable, match=expected.replace("{", "{{")):
         fixture.validate()
@@ -194,7 +232,7 @@ def test_validate_cli_reports_failure_reason_and_nonzero(
 def test_validate_accepts_owned_prepared_state_and_verified_responder(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """The opted-in lifecycle validates after prepare and serve have run."""
+    """The opted-in lifecycle validates verified responders with real listeners."""
     host = ValidateHost(tmp_path).apply(monkeypatch)
     host.write_ownership()
     host.interface = True
@@ -204,10 +242,11 @@ def test_validate_accepts_owned_prepared_state_and_verified_responder(
     ]
     host.host_ca.write_text("fixture-ca\n", encoding="utf-8")
     host.responder_pid = 4321
+    host.proc_tables = _fixture_listener_tables()
     result = fixture.validate()
     assert result["ownership"] == "prepared"
     assert result["ports"] == "fixture-responder"
-    assert host.ports_checked == [], "an owned verified responder owns its ports"
+    assert set(host.proc_reads) == set(sni_listeners.PROC_NET_TABLES)
 
 
 def test_validate_rejects_unclaimed_ca_in_owned_state(monkeypatch: Any, tmp_path: Path) -> None:
@@ -235,8 +274,83 @@ def _prepared_host(monkeypatch: Any, tmp_path: Path) -> ValidateHost:
     return host
 
 
+@pytest.mark.parametrize(
+    "table,address,port,datagram",
+    [
+        ("tcp", "0.0.0.0", fixture.LISTEN_PORT, False),
+        ("udp", "0.0.0.0", 53, True),
+        ("tcp", fixture.OK_ADDRESS, fixture.LISTEN_PORT, False),
+        ("tcp6", "::", fixture.LISTEN_PORT, False),
+    ],
+)
+def test_validate_detects_preexisting_listener_without_fixture_addresses(
+    monkeypatch: Any, tmp_path: Path, table: str, address: str, port: int, datagram: bool
+) -> None:
+    """Occupancy comes from kernel tables before prepare assigns any address."""
+    host = ValidateHost(tmp_path).apply(monkeypatch)
+    host.proc_tables[table] = PROC_HEADER + _proc_line(
+        address, port, datagram=datagram, state="07" if datagram else "0A"
+    )
+    with pytest.raises(fixture.FixtureUnavailable, match="port occupancy check failed"):
+        fixture.prepare()
+    assert host.sudo_calls == []
+    assert not host.ownership_path.exists()
+    assert host.nameserver.read_text(encoding="utf-8") == "nameserver 168.63.129.16\n"
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("unreadable", "cannot inspect listening sockets via /proc/net/tcp"),
+        ("missing-header", "cannot parse listening socket table /proc/net/tcp: missing header"),
+        ("malformed-entry", "cannot parse listening socket table /proc/net/tcp: malformed entry"),
+    ],
+)
+def test_validate_fails_closed_when_listener_table_is_unavailable_or_unparsed(
+    monkeypatch: Any, tmp_path: Path, case: str, expected: str
+) -> None:
+    """An uncheckable port state is refused, never reported as bindable."""
+    host = ValidateHost(tmp_path).apply(monkeypatch)
+    if case == "unreadable":
+        host.proc_errors.add("tcp")
+    elif case == "missing-header":
+        host.proc_tables["tcp"] = "not a kernel socket table\n"
+    else:
+        host.proc_tables["tcp"] = PROC_HEADER + "   0: truncated\n"
+    with pytest.raises(fixture.FixtureUnavailable, match=re.escape(expected)):
+        fixture.validate()
+    assert host.sudo_calls == []
+    assert not host.ownership_path.exists()
+
+
+@pytest.mark.parametrize(
+    "missing,expected",
+    [
+        ("udp", f"UDP {fixture.DNS_ADDRESS}:53"),
+        ("ok", f"TCP {fixture.OK_ADDRESS}:{fixture.LISTEN_PORT}"),
+        ("badcert", f"TCP {fixture.BADCERT_ADDRESS}:{fixture.LISTEN_PORT}"),
+    ],
+)
+def test_validate_prepared_responder_requires_actual_listeners(
+    monkeypatch: Any, tmp_path: Path, missing: str, expected: str
+) -> None:
+    """Owned argv and PID alone never admit the opted-in lifecycle."""
+    host = _prepared_host(monkeypatch, tmp_path)
+    host.responder_pid = 4321
+    tables = _fixture_listener_tables()
+    if missing == "udp":
+        tables["udp"] = PROC_HEADER
+    elif missing == "ok":
+        tables["tcp"] = PROC_HEADER + _proc_line(fixture.BADCERT_ADDRESS, fixture.LISTEN_PORT)
+    else:
+        tables["tcp"] = PROC_HEADER + _proc_line(fixture.OK_ADDRESS, fixture.LISTEN_PORT)
+    host.proc_tables = tables
+    with pytest.raises(fixture.FixtureUnavailable, match=re.escape(expected)):
+        fixture.validate()
+
+
 @pytest.mark.parametrize("verified", [True, False])
-def test_validate_skips_port_probe_only_for_an_owned_verified_responder(
+def test_validate_requires_verified_responder_listeners_and_checks_occupancy_otherwise(
     monkeypatch: Any, tmp_path: Path, verified: bool
 ) -> None:
     host = _prepared_host(monkeypatch, tmp_path)
@@ -248,13 +362,11 @@ def test_validate_skips_port_probe_only_for_an_owned_verified_responder(
         "_pid_cmdline",
         (lambda pid: RESPONDER_ARGV) if verified else (lambda pid: None),
     )
-    result = fixture.validate()
     if verified:
-        assert result["ports"] == "fixture-responder"
-        assert host.ports_checked == []
-    else:
-        assert result["ports"] == "bindable"
-        assert host.ports_checked
+        host.proc_tables = _fixture_listener_tables()
+    result = fixture.validate()
+    assert result["ports"] == ("fixture-responder" if verified else "bindable")
+    assert set(host.proc_reads) == set(sni_listeners.PROC_NET_TABLES)
 
 
 @pytest.mark.parametrize("preexisting", ["state", "interface", "ca"])

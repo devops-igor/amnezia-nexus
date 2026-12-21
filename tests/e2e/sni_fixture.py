@@ -12,7 +12,6 @@ fails closed before serving or stubbing anything it cannot prove.
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import re
@@ -28,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from tests.e2e import sni_listeners
+
 ZONE = "sni-fixture.test"
 OK_HOST, BADCERT_HOST = "sni-ok.sni-fixture.test", "sni-badcert.sni-fixture.test"
 DEAD_HOST, MOVED_HOST = "sni-dead.sni-fixture.test", "sni-moved.sni-fixture.test"
@@ -36,7 +37,7 @@ FIXTURE_HOSTS = (OK_HOST, BADCERT_HOST, DEAD_HOST, MOVED_HOST, REFUSED_HOST)
 OK_ADDRESS, BADCERT_ADDRESS = "203.0.114.10", "203.0.114.11"
 DEAD_ADDRESS, REFUSED_ADDRESS = "203.0.114.12", "203.0.113.10"
 LOCAL_ADDRESSES = (OK_ADDRESS, BADCERT_ADDRESS, DEAD_ADDRESS)
-DNS_ADDRESS, LISTEN_PORT, INTERFACE = "127.0.0.90", 443, "nexus-sni0"
+DNS_ADDRESS, DNS_PORT, LISTEN_PORT, INTERFACE = "127.0.0.90", 53, 443, "nexus-sni0"
 NAMESERVER_FILE = "/etc/resolv.conf"
 # A GitHub-hosted Ubuntu runner points /etc/resolv.conf at the systemd-resolved
 # loopback stub, which itself names no routable server. systemd-resolved records
@@ -56,6 +57,11 @@ BACKUP_PATH, PID_PATH, READY_PATH = (
 OWNERSHIP_PATH = STATE_DIR / "ownership.json"
 OWNERSHIP_TAG = "nexus-sni-fixture"
 OWNED_RESOURCES = ("interface", "host_ca", "resolver", "responder")
+FIXTURE_ENDPOINTS = (
+    (DNS_ADDRESS, DNS_PORT, True),
+    (OK_ADDRESS, LISTEN_PORT, False),
+    (BADCERT_ADDRESS, LISTEN_PORT, False),
+)
 
 
 class FixtureUnavailable(RuntimeError):
@@ -307,21 +313,14 @@ def _verified_responder_pid() -> Optional[int]:
     return int(raw) if argv is not None and _is_responder_argv(argv) else None
 
 
+def _listening_sockets() -> List[sni_listeners.Listener]:
+    """Return listening sockets from the kernel tables, failing closed."""
+    return sni_listeners.read_listeners(error=FixtureUnavailable)
+
+
 def _port_conflict(address: str, port: int, datagram: bool, share: bool) -> Optional[str]:
-    kind = socket.SOCK_DGRAM if datagram else socket.SOCK_STREAM
-    try:
-        with socket.socket(socket.AF_INET, kind) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if share:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            sock.bind((address, port))
-            if not datagram:
-                sock.listen(1)
-    except OSError as exc:
-        if exc.errno in (errno.EADDRNOTAVAIL, errno.EACCES, errno.EPERM):
-            return None
-        return f"{address}:{port} is not bindable: {exc.strerror or exc}"
-    return None
+    """Return why a planned endpoint is occupied, read-only from kernel tables."""
+    return sni_listeners.port_conflict(_listening_sockets(), address, port, datagram)
 
 
 def validate() -> Dict[str, object]:
@@ -348,17 +347,23 @@ def validate() -> Dict[str, object]:
         raise FixtureUnavailable(
             f"{HOST_CA_CERT} already exists and is not fixture-owned; refusing to take it over"
         )
-    targets = [(DNS_ADDRESS, 53, True, False)] + [
+    targets = [(DNS_ADDRESS, DNS_PORT, True, False)] + [
         (address, LISTEN_PORT, False, True) for address in LOCAL_ADDRESSES
     ]
     if _verified_responder_pid() is not None:
+        missing = sni_listeners.missing_listeners(_listening_sockets(), FIXTURE_ENDPOINTS)
+        if missing:
+            raise FixtureUnavailable(
+                "fixture responder is running without its intended listeners: "
+                + ", ".join(missing)
+            )
         ports = "fixture-responder"
     else:
         conflicts = [
             conflict for conflict in (_port_conflict(*target) for target in targets) if conflict
         ]
         if conflicts:
-            raise FixtureUnavailable("port bindability check failed: " + "; ".join(conflicts))
+            raise FixtureUnavailable("port occupancy check failed: " + "; ".join(conflicts))
         ports = "bindable"
     return {
         "ownership": "prepared" if ownership else "absent",
@@ -608,17 +613,8 @@ def _answer_tls(conn: socket.socket, context: ssl.SSLContext) -> None:
         conn.close()
 
 
-def _serve_tls(address: str, context: ssl.SSLContext, stop: threading.Event) -> None:
-    """Listen on one locally bound literal until the stop event fires."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    # SO_REUSEPORT lets the installed REALITY inbound bind its wildcard :443
-    # beside this specific-address listener; Linux still delivers connections
-    # addressed to this literal to this socket.
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    sock.bind((address, LISTEN_PORT))
-    sock.listen(16)
-    sock.settimeout(0.5)
+def _serve_tls(sock: socket.socket, context: ssl.SSLContext, stop: threading.Event) -> None:
+    """Accept TLS connections on one already-listening socket until stopped."""
     try:
         while not stop.is_set():
             try:
@@ -646,12 +642,8 @@ def _forward(packet: bytes) -> Optional[bytes]:
     return None
 
 
-def _serve_dns(stop: threading.Event) -> None:
+def _serve_dns(sock: socket.socket, stop: threading.Event) -> None:
     """Answer the fixture zone authoritatively and relay unrelated queries."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((DNS_ADDRESS, 53))
-    sock.settimeout(0.5)
     try:
         while not stop.is_set():
             try:
@@ -699,20 +691,31 @@ def prepare() -> Dict[str, object]:
     return {"routes": assert_local_routes(), "bundle": str(BUNDLE_PATH), "pki": leaves}
 
 
-def serve() -> int:
+def serve(stop: Optional[threading.Event] = None) -> int:
     """Run the authoritative DNS responder and TLS listeners until signalled."""
     require_runner()
     routes = assert_local_routes()
     claim_owned("responder")
-    stop = threading.Event()
+    stop = stop or threading.Event()
     signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
     signal.signal(signal.SIGINT, lambda _signum, _frame: stop.set())
     ok_ctx = _load_context(PKI_DIR / "leaf_ok.pem", PKI_DIR / "leaf_ok.key")
     wrong_ctx = _load_context(PKI_DIR / "leaf_wrong.pem", PKI_DIR / "leaf_wrong.key")
+    try:
+        dns_sock, ok_sock, wrong_sock = sni_listeners.bind_all(
+            (
+                (sni_listeners.bind_dns, (DNS_ADDRESS, DNS_PORT)),
+                (sni_listeners.bind_tls, (OK_ADDRESS, LISTEN_PORT)),
+                (sni_listeners.bind_tls, (BADCERT_ADDRESS, LISTEN_PORT)),
+            )
+        )
+    except sni_listeners.ListenerStartError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     threads = [
-        threading.Thread(target=_serve_dns, args=(stop,), daemon=True),
-        threading.Thread(target=_serve_tls, args=(OK_ADDRESS, ok_ctx, stop), daemon=True),
-        threading.Thread(target=_serve_tls, args=(BADCERT_ADDRESS, wrong_ctx, stop), daemon=True),
+        threading.Thread(target=_serve_dns, args=(dns_sock, stop), daemon=True),
+        threading.Thread(target=_serve_tls, args=(ok_sock, ok_ctx, stop), daemon=True),
+        threading.Thread(target=_serve_tls, args=(wrong_sock, wrong_ctx, stop), daemon=True),
     ]
     for thread in threads:
         thread.start()
@@ -721,6 +724,8 @@ def serve() -> int:
     probe = _host_query(OK_HOST, "A", server=DNS_ADDRESS)
     if OK_ADDRESS not in probe:
         stop.set()
+        for thread in threads:
+            thread.join(timeout=2)
         raise FixtureUnavailable(f"fixture DNS responder did not answer: {probe[-200:]!r}")
     PID_PATH.write_text(str(os.getpid()) + "\n", encoding="utf-8")
     READY_PATH.write_text(json.dumps(routes) + "\n", encoding="utf-8")
