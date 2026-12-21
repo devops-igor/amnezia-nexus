@@ -35,7 +35,9 @@ COUNTRY = "de"
 PRIMARY_HOST = "2.27.154.64"
 REPLACEMENT_HOST = "2.27.166.64"
 CONTROLLED_HOSTS = (PRIMARY_HOST, REPLACEMENT_HOST)
-HOST_INTERFACE = "nexus-sni-country0"
+HOST_INTERFACE = "nexus-sni-ct0"
+# Linux IFNAMSIZ includes the terminating NUL, so a usable name is <= 15 bytes.
+HOST_INTERFACE_MAX = 15
 HOST_OWNERSHIP_PATH = fixture.STATE_DIR / "country-hosts.json"
 HOST_OWNERSHIP_TAG = "nexus-sni-country-hosts"
 REFERENCE_HOST = "sni-reference-only.sni-fixture.test"
@@ -174,6 +176,10 @@ def assert_local_routes() -> Dict[str, str]:
 
 def prepare_host_addresses() -> Dict[str, str]:
     """Bind the controlled GeoDB host literals on the owned dummy interface."""
+    if not 0 < len(HOST_INTERFACE) <= HOST_INTERFACE_MAX:
+        raise CountryFixtureUnavailable(
+            f"HOST_INTERFACE {HOST_INTERFACE!r} exceeds Linux IFNAMSIZ-1 ({HOST_INTERFACE_MAX})"
+        )
     ownership = read_host_ownership()
     if not _host_interface_exists():
         if ownership is not None:

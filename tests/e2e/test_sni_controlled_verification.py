@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
 from tests.e2e import sni_fixture as fixture
 from tests.e2e import sni_status
@@ -460,12 +460,36 @@ def test_ui_selection_and_manual_value_preservation_live(
             installs.append(request.url)
 
     page.on("request", record)
+    workflow_body = {
+        "server_name": "e2e-sni-verification",
+        "country": "",
+        "snapshot": None,
+        "refresh_enabled": False,
+        "candidates": [],
+        "count": 0,
+        "total": 0,
+        "limit": 50,
+        "authorized": [],
+        "global_authorized_count": 0,
+        "scan_eligible": True,
+    }
+
+    def handle_workflow_request(route: Route) -> None:
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(workflow_body),
+        )
+
+    page.route(f"**/api/servers/{sid}/reality/sni-workflow", handle_workflow_request)
     page.goto(f"{base_url}/server/{sid}")
     page.wait_for_load_state("networkidle")
     page.evaluate("openInstallModal('vless')")
     modal = page.locator("#installModal")
     expect(modal).to_be_visible()
-    region, scan_btn = modal.locator("#vlessScanRegion"), modal.locator("#vlessScanBtn")
+    region = modal.locator("#vlessScanRegion")
+    scan_opener = modal.locator("#vlessScanBtn")
+    scan_btn = modal.locator("#vlessScanRunBtn")
     sni_input = modal.locator("#installVlessSni")
     ok_row = modal.locator(f'#vlessScanResults li[data-domain="{fixture.OK_HOST}"]')
 
@@ -480,6 +504,9 @@ def test_ui_selection_and_manual_value_preservation_live(
 
     expect(sni_input).to_have_value("gateway.icloud.com")
     try:
+        scan_opener.click()
+        expect(modal.locator("#vlessSniPanel")).to_be_visible()
+        expect(scan_btn).to_be_enabled()
         live_scan()
         expect(sni_input).to_have_value("gateway.icloud.com")
         expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(
@@ -499,6 +526,7 @@ def test_ui_selection_and_manual_value_preservation_live(
         assert len(scans) == 2 and all(not (body or {}) for body in scans), scans
         _evidence_add("ui_selection", live_scans=len(scans), manual_value_kept=True)
     finally:
+        page.unroute(f"**/api/servers/{sid}/reality/sni-workflow")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
 

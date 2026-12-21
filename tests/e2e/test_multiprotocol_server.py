@@ -824,6 +824,28 @@ def test_reality_sni_scan_can_be_cancelled(
     page.evaluate("openInstallModal('vless')")
     modal = page.locator("#installModal")
     expect(modal).to_be_visible()
+    workflow_body = {
+        "server_name": "e2e-sni-cancel-server",
+        "country": "",
+        "snapshot": None,
+        "refresh_enabled": False,
+        "candidates": [],
+        "count": 0,
+        "total": 0,
+        "limit": 50,
+        "authorized": [],
+        "global_authorized_count": 0,
+        "scan_eligible": True,
+    }
+
+    def handle_sni_workflow_request(route: Route) -> None:
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(workflow_body),
+        )
+
+    page.route(f"**/api/servers/{server_id}/reality/sni-workflow", handle_sni_workflow_request)
 
     report = {
         "scope": "deployment_host_native",
@@ -846,11 +868,17 @@ def test_reality_sni_scan_can_be_cancelled(
         sni_input = modal.locator("#installVlessSni")
         expect(sni_input).to_have_value("gateway.icloud.com")
 
+        # The panel opener discloses the workflow; its explicit scan control
+        # starts the scan the test cancels below.
+        modal.locator("#vlessScanBtn").click()
+        expect(modal.locator("#vlessSniPanel")).to_be_visible()
+        expect(modal.locator("#vlessScanRunBtn")).to_be_enabled()
+
         # Start the scan and cancel it in the same browser task, so the abort is
         # exercised without a timing race on a fast local server.
         page.evaluate(
             """() => {
-                scanRealitySNI();
+                document.getElementById('vlessScanRunBtn').click();
                 document.getElementById('vlessScanCancelBtn').click();
             }"""
         )
@@ -868,6 +896,7 @@ def test_reality_sni_scan_can_be_cancelled(
         expect(sni_input).to_have_value("gateway.icloud.com")
     finally:
         page.unroute("**/api/servers/*/reality/scan-sni")
+        page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
 

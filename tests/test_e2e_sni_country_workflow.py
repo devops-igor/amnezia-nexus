@@ -401,6 +401,20 @@ class HostRunner:
         return type("Result", (), {"returncode": rc, "stdout": out, "stderr": err})()
 
 
+def test_host_interface_name_fits_linux_ifnamsiz(monkeypatch: Any, tmp_path: Path) -> None:
+    """The owned dummy interface name must fit Linux IFNAMSIZ-1 (15 bytes)."""
+    assert 0 < len(country_fixture.HOST_INTERFACE) <= 15
+
+    runner = HostRunner(tmp_path)
+    monkeypatch.setattr(country_fixture, "HOST_OWNERSHIP_PATH", tmp_path / "ownership.json")
+    monkeypatch.setattr(country_fixture, "_run", runner.run)
+    monkeypatch.setattr(country_fixture, "_sudo", runner.sudo)
+    monkeypatch.setattr(country_fixture, "HOST_INTERFACE", "nexus-sni-overlong0")
+    with pytest.raises(country_fixture.CountryFixtureUnavailable):
+        country_fixture.prepare_host_addresses()
+    assert runner.sudo_calls == []
+
+
 def test_prepare_host_addresses_binds_owned_interface_and_cleans_up(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
