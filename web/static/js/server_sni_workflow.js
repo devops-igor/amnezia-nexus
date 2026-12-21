@@ -947,8 +947,20 @@
         return !authInFlight && !!state && state.scan_eligible === true;
     }
 
+    // True while a grant mutation ended without an authoritative grant view.
+    // A report and a choice made from it were measured under the grant view the
+    // panel last published, so while the outcome is unconfirmed that consent is
+    // temporarily unusable for Install instead of being erased: a winning read
+    // that proves the grants unchanged restores it, while a changed grant,
+    // terminal read failure or collapse still retires the report. A deliberate
+    // manual target does not depend on the published grant view.
+    function reportConsentBlocked() {
+        return authorizationUnconfirmed;
+    }
+
     root.initSniWorkflow = initSniWorkflow;
     root.vlessSniWorkflowAllowsScan = workflowAllowsScan;
+    root.vlessSniWorkflowReportConsentBlocked = reportConsentBlocked;
     if (root.document) {
         if (root.document.readyState === 'loading') {
             root.document.addEventListener('DOMContentLoaded', initSniWorkflow);

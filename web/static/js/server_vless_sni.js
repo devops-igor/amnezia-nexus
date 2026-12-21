@@ -585,16 +585,33 @@ function onVlessSniInputChanged() {
 }
 
 /**
+ * True while a grant mutation's outcome is unconfirmed, so the report this
+ * choice and its evidence were measured under may already be invalid. The
+ * report, selection and input text are kept rather than erased: a winning
+ * unchanged-grant read lifts the block and restores report consent, while the
+ * existing retirement paths discard the report on changed grants, a terminal
+ * read error or collapse. A manual entry does not depend on the report.
+ */
+function vlessSniReportConsentBlocked() {
+    return typeof vlessSniWorkflowReportConsentBlocked === 'function' &&
+        vlessSniWorkflowReportConsentBlocked() === true;
+}
+
+/**
  * True only when the target currently in the field was explicitly chosen by the
  * operator in this dialog session: a clicked compatible candidate, or a
  * deliberate manual edit (an input event). The untouched prefill is not a
  * choice. The installer must ask this before starting progress or posting.
+ * A candidate chosen from a scan report is not a usable choice while the grant
+ * outcome is unconfirmed; a deliberate manual entry still is.
  */
 function vlessSniTargetConfirmed() {
     const input = vlessSniEl('installVlessSni');
     if (!input) return false;
     const value = String(input.value || '').trim();
-    return value !== '' && vlessSniTargetChosen === value;
+    if (value === '' || vlessSniTargetChosen !== value) return false;
+    if (vlessSniSelected === value && vlessSniReportConsentBlocked()) return false;
+    return true;
 }
 
 /**
@@ -606,6 +623,7 @@ function vlessSniTargetConfirmed() {
  */
 function vlessSniSelectedEvidence() {
     if (!vlessSniSelected || !vlessSniReport) return null;
+    if (vlessSniReportConsentBlocked()) return null;
     const input = vlessSniEl('installVlessSni');
     if (!input || String(input.value || '').trim() !== vlessSniSelected) return null;
     const result = vlessSniResults(vlessSniReport).find(function(r) {
