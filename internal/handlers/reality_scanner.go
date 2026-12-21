@@ -237,6 +237,22 @@ func (h *Handlers) measureRealityScanWithCapability(
 	excluded := append([]netip.Prefix(nil), gen.excluded...)
 	lane.mu.Unlock()
 
+	// The lane has now authenticated the SSH peer. Local grants are eligible
+	// only when the recorded host and verified fingerprint match that
+	// authenticated generation; anything unknown or mismatched fails closed
+	// before any candidate work, while independently configured global
+	// targets stay authorized.
+	initialFingerprint := gen.fingerprint
+	opts.Inventory = opts.Inventory.Excluding(authorization.ineligibleLocalDomains(server.Host, initialFingerprint))
+	authorization = authorization.bindToAuthenticatedHost(server.Host, initialFingerprint)
+	lane.authorization = authorization
+	if opts.Inventory.Empty() {
+		capability := lane.capability.Snapshot()
+		unavailable := scanReport(scanner.OutcomeUnavailable, "no_authorized_targets")
+		unavailable.HostCapability = capability
+		return unavailable, capability, scanEvidenceAdmission{}, nil
+	}
+
 	opts.Deployment = lane.deploymentProbe()
 	opts.CapabilityTracker = lane.capability
 	opts.AdmitCandidate = lane.admitCandidate

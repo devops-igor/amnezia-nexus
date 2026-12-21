@@ -305,6 +305,9 @@ func (l *scanSSHLane) admitCandidate(ctx context.Context) (scanner.CandidateAdmi
 	if err != nil {
 		return scanner.CandidateAdmission{}, err
 	}
+	if !l.generationAuthorized(gen) {
+		return scanner.CandidateAdmission{}, fmt.Errorf("%w: local scan authorization is not bound to the authenticated host", scanner.ErrDeploymentProbeUnavailable)
+	}
 	prepared, err := l.openAdmissionWithRetry(ctx, gen)
 	if err == nil {
 		return l.installAdmission(ctx, gen, prepared)
@@ -338,6 +341,17 @@ func (l *scanSSHLane) admittableGeneration(ctx context.Context) (*scanSSHGenerat
 		return nil, scanner.ErrDeploymentProbeUnavailable
 	}
 	return gen, nil
+}
+
+// generationAuthorized reports whether the local grants this scan admitted are
+// still bound to the host identity the generation authenticated. A generation
+// that presents another identity cannot exercise those grants; independently
+// configured global targets remain authorized on any generation.
+func (l *scanSSHLane) generationAuthorized(gen *scanSSHGeneration) bool {
+	if gen == nil || l == nil || l.server == nil {
+		return false
+	}
+	return l.authorization.admitsLocalGrantsForHost(l.server.Host, gen.fingerprint)
 }
 
 func (l *scanSSHLane) installAdmission(ctx context.Context, gen *scanSSHGeneration, prepared *ssh.PreparedSession) (scanner.CandidateAdmission, error) {
@@ -516,6 +530,10 @@ func (l *scanSSHLane) recoverGeneration(ctx context.Context, old *scanSSHGenerat
 	replacement, err := l.dialReplacement(ctx, old)
 	if err != nil {
 		return nil, err
+	}
+	if !l.generationAuthorized(replacement) {
+		replacement.close()
+		return nil, fmt.Errorf("%w: replacement host identity is not bound to the local scan authorization", scanner.ErrDeploymentProbeUnavailable)
 	}
 	if err := l.applyReplacementExclusions(ctx, replacement); err != nil {
 		replacement.close()

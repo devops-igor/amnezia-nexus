@@ -131,7 +131,10 @@ func TestSNIWorkflowAuthorizeUIRequiresAttestationAndSendsItOnlyOnConfirm(t *tes
   confirmResult = true;
   authorizeBtn.click();
   await until(function() { return granted === true && $('vlessSniAuthStatus').textContent === tr('sni_auth_authorized', { domain: target }); }, 'confirmed authorization');
-  assert.deepStrictEqual(authorizeBody, { domain: target, permission_confirmed: true });
+  assert.deepStrictEqual(authorizeBody, {
+    domain: target, permission_confirmed: true,
+    server_host: '10.0.0.10', host_fingerprint: 'SHA256:alpha'
+  });
   assert.strictEqual(fetchCalls.filter(function(entry) { return entry.method === 'POST'; }).length, 1, 'the confirmed authorize sends exactly one POST');
   const authorizedRow = $('vlessSniAuthorized').querySelector('li[data-domain="' + target + '"]');
   assert(authorizedRow, 'authorized list renders the confirmed grant');

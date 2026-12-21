@@ -74,7 +74,7 @@ def _sni_classified_result(
 def _sni_workflow_state(server_name: str) -> Dict[str, Any]:
     """Build one scan-eligible workflow read for the mocked server dialog."""
     return {
-        "server_name": server_name,
+        "server_name": server_name, "server_host": "198.51.100.10", "host_fingerprint": "SHA256:fixture",
         "country": "us",
         "snapshot": {
             "month": "202611",

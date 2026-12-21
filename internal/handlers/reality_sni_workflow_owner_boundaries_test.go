@@ -32,7 +32,7 @@ func TestSNIWorkflowAuthorizationRequiresPermissionAttestation(t *testing.T) {
 		t.Fatalf("unattested requests emitted audit events: %+v", events)
 	}
 
-	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
+	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "mail.ru"), server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("attested authorize = %d %s", w.Code, w.Body.String())
 	}
@@ -90,7 +90,7 @@ func TestSNIWorkflowAuthorizationBoundToHostAndFingerprint(t *testing.T) {
 	}
 	authorize := func(serverID int64) *httptest.ResponseRecorder {
 		return callSNIWorkflow(t, h, http.MethodPost, authorizePath(serverID),
-			`{"domain":"mail.ru","permission_confirmed":true}`, serverID, models.RoleAdmin)
+			authorizeScanBody(t, db, serverID, "mail.ru"), serverID, models.RoleAdmin)
 	}
 	readState := func(serverID int64) sniWorkflowState {
 		t.Helper()

@@ -136,7 +136,8 @@ function authRecord(domain, country, snapshot) {
 }
 function baseState(overrides) {
   return Object.assign({
-    server_name: 'srv-alpha', country: 'ru', snapshot: baseSnapshot(), refresh_enabled: false,
+    server_name: 'srv-alpha', server_host: '10.0.0.10', host_fingerprint: 'SHA256:alpha',
+    country: 'ru', snapshot: baseSnapshot(), refresh_enabled: false,
     candidates: [], count: 0, total: 0, limit: 50, authorized: [],
     global_authorized_count: 0, scan_eligible: false
   }, overrides || {});

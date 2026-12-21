@@ -162,7 +162,18 @@ func TestSNIWorkflow_RBACAndCSRF(t *testing.T) {
 	}
 
 	// Admin with CSRF authorizes the named candidate, and the record persists.
-	w = serve(newReq(http.MethodPost, authorizeURL, `{"domain":"example.com","permission_confirmed":true}`, models.RoleAdmin, true))
+	fingerprint, err := db.GetKnownHostFingerprint(ctx, serverID)
+	if err != nil {
+		t.Fatalf("read known host fingerprint: %v", err)
+	}
+	boundBody, err := json.Marshal(map[string]any{
+		"domain": "example.com", "permission_confirmed": true,
+		"server_host": "8.8.8.8", "host_fingerprint": fingerprint,
+	})
+	if err != nil {
+		t.Fatalf("marshal bound authorize body: %v", err)
+	}
+	w = serve(newReq(http.MethodPost, authorizeURL, string(boundBody), models.RoleAdmin, true))
 	if w.Code != http.StatusOK {
 		t.Fatalf("admin authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -197,7 +208,7 @@ func TestSNIWorkflow_RBACAndCSRF(t *testing.T) {
 		{http.MethodGet, "/api/servers/abc/reality/sni-workflow", "", http.StatusBadRequest},
 		{http.MethodPost, "/api/servers/abc/reality/sni-authorizations", `{"domain":"example.com","permission_confirmed":true}`, http.StatusBadRequest},
 		{http.MethodGet, "/api/servers/999999/reality/sni-workflow", "", http.StatusNotFound},
-		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations", `{"domain":"example.com","permission_confirmed":true}`, http.StatusNotFound},
+		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations", `{"domain":"example.com","permission_confirmed":true,"server_host":"198.51.100.10","host_fingerprint":""}`, http.StatusNotFound},
 		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations/revoke", `{"domain":"example.com"}`, http.StatusNotFound},
 	} {
 		w := serve(newReq(tc.method, tc.path, tc.body, models.RoleAdmin, tc.method == http.MethodPost))

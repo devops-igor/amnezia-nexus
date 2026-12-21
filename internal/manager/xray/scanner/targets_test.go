@@ -83,6 +83,22 @@ func TestAdmitTargets(t *testing.T) {
 	}
 }
 
+func TestTargetInventoryExcluding(t *testing.T) {
+	inventory := testInventory(t, "first.example.test", "second.example.test", "third.example.test")
+	if got := inventory.Excluding(nil); !slices.Equal(got.domains, inventory.domains) {
+		t.Fatalf("excluding nothing changed inventory: %v", got.domains)
+	}
+	if got := inventory.Excluding([]string{"second.example.test", "absent.example.test"}); !slices.Equal(got.domains, []string{"first.example.test", "third.example.test"}) {
+		t.Fatalf("excluding a member/absent name = %v", got.domains)
+	}
+	if got := inventory.Excluding(inventory.domains); !got.Empty() {
+		t.Fatalf("excluding every member left %v", got.domains)
+	}
+	if !inventory.Excluding([]string{"first.example.test"}).Excluding([]string{"second.example.test", "third.example.test"}).Empty() {
+		t.Fatal("excluding a partitioned membership did not empty the inventory")
+	}
+}
+
 func TestDestinationAllowed(t *testing.T) {
 	excluded := []netip.Prefix{netip.PrefixFrom(scanFixtureAddress, 32), netip.MustParsePrefix("2601:2::/48")}
 	for _, address := range []string{

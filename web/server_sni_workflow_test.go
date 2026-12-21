@@ -881,7 +881,10 @@ func TestSNIWorkflowAuthorizationScanAndEligibilityStates(t *testing.T) {
   await until(function() { return $('vlessSniAuthStatus').textContent === tr('sni_auth_authorized', { domain: 'ref.example.net' }); }, 'authorize success');
   assert.strictEqual(fetchCalls.length, callsBeforeAuthorize + 1, 'A6: authorizing starts no scan or other request');
   assert.strictEqual(fetchCalls[callsBeforeAuthorize].url, '/api/servers/42/reality/sni-authorizations');
-  assert.deepStrictEqual(JSON.parse(fetchCalls[callsBeforeAuthorize].body), { domain: 'ref.example.net', permission_confirmed: true });
+  assert.deepStrictEqual(JSON.parse(fetchCalls[callsBeforeAuthorize].body), {
+    domain: 'ref.example.net', permission_confirmed: true,
+    server_host: '10.0.0.10', host_fingerprint: 'SHA256:alpha'
+  });
   assert.strictEqual(scanPosts, 1, 'A6: no scan starts after authorizing');
   assert.strictEqual($('vlessSniAuthError').hidden, true);
   assert.strictEqual($('vlessSniScanBlock').hidden, false);

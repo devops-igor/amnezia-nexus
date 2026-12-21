@@ -112,6 +112,28 @@ func authorizePath(serverID int64) string {
 	return fmt.Sprintf("/api/servers/%d/reality/sni-authorizations", serverID)
 }
 
+// authorizeScanBody builds an authorization request bound to the server's
+// current host identity, matching what the panel's confirmation view sends.
+func authorizeScanBody(t *testing.T, db *database.DB, serverID int64, domain string) string {
+	t.Helper()
+	server, err := db.GetServer(t.Context(), serverID)
+	if err != nil || server == nil {
+		t.Fatalf("load server %d for authorization body: server=%+v err=%v", serverID, server, err)
+	}
+	fingerprint, err := db.GetKnownHostFingerprint(t.Context(), serverID)
+	if err != nil {
+		t.Fatalf("load known host fingerprint for %d: %v", serverID, err)
+	}
+	body, err := json.Marshal(map[string]any{
+		"domain": domain, "permission_confirmed": true,
+		"server_host": server.Host, "host_fingerprint": fingerprint,
+	})
+	if err != nil {
+		t.Fatalf("marshal authorization body: %v", err)
+	}
+	return string(body)
+}
+
 func revokePath(serverID int64) string {
 	return fmt.Sprintf("/api/servers/%d/reality/sni-authorizations/revoke", serverID)
 }
@@ -280,7 +302,7 @@ func TestSNIWorkflowAuthorizeAndRevokePersistExplicitProvenance(t *testing.T) {
 	server := createSNIWorkflowServer(t, db, "edge-ru", "10.0.0.10")
 	requestsBefore := fixture.requests()
 
-	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"Yandex.RU.","permission_confirmed":true}`, server.ID, models.RoleAdmin)
+	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "Yandex.RU."), server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -308,7 +330,7 @@ func TestSNIWorkflowAuthorizeAndRevokePersistExplicitProvenance(t *testing.T) {
 
 	// Repeat authorization is idempotent and keeps the original timestamp.
 	h.sniCatalogNow = func() time.Time { return sniCatalogHandlerNow.Add(time.Hour) }
-	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"yandex.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "yandex.ru"), server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("repeat authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -322,7 +344,7 @@ func TestSNIWorkflowAuthorizeAndRevokePersistExplicitProvenance(t *testing.T) {
 	}
 
 	// Authorizing a second candidate adds only that named candidate.
-	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "mail.ru"), server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize mail.ru status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -407,18 +429,22 @@ func TestSNIWorkflowAuthorizeRejectsInvalidAndUnknownInput(t *testing.T) {
 		{"unknown country", unknownCountry.ID, http.StatusNotFound},
 		{"no retained snapshot", deServer.ID, http.StatusNotFound},
 	} {
-		w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(tc.serverID), `{"domain":"mail.ru","permission_confirmed":true}`, tc.serverID, models.RoleAdmin)
+		body := `{"domain":"mail.ru","permission_confirmed":true,"server_host":"192.0.2.1","host_fingerprint":""}`
+		if tc.serverID != 999999 {
+			body = authorizeScanBody(t, db, tc.serverID, "mail.ru")
+		}
+		w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(tc.serverID), body, tc.serverID, models.RoleAdmin)
 		if w.Code != tc.wantCode {
 			t.Errorf("%s authorize status = %d, want %d; body=%s", tc.name, w.Code, tc.wantCode, w.Body.String())
 		}
 	}
-	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), `{"domain":"not-in-catalog.ru","permission_confirmed":true}`, ruServer.ID, models.RoleAdmin)
+	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), authorizeScanBody(t, db, ruServer.ID, "not-in-catalog.ru"), ruServer.ID, models.RoleAdmin)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown candidate status = %d, want 404; body=%s", w.Code, w.Body.String())
 	}
 
 	for _, role := range []models.UserRole{models.RoleSupport, models.RoleUser, ""} {
-		w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), `{"domain":"mail.ru","permission_confirmed":true}`, ruServer.ID, role)
+		w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), authorizeScanBody(t, db, ruServer.ID, "mail.ru"), ruServer.ID, role)
 		if w.Code != http.StatusForbidden {
 			t.Errorf("authorize role %q status = %d, want 403", role, w.Code)
 		}
@@ -437,7 +463,7 @@ func TestSNIWorkflowAuthorizeRejectsInvalidAndUnknownInput(t *testing.T) {
 	}
 
 	// Control: the same valid request succeeds after every refusal.
-	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), `{"domain":"mail.ru","permission_confirmed":true}`, ruServer.ID, models.RoleAdmin)
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(ruServer.ID), authorizeScanBody(t, db, ruServer.ID, "mail.ru"), ruServer.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("valid authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -454,7 +480,7 @@ func TestSNIWorkflowAuthorizedRecordsSurviveSnapshotChangesAndRequireReauthOnHos
 	h.cfg.RealityScanDomains = ""
 	server := createSNIWorkflowServer(t, db, "edge-moving", "10.0.0.10")
 
-	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
+	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "mail.ru"), server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -484,7 +510,7 @@ func TestSNIWorkflowAuthorizedRecordsSurviveSnapshotChangesAndRequireReauthOnHos
 	}
 
 	// Explicit re-authorization on the new host replaces the stale row.
-	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "mail.ru"), server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("re-authorize after host change status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -523,7 +549,7 @@ func TestSNIWorkflowAuthorizedRecordsSurviveSnapshotChangesAndRequireReauthOnHos
 	}
 
 	// Authorizing a candidate of the new snapshot records the new provenance.
-	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"new.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
+	w = callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "new.ru"), server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize new.ru status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -781,7 +807,7 @@ func TestSNICatalogImportAndSearchDoNotAuthorize(t *testing.T) {
 		t.Fatalf("empty inventory admission = ok %v empty %v", ok, opts.Inventory.Empty())
 	}
 
-	if w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin); w.Code != http.StatusOK {
+	if w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "mail.ru"), server.ID, models.RoleAdmin); w.Code != http.StatusOK {
 		t.Fatalf("explicit authorize control status = %d body = %s", w.Code, w.Body.String())
 	}
 	rec = httptest.NewRecorder()
@@ -796,7 +822,7 @@ func TestSNIWorkflowAuditEvents(t *testing.T) {
 	server := createSNIWorkflowServer(t, db, "edge-ru", "10.0.0.10")
 	capture := captureAudit(t)
 
-	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleAdmin)
+	w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "mail.ru"), server.ID, models.RoleAdmin)
 	if w.Code != http.StatusOK {
 		t.Fatalf("authorize status = %d body = %s", w.Code, w.Body.String())
 	}
@@ -805,7 +831,7 @@ func TestSNIWorkflowAuditEvents(t *testing.T) {
 		t.Fatalf("revoke status = %d body = %s", w.Code, w.Body.String())
 	}
 	// A refused authorization attempt must not emit a state-change audit event.
-	if w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), `{"domain":"mail.ru","permission_confirmed":true}`, server.ID, models.RoleSupport); w.Code != http.StatusForbidden {
+	if w := callSNIWorkflow(t, h, http.MethodPost, authorizePath(server.ID), authorizeScanBody(t, db, server.ID, "mail.ru"), server.ID, models.RoleSupport); w.Code != http.StatusForbidden {
 		t.Fatalf("support authorize status = %d, want 403", w.Code)
 	}
 

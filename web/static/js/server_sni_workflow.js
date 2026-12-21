@@ -155,6 +155,7 @@
     function parseWorkflowState(payload) {
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
         if (typeof payload.server_name !== 'string' || typeof payload.country !== 'string') return null;
+        if (typeof payload.server_host !== 'string' || typeof payload.host_fingerprint !== 'string') return null;
         if (payload.country !== '' && !/^[a-z]{2}$/.test(payload.country)) return null;
         if (payload.snapshot !== null && !validSnapshotMeta(payload.snapshot)) return null;
         if (typeof payload.refresh_enabled !== 'boolean') return null;
@@ -665,6 +666,13 @@
         if (!state || authInFlight || !domain || !def) return;
         var session = sessionSeq;
         var serverName = state.server_name;
+        // Bind the confirmation to the host identity this view presents. A
+        // replacement or fingerprint change before the write makes the server
+        // refuse it and require a fresh confirmation of the new identity.
+        var hostIdentity = {
+            server_host: state.server_host,
+            host_fingerprint: state.host_fingerprint
+        };
         var confirmed = false;
         if (root.UI && typeof root.UI.confirm === 'function') {
             confirmed = await root.UI.confirm({
@@ -686,8 +694,14 @@
         var body = { domain: domain };
         // The operator's confirmation dialog is the explicit permission
         // attestation: only the confirmed authorize path sends it, never a
-        // default, a load or an automatic action.
-        if (action === 'authorize') body.permission_confirmed = true;
+        // default, a load or an automatic action. The host identity shown by
+        // the view travels with it so a stale confirmation cannot attest a
+        // replacement host.
+        if (action === 'authorize') {
+            body.permission_confirmed = true;
+            body.server_host = hostIdentity.server_host;
+            body.host_fingerprint = hostIdentity.host_fingerprint;
+        }
         var payload;
         try {
             payload = await root.API.post(apiPath(endpoint), body, { silent: true });

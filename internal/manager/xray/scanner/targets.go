@@ -148,6 +148,21 @@ func normalizeTargets(domains []string) ([]string, error) {
 // Empty reports whether the admitted scan has any targets.
 func (i TargetInventory) Empty() bool { return len(i.domains) == 0 }
 
+// Excluding returns the inventory without any named domain, preserving the
+// order of the remaining targets. A name that is not a member is ignored.
+func (i TargetInventory) Excluding(excluded []string) TargetInventory {
+	if len(i.domains) == 0 || len(excluded) == 0 {
+		return i
+	}
+	kept := make([]string, 0, len(i.domains))
+	for _, domain := range i.domains {
+		if !slices.Contains(excluded, domain) {
+			kept = append(kept, domain)
+		}
+	}
+	return TargetInventory{domains: kept}
+}
+
 type dialContextFunc func(context.Context, string, string) (net.Conn, error)
 type lookupIPFunc func(context.Context, string, string) ([]netip.Addr, error)
 
