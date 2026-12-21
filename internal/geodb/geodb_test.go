@@ -38,6 +38,42 @@ func TestGeoDB_Embedded(t *testing.T) {
 	}
 }
 
+func TestGeoDB_EmbeddedFrankfurtAllocationCountries(t *testing.T) {
+	db, err := DefaultGeoDB()
+	if err != nil {
+		t.Fatalf("DefaultGeoDB failed: %v", err)
+	}
+
+	// 45.157.116.0/23 is registered to AS35661 with country DE and
+	// 45.157.118.0/23 with country NL. The covering 45.157.116.0/22 record
+	// reported both as FR before the corrected table split it in two. The
+	// records immediately before and after the /22 are controls: they must
+	// keep their own origin ASN and country.
+	tests := []struct {
+		address string
+		asn     uint32
+		country string
+	}{
+		{address: "45.157.115.255", asn: 39855, country: "US"}, // control: before the /22
+		{address: "45.157.116.0", asn: 35661, country: "DE"},   // start of 45.157.116.0/23
+		{address: "45.157.116.240", asn: 35661, country: "DE"}, // inside 45.157.116.0/23
+		{address: "45.157.117.255", asn: 35661, country: "DE"}, // end of 45.157.116.0/23
+		{address: "45.157.118.0", asn: 35661, country: "NL"},   // start of 45.157.118.0/23
+		{address: "45.157.119.255", asn: 35661, country: "NL"}, // end of 45.157.118.0/23
+		{address: "45.157.120.0", asn: 60781, country: "NL"},   // control: after the /22
+	}
+	for _, tt := range tests {
+		asn, country, found := db.Lookup(net.ParseIP(tt.address))
+		if !found {
+			t.Errorf("%s: no embedded range covers the address", tt.address)
+			continue
+		}
+		if asn != tt.asn || country != tt.country {
+			t.Errorf("%s: got AS%d %q, want AS%d %q", tt.address, asn, country, tt.asn, tt.country)
+		}
+	}
+}
+
 func TestLoadGeoDBGz_DecodesSingleRecord(t *testing.T) {
 	record := make([]byte, 14)
 	binary.BigEndian.PutUint32(record[0:4], 0x0A000000) // 10.0.0.0
