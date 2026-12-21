@@ -666,18 +666,24 @@
         if (!state || authInFlight || !domain || !def) return;
         var session = sessionSeq;
         var serverName = state.server_name;
-        // Bind the confirmation to the host identity this view presents. A
-        // replacement or fingerprint change before the write makes the server
-        // refuse it and require a fresh confirmation of the new identity.
+        // Bind the confirmation to the host identity this view presents. The
+        // prompt names the same captured address and SSH host key fingerprint
+        // the request carries, including an explicit unknown state, so a
+        // replacement is identifiable before it can be confirmed.
         var hostIdentity = {
             server_host: state.server_host,
-            host_fingerprint: state.host_fingerprint
+            host_fingerprint: state.host_fingerprint,
+            host: state.server_host || translate('sni_auth_host_unknown'),
+            fingerprint: state.host_fingerprint || translate('sni_auth_fingerprint_unknown')
         };
         var confirmed = false;
         if (root.UI && typeof root.UI.confirm === 'function') {
             confirmed = await root.UI.confirm({
                 title: translate(def.title),
-                message: translate(def.body, { domain: domain, server: serverName }),
+                message: translate(def.body, {
+                    domain: domain, server: serverName,
+                    host: hostIdentity.host, fingerprint: hostIdentity.fingerprint
+                }),
                 confirmText: translate(def.confirm),
                 confirmVariant: def.variant
             });

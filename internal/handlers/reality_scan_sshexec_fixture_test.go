@@ -59,6 +59,13 @@ type scanSSHExecFixture struct {
 	// the default observed reply, so the real preflight handler path runs for
 	// every scan fixture and tests can override the reply per scenario.
 	capabilityReply func(command, stdin string) scanExecReply
+	// connectionSigners overrides the default host key for selected 1-based
+	// accepted connections, so a test can present a replaced identity on a
+	// later authenticated generation.
+	connectionSigners map[int]gossh.Signer
+	handshakeSeq      int
+	connectionKeys    map[int]string
+	defaultSigner     gossh.Signer
 }
 
 // scanCapabilityReplyDefault is an observed Ubuntu 24.04-shaped capability
@@ -81,14 +88,15 @@ func startScanSSHExecFixture(t *testing.T, stall func(string) bool, handle func(
 	}
 	sshAddr := netip.MustParseAddrPort(listener.Addr().String())
 	signer := newHandshakeSigner(t)
-	cfg := &gossh.ServerConfig{NoClientAuth: true}
-	cfg.AddHostKey(signer)
 	fixture := &scanSSHExecFixture{
-		scripts:        make(map[string]string),
-		commandsByConn: make(map[int][]string),
-		connections:    make(map[int]*scanFixtureConnection),
-		seen:           make(chan string, 128),
-		closed:         make(chan struct{}, 8),
+		scripts:           make(map[string]string),
+		commandsByConn:    make(map[int][]string),
+		connections:       make(map[int]*scanFixtureConnection),
+		connectionSigners: make(map[int]gossh.Signer),
+		connectionKeys:    make(map[int]string),
+		defaultSigner:     signer,
+		seen:              make(chan string, 128),
+		closed:            make(chan struct{}, 8),
 	}
 	exited := make(chan struct{})
 	fixture.exited = exited
@@ -104,7 +112,8 @@ func startScanSSHExecFixture(t *testing.T, stall func(string) bool, handle func(
 			connections.Add(1)
 			go func(conn net.Conn) {
 				defer connections.Done()
-				fixture.serveConnection(conn, cfg, stall, handle)
+				connCfg, fingerprint := fixture.serverConfigForConnection()
+				fixture.serveConnection(conn, connCfg, fingerprint, stall, handle)
 				select {
 				case fixture.closed <- struct{}{}:
 				default:
@@ -123,23 +132,55 @@ func startScanSSHExecFixture(t *testing.T, stall func(string) bool, handle func(
 	return fixture, sshAddr, signer
 }
 
-func (f *scanSSHExecFixture) newConnection() *scanFixtureConnection {
+func (f *scanSSHExecFixture) newConnection(fingerprint string) *scanFixtureConnection {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.connSeq++
 	conn := &scanFixtureConnection{id: f.connSeq, closed: make(chan struct{})}
 	f.connections[conn.id] = conn
+	if fingerprint != "" {
+		f.connectionKeys[conn.id] = fingerprint
+	}
 	return conn
 }
 
-func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerConfig, stall func(string) bool, handle func(string, string) scanExecReply) {
+func (f *scanSSHExecFixture) setConnectionHostKey(connID int, signer gossh.Signer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.connectionSigners == nil {
+		f.connectionSigners = make(map[int]gossh.Signer)
+	}
+	f.connectionSigners[connID] = signer
+}
+
+func (f *scanSSHExecFixture) serverConfigForConnection() (*gossh.ServerConfig, string) {
+	f.mu.Lock()
+	f.handshakeSeq++
+	connID := f.handshakeSeq
+	signer := f.connectionSigners[connID]
+	if signer == nil {
+		signer = f.defaultSigner
+	}
+	f.mu.Unlock()
+	cfg := &gossh.ServerConfig{NoClientAuth: true}
+	cfg.AddHostKey(signer)
+	return cfg, gossh.FingerprintSHA256(signer.PublicKey())
+}
+
+func (f *scanSSHExecFixture) connectionFingerprint(connID int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.connectionKeys[connID]
+}
+
+func (f *scanSSHExecFixture) serveConnection(conn net.Conn, cfg *gossh.ServerConfig, fingerprint string, stall func(string) bool, handle func(string, string) scanExecReply) {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	serverConn, channels, requests, err := gossh.NewServerConn(conn, cfg)
 	if err != nil {
 		return
 	}
-	state := f.newConnection()
+	state := f.newConnection(fingerprint)
 	defer func() { _ = serverConn.Close() }()
 	go func() {
 		_ = serverConn.Wait()

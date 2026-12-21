@@ -11,7 +11,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
@@ -221,5 +224,163 @@ func TestScanGenerationAuthorizationFailsClosedForReplacementHostIdentity(t *tes
 	}.bindToAuthenticatedHost(host, first)
 	if !globalOnly.admitsLocalGrantsForHost(host, replacement) {
 		t.Fatal("global-only authorization depended on the local host identity")
+	}
+}
+
+// Actual recovery across the different-peer handoff: a verified local grant on
+// generation A, forced retirement during the normal candidate OPEN, and a
+// successfully authenticated replacement on generation B. The recovered
+// generation must be vetoed before any candidate resolve or measure. Paired
+// same-identity and global-only controls keep blanket recovery refusal from
+// passing.
+func TestScanRealitySNIRecoveryRejectsLocalGrantForReplacementHostIdentity(t *testing.T) {
+	cases := []struct {
+		name               string
+		globalDomains      string
+		withLocalGrant     bool
+		replacementKeyDiff bool
+		wantOutcome        scanner.Outcome
+		wantReason         string
+		wantMeasuredDomain string
+	}{
+		{
+			name:               "different trusted host key vetoes admitted local grant after recovery",
+			withLocalGrant:     true,
+			replacementKeyDiff: true,
+			wantOutcome:        scanner.OutcomeUnavailable,
+			wantReason:         "server_measurement_unavailable",
+		},
+		{
+			name:               "same host key after local grant keeps measuring on recovery",
+			withLocalGrant:     true,
+			replacementKeyDiff: false,
+			wantOutcome:        scanner.OutcomeMeasured,
+			wantMeasuredDomain: "mail.ru",
+		},
+		{
+			name:               "global-only scan accepts a different trusted host key on recovery",
+			globalDomains:      "example.com",
+			withLocalGrant:     false,
+			replacementKeyDiff: true,
+			wantOutcome:        scanner.OutcomeMeasured,
+			wantMeasuredDomain: "example.com",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			allowed := map[string]bool{}
+			if tc.wantMeasuredDomain != "" {
+				allowed[tc.wantMeasuredDomain] = true
+			}
+			var measurements atomic.Int32
+			h, fixture, server := registerNamedPanelScanHandlers(t, nil, func(command, _ string) scanExecReply {
+				switch scanExecMode(command) {
+				case "resolve":
+					domain := scanExecArg(command, 3)
+					if domain == "panel.example.test" {
+						return scanExecReply{stdout: scanResolveJSON(t, "11.0.0.2")}
+					}
+					if !allowed[domain] {
+						t.Errorf("candidate resolve for unauthorized %q", domain)
+						return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
+					}
+					return scanExecReply{stdout: scanResolveJSON(t, "11.0.0.9")}
+				case "measure":
+					measurements.Add(1)
+					address := scanAddressFromMeasureCommand(command)
+					return scanExecReply{stdout: scanMeasureJSON(t, address, scanOKFields(2, 3, 1))}
+				}
+				t.Errorf("unexpected helper command %q", command)
+				return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
+			})
+			h.cfg.RealityScanDomains = tc.globalDomains
+			if tc.withLocalGrant {
+				grantSNIWorkflowFixtureDomain(t, h.db, server, "mail.ru")
+			}
+			initialFingerprint, err := h.db.GetKnownHostFingerprint(t.Context(), server.ID)
+			if err != nil {
+				t.Fatalf("initial known host fingerprint: %v", err)
+			}
+			replacementSigner := newHandshakeSigner(t)
+			replacementFingerprint := gossh.FingerprintSHA256(replacementSigner.PublicKey())
+			if replacementFingerprint == initialFingerprint {
+				t.Fatal("fixture replacement key must differ from the initial key")
+			}
+			if tc.replacementKeyDiff {
+				fixture.setConnectionHostKey(2, replacementSigner)
+			}
+			// Retire generation 1 during the normal candidate OPEN. When the
+			// peer is meant to change, update known_hosts to the replacement
+			// key before closing so recovery authenticates it successfully.
+			var rotated atomic.Bool
+			fixture.loseOpenReply(func(connID, open int) (time.Duration, bool) {
+				if connID != 1 || open != 3 || !rotated.CompareAndSwap(false, true) {
+					return 0, false
+				}
+				if tc.replacementKeyDiff {
+					if err := h.db.SaveKnownHostFingerprint(t.Context(), server.ID, replacementFingerprint); err != nil {
+						t.Errorf("update known host fingerprint for replacement: %v", err)
+					}
+				}
+				return 0, true
+			})
+
+			w := realityScanRequest(t, h, fmt.Sprint(server.ID), "", false)
+			report := decodeScanReportBody(t, w.Body.Bytes(), w.Code)
+			if report.Outcome != tc.wantOutcome {
+				t.Fatalf("report = %+v body=%s, want outcome %s", report, w.Body, tc.wantOutcome)
+			}
+			if fixture.connectionCount() != 2 {
+				t.Fatalf("connections = %d, want the initial generation and one recovered replacement", fixture.connectionCount())
+			}
+			if got := fixture.connectionFingerprint(1); got != initialFingerprint {
+				t.Fatalf("connection 1 fingerprint = %q, want initial %q", got, initialFingerprint)
+			}
+			wantSecond := initialFingerprint
+			if tc.replacementKeyDiff {
+				wantSecond = replacementFingerprint
+			}
+			if got := fixture.connectionFingerprint(2); got != wantSecond {
+				t.Fatalf("connection 2 fingerprint = %q, want %q", got, wantSecond)
+			}
+			if tc.wantReason != "" && report.Reason != tc.wantReason {
+				t.Fatalf("report reason = %q, want %q", report.Reason, tc.wantReason)
+			}
+			if tc.wantMeasuredDomain == "" {
+				if len(report.Results) != 0 {
+					t.Fatalf("results = %+v, want no candidate result from the vetoed recovered generation", report.Results)
+				}
+				if commands := fixture.commandsForConnection(2); len(commands) != 0 {
+					t.Fatalf("recovered generation commands = %v, want zero work before the local-grant fence", commands)
+				}
+				if measurements.Load() != 0 {
+					t.Fatalf("measurements = %d, want zero on the vetoed recovered generation", measurements.Load())
+				}
+				for _, command := range fixture.commandsSnapshot() {
+					if strings.Contains(command, "mail.ru") {
+						t.Fatalf("vetoed local target received candidate work: %q", command)
+					}
+				}
+				if stored, err := h.db.GetKnownHostFingerprint(t.Context(), server.ID); err != nil || stored != replacementFingerprint {
+					t.Fatalf("known host after recovery = %q err=%v, want the authenticated replacement %q", stored, err, replacementFingerprint)
+				}
+				return
+			}
+			row := scanResultForDomain(t, &report, tc.wantMeasuredDomain)
+			if row.Status != "ok" || row.Compatibility != scanner.CompatibilityCompatible {
+				t.Fatalf("row = %+v, want compatible measured result", row)
+			}
+			recovered := fixture.commandsForConnection(2)
+			sawCandidateResolve := false
+			for _, command := range recovered {
+				if scanExecMode(command) == "resolve" && scanExecArg(command, 3) == tc.wantMeasuredDomain {
+					sawCandidateResolve = true
+				}
+			}
+			if !sawCandidateResolve || measurements.Load() == 0 {
+				t.Fatalf("recovered generation commands = %v measurements = %d, want candidate resolve and measurement on the recovered generation",
+					recovered, measurements.Load())
+			}
+		})
 	}
 }

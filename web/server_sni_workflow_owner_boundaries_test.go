@@ -50,8 +50,16 @@ func TestSNIWorkflowPermissionAttestationCopyInAllLocales(t *testing.T) {
 		confirm := dict["sni_auth_confirm_body"]
 		approved := dict["sni_auth_authorized"]
 		provenance := dict["sni_auth_provenance"]
-		if strings.Count(confirm, "{domain}") != 2 || strings.Count(confirm, "{server}") != 2 {
-			t.Errorf("%s.json sni_auth_confirm_body placeholders = %q, want two {domain} and two {server}", locale, confirm)
+		hostUnknown := dict["sni_auth_host_unknown"]
+		keyUnknown := dict["sni_auth_fingerprint_unknown"]
+		countryUnknown := dict["sni_server_country_unknown"]
+		if hostUnknown == keyUnknown || hostUnknown == countryUnknown || keyUnknown == countryUnknown {
+			t.Errorf("%s.json unknown-subject labels must remain distinct: host=%q key=%q country=%q",
+				locale, hostUnknown, keyUnknown, countryUnknown)
+		}
+		if strings.Count(confirm, "{domain}") != 2 || strings.Count(confirm, "{server}") != 2 ||
+			strings.Count(confirm, "{host}") != 1 || strings.Count(confirm, "{fingerprint}") != 1 {
+			t.Errorf("%s.json sni_auth_confirm_body placeholders = %q, want two {domain}, two {server}, one {host} and one {fingerprint}", locale, confirm)
 		}
 		if !strings.Contains(approved, "{domain}") {
 			t.Errorf("%s.json sni_auth_authorized must keep {domain}: %q", locale, approved)
@@ -122,7 +130,9 @@ func TestSNIWorkflowAuthorizeUIRequiresAttestationAndSendsItOnlyOnConfirm(t *tes
   authorizeBtn.click();
   await until(function() { return confirmCalls.length === 1; }, 'authorize confirmation');
   assert.strictEqual(confirmCalls[0].title, tr('sni_auth_confirm_title'));
-  assert.strictEqual(confirmCalls[0].message, tr('sni_auth_confirm_body', { domain: target, server: 'srv-alpha' }));
+  assert.strictEqual(confirmCalls[0].message, tr('sni_auth_confirm_body', {
+    domain: target, server: 'srv-alpha', host: '10.0.0.10', fingerprint: 'SHA256:alpha'
+  }));
   assert.strictEqual(confirmCalls[0].confirmText, tr('sni_auth_authorize_btn'));
   await settle();
   assert.strictEqual(fetchCalls.length, 1, 'cancelling the attestation sends no POST');
