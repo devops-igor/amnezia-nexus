@@ -136,22 +136,24 @@ function vpnRenderSignals(status) {
     vpnSetSignalSub('vpn-signal-throughput-sub',
         throughputValue === null ? '' : _('vpn_signal_throughput_horizon'), false);
 
-    // Dataplane drops: the CURRENT rate and the since-reset total are separate
-    // facts with separate labels and units. Scoped to the dataplane, not
-    // end-to-end packet loss.
-    const dc = (s && s.drop_categories) || {};
-    const dropRate = (dc.rates_available === true && vpnSignalMeasured(dc.total_drop_rate_pps)) ? dc.total_drop_rate_pps : null;
-    const dropTotal = vpnSignalMeasured(dc.total_drops) ? dc.total_drops : null;
-    vpnSetSignalValue('vpn-signal-drops-value', dropRate === null ? null : dropRate.toFixed(2), dropRate === null ? '' : _('vpn_unit_dps'));
-    // The supporting line always states the dataplane scope, so the number cannot
-    // be read as end-to-end packet loss, and always separates the cumulative
-    // since-reset count from the current rate.
-    const dropSubParts = [];
-    if (dropTotal !== null) {
-        dropSubParts.push(vpnDiagText('vpn_signal_drops_since_reset', { count: dropTotal }));
+    // Transferred: the cumulative both-direction total the forwarder has carried
+    // since it started or was reset. It sums the same rx_bytes/tx_bytes counters
+    // Advanced Diagnostics reports as the cumulative totals, and formats the sum
+    // with the shared byte formatter. A sample missing either direction is not a
+    // two-way total, and an unavailable forwarder is not a zero, so both render
+    // the explicit not-measured state instead of a fabricated number.
+    const rxBytes = (s && vpnSignalMeasured(s.rx_bytes)) ? s.rx_bytes : null;
+    const txBytes = (s && vpnSignalMeasured(s.tx_bytes)) ? s.tx_bytes : null;
+    if (rxBytes === null || txBytes === null) {
+        vpnSetSignalValue('vpn-signal-transferred-value', null);
+    } else {
+        const transferredTotal = rxBytes + txBytes;
+        const transferredText = (typeof Telemetry !== 'undefined' && Telemetry && typeof Telemetry.formatBytes === 'function')
+            ? Telemetry.formatBytes(transferredTotal)
+            : String(transferredTotal);
+        const parts = transferredText.split(' ');
+        vpnSetSignalValue('vpn-signal-transferred-value', parts[0], parts.slice(1).join(' '));
     }
-    dropSubParts.push(_('vpn_dataplane_drops_scope'));
-    vpnSetSignalSub('vpn-signal-drops-sub', dropSubParts.join(' \u00b7 '), false);
 }
 
 // vpnRenderConfiguration writes the listener badge, port, subnet and endpoint.
