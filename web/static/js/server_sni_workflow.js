@@ -44,6 +44,12 @@
     // retires report-derived evidence even when another read superseded the
     // mutation's own reconciliation.
     var publishedAuthKey = null;
+    // True after a grant mutation ended without an authoritative grant view
+    // (unusable reply, lost acknowledgement or a failed read-back) and until a
+    // read publishes one. A terminal read failure while this is pending cannot
+    // confirm the grant view, so report-derived evidence and consent must be
+    // retired before an operator can install with the old report.
+    var authorizationUnconfirmed = false;
 
     function doc() { return root.document; }
     function byId(id) { return doc().getElementById(id); }
@@ -488,6 +494,7 @@
         var opts = options || {};
         state = data;
         publishedAuthKey = authorizationKey(data);
+        authorizationUnconfirmed = false;
         var panel = byId('vlessSniPanel');
         if (!panel) return;
         panel.dataset.state = 'ready';
@@ -532,6 +539,7 @@
         setText(byId('vlessSniPanelStatus'), composeFailure(translate('sni_server_panel_load_failed'), detail));
         setHidden(byId('vlessSniLoadActions'), false);
         hidePanelSections();
+        if (authorizationUnconfirmed) notifyAuthorizationChanged();
         setAuthStatus('');
         setAuthError('');
         setRefreshStatus('');
@@ -680,6 +688,7 @@
             payload = await root.API.post(apiPath(endpoint), { domain: domain }, { silent: true });
         } catch (err) {
             authInFlight = false;
+            authorizationUnconfirmed = true;
             if (session !== sessionSeq) {
                 // The answer arrived after the panel session ended; its failure
                 // does not prove the grant is unchanged, so retire prior
@@ -692,6 +701,7 @@
         }
         authInFlight = false;
         var parsed = parseWorkflowState(payload);
+        if (!parsed) authorizationUnconfirmed = true;
         if (session !== sessionSeq) {
             // A resolved mutation committed in this install session even though
             // its panel session was closed; retire report-derived evidence and
@@ -870,6 +880,7 @@
         refreshInFlight = false;
         state = null;
         publishedAuthKey = null;
+        authorizationUnconfirmed = false;
         var panel = byId('vlessSniPanel');
         var opener = byId('vlessScanBtn');
         if (opener) opener.setAttribute('aria-expanded', 'false');
