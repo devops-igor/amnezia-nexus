@@ -38,6 +38,8 @@ REPLACEMENT_HOST = country_fixture.REPLACEMENT_HOST
 REFERENCE_HOST = country_fixture.REFERENCE_HOST
 OK_HOST = country_fixture.CATALOG_OK_HOST
 SERVER_NAME = f"{dbseed.SERVER_NAME_PREFIX}control"
+# The suite makes one expected-refusal install attempt and never provisions per test.
+INSTALL_SUFFIX = "/install"
 
 
 @dataclass
@@ -549,7 +551,7 @@ def test_ui_permission_confirmation_scan_selection_and_revocation(
             auth_posts.append(request.post_data_json)
         elif request.method == "POST" and url.endswith("/reality/scan-sni"):
             scan_posts.append(request.post_data_json)
-        elif request.method == "POST" and url.endswith("/install"):
+        elif request.method == "POST" and url.endswith(INSTALL_SUFFIX):
             install_posts.append(url)
 
     page.on("request", on_request)
@@ -768,7 +770,7 @@ def test_ui_selected_recommendation_preflight_refusal_is_safe(
     fixture.flip_record(OK_HOST, fixture.DEAD_ADDRESS)
     try:
         with page.expect_response(
-            lambda r: r.request.method == "POST" and r.url.endswith("/install"),
+            lambda r: r.request.method == "POST" and r.url.endswith(INSTALL_SUFFIX),
             timeout=180_000,
         ) as install_resp:
             modal.locator("#installBtn").click()
@@ -988,7 +990,7 @@ def test_catalog_page_is_reference_only_and_refresh_stays_disabled(
     assert api_urls, "the catalog search form issued no request"
     assert all("/api/admin/sni-catalog/search" in url for url in api_urls), api_urls
     for _method, url in requests:
-        assert "scan-sni" not in url and "/install" not in url and "sni-authorizations" not in url
+        assert all(m not in url for m in ("scan-sni", INSTALL_SUFFIX, "sni-authorizations"))
     state = _workflow(page, sid)
     assert state["authorized"] == []
     search = api_get(page, f"/api/admin/sni-catalog/search?q={REFERENCE_HOST}")
