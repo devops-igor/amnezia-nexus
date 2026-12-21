@@ -78,6 +78,7 @@ var DeliveredAssets = []string{
 	"/static/js/policy_panels.js",
 	"/static/js/policy_routing.js",
 	"/static/js/server_actions.js",
+	"/static/js/server_sni_workflow.js",
 	"/static/js/server_telemetry.js",
 	"/static/js/server_vless_sni.js",
 	"/static/js/settings.js",

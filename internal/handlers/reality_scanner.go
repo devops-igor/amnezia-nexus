@@ -64,7 +64,7 @@ func (h *Handlers) ScanRealitySNIHandler(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r *http.Request, server *models.Server) {
-	opts, configuredDomains, ok := h.scanOptions(w, r, server.ID)
+	opts, authorization, ok := h.scanOptions(w, r.WithContext(ctx), server.ID)
 	if !ok {
 		return
 	}
@@ -86,7 +86,7 @@ func (h *Handlers) runRealityScan(ctx context.Context, w http.ResponseWriter, r 
 		return
 	}
 
-	report, capability, admission, err := h.measureRealityScanWithCapability(ctx, server, opts, configuredDomains)
+	report, capability, admission, err := h.measureRealityScanWithCapability(ctx, server, opts, authorization)
 	if err == nil && report != nil {
 		h.persistRealityScanEvidence(ctx, server, profile, report, admission)
 	}
@@ -122,7 +122,7 @@ func (h *Handlers) writeScanOutcome(w http.ResponseWriter, r *http.Request, serv
 	}
 }
 
-func (h *Handlers) scanOptions(w http.ResponseWriter, r *http.Request, serverID int64) (scanner.ScannerOptions, []string, bool) {
+func (h *Handlers) scanOptions(w http.ResponseWriter, r *http.Request, serverID int64) (scanner.ScannerOptions, scanAuthorizationSet, bool) {
 	req, domains, err := readScanRequest(w, r)
 	var tooLarge *http.MaxBytesError
 	switch {
@@ -133,15 +133,20 @@ func (h *Handlers) scanOptions(w http.ResponseWriter, r *http.Request, serverID 
 	default:
 		return h.admitScanOptions(w, r, serverID, req, domains)
 	}
-	return scanner.ScannerOptions{}, nil, false
+	return scanner.ScannerOptions{}, scanAuthorizationSet{}, false
 }
 
-func (h *Handlers) admitScanOptions(w http.ResponseWriter, r *http.Request, serverID int64, req ScanRealitySNIRequest, domains []string) (scanner.ScannerOptions, []string, bool) {
-	var authorized []string
-	if h.cfg != nil {
-		authorized = scanConfigList(h.cfg.RealityScanDomains)
+func (h *Handlers) admitScanOptions(w http.ResponseWriter, r *http.Request, serverID int64, req ScanRealitySNIRequest, domains []string) (scanner.ScannerOptions, scanAuthorizationSet, bool) {
+	authorization, err := h.scanAuthorization(r.Context(), serverID)
+	if errors.Is(err, scanner.ErrInvalidConfiguration) {
+		h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeFailed, "invalid_authorized_inventory"))
+		return scanner.ScannerOptions{}, scanAuthorizationSet{}, false
 	}
-	inventory, err := scanner.AdmitTargets(authorized, domains)
+	if err != nil {
+		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read scan authorizations")
+		return scanner.ScannerOptions{}, scanAuthorizationSet{}, false
+	}
+	inventory, err := scanner.AdmitTargets(authorization.domains, domains)
 	switch {
 	case errors.Is(err, scanner.ErrInvalidConfiguration):
 		h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeFailed, "invalid_authorized_inventory"))
@@ -150,14 +155,9 @@ func (h *Handlers) admitScanOptions(w http.ResponseWriter, r *http.Request, serv
 	case err != nil:
 		h.JSONError(w, http.StatusBadRequest, "invalid_scan_inventory", "Invalid scan inventory")
 	default:
-		configured, normalizeErr := scanner.NormalizedAuthorizedTargets(authorized)
-		if normalizeErr != nil {
-			h.writeScanReport(w, r, serverID, scanReport(scanner.OutcomeFailed, "invalid_authorized_inventory"))
-			return scanner.ScannerOptions{}, nil, false
-		}
-		return scanner.ScannerOptions{Inventory: inventory, Concurrency: req.Concurrency, Timeout: time.Duration(req.TimeoutSec) * time.Second}, configured, true
+		return scanner.ScannerOptions{Inventory: inventory, Concurrency: req.Concurrency, Timeout: time.Duration(req.TimeoutSec) * time.Second}, authorization, true
 	}
-	return scanner.ScannerOptions{}, nil, false
+	return scanner.ScannerOptions{}, scanAuthorizationSet{}, false
 }
 
 func readScanRequest(w http.ResponseWriter, r *http.Request) (ScanRealitySNIRequest, []string, error) {
@@ -197,11 +197,8 @@ func scanRequestOptions(req ScanRealitySNIRequest) (ScanRealitySNIRequest, []str
 }
 
 func (h *Handlers) measureRealityScan(ctx context.Context, server *models.Server, opts scanner.ScannerOptions) (*scanner.ScanReport, error) {
-	configuredDomains := []string{}
-	if configured, ok := h.configuredAuthorizedScanDomains(); ok {
-		configuredDomains = configured
-	}
-	report, _, _, err := h.measureRealityScanWithCapability(ctx, server, opts, configuredDomains)
+	authorization, _ := h.scanAuthorization(ctx, server.ID)
+	report, _, _, err := h.measureRealityScanWithCapability(ctx, server, opts, authorization)
 	return report, err
 }
 
@@ -216,14 +213,14 @@ func (h *Handlers) measureRealityScanWithCapability(
 	ctx context.Context,
 	server *models.Server,
 	opts scanner.ScannerOptions,
-	configuredDomains []string,
+	authorization scanAuthorizationSet,
 ) (*scanner.ScanReport, *scanner.HostCapabilityReport, scanEvidenceAdmission, error) {
 	// This scan owns one serial connection generation. Whole-scan cancellation
 	// closes the current transport; one candidate's timeout cancels only its
 	// own helper invocation, with the capacity owner transferring the slot to
 	// bounded peer retirement before the next candidate is admitted. The
 	// helper source arrives on stdin and creates no temporary files.
-	lane, report, err := newScanSSHLane(ctx, h, server, opts.EngineProfile, opts.Timeout, configuredDomains)
+	lane, report, err := newScanSSHLane(ctx, h, server, opts.EngineProfile, opts.Timeout, authorization)
 	if err != nil {
 		return nil, nil, scanEvidenceAdmission{}, err
 	}
@@ -239,6 +236,22 @@ func (h *Handlers) measureRealityScanWithCapability(
 	endpoint := gen.endpoint
 	excluded := append([]netip.Prefix(nil), gen.excluded...)
 	lane.mu.Unlock()
+
+	// The lane has now authenticated the SSH peer. Local grants are eligible
+	// only when the recorded host and verified fingerprint match that
+	// authenticated generation; anything unknown or mismatched fails closed
+	// before any candidate work, while independently configured global
+	// targets stay authorized.
+	initialFingerprint := gen.fingerprint
+	opts.Inventory = opts.Inventory.Excluding(authorization.ineligibleLocalDomains(server.Host, initialFingerprint))
+	authorization = authorization.bindToAuthenticatedHost(server.Host, initialFingerprint)
+	lane.authorization = authorization
+	if opts.Inventory.Empty() {
+		capability := lane.capability.Snapshot()
+		unavailable := scanReport(scanner.OutcomeUnavailable, "no_authorized_targets")
+		unavailable.HostCapability = capability
+		return unavailable, capability, scanEvidenceAdmission{}, nil
+	}
 
 	opts.Deployment = lane.deploymentProbe()
 	opts.CapabilityTracker = lane.capability

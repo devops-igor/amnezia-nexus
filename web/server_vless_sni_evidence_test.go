@@ -96,7 +96,7 @@ const statusEl = d.getElementById('vlessScanStatus');
 const metaEl = d.getElementById('vlessScanMeta');
 const actionsEl = d.getElementById('vlessScanActions');
 const resultsEl = d.getElementById('vlessScanResults');
-const scanBtn = d.getElementById('vlessScanBtn');
+const scanBtn = d.getElementById('vlessScanRunBtn');
 
 // Records the order of the unhide and the first content write, so a fixture
 // that populated the live regions while the region was hidden would fail.
@@ -720,6 +720,7 @@ var vlessSniLocaleKeys = []string{
 	"sni_scan_state_results",
 	"sni_scan_state_stale",
 	"sni_scan_state_unavailable",
+	"sni_scan_state_authorization_changed",
 	"sni_scan_selected_announcement",
 	// Compatibility class labels and the descriptive attributes the scan
 	// evidence records for a candidate.
@@ -735,6 +736,26 @@ var vlessSniLocaleKeys = []string{
 	"sni_scan_pq_capable",
 	"sni_scan_pq_not_capable",
 	"sni_scan_cert_chain",
+	"recommended",
+	// Country-aware Find Best SNIs workflow panel (#1141) template and reused
+	// catalog keys rendered inside the panel.
+	"sni_find_btn",
+	"sni_server_country_label",
+	"sni_server_country_unknown",
+	"sni_server_no_candidates",
+	"sni_server_refresh_btn",
+	"sni_server_refresh_disabled",
+	"sni_auth_section_heading",
+	"sni_scan_authorized_btn",
+	"sni_scan_scope_hint",
+	"sni_scan_state_authorization_changed",
+	"sni_catalog_reference_notice",
+	"sni_catalog_stale_notice",
+	"sni_catalog_col_snapshot",
+	"sni_catalog_col_provenance",
+	"sni_catalog_attribution_label",
+	"sni_catalog_table_label",
+	"sni_catalog_empty_no_snapshot_title",
 }
 
 // vlessSniReusedKeys names the existing labels the dialog reuses instead of
@@ -784,8 +805,10 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 	source := string(serverBytes) + "\n" + string(moduleBytes) + "\n" + string(actionsBytes)
 
 	// All sni_ keys the source mentions must be in the declared list, so a new
-	// label added to code without locale coverage is caught here.
-	sourceKeyRe := regexp.MustCompile(`(sni_[a-z0-9_]+)`)
+	// label added to code without locale coverage is caught here. A word
+	// boundary keeps identifiers that merely contain the prefix (an asset path
+	// such as server_sni_workflow.js) from being read as a label key.
+	sourceKeyRe := regexp.MustCompile(`\b(sni_[a-z0-9_]+)\b`)
 	declared := map[string]bool{}
 	for _, key := range vlessSniLocaleKeys {
 		declared[key] = true
@@ -813,6 +836,7 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 		"sni_scan_state_inconclusive",
 		"sni_scan_state_results",
 		"sni_scan_state_stale",
+		"sni_scan_state_authorization_changed",
 	}
 	statusKeys := []string{
 		"sni_scan_status_compatible",

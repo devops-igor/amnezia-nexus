@@ -353,3 +353,35 @@ CREATE TABLE IF NOT EXISTS sni_evidence_cache (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sni_evidence_cache_expires_at ON sni_evidence_cache(expires_at);
+
+-- Explicit per-server scan target authorizations.
+--
+-- One row exists per (server, domain) only after an administrator explicitly
+-- authorized that named catalog hostname for that server and attested that
+-- permission was obtained from the domain owner. Country and snapshot record
+-- the retained catalog provenance the authorization was made from; the record
+-- survives later snapshot changes until revoked. Server_host and
+-- host_fingerprint bind the grant to the observed managed host identity, so a
+-- host change or verified fingerprint change makes the old row inactive until
+-- explicit re-authorization replaces it. permission_confirmed is the stored
+-- operator attestation marker (1) and defaults to 0 for pre-existing rows,
+-- which therefore require re-confirmation. Importing, searching or refreshing
+-- the catalog creates no row here.
+CREATE TABLE IF NOT EXISTS sni_server_authorizations (
+    server_id INTEGER NOT NULL,
+    domain TEXT NOT NULL,
+    country TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    server_host TEXT NOT NULL DEFAULT '',
+    host_fingerprint TEXT NOT NULL DEFAULT '',
+    permission_confirmed INTEGER NOT NULL DEFAULT 0,
+    authorized_at TEXT NOT NULL,
+    PRIMARY KEY (server_id, domain),
+    FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+);
+
+-- The generation survives a revoke that leaves no active authorizations.
+CREATE TABLE IF NOT EXISTS sni_server_authorization_generations (
+    server_id INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL
+);

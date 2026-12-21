@@ -112,6 +112,7 @@ sources = [
   "web/templates/settings_save_controls.html",
   "web/static/js/server_telemetry.js",
   "web/static/js/server_vless_sni.js",
+  "web/static/js/server_sni_workflow.js",
   "web/static/css/server.css",
 ]
 suites = [

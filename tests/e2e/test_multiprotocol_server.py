@@ -71,6 +71,47 @@ def _sni_classified_result(
     return result
 
 
+def _sni_workflow_state(server_name: str) -> Dict[str, Any]:
+    """Build one scan-eligible workflow read for the mocked server dialog."""
+    return {
+        "server_name": server_name, "server_host": "198.51.100.10", "host_fingerprint": "SHA256:fixture",
+        "country": "us",
+        "snapshot": {
+            "month": "202611",
+            "stale": False,
+            "freshness_known": True,
+            "source_url": "https://example.invalid/data/country/us/202611.csv.gz",
+            "imported_at": "2026-11-05T00:00:00Z",
+            "attribution": "Chrome UX Report",
+        },
+        "refresh_enabled": False,
+        "candidates": [
+            {
+                "hostname": "example.net",
+                "origin": "https://example.net",
+                "popularity_bucket": 1000,
+                "snapshot": "202611",
+                "authorized": True,
+                "global_authorized": False,
+            },
+        ],
+        "count": 1,
+        "total": 1,
+        "limit": 50,
+        "authorized": [
+            {
+                "server_id": 1,
+                "domain": "example.net",
+                "country": "us",
+                "snapshot": "202611",
+                "authorized_at": "2026-11-05T00:00:00Z",
+            },
+        ],
+        "global_authorized_count": 0,
+        "scan_eligible": True,
+    }
+
+
 def _create_scoped_user(
     page: Page,
     csrf_token: str,
@@ -473,6 +514,17 @@ def test_reality_sni_scanner_ui_flow(
 
     page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
 
+    sni_workflow_body = _sni_workflow_state("e2e-sni-server")
+
+    def handle_sni_workflow_request(route: Route) -> None:
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(sni_workflow_body),
+        )
+
+    page.route(f"**/api/servers/{server_id}/reality/sni-workflow", handle_sni_workflow_request)
+
     install_requests: list[Dict[str, Any]] = []
 
     def handle_install_probe(route: Route, request: Request) -> None:
@@ -486,13 +538,19 @@ def test_reality_sni_scanner_ui_flow(
     page.route("**/api/servers/*/install", handle_install_probe)
 
     try:
-        scan_btn = modal.locator("#vlessScanBtn")
-        expect(scan_btn).to_be_visible()
+        opener = modal.locator("#vlessScanBtn")
+        expect(opener).to_be_visible()
 
         sni_input = modal.locator("#installVlessSni")
         expect(sni_input).to_be_visible()
         expect(sni_input).to_have_value("gateway.icloud.com")
 
+        # Find Best SNIs discloses the workflow panel; its explicit scan control
+        # starts the mocked scan.
+        opener.click()
+        expect(modal.locator("#vlessSniPanel")).to_be_visible()
+        scan_btn = modal.locator("#vlessScanRunBtn")
+        expect(scan_btn).to_be_enabled()
         scan_btn.click()
 
         region = modal.locator("#vlessScanRegion")
@@ -561,6 +619,7 @@ def test_reality_sni_scanner_ui_flow(
         assert scan_intercepted, "REALITY scan API route was not triggered by UI button"
     finally:
         page.unroute("**/api/servers/*/reality/scan-sni")
+        page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         page.unroute("**/api/servers/*/install")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
@@ -601,8 +660,23 @@ def test_reality_sni_scan_evidence_states(
 
     page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
 
+    sni_workflow_body = _sni_workflow_state("e2e-sni-states-server")
+
+    def handle_sni_workflow_request(route: Route) -> None:
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(sni_workflow_body),
+        )
+
+    page.route(f"**/api/servers/{server_id}/reality/sni-workflow", handle_sni_workflow_request)
+
     try:
-        scan_btn = modal.locator("#vlessScanBtn")
+        opener = modal.locator("#vlessScanBtn")
+        opener.click()
+        expect(modal.locator("#vlessSniPanel")).to_be_visible()
+        scan_btn = modal.locator("#vlessScanRunBtn")
+        expect(scan_btn).to_be_enabled()
         region = modal.locator("#vlessScanRegion")
         sni_input = modal.locator("#installVlessSni")
         sni_input.fill("typed.example.com")
@@ -727,6 +801,7 @@ def test_reality_sni_scan_evidence_states(
         expect(sni_input).to_have_value("typed.example.com")
     finally:
         page.unroute("**/api/servers/*/reality/scan-sni")
+        page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
 
@@ -766,7 +841,22 @@ def test_reality_sni_scan_can_be_cancelled(
 
     page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
 
+    sni_workflow_body = _sni_workflow_state("e2e-sni-cancel-server")
+
+    def handle_sni_workflow_request(route: Route) -> None:
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(sni_workflow_body),
+        )
+
+    page.route(f"**/api/servers/{server_id}/reality/sni-workflow", handle_sni_workflow_request)
+
     try:
+        opener = modal.locator("#vlessScanBtn")
+        opener.click()
+        expect(modal.locator("#vlessSniPanel")).to_be_visible()
+        expect(modal.locator("#vlessScanRunBtn")).to_be_enabled()
         region = modal.locator("#vlessScanRegion")
         sni_input = modal.locator("#installVlessSni")
         expect(sni_input).to_have_value("gateway.icloud.com")
@@ -775,7 +865,7 @@ def test_reality_sni_scan_can_be_cancelled(
         # exercised without a timing race on a fast local server.
         page.evaluate(
             """() => {
-                scanRealitySNI();
+                document.getElementById('vlessScanRunBtn').click();
                 document.getElementById('vlessScanCancelBtn').click();
             }"""
         )
@@ -793,6 +883,7 @@ def test_reality_sni_scan_can_be_cancelled(
         expect(sni_input).to_have_value("gateway.icloud.com")
     finally:
         page.unroute("**/api/servers/*/reality/scan-sni")
+        page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
 

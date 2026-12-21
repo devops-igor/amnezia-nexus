@@ -228,6 +228,13 @@ func NewRouterWithOptions(opts Options) *chi.Mux {
 				r.Post("/{server_id}/clear", h.ClearServerHandler)
 				r.Post("/{server_id}/reality/scan-sni", h.ScanRealitySNIHandler)
 				r.Get("/{server_id}/reality/scan-evidence", h.SNIEvidenceHandler)
+				// Server-scoped SNI workflow: retained country catalog context
+				// and explicit per-server scan authorizations. Reading performs
+				// no probe or catalog fetch; authorizing/revoking writes only the
+				// named per-server record and never starts a scan or changes SNI.
+				r.Get("/{server_id}/reality/sni-workflow", h.RealitySNIWorkflowHandler)
+				r.Post("/{server_id}/reality/sni-authorizations", h.AuthorizeRealitySNIDomainHandler)
+				r.Post("/{server_id}/reality/sni-authorizations/revoke", h.RevokeRealitySNIDomainHandler)
 				r.Get("/{server_id}/engine-status", h.ServerEngineStatusHandler)
 			})
 		})
