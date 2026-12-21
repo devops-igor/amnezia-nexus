@@ -129,8 +129,10 @@ suites = [
   "tests/e2e/test_onboard.py",
   "tests/e2e/test_connections.py",
   "tests/e2e/test_traffic.py",
-  # The controlled SNI verification suite (#1135) drives this page's REALITY
-  # scan, explicit target selection and VLESS install against a real deployment.
+  # The controlled SNI workflow suites (#1141 integrated country-aware Find
+  # Best SNIs, #1135 component verification) drive this page's REALITY scan,
+  # explicit target selection and VLESS install against a real deployment.
+  "tests/e2e/test_sni_country_workflow.py",
   "tests/e2e/test_sni_controlled_verification.py",
 ]
 
@@ -211,12 +213,14 @@ sources = [
   "web/static/js/sni_catalog.js",
 ]
 suites = [
+  "tests/e2e/test_sni_country_workflow.py",
   "tests/e2e/test_sni_controlled_verification.py",
 ]
 # The controller's fetch states and its separation from authorized targets stay
 # covered pre-merge by the Go-driven JSDOM suite in web/sni_catalog_ui_test.go.
-# The lifecycle suite above adds the live reference-only page check (#1135),
-# which needs the deployed panel and the controlled fixture target.
+# The lifecycle suites above add the live reference-only page check (#1135) and
+# the controlled country catalog snapshot search (#1141), which need the
+# deployed panel and the controlled fixture targets.
 
 [[surface]]
 name = "vpn"

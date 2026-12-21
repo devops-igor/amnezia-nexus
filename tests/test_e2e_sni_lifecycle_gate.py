@@ -27,7 +27,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "run_e2e_lifecycle.sh"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "e2e-dev.yml"
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
-SNI_SUITE = "tests/e2e/test_sni_controlled_verification.py"
+SNI_SUITES = [
+    "tests/e2e/test_sni_country_workflow.py",
+    "tests/e2e/test_sni_controlled_verification.py",
+]
 DEFAULT_STAGE3 = [
     "tests/e2e/test_users.py",
     "tests/e2e/test_connections.py",
@@ -164,7 +167,7 @@ def test_manual_lifecycle_keeps_the_original_stage3_list_and_skips_the_fixture(
         "-m",
         "e2e",
     ]
-    assert not any(SNI_SUITE in call for call in calls)
+    assert not any(SNI_SUITE in call for SNI_SUITE in SNI_SUITES for call in calls)
     assert not any("sni_fixture" in call for call in python_calls)
 
 
@@ -180,7 +183,8 @@ def test_opted_in_lifecycle_validates_first_then_includes_the_sni_suite(
     assert "test_setup.py" in order[2] and order[2].startswith("pytest ")
     stage3 = _stage3_args(calls)
     assert stage3 == [f"{REPO_ROOT}/{path}" for path in DEFAULT_STAGE3] + [
-        f"{REPO_ROOT}/{SNI_SUITE}",
+        f"{REPO_ROOT}/{SNI_SUITE}" for SNI_SUITE in SNI_SUITES
+    ] + [
         "-v",
         "-m",
         "e2e",

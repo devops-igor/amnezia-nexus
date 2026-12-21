@@ -330,6 +330,15 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+      - name: Upload Country SNI Workflow Verification Evidence
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-sni-country-verification-${{ github.run_id }}
+          path: test-artifacts/sni-country-verification/
+          retention-days: 14
+          if-no-files-found: warn
+
       - name: Clean Residual Containers Before Qualification
         if: ${{ steps.qual-mode.outputs.mode != 'standard' }}
         run: |
