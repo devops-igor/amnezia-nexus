@@ -449,6 +449,19 @@
         }
     }
 
+    function panelIsOpen() {
+        var panel = byId('vlessSniPanel');
+        return !!panel && !panel.hidden && panel.dataset.state !== 'closed';
+    }
+
+    function invalidatePanelLoad() {
+        loadSeq += 1;
+        if (loadAbort) {
+            try { loadAbort.abort(); } catch (_) {}
+            loadAbort = null;
+        }
+    }
+
     function applyLoadedState(data, options) {
         var opts = options || {};
         state = data;
@@ -490,6 +503,8 @@
         setAuthError('');
         setRefreshStatus('');
         setRefreshError('');
+        var scanRun = byId('vlessScanRunBtn');
+        if (scanRun) scanRun.disabled = true;
         if (focusNeedsRestore()) focusEl(byId('vlessSniLoadRetryBtn'));
     }
 
@@ -513,7 +528,9 @@
         }
         var controller = typeof root.AbortController === 'function' ? new root.AbortController() : null;
         loadAbort = controller;
+        state = null;
         panel.dataset.state = 'loading';
+        panel.dataset.scanEligible = 'false';
         panel.setAttribute('aria-busy', 'true');
         setText(byId('vlessSniPanelStatus'), translate('policy_panel_loading'));
         setHidden(byId('vlessSniLoadActions'), true);
@@ -532,6 +549,10 @@
         return request.then(function (payload) {
             if (seq !== loadSeq || session !== sessionSeq) return;
             loadAbort = null;
+            // A pending grant mutation owns the authorization view: a read
+            // taken before it settled is not current and must not render as
+            // though the panel were idle.
+            if (authInFlight) return;
             var parsed = parseWorkflowState(payload);
             if (!parsed) { showLoadError(detailOf(malformedError())); return; }
             applyLoadedState(parsed, {});
@@ -539,6 +560,7 @@
             if (seq !== loadSeq || session !== sessionSeq) return;
             loadAbort = null;
             if (err && err.name === 'AbortError') return;
+            if (authInFlight) return;
             showLoadError(detailOf(err));
         });
     }
@@ -551,14 +573,24 @@
         return null;
     }
 
-    async function reconcileAfterAuthFailure(err, session, beforeKey, domain) {
+    async function reconcileAfterAuthFailure(err, beforeKey, domain) {
         var detail = detailOf(err);
         setAuthStatus('');
         setAuthError(composeFailure(translate('sni_auth_failed'), detail));
+        if (!panelIsOpen()) {
+            state = null;
+            return;
+        }
         syncActions();
+        var session = sessionSeq;
+        var seq = ++loadSeq;
+        if (loadAbort) {
+            try { loadAbort.abort(); } catch (_) {}
+            loadAbort = null;
+        }
         try {
             var fresh = await fetchWorkflowState();
-            if (session !== sessionSeq) return;
+            if (session !== sessionSeq || seq !== loadSeq || !panelIsOpen()) return;
             var changed = authorizationKey(fresh) !== beforeKey;
             applyLoadedState(fresh, {});
             setAuthStatus('');
@@ -570,7 +602,7 @@
             // for the same domain, or the authorized/panel heading.
             if (focusNeedsRestore()) focusAuthControl(domain);
         } catch (reconcileErr) {
-            if (session !== sessionSeq) return;
+            if (session !== sessionSeq || seq !== loadSeq || !panelIsOpen()) return;
             showLoadError(detailOf(reconcileErr));
         }
     }
@@ -622,22 +654,29 @@
                 // does not prove the grant is unchanged, so retire prior
                 // report-derived evidence instead of leaving old consent live.
                 notifyAuthorizationChanged();
-                return;
             }
-            await reconcileAfterAuthFailure(err, session, beforeKey, domain);
+            if (!panelIsOpen()) return;
+            await reconcileAfterAuthFailure(err, beforeKey, domain);
             return;
         }
         authInFlight = false;
+        var parsed = parseWorkflowState(payload);
         if (session !== sessionSeq) {
             // A resolved mutation committed in this install session even though
             // its panel session was closed; retire report-derived evidence and
-            // choices without rendering the stale panel.
+            // choices, then reconcile any disclosure reopened while pending.
             notifyAuthorizationChanged();
+            if (!panelIsOpen()) return;
+            if (!parsed) {
+                await reconcileAfterAuthFailure(malformedError(), beforeKey, domain);
+                return;
+            }
+            invalidatePanelLoad();
+            commitAuthorizationState(parsed, action, domain);
             return;
         }
-        var parsed = parseWorkflowState(payload);
         if (!parsed) {
-            await reconcileAfterAuthFailure(malformedError(), session, beforeKey, domain);
+            await reconcileAfterAuthFailure(malformedError(), beforeKey, domain);
             return;
         }
         commitAuthorizationState(parsed, action, domain);
@@ -745,15 +784,12 @@
     function closePanel() {
         // A pending grant mutation in this install session may still commit
         // after the disclosure collapses; retire prior report-derived evidence
-        // and choices now, preserving manually entered targets.
+        // and choices now, preserving manually entered targets. Keep the
+        // pending marker across the toggle so reopening cannot present the
+        // pre-settlement read as current.
         if (authInFlight) notifyAuthorizationChanged();
         sessionSeq += 1;
-        loadSeq += 1;
-        if (loadAbort) {
-            try { loadAbort.abort(); } catch (_) {}
-            loadAbort = null;
-        }
-        authInFlight = false;
+        invalidatePanelLoad();
         refreshInFlight = false;
         state = null;
         var panel = byId('vlessSniPanel');
@@ -761,6 +797,7 @@
         if (panel) {
             panel.hidden = true;
             panel.dataset.state = 'closed';
+            panel.dataset.scanEligible = 'false';
         }
         if (opener) opener.setAttribute('aria-expanded', 'false');
         var scanRun = byId('vlessScanRunBtn');
@@ -793,12 +830,7 @@
 
     function resetWorkflow() {
         sessionSeq += 1;
-        loadSeq += 1;
-        if (loadAbort) {
-            try { loadAbort.abort(); } catch (_) {}
-            loadAbort = null;
-        }
-        authInFlight = false;
+        invalidatePanelLoad();
         refreshInFlight = false;
         state = null;
         var panel = byId('vlessSniPanel');
@@ -861,7 +893,7 @@
     // The scan controller asks this before starting a scan, so the panel's
     // authoritative eligibility also fences the evidence region's retry button.
     function workflowAllowsScan() {
-        return !state || state.scan_eligible === true;
+        return !authInFlight && !!state && state.scan_eligible === true;
     }
 
     root.initSniWorkflow = initSniWorkflow;
