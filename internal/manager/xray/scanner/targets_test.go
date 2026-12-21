@@ -121,6 +121,9 @@ func TestDestinationAllowed(t *testing.T) {
 		scanFixtureAddress.Next().String(), "2600::1", "2606:4700:4700::1111",
 		"2003::1", "2404:6800::1", "2001:4860:4860::8888",
 		"2630::1", "2a00:1450:4001:800::1", "2c0f:fb50::1",
+		// The controlled SNI fixture's locally bound placeholders (issue #1135):
+		// one /24 above the documentation range specialUse refuses.
+		"203.0.114.10", "203.0.114.11", "203.0.114.12",
 	} {
 		t.Run(address, func(t *testing.T) {
 			if !DestinationAllowed(netip.MustParseAddr(address), excluded) {
