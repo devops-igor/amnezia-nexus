@@ -31,6 +31,24 @@ EVIDENCE_DIR = Path(
     os.environ.get("E2E_SNI_EVIDENCE_DIR", str(REPO_ROOT / "test-artifacts" / "sni-verification"))
 )
 EVIDENCE_PATH = EVIDENCE_DIR / "evidence.json"
+
+
+def _fixture_ownership(state_dir: Path, *claimed: str) -> Path:
+    """Write valid fixture ownership metadata inside one temp state directory."""
+    path = state_dir / "ownership.json"
+    data = {
+        "schema": 1,
+        "fixture": fixture.OWNERSHIP_TAG,
+        "state_dir": str(state_dir),
+        "interface": fixture.INTERFACE,
+        "addresses": list(fixture.LOCAL_ADDRESSES),
+        "host_ca": fixture.HOST_CA_CERT,
+        "claimed": {name: name in claimed for name in fixture.OWNED_RESOURCES},
+    }
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
 SCAN_FIELDS = (
     "domain",
     "status",
@@ -772,6 +790,8 @@ def test_fixture_cleanup_signals_a_sudo_owned_responder(monkeypatch: Any, tmp_pa
     pid_file = tmp_path / "serve.pid"
     pid_file.write_text("4321\n", encoding="utf-8")
     monkeypatch.setattr(fixture, "PID_PATH", pid_file)
+    monkeypatch.setattr(fixture, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(fixture, "OWNERSHIP_PATH", _fixture_ownership(tmp_path, "responder"))
     monkeypatch.setattr(
         fixture, "_pid_cmdline", lambda pid: ["python3", "-m", "tests.e2e.sni_fixture", "serve"]
     )
@@ -805,7 +825,13 @@ def test_fixture_cleanup_keeps_the_pid_file_when_sudo_cannot_signal(
     pid_file = tmp_path / "serve.pid"
     pid_file.write_text("4321\n", encoding="utf-8")
     monkeypatch.setattr(fixture, "PID_PATH", pid_file)
-    monkeypatch.setattr(fixture, "_pid_cmdline", lambda pid: None)
+    monkeypatch.setattr(fixture, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(fixture, "OWNERSHIP_PATH", _fixture_ownership(tmp_path, "responder"))
+    monkeypatch.setattr(
+        fixture,
+        "_pid_cmdline",
+        lambda pid: ["python3", "-m", "tests.e2e.sni_fixture", "serve"],
+    )
     monkeypatch.setattr(fixture, "RESPONDER_TERM_TIMEOUT", 0.05)
 
     def send(pid: int, signum: int) -> None:
@@ -826,6 +852,8 @@ def test_fixture_cleanup_never_signals_a_reused_pid(monkeypatch: Any, tmp_path: 
     pid_file = tmp_path / "serve.pid"
     pid_file.write_text("4321\n", encoding="utf-8")
     monkeypatch.setattr(fixture, "PID_PATH", pid_file)
+    monkeypatch.setattr(fixture, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(fixture, "OWNERSHIP_PATH", _fixture_ownership(tmp_path, "responder"))
     monkeypatch.setattr(fixture, "_pid_cmdline", lambda pid: ["/usr/bin/python3", "something"])
 
     def forbidden(pid: int, signum: int) -> None:
@@ -836,14 +864,44 @@ def test_fixture_cleanup_never_signals_a_reused_pid(monkeypatch: Any, tmp_path: 
     assert not pid_file.exists()
 
 
+def test_fixture_cleanup_refuses_unverified_responder_pid(monkeypatch: Any, tmp_path: Path) -> None:
+    """An alive pid whose argv cannot be verified is never signalled."""
+    pid_file = tmp_path / "serve.pid"
+    pid_file.write_text("4321\n", encoding="utf-8")
+    monkeypatch.setattr(fixture, "PID_PATH", pid_file)
+    monkeypatch.setattr(fixture, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(fixture, "OWNERSHIP_PATH", _fixture_ownership(tmp_path, "responder"))
+    monkeypatch.setattr(fixture, "_pid_cmdline", lambda pid: None)
+    probes: List[int] = []
+
+    def send(pid: int, signum: int) -> None:
+        probes.append(signum)
+        if signum == 0:
+            raise PermissionError(1, "Operation not permitted")
+        raise AssertionError(f"unverified responder must not be signalled ({pid}, {signum})")
+
+    monkeypatch.setattr(fixture, "_send_signal", send)
+    assert fixture._terminate_responders() == "unverified-pid:4321"
+    assert probes == [0]
+    assert pid_file.exists(), "the pid file stays so a verified retry can stop the responder"
+
+
 def test_fixture_cleanup_main_reports_failed_restoration(
     monkeypatch: Any, tmp_path: Path, capsys: Any
 ) -> None:
     """The CLI exit code reflects a restoration failure; no host state is read."""
     pid_file = tmp_path / "serve.pid"
     pid_file.write_text("4321\n", encoding="utf-8")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
     monkeypatch.setattr(fixture, "PID_PATH", pid_file)
-    monkeypatch.setattr(fixture, "_pid_cmdline", lambda pid: None)
+    monkeypatch.setattr(fixture, "STATE_DIR", state_dir)
+    monkeypatch.setattr(fixture, "OWNERSHIP_PATH", _fixture_ownership(state_dir, "responder"))
+    monkeypatch.setattr(
+        fixture,
+        "_pid_cmdline",
+        lambda pid: ["python3", "-m", "tests.e2e.sni_fixture", "serve"],
+    )
     monkeypatch.setattr(fixture, "RESPONDER_TERM_TIMEOUT", 0.05)
 
     def send(pid: int, signum: int) -> None:
@@ -860,8 +918,6 @@ def test_fixture_cleanup_main_reports_failed_restoration(
     monkeypatch.setattr(
         fixture, "_run", lambda cmd, check=True: subprocess.CompletedProcess(cmd, 1)
     )
-    monkeypatch.setattr(fixture, "STATE_DIR", tmp_path / "state")
-    (tmp_path / "state").mkdir()
 
     assert fixture.main(["sni_fixture", "cleanup"]) == 1
     written = capsys.readouterr().out

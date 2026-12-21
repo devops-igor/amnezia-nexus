@@ -74,6 +74,13 @@ jobs:
         run: |
           docker build -t "ghcr.io/devops-igor/amnezia-nexus:pr-${{ github.event.pull_request.number || 'manual' }}" .
 
+      - name: Validate Controlled SNI Fixture Prerequisites
+        # No host mutation: asserts passwordless sudo, required tools, a
+        # forwardable resolver upstream, no unowned fixture interface, addresses,
+        # CA or state directory, and port bindability before Prepare mutates the
+        # hosted runner.
+        run: python3 -m tests.e2e.sni_fixture validate
+
       - name: Prepare Controlled SNI Fixture
         # Disposable-runner fixture for issue #1135 (controlled SNI verification):
         # a dummy interface carrying three policy-passing /32 literals, a per-run
@@ -302,6 +309,7 @@ jobs:
           E2E_TESTED_SOURCE_SHA="${{ github.sha }}" \
           E2E_TESTED_IMAGE_LABEL="ghcr.io/devops-igor/amnezia-nexus:pr-${{ github.event.pull_request.number || 'manual' }}" \
           E2E_PANEL_LOG_CONTAINER="amnezia-panel" \
+          E2E_SNI_CONTROLLED="1" \
           ./scripts/run_e2e_lifecycle.sh
 
       - name: Upload Lifecycle Diagnostics
@@ -507,14 +515,16 @@ jobs:
         if: always()
         run: |
           echo "==> Restoring the runner resolver/trust store and removing the controlled SNI fixture..."
-          # The responders were started under sudo, so the fixture's cleanup
-          # signals them through sudo when it does not own them and reports
-          # every restoration step: `resolv_conf`, `responders`, `interface`,
-          # `host_ca`, `state_dir`. A failed pytest teardown keeps the pid
-          # file, resolver preimage and state directory in place, so this
-          # second cleanup retries with that recovery state and exits nonzero
-          # while any step is still incomplete; the step fails at the end
-          # rather than hiding the result behind `|| true`.
+          # The fixture records ownership before mutating anything, so cleanup
+          # restores the resolver only from its own backup, signals only the
+          # verified fixture responder (through sudo when it is root-owned) and
+          # removes only fixture-owned interface, CA and state. It reports every
+          # step: `resolv_conf`, `responders`, `interface`, `host_ca`,
+          # `state_dir`. A failed pytest teardown keeps the pid file, resolver
+          # preimage and state directory in place, so this second cleanup retries
+          # with that recovery state and exits nonzero while any step is still
+          # incomplete; the step fails at the end rather than hiding the result
+          # behind `|| true`.
           SNI_CLEANUP_FAILED=0
           if ! python3 -m tests.e2e.sni_fixture cleanup; then
             echo "Error: the controlled SNI fixture teardown reported a failure; continuing the remaining teardown." >&2

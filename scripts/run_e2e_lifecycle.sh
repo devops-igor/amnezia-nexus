@@ -18,6 +18,9 @@
 #   E2E_SERVER_SSH_PORT SSH port (default: 22)
 #   E2E_SERVER_SSH_USER SSH username (default: ubuntu)
 #   E2E_SERVER_SSH_PASS SSH password (optional fallback)
+#   E2E_SNI_CONTROLLED  Set to 1 only by the hosted lifecycle workflow to validate
+#                       the SNI fixture and include test_sni_controlled_verification.py
+#                       in Stage 3. Manual runs leave it unset and keep the original list.
 # ==============================================================================
 
 set -euo pipefail
@@ -166,7 +169,21 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
     echo "  E2E_SERVER_SSH_KEY  Path to SSH private key"
     echo "  E2E_SERVER_SSH_PASS SSH password (optional fallback)"
     echo "  E2E_REQUIRE_DATAPLANE Fail closed on data plane test requirements (default: false)"
+    echo "  E2E_SNI_CONTROLLED  Set to 1 on the hosted lifecycle run only to validate the controlled SNI fixture and include its suite"
     exit 0
+fi
+
+# The controlled SNI suite needs the hosted fixture that e2e-dev.yml prepares
+# and serves. Only the hosted workflow sets E2E_SNI_CONTROLLED=1; a manual
+# invocation keeps the original Stage 3 list and never invokes the fixture.
+SNI_OPT_IN=""
+if [ "${E2E_SNI_CONTROLLED:-}" = "1" ]; then
+    echo "==> Validating controlled SNI fixture prerequisites..."
+    if ! (cd "$REPO_ROOT" && python3 -m tests.e2e.sni_fixture validate); then
+        echo "ERROR: controlled SNI fixture prerequisite validation failed; refusing to run." >&2
+        exit 1
+    fi
+    SNI_OPT_IN=1
 fi
 
 # ------------------------------------------------------------------------------
@@ -238,6 +255,9 @@ echo "=================================================================="
 # (.github/workflows/ci.yml, job e2e-hosted) instead of consuming this single
 # self-hosted DEV runner. tests/e2e/runner_map.toml records the split and
 # tests/test_e2e_runner_map.py fails if the two disagree.
+# The Stage 3 list is the original manual lifecycle selection. The hosted-only
+# SNI suite joins it only when E2E_SNI_CONTROLLED=1 validated and prepared its
+# fixture, so a manual invocation never requires the fixture.
 if pytest "$REPO_ROOT/tests/e2e/test_users.py" \
           "$REPO_ROOT/tests/e2e/test_connections.py" \
           "$REPO_ROOT/tests/e2e/test_my_connections.py" \
@@ -248,7 +268,8 @@ if pytest "$REPO_ROOT/tests/e2e/test_users.py" \
           "$REPO_ROOT/tests/e2e/test_vpn_health_surface.py" \
           "$REPO_ROOT/tests/e2e/test_traffic.py" \
           "$REPO_ROOT/tests/e2e/test_multiprotocol_server.py" \
-          "$REPO_ROOT/tests/e2e/test_sni_controlled_verification.py" -v -m e2e "$@"; then
+          ${SNI_OPT_IN:+"$REPO_ROOT/tests/e2e/test_sni_controlled_verification.py"} \
+          -v -m e2e "$@"; then
     STAGE3_STATUS="PASSED"
     echo "==> Stage 3 PASSED: All functional E2E tests succeeded."
 else

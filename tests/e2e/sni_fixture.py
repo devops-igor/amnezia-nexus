@@ -12,6 +12,7 @@ fails closed before serving or stubbing anything it cannot prove.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -52,10 +53,67 @@ BACKUP_PATH, PID_PATH, READY_PATH = (
     STATE_DIR / "serve.pid",
     STATE_DIR / "ready",
 )
+OWNERSHIP_PATH = STATE_DIR / "ownership.json"
+OWNERSHIP_TAG = "nexus-sni-fixture"
+OWNED_RESOURCES = ("interface", "host_ca", "resolver", "responder")
 
 
 class FixtureUnavailable(RuntimeError):
     """The disposable-runner preconditions for this fixture are not met."""
+
+
+def _new_ownership() -> Dict[str, object]:
+    return {
+        "schema": 1,
+        "fixture": OWNERSHIP_TAG,
+        "state_dir": str(STATE_DIR),
+        "interface": INTERFACE,
+        "addresses": list(LOCAL_ADDRESSES),
+        "host_ca": HOST_CA_CERT,
+        "claimed": {name: False for name in OWNED_RESOURCES},
+    }
+
+
+def _write_ownership(data: Dict[str, object]) -> None:
+    temp = OWNERSHIP_PATH.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temp, OWNERSHIP_PATH)
+
+
+def read_ownership() -> Optional[Dict[str, object]]:
+    """Return validated fixture ownership metadata, or None when absent/unowned."""
+    try:
+        data = json.loads(OWNERSHIP_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    claimed = data.get("claimed") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != 1
+        or data.get("fixture") != OWNERSHIP_TAG
+        or data.get("state_dir") != str(STATE_DIR)
+        or data.get("interface") != INTERFACE
+        or list(data.get("addresses") or []) != list(LOCAL_ADDRESSES)
+        or data.get("host_ca") != HOST_CA_CERT
+        or not isinstance(claimed, dict)
+        or any(claimed.get(name) not in (True, False) for name in OWNED_RESOURCES)
+    ):
+        return None
+    return data
+
+
+def claim_owned(resource: str) -> Dict[str, object]:
+    """Record that the fixture owns one resource before mutating it."""
+    data = read_ownership()
+    if data is None:
+        raise FixtureUnavailable(
+            "fixture ownership metadata is missing; refusing to mutate the host"
+        )
+    claimed = data["claimed"]
+    if claimed[resource] is not True:
+        claimed[resource] = True
+        _write_ownership(data)
+    return data
 
 
 def default_records() -> Dict[str, List[str]]:
@@ -209,6 +267,106 @@ def require_runner() -> None:
         raise FixtureUnavailable("missing tools on the runner: " + ", ".join(missing))
 
 
+def _interface_exists() -> bool:
+    shown = _run(["ip", "link", "show", INTERFACE], check=False)
+    if shown.returncode == 0:
+        return True
+    message = f"{shown.stdout or ''}{shown.stderr or ''}".strip()
+    lowered = message.lower()
+    if "does not exist" in lowered or "cannot find device" in lowered:
+        return False
+    raise FixtureUnavailable(f"cannot inspect interface {INTERFACE}: {message[:200]!r}")
+
+
+def _bound_fixture_addresses() -> Dict[str, str]:
+    shown = _run(["ip", "-o", "addr", "show"], check=False)
+    if shown.returncode != 0:
+        raise FixtureUnavailable(
+            f"cannot inspect host addresses: {(shown.stderr or '').strip()[:200]!r}"
+        )
+    bound: Dict[str, str] = {}
+    for line in shown.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        for token in parts[2:]:
+            address = token.split("/", 1)[0]
+            if "/" in token and address in LOCAL_ADDRESSES:
+                bound[address] = parts[1]
+    return bound
+
+
+def _verified_responder_pid() -> Optional[int]:
+    ownership = read_ownership()
+    if ownership is None or not ownership["claimed"].get("responder") or not PID_PATH.is_file():
+        return None
+    raw = PID_PATH.read_text(encoding="utf-8").strip()
+    if not raw.isdigit():
+        return None
+    argv = _pid_cmdline(int(raw))
+    return int(raw) if argv is not None and _is_responder_argv(argv) else None
+
+
+def _port_conflict(address: str, port: int, datagram: bool, share: bool) -> Optional[str]:
+    kind = socket.SOCK_DGRAM if datagram else socket.SOCK_STREAM
+    try:
+        with socket.socket(socket.AF_INET, kind) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if share:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            sock.bind((address, port))
+            if not datagram:
+                sock.listen(1)
+    except OSError as exc:
+        if exc.errno in (errno.EADDRNOTAVAIL, errno.EACCES, errno.EPERM):
+            return None
+        return f"{address}:{port} is not bindable: {exc.strerror or exc}"
+    return None
+
+
+def validate() -> Dict[str, object]:
+    """Validate disposable-runner prerequisites without mutating the host."""
+    require_runner()
+    ownership = read_ownership()
+    if STATE_DIR.exists() and ownership is None:
+        raise FixtureUnavailable(
+            f"state directory {STATE_DIR} exists without fixture ownership metadata; "
+            "refusing to take it over"
+        )
+    backup, _servers, _upstreams = _resolver_state()
+    claimed = ownership["claimed"] if ownership else {}
+    if _interface_exists() and not claimed.get("interface"):
+        raise FixtureUnavailable(
+            f"interface {INTERFACE} already exists and is not fixture-owned; refusing to take it over"
+        )
+    for address, device in sorted(_bound_fixture_addresses().items()):
+        if device != INTERFACE or not claimed.get("interface"):
+            raise FixtureUnavailable(
+                f"fixture address {address} is already bound to {device} and is not fixture-owned"
+            )
+    if Path(HOST_CA_CERT).exists() and not claimed.get("host_ca"):
+        raise FixtureUnavailable(
+            f"{HOST_CA_CERT} already exists and is not fixture-owned; refusing to take it over"
+        )
+    targets = [(DNS_ADDRESS, 53, True, False)] + [
+        (address, LISTEN_PORT, False, True) for address in LOCAL_ADDRESSES
+    ]
+    if _verified_responder_pid() is not None:
+        ports = "fixture-responder"
+    else:
+        conflicts = [
+            conflict for conflict in (_port_conflict(*target) for target in targets) if conflict
+        ]
+        if conflicts:
+            raise FixtureUnavailable("port bindability check failed: " + "; ".join(conflicts))
+        ports = "bindable"
+    return {
+        "ownership": "prepared" if ownership else "absent",
+        "upstreams": backup.get("upstreams", []),
+        "ports": ports,
+    }
+
+
 def assert_local_routes() -> Dict[str, str]:
     """Assert every fixture literal is a local address; return the route lines."""
     observed: Dict[str, str] = {}
@@ -337,19 +495,11 @@ def resolver_upstreams(
     return upstreams
 
 
-def stub_resolv_conf() -> Dict[str, object]:
-    """Point the runner's resolver at the fixture and save the previous state.
-
-    Fails closed before writing anything when the previous resolver named no
-    forwardable upstream: the responder relays non-fixture queries to it so
-    the host's own lookups (the install path's image pull) keep working. The
-    resolver layout that was found is returned for the evidence record.
-    """
+def _resolver_state() -> Tuple[Dict[str, object], List[str], List[str]]:
     path = Path(NAMESERVER_FILE)
-    backup: Dict[str, object]
     if path.is_symlink():
         content = Path(os.path.realpath(path)).read_text(encoding="utf-8")
-        backup = {"symlink": os.readlink(path), "content": ""}
+        backup: Dict[str, object] = {"symlink": os.readlink(path), "content": ""}
     elif path.is_file():
         content = path.read_text(encoding="utf-8")
         backup = {"symlink": None, "content": content}
@@ -363,6 +513,17 @@ def stub_resolv_conf() -> Dict[str, object]:
             f"(servers={servers!r}, link={backup['symlink']!r}); refusing to stub"
         )
     backup["upstreams"] = upstreams
+    return backup, servers, upstreams
+
+
+def stub_resolv_conf() -> Dict[str, object]:
+    """Point the runner's resolver at the fixture and save the previous state."""
+    backup, servers, upstreams = _resolver_state()
+    if read_ownership() is None:
+        raise FixtureUnavailable(
+            "fixture ownership metadata is missing; refusing to stub the resolver"
+        )
+    claim_owned("resolver")
     BACKUP_PATH.write_text(json.dumps(backup, indent=2) + "\n", encoding="utf-8")
     staged = STATE_DIR / "resolv.conf.fixture"
     staged.write_text(RESOLV_CONTENT, encoding="utf-8")
@@ -375,6 +536,9 @@ def restore_resolv_conf() -> str:
     """Restore the saved resolver state once; return what was done."""
     if not BACKUP_PATH.is_file():
         return "already-restored"
+    ownership = read_ownership()
+    if ownership is None or not ownership["claimed"].get("resolver"):
+        return "not-owned"
     backup = json.loads(BACKUP_PATH.read_text(encoding="utf-8"))
     _sudo(["rm", "-f", NAMESERVER_FILE], check=False)
     if backup.get("symlink"):
@@ -517,9 +681,13 @@ def _serve_dns(stop: threading.Event) -> None:
 
 def prepare() -> Dict[str, object]:
     """Prepare the disposable runner: routes, PKI, CA stores and records."""
-    require_runner()
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    validate()
+    if not STATE_DIR.exists():
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        _write_ownership(_new_ownership())
+    claim_owned("interface")
     ensure_local_addresses()
+    claim_owned("host_ca")
     leaves = generate_pki()
     system = Path("/etc/ssl/certs/ca-certificates.crt").read_text(encoding="utf-8")
     bundled = system.rstrip("\n") + "\n" + (PKI_DIR / "ca.pem").read_text(encoding="utf-8")
@@ -535,6 +703,7 @@ def serve() -> int:
     """Run the authoritative DNS responder and TLS listeners until signalled."""
     require_runner()
     routes = assert_local_routes()
+    claim_owned("responder")
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
     signal.signal(signal.SIGINT, lambda _signum, _frame: stop.set())
@@ -620,17 +789,16 @@ def _wait_for_exit(pid: int, timeout: float) -> bool:
 
 
 def _terminate_responders() -> str:
-    """Stop the responder named by the pid file, whatever owns it.
+    """Stop the owned responder named by the pid file after verifying its argv.
 
-    The workflow starts ``serve`` through passwordless sudo, so an
-    unprivileged cleanup cannot signal it directly and a ``kill(pid, 0)``
-    probe raises EPERM for as long as it lives. A foreign owner is therefore
-    signalled through sudo and its exit is observed as the pid disappearing;
-    the pid file stays in place until the process is gone so a later cleanup
-    can retry.
+    A root-owned responder is signalled through sudo; an unverifiable pid is
+    never signalled and keeps its pid file for a later verified retry.
     """
     if not PID_PATH.is_file():
         return "not-running"
+    ownership = read_ownership()
+    if ownership is None or not ownership["claimed"].get("responder"):
+        return "not-owned"
     raw = PID_PATH.read_text(encoding="utf-8").strip()
     if not raw.isdigit():
         PID_PATH.unlink(missing_ok=True)
@@ -640,6 +808,15 @@ def _terminate_responders() -> str:
     if observed is not None and not _is_responder_argv(observed):
         PID_PATH.unlink(missing_ok=True)
         return f"stale-pid:{pid}"
+    if observed is None:
+        try:
+            _send_signal(pid, 0)
+        except ProcessLookupError:
+            PID_PATH.unlink(missing_ok=True)
+            return "already-exited"
+        except PermissionError:
+            pass
+        return f"unverified-pid:{pid}"
     delivered = _signal_responder(pid, raw, "TERM")
     if delivered == "gone":
         PID_PATH.unlink(missing_ok=True)
@@ -661,7 +838,7 @@ def _terminate_responders() -> str:
 # ``preserved:pending:...`` — is an incomplete restoration and must fail the
 # CLI and the owning test teardown instead of passing as success.
 CLEANUP_SUCCESS_PREFIXES: Dict[str, Tuple[str, ...]] = {
-    "resolv_conf": ("already-restored", "content", "symlink:"),
+    "resolv_conf": ("already-restored", "content", "symlink:", "not-owned"),
     "responders": (
         "not-running",
         "already-exited",
@@ -669,10 +846,11 @@ CLEANUP_SUCCESS_PREFIXES: Dict[str, Tuple[str, ...]] = {
         "killed:",
         "stale-pid:",
         "invalid-pid-file",
+        "not-owned",
     ),
-    "interface": ("already-removed", "removed"),
-    "host_ca": ("removed",),
-    "state_dir": ("removed",),
+    "interface": ("already-removed", "removed", "not-owned"),
+    "host_ca": ("removed", "not-owned"),
+    "state_dir": ("removed", "already-absent", "not-owned"),
 }
 
 
@@ -713,17 +891,18 @@ def cleanup() -> Dict[str, str]:
             steps[name] = f"error:{exc}"
 
     def drop_interface() -> str:
-        shown = _run(["ip", "link", "show", INTERFACE], check=False)
-        if shown.returncode != 0:
-            message = f"{shown.stdout or ''}{shown.stderr or ''}".strip()
-            lowered = message.lower()
-            if "does not exist" in lowered or "cannot find device" in lowered:
-                return "already-removed"
-            raise FixtureUnavailable(f"cannot inspect interface {INTERFACE}: {message[:200]!r}")
+        ownership = read_ownership()
+        if ownership is None or not ownership["claimed"].get("interface"):
+            return "not-owned"
+        if not _interface_exists():
+            return "already-removed"
         _sudo(["ip", "link", "del", INTERFACE])
         return "removed"
 
     def drop_ca() -> str:
+        ownership = read_ownership()
+        if ownership is None or not ownership["claimed"].get("host_ca"):
+            return "not-owned"
         _sudo(["rm", "-f", HOST_CA_CERT])
         _sudo(["update-ca-certificates", "--fresh"])
         return "removed"
@@ -732,6 +911,19 @@ def cleanup() -> Dict[str, str]:
         pending = cleanup_failures(steps)
         if pending and STATE_DIR.exists():
             return "preserved:pending:" + ",".join(pending)
+        if not STATE_DIR.exists():
+            return "already-absent"
+        ownership = read_ownership()
+        if ownership is None:
+            return "not-owned"
+        claimed = ownership["claimed"]
+        unclaimed = [
+            name
+            for name, path in (("resolver", BACKUP_PATH), ("responder", PID_PATH))
+            if path.exists() and not claimed.get(name)
+        ]
+        if unclaimed:
+            return "preserved:unowned:" + ",".join(unclaimed)
         shutil.rmtree(STATE_DIR, ignore_errors=True)
         if STATE_DIR.exists():
             raise FixtureUnavailable(f"{STATE_DIR} could not be removed")
@@ -772,8 +964,16 @@ def phase_guard() -> Dict[str, str]:
 
 
 def main(argv: List[str]) -> int:
-    """CLI entry point: prepare | serve | cleanup."""
+    """CLI entry point: validate | prepare | serve | cleanup."""
     command = argv[1] if len(argv) > 1 else ""
+    if command == "validate":
+        try:
+            result = validate()
+        except FixtureUnavailable as exc:
+            print(f"controlled SNI fixture validation failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"validate": result}, sort_keys=True))
+        return 0
     if command == "prepare":
         print(json.dumps({"prepare": prepare()}, sort_keys=True))
         return 0
@@ -787,7 +987,7 @@ def main(argv: List[str]) -> int:
             print("fixture restoration is incomplete: " + ", ".join(failed), file=sys.stderr)
             return 1
         return 0
-    print("usage: python3 -m tests.e2e.sni_fixture prepare|serve|cleanup", file=sys.stderr)
+    print("usage: python3 -m tests.e2e.sni_fixture validate|prepare|serve|cleanup", file=sys.stderr)
     return 2
 
 

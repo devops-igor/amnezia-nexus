@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, List, Optional, Set
@@ -55,16 +56,35 @@ class FakeHost:
         self.nameserver.write_text(fixture.RESOLV_CONTENT, encoding="utf-8")
         self.host_ca = host_dir / "nexus-sni-fixture-ca.crt"
         self.host_ca.write_text("fixture-ca\n", encoding="utf-8")
+        self.ownership_path = self.state_dir / "ownership.json"
+        self.set_ownership()
         self.interface_present = True
         self.responder_alive = True
         self.fail: Set[str] = set()
         self.sudo_calls: List[List[str]] = []
+
+    def set_ownership(self, claimed: Optional[Set[str]] = None) -> None:
+        """Write fixture ownership metadata for the requested claimed resources."""
+        names = set(fixture.OWNED_RESOURCES if claimed is None else claimed)
+        data = {
+            "schema": 1,
+            "fixture": fixture.OWNERSHIP_TAG,
+            "state_dir": str(self.state_dir),
+            "interface": fixture.INTERFACE,
+            "addresses": list(fixture.LOCAL_ADDRESSES),
+            "host_ca": str(self.host_ca),
+            "claimed": {name: name in names for name in fixture.OWNED_RESOURCES},
+        }
+        self.ownership_path.write_text(
+            json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
 
     def apply(self, monkeypatch: Any) -> "FakeHost":
         """Point the fixture module's privileged boundary at this host."""
         monkeypatch.setattr(fixture, "STATE_DIR", self.state_dir)
         monkeypatch.setattr(fixture, "PID_PATH", self.pid_path)
         monkeypatch.setattr(fixture, "BACKUP_PATH", self.backup_path)
+        monkeypatch.setattr(fixture, "OWNERSHIP_PATH", self.ownership_path)
         monkeypatch.setattr(fixture, "NAMESERVER_FILE", str(self.nameserver))
         monkeypatch.setattr(fixture, "HOST_CA_CERT", str(self.host_ca))
         monkeypatch.setattr(fixture, "RESPONDER_TERM_TIMEOUT", 0.01)
@@ -171,9 +191,9 @@ def test_full_cleanup_restores_everything_and_stays_idempotent(
     assert again == {
         "resolv_conf": "already-restored",
         "responders": "not-running",
-        "interface": "already-removed",
-        "host_ca": "removed",
-        "state_dir": "removed",
+        "interface": "not-owned",
+        "host_ca": "not-owned",
+        "state_dir": "already-absent",
     }
     assert fixture.cleanup_failures(again) == []
     assert fixture.main(["sni_fixture", "cleanup"]) == 0
@@ -321,3 +341,99 @@ def test_interface_inspection_failure_is_not_reported_as_already_removed(
     host.fail.discard("ip-show")
     assert fixture.main(["sni_fixture", "cleanup"]) == 0
     assert not host.interface_present and not host.state_dir.exists()
+
+
+def test_cleanup_leaves_every_preexisting_unowned_resource_untouched(
+    monkeypatch: Any, tmp_path: Path, capsys: Any
+) -> None:
+    """Without fixture ownership nothing preexisting is restored, signalled or removed."""
+    host = FakeHost(tmp_path).apply(monkeypatch)
+    host.ownership_path.unlink()
+    steps = fixture.cleanup()
+    assert steps == {
+        "resolv_conf": "not-owned",
+        "responders": "not-owned",
+        "interface": "not-owned",
+        "host_ca": "not-owned",
+        "state_dir": "not-owned",
+    }
+    assert fixture.cleanup_failures(steps) == []
+    assert host.nameserver.read_text(encoding="utf-8") == fixture.RESOLV_CONTENT
+    assert host.backup_path.read_text(encoding="utf-8") == host.backup_bytes
+    assert host.pid_path.read_text(encoding="utf-8").strip() == str(RESPONDER_PID)
+    assert host.responder_alive and host.interface_present and host.host_ca.is_file()
+    assert host.state_dir.is_dir()
+    assert fixture.main(["sni_fixture", "cleanup"]) == 0
+    assert '"cleanup"' in capsys.readouterr().out
+
+
+def test_cleanup_absent_state_is_idempotent_success(monkeypatch: Any, tmp_path: Path) -> None:
+    """A never-prepared host has nothing for cleanup to own and stays green."""
+    host = FakeHost(tmp_path).apply(monkeypatch)
+    shutil.rmtree(host.state_dir)
+    host.interface_present = False
+    host.responder_alive = False
+    host.host_ca.unlink(missing_ok=True)
+    host.nameserver.write_text("nameserver 168.63.129.16\n", encoding="utf-8")
+    steps = fixture.cleanup()
+    assert steps == {
+        "resolv_conf": "already-restored",
+        "responders": "not-running",
+        "interface": "not-owned",
+        "host_ca": "not-owned",
+        "state_dir": "already-absent",
+    }
+    assert fixture.cleanup_failures(steps) == []
+    assert fixture.main(["sni_fixture", "cleanup"]) == 0
+
+
+def test_cleanup_never_restores_an_unowned_resolver_backup(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """A backup in a partially owned state dir is preserved, not applied."""
+    host = FakeHost(tmp_path).apply(monkeypatch)
+    host.set_ownership({"interface"})
+    host.pid_path.unlink()
+    steps = fixture.cleanup()
+    assert steps["resolv_conf"] == "not-owned"
+    assert steps["state_dir"] == "preserved:unowned:resolver"
+    assert fixture.cleanup_failures(steps) == ["state_dir"]
+    assert host.nameserver.read_text(encoding="utf-8") == fixture.RESOLV_CONTENT
+    assert host.backup_path.exists() and host.state_dir.is_dir()
+    assert host.host_ca.is_file()
+    assert fixture.main(["sni_fixture", "cleanup"]) == 1
+
+
+def test_cleanup_never_signals_an_unowned_responder_and_preserves_state(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """A pid in a partially owned state dir is neither verified nor signalled."""
+    host = FakeHost(tmp_path).apply(monkeypatch)
+    host.set_ownership({"interface"})
+    host.backup_path.unlink()
+    steps = fixture.cleanup()
+    assert steps["responders"] == "not-owned"
+    assert steps["state_dir"] == "preserved:unowned:responder"
+    assert fixture.cleanup_failures(steps) == ["state_dir"]
+    assert host.pid_path.exists() and host.responder_alive
+    assert host.host_ca.is_file()
+    assert fixture.main(["sni_fixture", "cleanup"]) == 1
+
+
+def test_partial_ownership_removes_only_claimed_resources(monkeypatch: Any, tmp_path: Path) -> None:
+    """Partial ownership cleans its own interface, leaves preexisting CA/state files."""
+    host = FakeHost(tmp_path).apply(monkeypatch)
+    host.set_ownership({"interface"})
+    host.backup_path.unlink()
+    host.pid_path.unlink()
+    steps = fixture.cleanup()
+    assert steps == {
+        "resolv_conf": "already-restored",
+        "responders": "not-running",
+        "interface": "removed",
+        "host_ca": "not-owned",
+        "state_dir": "removed",
+    }
+    assert fixture.cleanup_failures(steps) == []
+    assert not host.interface_present and host.host_ca.is_file()
+    assert not host.state_dir.exists()
