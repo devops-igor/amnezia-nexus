@@ -148,8 +148,11 @@ func TestDownloadNaiveBinary_MockServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("target binary not found: %v", err)
 	}
-	if info.Mode().Perm() != 0755 {
-		t.Errorf("expected file mode 0755, got %v", info.Mode().Perm())
+	if perm := info.Mode().Perm(); perm != 0755 {
+		t.Errorf("expected file mode 0755, got %v", perm)
+	}
+	if perm := info.Mode().Perm(); perm&0o022 != 0 {
+		t.Errorf("expected no group/other write bits in installed binary, got %v", perm)
 	}
 
 	// 2. Failure case: checksum mismatch

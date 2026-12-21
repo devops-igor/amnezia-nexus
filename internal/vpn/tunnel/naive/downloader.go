@@ -267,6 +267,7 @@ func DownloadNaiveBinaryWithExpectedSHA(ctx context.Context, destPath, downloadU
 	}
 	_ = srcFile.Close()
 
+	// #nosec G302 -- installed CLI needs execute bits; 0755 grants no group/other write
 	if err := tmpDest.Chmod(0755); err != nil {
 		_ = tmpDest.Close()
 		return fmt.Errorf("naive: failed to chmod binary: %w", err)

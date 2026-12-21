@@ -3,7 +3,6 @@
 package vless
 
 import (
-	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -67,7 +66,7 @@ func (c *realityVerifier) VerifyPeerCertificate(rawCerts [][]byte, _ [][]*x509.C
 	if pub, ok := cert.PublicKey.(ed25519.PublicKey); ok && len(c.authKey) > 0 {
 		h := hmac.New(sha512.New, c.authKey)
 		h.Write(pub)
-		if bytes.Equal(h.Sum(nil), cert.Signature) {
+		if hmac.Equal(h.Sum(nil), cert.Signature) {
 			c.verified = true
 			return nil
 		}
