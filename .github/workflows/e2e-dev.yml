@@ -74,6 +74,30 @@ jobs:
         run: |
           docker build -t "ghcr.io/devops-igor/amnezia-nexus:pr-${{ github.event.pull_request.number || 'manual' }}" .
 
+      - name: Validate Controlled SNI Fixture Prerequisites
+        # No host mutation: asserts passwordless sudo, required tools, a
+        # forwardable resolver upstream, no unowned fixture interface, addresses,
+        # CA or state directory, and port bindability before Prepare mutates the
+        # hosted runner.
+        run: python3 -m tests.e2e.sni_fixture validate
+
+      - name: Prepare Controlled SNI Fixture
+        # Disposable-runner fixture for issue #1135 (controlled SNI verification):
+        # a dummy interface carrying three policy-passing /32 literals, a per-run
+        # test CA trusted by the runner's OpenSSL store and mounted into the panel
+        # as a read-only bundle, and the pinned Xray image pre-pulled before the
+        # test module stubs the runner's resolver.
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -qq
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -qq bind9-host bind9-dnsutils
+          XRAY_IMAGE="$(sed -n 's/.*XrayLegacyImage *= *"\([^"]*\)".*/\1/p' internal/manager/xray/xray.go)"
+          if [ -z "${XRAY_IMAGE}" ]; then
+            echo "Error: could not read the pinned Xray image reference from xray.go" >&2
+            exit 1
+          fi
+          docker pull "${XRAY_IMAGE}"
+          python3 -m tests.e2e.sni_fixture prepare
+
       - name: Clean-Slate Deployment
         run: |
           docker rm -f amnezia-awg2 2>/dev/null || true
@@ -88,6 +112,7 @@ jobs:
           fi
           PR_TAG="pr-${{ github.event.pull_request.number || 'manual' }}"
           sed -i "s|image: ghcr.io/devops-igor/amnezia-nexus:.*|image: ghcr.io/devops-igor/amnezia-nexus:${PR_TAG}|" ~/docker-compose.yaml
+          SCAN_DOMAINS="sni-ok.sni-fixture.test,sni-badcert.sni-fixture.test,sni-dead.sni-fixture.test,sni-moved.sni-fixture.test,sni-refused.sni-fixture.test"
           cat << EOF > ~/docker-compose.override.yaml
           services:
             amnezia-panel:
@@ -95,6 +120,10 @@ jobs:
               environment:
                 - E2E_TESTING=true
                 - GIGAHOST_CALL_TIMING=1
+                - REALITY_SCAN_DOMAINS=${SCAN_DOMAINS}
+                - SSL_CERT_FILE=/e2e/sni-ca-bundle.pem
+              volumes:
+                - ${HOME}/sni-fixture/ca-bundle.pem:/e2e/sni-ca-bundle.pem:ro
           EOF
           cd ~ && docker compose up -d
           echo "Waiting for panel health endpoint..."
@@ -133,6 +162,23 @@ jobs:
             echo "Error: GIGAHOST_CALL_TIMING is not enabled inside container" >&2
             exit 1
           fi
+          # The controlled SNI fixture (issue #1135) only works if the panel
+          # process actually received the authorized inventory and the CA bundle
+          # path: assert both arrived before the suite can pass a vacuous scan.
+          echo "Verifying controlled SNI fixture wiring inside container..."
+          if [ "$(docker exec amnezia-panel printenv REALITY_SCAN_DOMAINS)" != "${SCAN_DOMAINS}" ]; then
+            echo "Error: REALITY_SCAN_DOMAINS is not the fixture inventory inside container" >&2
+            exit 1
+          fi
+          if [ "$(docker exec amnezia-panel printenv SSL_CERT_FILE)" != "/e2e/sni-ca-bundle.pem" ]; then
+            echo "Error: SSL_CERT_FILE is not the fixture CA bundle inside container" >&2
+            exit 1
+          fi
+          echo "Verifying controlled SNI fixture CA bundle is mounted..."
+          if ! docker exec amnezia-panel test -s /e2e/sni-ca-bundle.pem; then
+            echo "Error: the fixture CA bundle is not mounted inside the container" >&2
+            exit 1
+          fi
 
       - name: Naive Caddy preflight
         # Verify the exact image the installer will pull, including that it still
@@ -146,6 +192,30 @@ jobs:
             exit 1
           fi
           NAIVE_CADDY_IMAGE="${IMAGE}@${DIGEST}" ./scripts/preflight_naive_caddy.sh
+
+      - name: Start Controlled SNI Fixture Responders
+        # The authoritative DNS responder and the two TLS listeners serve the
+        # fixture zone for the suite's lifetime. It runs as root, so the pid it
+        # writes is owned by root: the fixture's cleanup signals it through sudo
+        # and records how; the last lifecycle suite stubs the runner resolver
+        # for its own module and restores it in teardown, and the post-test
+        # teardown step below repeats the cleanup defensively.
+        run: |
+          sudo -n env HOME="${HOME}" python3 -m tests.e2e.sni_fixture serve \
+            > "${HOME}/sni-fixture/serve.log" 2>&1 &
+          for i in $(seq 1 30); do
+            if [ -f "${HOME}/sni-fixture/ready" ]; then
+              echo "Controlled SNI fixture responders ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+          if [ ! -f "${HOME}/sni-fixture/ready" ]; then
+            echo "Error: the controlled SNI fixture responders did not become ready" >&2
+            cat "${HOME}/sni-fixture/serve.log" >&2 || true
+            exit 1
+          fi
+          echo "Controlled SNI fixture responder pid: $(cat "${HOME}/sni-fixture/serve.pid")"
 
       - name: Run Playwright E2E Lifecycle Suite
         run: |
@@ -239,6 +309,7 @@ jobs:
           E2E_TESTED_SOURCE_SHA="${{ github.sha }}" \
           E2E_TESTED_IMAGE_LABEL="ghcr.io/devops-igor/amnezia-nexus:pr-${{ github.event.pull_request.number || 'manual' }}" \
           E2E_PANEL_LOG_CONTAINER="amnezia-panel" \
+          E2E_SNI_CONTROLLED="1" \
           ./scripts/run_e2e_lifecycle.sh
 
       - name: Upload Lifecycle Diagnostics
@@ -247,6 +318,24 @@ jobs:
         with:
           name: e2e-lifecycle-diagnostics-${{ github.run_id }}
           path: test-artifacts/e2e-diagnostics/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload Controlled SNI Verification Evidence
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-sni-verification-${{ github.run_id }}
+          path: test-artifacts/sni-verification/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload Country SNI Workflow Verification Evidence
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-sni-country-verification-${{ github.run_id }}
+          path: test-artifacts/sni-country-verification/
           retention-days: 14
           if-no-files-found: warn
 
@@ -434,6 +523,22 @@ jobs:
       - name: Post-Test Teardown, Docker Prune & Restoration Invariant
         if: always()
         run: |
+          echo "==> Restoring the runner resolver/trust store and removing the controlled SNI fixture..."
+          # The fixture records ownership before mutating anything, so cleanup
+          # restores the resolver only from its own backup, signals only the
+          # verified fixture responder (through sudo when it is root-owned) and
+          # removes only fixture-owned interface, CA and state. It reports every
+          # step: `resolv_conf`, `responders`, `interface`, `host_ca`,
+          # `state_dir`. A failed pytest teardown keeps the pid file, resolver
+          # preimage and state directory in place, so this second cleanup retries
+          # with that recovery state and exits nonzero while any step is still
+          # incomplete; the step fails at the end rather than hiding the result
+          # behind `|| true`.
+          SNI_CLEANUP_FAILED=0
+          if ! python3 -m tests.e2e.sni_fixture cleanup; then
+            echo "Error: the controlled SNI fixture teardown reported a failure; continuing the remaining teardown." >&2
+            SNI_CLEANUP_FAILED=1
+          fi
           echo "==> Cleaning qualification subject process and network namespaces..."
           if [ -f test-artifacts/runtime/subject.pid ]; then
             SUBJECT_PID=$(cat test-artifacts/runtime/subject.pid 2>/dev/null || true)
@@ -467,5 +572,9 @@ jobs:
           if [ -n "$RUNNING_CONTAINERS" ]; then
             echo "Warning: Leftover containers detected, removing..."
             docker rm -f $RUNNING_CONTAINERS || true
+          fi
+          if [ "$SNI_CLEANUP_FAILED" -ne 0 ]; then
+            echo "Error: the controlled SNI fixture teardown failed; see the cleanup result above." >&2
+            exit 1
           fi
           echo "==> Post-test teardown complete. DEV server is completely stopped and clean."
