@@ -23,6 +23,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests.e2e import sni_fixture as fixture
+from tests.e2e import sni_status
 from tests.e2e.conftest import api_get, api_post
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -197,22 +198,14 @@ def _awg_healthy(page: Page, token: str, sid: int) -> None:
     assert awg.get("container_running") is True, f"unrelated AWG protocol is down: {awg!r}"
 
 
-def _no_xray(page: Page, token: str, sid: int) -> None:
-    """Assert no Xray container exists after a preflight refusal."""
-    vless = _protocols(page, token, sid).get("vless") or {}
-    assert vless.get("container_running") is not True, f"an Xray container runs: {vless!r}"
-    assert vless.get("container_state") in (None, "absent"), f"Xray container state: {vless!r}"
+def _xray_observation(page: Page, token: str, sid: int) -> Dict[str, Any]:
+    """Observe ``/check`` once and return the closed Xray state record."""
+    return sni_status.xray_observation(_protocols(page, token, sid))
 
 
-XRAY_STATE_FIELDS = ("container_running", "container_state", "status_unknown")
-
-
-def _xray_summary(protocols: Dict[str, Any]) -> Dict[str, Any]:
-    """Return only the closed Xray container fields /check reported."""
-    vless = protocols.get("vless")
-    if not isinstance(vless, dict):
-        return {}
-    return {key: vless[key] for key in XRAY_STATE_FIELDS if key in vless}
+def _require_xray_absent(observation: Dict[str, Any], where: str) -> None:
+    """Fail unless the retained observation is an explicit absent Xray state."""
+    sni_status.require_xray_absent(observation, where=where)
 
 
 @pytest.mark.e2e
@@ -222,18 +215,34 @@ def test_protocol_baseline_has_no_xray(
     """Start from no Xray container whether or not an earlier Stage 3 suite installed VLESS."""
     live_fixture.phase_guard()
     page, sid = authenticated_page, _server_id(authenticated_page)
-    before = _xray_summary(_protocols(page, csrf_token, sid))
-    clean_baseline = before.get("container_running") is not True and before.get(
-        "container_state"
-    ) in (None, "absent")
-    action, uninstall_status, uninstall_body = "none", None, None
-    if not clean_baseline:
-        action = "uninstall_vless"
+    before_protocols = _protocols(page, csrf_token, sid)
+    before_state = sni_status.xray_state(before_protocols)
+    before = sni_status.xray_summary(before_protocols)
+    action = sni_status.baseline_action(before_protocols)
+    if action == "refused_unknown":
+        _evidence_add(
+            "protocol_baseline",
+            action=action,
+            before_state=before_state,
+            before=before,
+            after_state=None,
+            uninstall_http_status=None,
+            uninstall_error="",
+        )
+        raise AssertionError(
+            f"/check did not observe a known Xray state; refusing to uninstall: {before!r}"
+        )
+    uninstall_status, uninstall_body = None, None
+    if action == "uninstall_vless":
         uninstall_status, uninstall_body = _uninstall(page, csrf_token, sid)
-    after = _xray_summary(_protocols(page, csrf_token, sid))
+    after_protocols = _protocols(page, csrf_token, sid)
+    after_state = sni_status.xray_state(after_protocols)
+    after = sni_status.xray_summary(after_protocols)
     _evidence_add(
         "protocol_baseline",
         action=action,
+        before_state=before_state,
+        after_state=after_state,
         uninstall_http_status=uninstall_status,
         uninstall_error=_code(uninstall_body),
         before=before,
@@ -243,7 +252,7 @@ def test_protocol_baseline_has_no_xray(
         assert (
             uninstall_status == 200
         ), f"baseline VLESS uninstall failed: {uninstall_status} {uninstall_body}"
-    _no_xray(page, csrf_token, sid)
+    assert after_state == "absent", f"Xray absence was not observed after baseline: {after!r}"
     _awg_healthy(page, csrf_token, sid)
 
 
@@ -258,14 +267,20 @@ def live_fixture() -> Any:
         fixture.write_records(fixture.default_records())
     except Exception as exc:
         # A setup failure is never hidden: record what teardown restored and
-        # why setup stopped, then let the fixture error as before.
+        # why setup stopped, then let the fixture error as before. Incomplete
+        # restoration keeps its recovery state for the workflow retry and is
+        # surfaced on the original error.
         steps = fixture.cleanup()
+        incomplete = fixture.cleanup_failures(steps)
         with contextlib.suppress(OSError):
             _evidence_add(
                 "teardown",
                 steps=steps,
+                cleanup_incomplete=incomplete,
                 setup_error=f"{type(exc).__name__}: {exc}"[:300],
             )
+        if incomplete:
+            exc.add_note(f"controlled SNI fixture cleanup is incomplete: {incomplete}: {steps}")
         raise
     _evidence_add(
         "fixture",
@@ -282,7 +297,10 @@ def live_fixture() -> Any:
     try:
         yield fixture
     finally:
-        _evidence_add("teardown", steps=fixture.cleanup())
+        steps = fixture.cleanup()
+        incomplete = fixture.cleanup_failures(steps)
+        _evidence_add("teardown", steps=steps, cleanup_incomplete=incomplete)
+        fixture.assert_cleanup_complete(steps)
 
 
 @pytest.mark.e2e
@@ -484,12 +502,14 @@ def test_preflight_refuses_changed_dns(
         status, body = _install(page, csrf_token, sid, _install_body(fixture.MOVED_HOST, evidence))
     finally:
         fixture.flip_record(fixture.MOVED_HOST, fixture.OK_ADDRESS)
+    post_refusal = _xray_observation(page, csrf_token, sid)
     _evidence_add(
         "changed_dns_refusal",
         http_status=status,
         error=_code(body),
         detail=_detail(body)[:240],
         report=_report_subset(report),
+        post_refusal=post_refusal,
     )
     assert (status, _code(body)) == (409, "target_revalidation_failed"), body
     detail = _detail(body)
@@ -498,7 +518,7 @@ def test_preflight_refuses_changed_dns(
         marker in detail
         for marker in ("changed since the scan", "resolved address set changed", "incompatible")
     ), detail
-    _no_xray(page, csrf_token, sid)
+    _require_xray_absent(post_refusal, "after the changed-DNS refusal")
     _awg_healthy(page, csrf_token, sid)
     restored_status, restored = _scan(page, csrf_token, sid, [fixture.MOVED_HOST])
     assert restored_status == 200, restored
@@ -554,8 +574,14 @@ def test_preflight_refuses_unknown_evidence(
         )
         assert (status, _code(body)) == (409, "target_revalidation_failed"), f"{name}: {body}"
         assert expected in _detail(body).lower(), f"{name}: detail {_detail(body)!r}"
-    _evidence_add("unknown_evidence_matrix", variants=outcomes, report=_report_subset(report))
-    _no_xray(page, csrf_token, sid)
+    post_refusal = _xray_observation(page, csrf_token, sid)
+    _evidence_add(
+        "unknown_evidence_matrix",
+        variants=outcomes,
+        report=_report_subset(report),
+        post_refusal=post_refusal,
+    )
+    _require_xray_absent(post_refusal, "after the unknown-evidence refusals")
     _awg_healthy(page, csrf_token, sid)
 
 
@@ -588,11 +614,15 @@ def test_controlled_target_installs_and_unrelated_protocol_survives(
     finally:
         if installed:
             removed_status, removed_body = _uninstall(page, csrf_token, sid)
+            post_uninstall = _xray_observation(page, csrf_token, sid)
             _evidence_add(
-                "positive_uninstall", http_status=removed_status, error=_code(removed_body)
+                "positive_uninstall",
+                http_status=removed_status,
+                error=_code(removed_body),
+                post_uninstall=post_uninstall,
             )
             assert removed_status == 200, f"uninstall failed: {removed_status} {removed_body}"
-    _no_xray(page, csrf_token, sid)
+            _require_xray_absent(post_uninstall, "after the VLESS uninstall")
     _awg_healthy(page, csrf_token, sid)
 
 

@@ -656,8 +656,54 @@ def _terminate_responders() -> str:
     return f"still-running:{pid}:{delivered}"
 
 
+# Every value one restoration step may return once its action is confirmed
+# complete. Anything else — ``error:...``, ``still-running:...``,
+# ``preserved:pending:...`` — is an incomplete restoration and must fail the
+# CLI and the owning test teardown instead of passing as success.
+CLEANUP_SUCCESS_PREFIXES: Dict[str, Tuple[str, ...]] = {
+    "resolv_conf": ("already-restored", "content", "symlink:"),
+    "responders": (
+        "not-running",
+        "already-exited",
+        "terminated:",
+        "killed:",
+        "stale-pid:",
+        "invalid-pid-file",
+    ),
+    "interface": ("already-removed", "removed"),
+    "host_ca": ("removed",),
+    "state_dir": ("removed",),
+}
+
+
+def cleanup_failures(steps: Dict[str, str]) -> List[str]:
+    """Return the restoration steps whose action is not confirmed complete."""
+    return [
+        name
+        for name, value in steps.items()
+        if not value.startswith(CLEANUP_SUCCESS_PREFIXES.get(name, ()))
+    ]
+
+
+def assert_cleanup_complete(steps: Dict[str, str]) -> None:
+    """Raise unless every restoration step reached its confirmed-complete value."""
+    incomplete = cleanup_failures(steps)
+    if incomplete:
+        raise FixtureUnavailable(
+            f"fixture restoration is incomplete for {', '.join(incomplete)}: {steps}"
+        )
+
+
 def cleanup() -> Dict[str, str]:
-    """Restore every host mutation in the documented order; idempotent."""
+    """Restore every host mutation in the documented order; idempotent.
+
+    Recovery information stays until the action that needs it is confirmed
+    complete: the resolver preimage until the resolver is restored, the pid
+    file until the responder is observed gone, and the whole state directory
+    while any step is still incomplete, so a later retry still has the identity
+    and preimage it needs. ``cleanup_failures`` names the steps that did not
+    complete, and a truly absent fixture still succeeds idempotently.
+    """
     steps: Dict[str, str] = {}
 
     def step(name: str, action) -> None:
@@ -667,8 +713,13 @@ def cleanup() -> Dict[str, str]:
             steps[name] = f"error:{exc}"
 
     def drop_interface() -> str:
-        if _run(["ip", "link", "show", INTERFACE], check=False).returncode != 0:
-            return "already-removed"
+        shown = _run(["ip", "link", "show", INTERFACE], check=False)
+        if shown.returncode != 0:
+            message = f"{shown.stdout or ''}{shown.stderr or ''}".strip()
+            lowered = message.lower()
+            if "does not exist" in lowered or "cannot find device" in lowered:
+                return "already-removed"
+            raise FixtureUnavailable(f"cannot inspect interface {INTERFACE}: {message[:200]!r}")
         _sudo(["ip", "link", "del", INTERFACE])
         return "removed"
 
@@ -678,6 +729,9 @@ def cleanup() -> Dict[str, str]:
         return "removed"
 
     def drop_state() -> str:
+        pending = cleanup_failures(steps)
+        if pending and STATE_DIR.exists():
+            return "preserved:pending:" + ",".join(pending)
         shutil.rmtree(STATE_DIR, ignore_errors=True)
         if STATE_DIR.exists():
             raise FixtureUnavailable(f"{STATE_DIR} could not be removed")
@@ -728,8 +782,11 @@ def main(argv: List[str]) -> int:
     if command == "cleanup":
         steps = cleanup()
         print(json.dumps({"cleanup": steps}, sort_keys=True))
-        failed = any(value.startswith(("error:", "still-running:")) for value in steps.values())
-        return 1 if failed else 0
+        failed = cleanup_failures(steps)
+        if failed:
+            print("fixture restoration is incomplete: " + ", ".join(failed), file=sys.stderr)
+            return 1
+        return 0
     print("usage: python3 -m tests.e2e.sni_fixture prepare|serve|cleanup", file=sys.stderr)
     return 2
 

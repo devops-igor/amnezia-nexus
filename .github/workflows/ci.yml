@@ -491,6 +491,8 @@ jobs:
             tests/test_e2e_prerequisites.py \
             tests/test_e2e_skip_audit.py \
             tests/test_e2e_skip_policy.py \
+            tests/test_e2e_sni_fixture_cleanup.py \
+            tests/test_e2e_sni_xray_absence.py \
             tests/test_e2e_dev_exclusivity.py \
             tests/test_e2e_preflight.py \
             tests/test_e2e_dev_host.py \
