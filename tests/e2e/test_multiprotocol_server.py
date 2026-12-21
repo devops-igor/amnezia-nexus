@@ -841,7 +841,22 @@ def test_reality_sni_scan_can_be_cancelled(
 
     page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
 
+    sni_workflow_body = _sni_workflow_state("e2e-sni-cancel-server")
+
+    def handle_sni_workflow_request(route: Route) -> None:
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(sni_workflow_body),
+        )
+
+    page.route(f"**/api/servers/{server_id}/reality/sni-workflow", handle_sni_workflow_request)
+
     try:
+        opener = modal.locator("#vlessScanBtn")
+        opener.click()
+        expect(modal.locator("#vlessSniPanel")).to_be_visible()
+        expect(modal.locator("#vlessScanRunBtn")).to_be_enabled()
         region = modal.locator("#vlessScanRegion")
         sni_input = modal.locator("#installVlessSni")
         expect(sni_input).to_have_value("gateway.icloud.com")
@@ -850,7 +865,7 @@ def test_reality_sni_scan_can_be_cancelled(
         # exercised without a timing race on a fast local server.
         page.evaluate(
             """() => {
-                scanRealitySNI();
+                document.getElementById('vlessScanRunBtn').click();
                 document.getElementById('vlessScanCancelBtn').click();
             }"""
         )
@@ -868,6 +883,7 @@ def test_reality_sni_scan_can_be_cancelled(
         expect(sni_input).to_have_value("gateway.icloud.com")
     finally:
         page.unroute("**/api/servers/*/reality/scan-sni")
+        page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
 
