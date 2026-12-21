@@ -72,9 +72,7 @@ class StartupHost:
         self.ready_path = self.state_dir / "ready"
         self.query_calls: List[Tuple[str, str, Any]] = []
 
-    def apply(
-        self, monkeypatch: Any, *, listen_port: int, dns_port: int
-    ) -> "StartupHost":
+    def apply(self, monkeypatch: Any, *, listen_port: int, dns_port: int) -> "StartupHost":
         monkeypatch.setattr(fixture, "STATE_DIR", self.state_dir)
         monkeypatch.setattr(fixture, "OWNERSHIP_PATH", self.ownership_path)
         monkeypatch.setattr(fixture, "PID_PATH", self.pid_path)

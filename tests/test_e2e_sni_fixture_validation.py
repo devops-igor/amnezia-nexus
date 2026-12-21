@@ -31,8 +31,10 @@ PROC_HEADER = (
 
 def _proc_line(address: str, port: int, *, datagram: bool = False, state: str = "0A") -> str:
     """Format one /proc/net socket row for the requested endpoint."""
-    raw = "0" * 32 if address == "::" else "".join(
-        f"{int(part):02X}" for part in reversed(address.split("."))
+    raw = (
+        "0" * 32
+        if address == "::"
+        else "".join(f"{int(part):02X}" for part in reversed(address.split(".")))
     )
     return (
         f"   0: {raw}:{port:04X} 00000000:0000 {state} 00000000:00000000 "

@@ -354,8 +354,7 @@ def validate() -> Dict[str, object]:
         missing = sni_listeners.missing_listeners(_listening_sockets(), FIXTURE_ENDPOINTS)
         if missing:
             raise FixtureUnavailable(
-                "fixture responder is running without its intended listeners: "
-                + ", ".join(missing)
+                "fixture responder is running without its intended listeners: " + ", ".join(missing)
             )
         ports = "fixture-responder"
     else:

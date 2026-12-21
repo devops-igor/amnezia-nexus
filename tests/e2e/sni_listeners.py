@@ -159,7 +159,7 @@ def bind_tls(address: str, port: int) -> socket.socket:
 
 
 def bind_all(
-    binders: Iterable[Tuple[Callable[..., socket.socket], Tuple[Any, ...]]]
+    binders: Iterable[Tuple[Callable[..., socket.socket], Tuple[Any, ...]]],
 ) -> List[socket.socket]:
     """Bind every fixture listener in order; close partial results on failure."""
     bound: List[socket.socket] = []
