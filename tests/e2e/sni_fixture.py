@@ -323,15 +323,12 @@ def _port_conflict(address: str, port: int, datagram: bool, share: bool) -> Opti
     return sni_listeners.port_conflict(_listening_sockets(), address, port, datagram)
 
 
-def validate() -> Dict[str, object]:
-    """Validate disposable-runner prerequisites without mutating the host."""
+def validate(require_ready: bool = False) -> Dict[str, object]:
+    """Validate fixture prerequisites; ``require_ready`` admits only a live responder."""
     require_runner()
     ownership = read_ownership()
-    if STATE_DIR.exists() and ownership is None:
-        raise FixtureUnavailable(
-            f"state directory {STATE_DIR} exists without fixture ownership metadata; "
-            "refusing to take it over"
-        )
+    if ownership is None and (STATE_DIR.exists() or require_ready):
+        raise FixtureUnavailable(f"{STATE_DIR} without fixture ownership metadata; refusing")
     backup, _servers, _upstreams = _resolver_state()
     claimed = ownership["claimed"] if ownership else {}
     if _interface_exists() and not claimed.get("interface"):
@@ -357,6 +354,8 @@ def validate() -> Dict[str, object]:
                 "fixture responder is running without its intended listeners: " + ", ".join(missing)
             )
         ports = "fixture-responder"
+    elif require_ready:
+        raise FixtureUnavailable("controlled SNI fixture requires a verified owned responder")
     else:
         conflicts = [
             conflict for conflict in (_port_conflict(*target) for target in targets) if conflict
@@ -970,9 +969,9 @@ def phase_guard() -> Dict[str, str]:
 def main(argv: List[str]) -> int:
     """CLI entry point: validate | prepare | serve | cleanup."""
     command = argv[1] if len(argv) > 1 else ""
-    if command == "validate":
+    if command == "validate" and argv[2:] in ([], ["--require-ready"]):
         try:
-            result = validate()
+            result = validate(require_ready=argv[2:] == ["--require-ready"])
         except FixtureUnavailable as exc:
             print(f"controlled SNI fixture validation failed: {exc}", file=sys.stderr)
             return 1
@@ -991,7 +990,7 @@ def main(argv: List[str]) -> int:
             print("fixture restoration is incomplete: " + ", ".join(failed), file=sys.stderr)
             return 1
         return 0
-    print("usage: python3 -m tests.e2e.sni_fixture validate|prepare|serve|cleanup", file=sys.stderr)
+    print("usage: sni_fixture validate [--require-ready]|prepare|serve|cleanup", file=sys.stderr)
     return 2
 
 

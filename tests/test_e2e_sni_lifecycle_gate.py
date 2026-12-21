@@ -13,8 +13,10 @@ selection and validation order without a host, container or network.
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -38,6 +40,40 @@ DEFAULT_STAGE3 = [
     "tests/e2e/test_traffic.py",
     "tests/e2e/test_multiprotocol_server.py",
 ]
+_F04_HELPER = textwrap.dedent("""\
+    import sys
+
+    sys.path.insert(0, __REPO_ROOT__)
+    from pathlib import Path
+
+    from tests.e2e import sni_fixture as fixture
+    from tests.test_e2e_sni_fixture_validation import (
+        REAL_VERIFIED_RESPONDER_PID,
+        ValidateHost,
+    )
+
+
+    class _Patcher:
+        def setattr(self, obj, name, value):
+            setattr(obj, name, value)
+
+
+    args = sys.argv[1:]
+    if args != ["-m", "tests.e2e.sni_fixture", "validate", "--require-ready"]:
+        raise SystemExit(2)
+    host = ValidateHost(Path(__CASE_DIR__)).apply(_Patcher())
+    host.write_ownership()
+    host.interface = True
+    host.address_lines = [
+        f"9: {fixture.INTERFACE}    inet {address}/32 scope global {fixture.INTERFACE}\\n"
+        for address in fixture.LOCAL_ADDRESSES
+    ]
+    host.host_ca.write_text("fixture-ca\\n", encoding="utf-8")
+    fixture.PID_PATH.write_text("4321\\n", encoding="utf-8")
+    fixture._verified_responder_pid = REAL_VERIFIED_RESPONDER_PID
+    fixture._pid_cmdline = lambda _pid: None
+    raise SystemExit(fixture.main(["sni_fixture", *args[2:]]))
+    """)
 
 
 def _write_stub(path: Path, body: str) -> None:
@@ -77,6 +113,9 @@ def _run_lifecycle(
         printf '%s\\n' "$*" >> "{python_log}"
         printf 'python %s\\n' "$*" >> "{order_log}"
         if [ "$1" = "-m" ] && [ "$2" = "tests.e2e.sni_fixture" ] && [ "$3" = "validate" ]; then
+          if [ "$4" != "--require-ready" ]; then
+            exit 2
+          fi
           exit {validate_rc}
         fi
         exit 0
@@ -134,9 +173,9 @@ def test_opted_in_lifecycle_validates_first_then_includes_the_sni_suite(
 ) -> None:
     result, calls, python_calls = _run_lifecycle(tmp_path, sni_opt_in="1")
     assert result.returncode == 0, result.stderr
-    assert python_calls[0] == "-m tests.e2e.sni_fixture validate"
+    assert python_calls[0] == "-m tests.e2e.sni_fixture validate --require-ready"
     order = (tmp_path / "order.log").read_text(encoding="utf-8").splitlines()
-    assert order[0] == "python -m tests.e2e.sni_fixture validate"
+    assert order[0] == "python -m tests.e2e.sni_fixture validate --require-ready"
     assert order[1].startswith("curl "), "fixture validation must precede the readiness probe"
     assert "test_setup.py" in order[2] and order[2].startswith("pytest ")
     stage3 = _stage3_args(calls)
@@ -156,7 +195,94 @@ def test_opted_in_lifecycle_fails_closed_before_any_stage_on_validation_error(
     assert "controlled SNI fixture prerequisite validation failed" in result.stderr
     assert "refusing to run" in result.stderr
     assert calls == [], "no stage may run when fixture validation fails"
-    assert python_calls == ["-m tests.e2e.sni_fixture validate"]
+    assert python_calls == ["-m tests.e2e.sni_fixture validate --require-ready"]
+
+
+def _run_lifecycle_with_unverifiable_responder(
+    tmp_path: Path,
+) -> tuple[subprocess.CompletedProcess, List[str], List[str], List[str]]:
+    """Run the real launcher with strict validation over a prepared F04 fixture.
+
+    ``python3`` on PATH executes a helper that drives the real fixture module
+    against a temporary prepared state: owned metadata, retained PID whose
+    process is unverifiable, and empty kernel listener tables.
+    """
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    pytest_log = tmp_path / "pytest.log"
+    curl_log = tmp_path / "curl.log"
+    python_log = tmp_path / "python.log"
+    case_dir = tmp_path / "fixture-state"
+    case_dir.mkdir()
+    helper = tmp_path / "f04_helper.py"
+    helper.write_text(
+        _F04_HELPER.replace("__REPO_ROOT__", repr(str(REPO_ROOT))).replace(
+            "__CASE_DIR__", repr(str(case_dir))
+        ),
+        encoding="utf-8",
+    )
+    _write_stub(
+        bindir / "pytest",
+        f"""\
+        #!/bin/sh
+        printf '%s\\n' "$*" >> "{pytest_log}"
+        exit 0
+        """,
+    )
+    _write_stub(
+        bindir / "curl",
+        f"""\
+        #!/bin/sh
+        printf '%s\\n' "$*" >> "{curl_log}"
+        exit 0
+        """,
+    )
+    _write_stub(
+        bindir / "python3",
+        f"""\
+        #!/bin/sh
+        printf '%s\\n' "$*" >> "{python_log}"
+        exec {shlex.quote(sys.executable)} {shlex.quote(str(helper))} "$@"
+        """,
+    )
+    env: Dict[str, str] = {
+        **os.environ,
+        "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+        "E2E_DIAGNOSTICS_DIR": str(tmp_path / "diagnostics"),
+        "TMPDIR": str(tmp_path),
+        "E2E_SNI_CONTROLLED": "1",
+    }
+    for key in ("E2E_PANEL_LOG_PATH", "E2E_PANEL_LOG_CONTAINER"):
+        env.pop(key, None)
+    result = subprocess.run(
+        [str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+
+    def read_log(path: Path) -> List[str]:
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+    return result, read_log(pytest_log), read_log(curl_log), read_log(python_log)
+
+
+def test_opted_in_lifecycle_refuses_unverifiable_responder_before_readiness_or_stage(
+    tmp_path: Path,
+) -> None:
+    """F04: prepared ownership and a retained PID never satisfy strict admission."""
+    result, pytest_calls, curl_calls, python_calls = _run_lifecycle_with_unverifiable_responder(
+        tmp_path
+    )
+    assert result.returncode == 1, result.stderr
+    assert "controlled SNI fixture prerequisite validation failed" in result.stderr
+    assert "controlled SNI fixture requires a verified owned responder" in result.stderr
+    assert pytest_calls == [], "no stage may run when strict fixture admission fails"
+    assert curl_calls == [], "panel readiness must not be probed before strict admission"
+    assert python_calls == ["-m tests.e2e.sni_fixture validate --require-ready"]
 
 
 def test_workflow_validates_before_prepare_and_clean_slate_deployment() -> None:

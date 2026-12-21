@@ -371,6 +371,130 @@ def test_validate_requires_verified_responder_listeners_and_checks_occupancy_oth
     assert set(host.proc_reads) == set(sni_listeners.PROC_NET_TABLES)
 
 
+def _snapshot_state(host: ValidateHost) -> Dict[str, str]:
+    """Return every file under the fixture state directory with its content."""
+    return {
+        str(path.relative_to(host.state_dir)): path.read_text(encoding="utf-8")
+        for path in sorted(host.state_dir.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _assert_validation_read_only(host: ValidateHost, snapshot: Dict[str, str]) -> None:
+    assert host.sudo_calls == []
+    assert host.nameserver.read_text(encoding="utf-8") == "nameserver 168.63.129.16\n"
+    assert _snapshot_state(host) == snapshot
+
+
+def test_require_ready_refuses_unprepared_runner_without_mutation(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Strict lifecycle admission never treats a fresh runner as ready."""
+    host = ValidateHost(tmp_path).apply(monkeypatch)
+    with pytest.raises(fixture.FixtureUnavailable, match="without fixture ownership metadata"):
+        fixture.validate(require_ready=True)
+    _assert_no_mutation(host, "nameserver 168.63.129.16\n")
+
+
+@pytest.mark.parametrize("case", ["missing-pid", "unverifiable-pid", "foreign-pid"])
+def test_require_ready_refuses_prepared_owned_state_without_verified_responder(
+    monkeypatch: Any, tmp_path: Path, case: str
+) -> None:
+    """Prepared state and a retained PID alone must not admit the lifecycle."""
+    host = _prepared_host(monkeypatch, tmp_path)
+    monkeypatch.setattr(fixture, "_verified_responder_pid", REAL_VERIFIED_RESPONDER_PID)
+    monkeypatch.setattr(fixture, "PID_PATH", host.state_dir / "serve.pid")
+    if case != "missing-pid":
+        fixture.PID_PATH.write_text("4321\n", encoding="utf-8")
+        argv = None if case == "unverifiable-pid" else ["sleep", "4321"]
+        monkeypatch.setattr(fixture, "_pid_cmdline", lambda _pid: argv)
+    snapshot = _snapshot_state(host)
+    with pytest.raises(
+        fixture.FixtureUnavailable,
+        match=re.escape("controlled SNI fixture requires a verified owned responder"),
+    ):
+        fixture.validate(require_ready=True)
+    _assert_validation_read_only(host, snapshot)
+
+
+@pytest.mark.parametrize(
+    "missing,expected",
+    [
+        ("udp", f"UDP {fixture.DNS_ADDRESS}:{fixture.DNS_PORT}"),
+        ("ok", f"TCP {fixture.OK_ADDRESS}:{fixture.LISTEN_PORT}"),
+        ("badcert", f"TCP {fixture.BADCERT_ADDRESS}:{fixture.LISTEN_PORT}"),
+    ],
+)
+def test_require_ready_requires_each_listener_for_a_verified_responder(
+    monkeypatch: Any, tmp_path: Path, missing: str, expected: str
+) -> None:
+    host = _prepared_host(monkeypatch, tmp_path)
+    host.responder_pid = 4321
+    tables = _fixture_listener_tables()
+    if missing == "udp":
+        tables["udp"] = PROC_HEADER
+    elif missing == "ok":
+        tables["tcp"] = PROC_HEADER + _proc_line(fixture.BADCERT_ADDRESS, fixture.LISTEN_PORT)
+    else:
+        tables["tcp"] = PROC_HEADER + _proc_line(fixture.OK_ADDRESS, fixture.LISTEN_PORT)
+    host.proc_tables = tables
+    snapshot = _snapshot_state(host)
+    with pytest.raises(fixture.FixtureUnavailable, match=re.escape(expected)):
+        fixture.validate(require_ready=True)
+    _assert_validation_read_only(host, snapshot)
+
+
+def test_require_ready_accepts_prepared_verified_responder_with_all_listeners(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    host = _prepared_host(monkeypatch, tmp_path)
+    host.responder_pid = 4321
+    host.proc_tables = _fixture_listener_tables()
+    snapshot = _snapshot_state(host)
+    result = fixture.validate(require_ready=True)
+    assert result == {
+        "ownership": "prepared",
+        "upstreams": ["168.63.129.16"],
+        "ports": "fixture-responder",
+    }
+    assert set(host.proc_reads) == set(sni_listeners.PROC_NET_TABLES)
+    _assert_validation_read_only(host, snapshot)
+
+
+def test_validate_cli_require_ready_refuses_unverified_responder_nonzero(
+    monkeypatch: Any, tmp_path: Path, capsys: Any
+) -> None:
+    host = _prepared_host(monkeypatch, tmp_path)
+    monkeypatch.setattr(fixture, "_verified_responder_pid", REAL_VERIFIED_RESPONDER_PID)
+    monkeypatch.setattr(fixture, "PID_PATH", host.state_dir / "serve.pid")
+    fixture.PID_PATH.write_text("4321\n", encoding="utf-8")
+    monkeypatch.setattr(fixture, "_pid_cmdline", lambda _pid: None)
+    snapshot = _snapshot_state(host)
+    assert fixture.main(["sni_fixture", "validate", "--require-ready"]) == 1
+    captured = capsys.readouterr()
+    assert "controlled SNI fixture validation failed:" in captured.err
+    assert "controlled SNI fixture requires a verified owned responder" in captured.err
+    assert captured.out == ""
+    _assert_validation_read_only(host, snapshot)
+
+
+def test_validate_cli_require_ready_accepts_healthy_responder(
+    monkeypatch: Any, tmp_path: Path, capsys: Any
+) -> None:
+    host = _prepared_host(monkeypatch, tmp_path)
+    host.responder_pid = 4321
+    host.proc_tables = _fixture_listener_tables()
+    assert fixture.main(["sni_fixture", "validate", "--require-ready"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed == {
+        "validate": {
+            "ownership": "prepared",
+            "upstreams": ["168.63.129.16"],
+            "ports": "fixture-responder",
+        }
+    }
+
+
 @pytest.mark.parametrize("preexisting", ["state", "interface", "ca"])
 def test_prepare_refuses_preexisting_unowned_resources_before_mutating(
     monkeypatch: Any, tmp_path: Path, preexisting: str

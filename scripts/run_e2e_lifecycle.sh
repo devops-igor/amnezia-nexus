@@ -179,7 +179,7 @@ fi
 SNI_OPT_IN=""
 if [ "${E2E_SNI_CONTROLLED:-}" = "1" ]; then
     echo "==> Validating controlled SNI fixture prerequisites..."
-    if ! (cd "$REPO_ROOT" && python3 -m tests.e2e.sni_fixture validate); then
+    if ! (cd "$REPO_ROOT" && python3 -m tests.e2e.sni_fixture validate --require-ready); then
         echo "ERROR: controlled SNI fixture prerequisite validation failed; refusing to run." >&2
         exit 1
     fi
