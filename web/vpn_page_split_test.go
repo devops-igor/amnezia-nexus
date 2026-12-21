@@ -197,6 +197,8 @@ var vpnLegacyFragmentCases = []struct{ name, hash, section, target string }{
 	{"overview heading", "#overview", "overview", "overview"},
 	{"overview configuration", "#vpn-configuration", "overview", "vpn-configuration"},
 	{"overview signal", "#vpn-sessions", "overview", "vpn-sessions"},
+	{"overview transferred signal", "#vpn-signal-transferred-value", "overview", "vpn-signal-transferred-value"},
+	{"overview transferred supporting line", "#vpn-signal-transferred-sub", "overview", "vpn-signal-transferred-sub"},
 	{"overview listener", "#vpn-listen-port", "overview", "vpn-listen-port"},
 	{"overview endpoint", "#vpn-public-endpoint", "overview", "vpn-public-endpoint"},
 	{"overview endpoint dialog canonicalises to its opener", "#editEndpointModal", "overview", "vpn-edit-endpoint-btn"},
@@ -259,6 +261,11 @@ for (const section of ['overview', 'backends', 'diagnostics']) {
     const r = resolve('#' + section);
     assert(r, section + ' must resolve as a section landing');
     assert.strictEqual(r.section, section, section + ' must resolve to itself');
+}
+// The retired Dataplane drops card ids are no longer allowlisted: their nodes do
+// not exist, so a stale link resolves to nothing rather than guessing a target.
+for (const retired of ['#vpn-signal-drops-value', '#vpn-signal-drops-sub']) {
+    assert.strictEqual(resolve(retired), null, 'retired drops signal id must resolve to nothing: ' + retired);
 }
 console.log('VPN_LOCAL_FRAGMENT_RESOLVER_OK');
 `)
