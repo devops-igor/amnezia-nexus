@@ -38,6 +38,12 @@
     var loadAbort = null;
     var authInFlight = false;
     var refreshInFlight = false;
+    // Authorization key of the grant view the panel last published, or null
+    // before the current dialog session published one. Any read that replaces
+    // the visible grant view compares against it, so a settled grant change
+    // retires report-derived evidence even when another read superseded the
+    // mutation's own reconciliation.
+    var publishedAuthKey = null;
 
     function doc() { return root.document; }
     function byId(id) { return doc().getElementById(id); }
@@ -481,6 +487,7 @@
     function applyLoadedState(data, options) {
         var opts = options || {};
         state = data;
+        publishedAuthKey = authorizationKey(data);
         var panel = byId('vlessSniPanel');
         if (!panel) return;
         panel.dataset.state = 'ready';
@@ -501,6 +508,16 @@
         setHidden(byId('vlessSniScanBlock'), false);
         syncActions();
         if (opts.focusTitle) focusPanelTitle();
+    }
+
+    // Publish a read's authoritative state. A current read that replaces the
+    // grant view the panel last published settles report retirement when the
+    // grant set actually changed, so the read that survives a superseded
+    // mutation reconciliation still retires stale report-derived evidence.
+    function publishLoadedState(data, options) {
+        var previousKey = publishedAuthKey;
+        applyLoadedState(data, options);
+        if (previousKey !== null && previousKey !== publishedAuthKey) notifyAuthorizationChanged();
     }
 
     function showLoadError(detail) {
@@ -567,7 +584,7 @@
             if (authInFlight) return;
             var parsed = parseWorkflowState(payload);
             if (!parsed) { showLoadError(detailOf(malformedError())); return; }
-            applyLoadedState(parsed, {});
+            publishLoadedState(parsed, {});
         }).catch(function (err) {
             if (!readIsCurrent(ticket)) return;
             loadAbort = null;
@@ -585,7 +602,7 @@
         return null;
     }
 
-    async function reconcileAfterAuthFailure(err, beforeKey, domain) {
+    async function reconcileAfterAuthFailure(err, domain) {
         var detail = detailOf(err);
         setAuthStatus('');
         setAuthError(composeFailure(translate('sni_auth_failed'), detail));
@@ -599,11 +616,9 @@
             var fresh = await fetchWorkflowState(ticket.controller ? ticket.controller.signal : null);
             if (!readIsCurrent(ticket) || !panelIsOpen()) return;
             loadAbort = null;
-            var changed = authorizationKey(fresh) !== beforeKey;
-            applyLoadedState(fresh, {});
+            publishLoadedState(fresh, {});
             setAuthStatus('');
             setAuthError(composeFailure(translate('sni_auth_failed'), detail));
-            if (changed) notifyAuthorizationChanged();
             syncActions();
             // The refusal rebuilt every row, so the control the operator
             // activated no longer exists. Restore focus on the rebuilt control
@@ -652,7 +667,6 @@
             });
         }
         if (!confirmed || session !== sessionSeq || !state || authInFlight) return;
-        var beforeKey = authorizationKey(state);
         authInFlight = true;
         // Starting a grant mutation also fences reads already in flight: they
         // were taken before this settlement and must not publish over it.
@@ -673,7 +687,7 @@
                 notifyAuthorizationChanged();
             }
             if (!panelIsOpen()) return;
-            await reconcileAfterAuthFailure(err, beforeKey, domain);
+            await reconcileAfterAuthFailure(err, domain);
             return;
         }
         authInFlight = false;
@@ -685,14 +699,14 @@
             notifyAuthorizationChanged();
             if (!panelIsOpen()) return;
             if (!parsed) {
-                await reconcileAfterAuthFailure(malformedError(), beforeKey, domain);
+                await reconcileAfterAuthFailure(malformedError(), domain);
                 return;
             }
             commitAuthorizationState(parsed, action, domain);
             return;
         }
         if (!parsed) {
-            await reconcileAfterAuthFailure(malformedError(), beforeKey, domain);
+            await reconcileAfterAuthFailure(malformedError(), domain);
             return;
         }
         commitAuthorizationState(parsed, action, domain);
@@ -749,7 +763,7 @@
             if (!readIsCurrent(ticket)) return;
             loadAbort = null;
             if (authInFlight) return;
-            applyLoadedState(fresh, {});
+            publishLoadedState(fresh, {});
             syncActions();
             focusPanelTitle();
         } catch (err) {
@@ -855,6 +869,7 @@
         invalidatePanelLoad();
         refreshInFlight = false;
         state = null;
+        publishedAuthKey = null;
         var panel = byId('vlessSniPanel');
         var opener = byId('vlessScanBtn');
         if (opener) opener.setAttribute('aria-expanded', 'false');
