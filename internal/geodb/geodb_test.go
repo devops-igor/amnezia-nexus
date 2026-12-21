@@ -1,7 +1,11 @@
 package geodb
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/binary"
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -31,6 +35,49 @@ func TestGeoDB_Embedded(t *testing.T) {
 	asnG, _, foundG := db.Lookup(net.ParseIP("8.8.8.8"))
 	if !foundG || asnG != 15169 {
 		t.Errorf("expected AS15169 for 8.8.8.8, got %d (found=%v)", asnG, foundG)
+	}
+}
+
+func TestLoadGeoDBGz_DecodesSingleRecord(t *testing.T) {
+	record := make([]byte, 14)
+	binary.BigEndian.PutUint32(record[0:4], 0x0A000000) // 10.0.0.0
+	binary.BigEndian.PutUint32(record[4:8], 0x0A0000FF) // 10.0.0.255
+	binary.BigEndian.PutUint32(record[8:12], 64500)
+	copy(record[12:14], "US")
+
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(record); err != nil {
+		t.Fatalf("write gzip payload: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close gzip writer: %v", err)
+	}
+
+	db, err := LoadGeoDBGz(buf.Bytes())
+	if err != nil {
+		t.Fatalf("LoadGeoDBGz failed: %v", err)
+	}
+	asn, country, found := db.Lookup(net.ParseIP("10.0.0.42"))
+	if !found || asn != 64500 || country != "US" {
+		t.Fatalf("lookup got asn=%d country=%q found=%v, want 64500/US/found", asn, country, found)
+	}
+}
+
+func TestLoadGeoDBGz_RejectsOversizedPayload(t *testing.T) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(make([]byte, maxGeoDBDecompressedBytes+1)); err != nil {
+		t.Fatalf("write oversized gzip payload: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close gzip writer: %v", err)
+	}
+
+	if db, err := LoadGeoDBGz(buf.Bytes()); err == nil {
+		t.Fatalf("expected oversized payload to be rejected, got GeoDB with %d ranges", len(db.ranges))
+	} else if !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected overflow error, got: %v", err)
 	}
 }
 

@@ -109,6 +109,11 @@ func DefaultGeoDB() (*GeoDB, error) {
 	return defaultGeoDBInstance, defaultGeoDBErr
 }
 
+// maxGeoDBDecompressedBytes bounds the decoded GeoDB table. The embedded table
+// decodes to ~5.7 MB; 32 MiB leaves room for table growth while keeping a crafted
+// gzip stream from expanding without limit in memory.
+const maxGeoDBDecompressedBytes = 32 << 20
+
 // LoadGeoDBGz decodes a gzip-compressed binary GeoDB table.
 func LoadGeoDBGz(data []byte) (*GeoDB, error) {
 	if len(data) == 0 {
@@ -122,9 +127,14 @@ func LoadGeoDBGz(data []byte) (*GeoDB, error) {
 		_ = gz.Close()
 	}()
 
-	raw, err := io.ReadAll(gz)
+	// Read one byte past the limit so a payload of exactly the bound still
+	// succeeds while anything larger is rejected instead of decoded.
+	raw, err := io.ReadAll(io.LimitReader(gz, maxGeoDBDecompressedBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read geodb gzip payload: %w", err)
+	}
+	if len(raw) > maxGeoDBDecompressedBytes {
+		return nil, fmt.Errorf("geodb gzip payload exceeds %d bytes", maxGeoDBDecompressedBytes)
 	}
 
 	const recordSize = 14
