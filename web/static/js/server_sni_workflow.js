@@ -829,15 +829,18 @@
 
     function closePanel() {
         // A pending grant mutation in this install session may still commit
-        // after the disclosure collapses; retire prior report-derived evidence
-        // and choices now, preserving manually entered targets. Keep the
-        // pending marker across the toggle so reopening cannot present the
-        // pre-settlement read as current.
-        if (authInFlight) notifyAuthorizationChanged();
+        // after the disclosure collapses; an unconfirmed mutation whose
+        // reconciliation read this collapse abandons is likewise not known to
+        // have left the grants intact. Retire prior report-derived evidence and
+        // choices in both cases, preserving manually entered targets. Keep the
+        // unconfirmed marker across the toggle so reopening cannot present the
+        // pre-settlement read as current. Clearing the published state first
+        // keeps the retired report from offering a scan action while closed.
+        state = null;
+        if (authInFlight || authorizationUnconfirmed) notifyAuthorizationChanged();
         sessionSeq += 1;
         invalidatePanelLoad();
         refreshInFlight = false;
-        state = null;
         var panel = byId('vlessSniPanel');
         var opener = byId('vlessScanBtn');
         if (panel) {
