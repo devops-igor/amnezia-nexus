@@ -454,12 +454,28 @@
         return !!panel && !panel.hidden && panel.dataset.state !== 'closed';
     }
 
+    // Single publication fence for every workflow read. Each read takes a
+    // ticket carrying the current generation and disclosure session; a new
+    // read, a grant settlement or a disclosure reset advances the generation
+    // and aborts the outstanding request, so a response captured before a
+    // later settlement can no longer publish over it.
     function invalidatePanelLoad() {
         loadSeq += 1;
         if (loadAbort) {
             try { loadAbort.abort(); } catch (_) {}
             loadAbort = null;
         }
+    }
+
+    function beginWorkflowRead() {
+        invalidatePanelLoad();
+        var controller = typeof root.AbortController === 'function' ? new root.AbortController() : null;
+        loadAbort = controller;
+        return { seq: loadSeq, session: sessionSeq, controller: controller };
+    }
+
+    function readIsCurrent(ticket) {
+        return !!ticket && ticket.seq === loadSeq && ticket.session === sessionSeq;
     }
 
     function applyLoadedState(data, options) {
@@ -508,9 +524,11 @@
         if (focusNeedsRestore()) focusEl(byId('vlessSniLoadRetryBtn'));
     }
 
-    function fetchWorkflowState() {
+    function fetchWorkflowState(signal) {
         if (!root.API || typeof root.API.request !== 'function') return Promise.reject(new Error('API client unavailable'));
-        return root.API.request(apiPath('sni-workflow'), { method: 'GET', silent: true }).then(function (payload) {
+        var opts = { method: 'GET', silent: true };
+        if (signal) opts.signal = signal;
+        return root.API.request(apiPath('sni-workflow'), opts).then(function (payload) {
             var parsed = parseWorkflowState(payload);
             if (!parsed) throw malformedError();
             return parsed;
@@ -521,13 +539,7 @@
         var opts = options || {};
         var panel = byId('vlessSniPanel');
         if (!panel) return Promise.resolve();
-        var seq = ++loadSeq;
-        var session = sessionSeq;
-        if (loadAbort) {
-            try { loadAbort.abort(); } catch (_) {}
-        }
-        var controller = typeof root.AbortController === 'function' ? new root.AbortController() : null;
-        loadAbort = controller;
+        var ticket = beginWorkflowRead();
         state = null;
         panel.dataset.state = 'loading';
         panel.dataset.scanEligible = 'false';
@@ -542,12 +554,12 @@
             setRefreshError('');
         }
         var requestOpts = { method: 'GET', silent: true };
-        if (controller) requestOpts.signal = controller.signal;
+        if (ticket.controller) requestOpts.signal = ticket.controller.signal;
         var request;
         if (!root.API || typeof root.API.request !== 'function') request = Promise.reject(new Error('API client unavailable'));
         else request = root.API.request(apiPath('sni-workflow'), requestOpts);
         return request.then(function (payload) {
-            if (seq !== loadSeq || session !== sessionSeq) return;
+            if (!readIsCurrent(ticket)) return;
             loadAbort = null;
             // A pending grant mutation owns the authorization view: a read
             // taken before it settled is not current and must not render as
@@ -557,7 +569,7 @@
             if (!parsed) { showLoadError(detailOf(malformedError())); return; }
             applyLoadedState(parsed, {});
         }).catch(function (err) {
-            if (seq !== loadSeq || session !== sessionSeq) return;
+            if (!readIsCurrent(ticket)) return;
             loadAbort = null;
             if (err && err.name === 'AbortError') return;
             if (authInFlight) return;
@@ -582,15 +594,11 @@
             return;
         }
         syncActions();
-        var session = sessionSeq;
-        var seq = ++loadSeq;
-        if (loadAbort) {
-            try { loadAbort.abort(); } catch (_) {}
-            loadAbort = null;
-        }
+        var ticket = beginWorkflowRead();
         try {
-            var fresh = await fetchWorkflowState();
-            if (session !== sessionSeq || seq !== loadSeq || !panelIsOpen()) return;
+            var fresh = await fetchWorkflowState(ticket.controller ? ticket.controller.signal : null);
+            if (!readIsCurrent(ticket) || !panelIsOpen()) return;
+            loadAbort = null;
             var changed = authorizationKey(fresh) !== beforeKey;
             applyLoadedState(fresh, {});
             setAuthStatus('');
@@ -602,12 +610,18 @@
             // for the same domain, or the authorized/panel heading.
             if (focusNeedsRestore()) focusAuthControl(domain);
         } catch (reconcileErr) {
-            if (session !== sessionSeq || seq !== loadSeq || !panelIsOpen()) return;
+            if (!readIsCurrent(ticket) || !panelIsOpen()) return;
+            loadAbort = null;
+            if (reconcileErr && reconcileErr.name === 'AbortError') return;
             showLoadError(detailOf(reconcileErr));
         }
     }
 
     function commitAuthorizationState(parsed, action, domain) {
+        // A settled grant mutation owns the authorization view: advance the
+        // read generation and abort any outstanding read so a response taken
+        // before this settlement cannot publish over it.
+        invalidatePanelLoad();
         applyLoadedState(parsed, {});
         notifyAuthorizationChanged();
         setAuthError('');
@@ -640,6 +654,9 @@
         if (!confirmed || session !== sessionSeq || !state || authInFlight) return;
         var beforeKey = authorizationKey(state);
         authInFlight = true;
+        // Starting a grant mutation also fences reads already in flight: they
+        // were taken before this settlement and must not publish over it.
+        invalidatePanelLoad();
         setAuthError('');
         setAuthStatus('');
         syncActions();
@@ -671,7 +688,6 @@
                 await reconcileAfterAuthFailure(malformedError(), beforeKey, domain);
                 return;
             }
-            invalidatePanelLoad();
             commitAuthorizationState(parsed, action, domain);
             return;
         }
@@ -726,15 +742,21 @@
         }
     }
 
-    async function reloadAfterRefresh(session) {
+    async function reloadAfterRefresh() {
+        var ticket = beginWorkflowRead();
         try {
-            var fresh = await fetchWorkflowState();
-            if (session !== sessionSeq) return;
+            var fresh = await fetchWorkflowState(ticket.controller ? ticket.controller.signal : null);
+            if (!readIsCurrent(ticket)) return;
+            loadAbort = null;
+            if (authInFlight) return;
             applyLoadedState(fresh, {});
             syncActions();
             focusPanelTitle();
         } catch (err) {
-            if (session !== sessionSeq) return;
+            if (!readIsCurrent(ticket)) return;
+            loadAbort = null;
+            if (err && err.name === 'AbortError') return;
+            if (authInFlight) return;
             showLoadError(detailOf(err));
         }
     }
@@ -771,7 +793,7 @@
             }));
             setRefreshError('');
             syncActions();
-            await reloadAfterRefresh(session);
+            await reloadAfterRefresh();
         } catch (err) {
             if (session !== sessionSeq) return;
             refreshInFlight = false;
