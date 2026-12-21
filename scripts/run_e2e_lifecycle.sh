@@ -19,8 +19,8 @@
 #   E2E_SERVER_SSH_USER SSH username (default: ubuntu)
 #   E2E_SERVER_SSH_PASS SSH password (optional fallback)
 #   E2E_SNI_CONTROLLED  Set to 1 only by the hosted lifecycle workflow to validate
-#                       the SNI fixture and include test_sni_controlled_verification.py
-#                       in Stage 3. Manual runs leave it unset and keep the original list.
+#                       the SNI fixture and include the country and component SNI
+#                       suites in Stage 3. Manual runs leave it unset and keep the original list.
 # ==============================================================================
 
 set -euo pipefail
@@ -169,7 +169,7 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
     echo "  E2E_SERVER_SSH_KEY  Path to SSH private key"
     echo "  E2E_SERVER_SSH_PASS SSH password (optional fallback)"
     echo "  E2E_REQUIRE_DATAPLANE Fail closed on data plane test requirements (default: false)"
-    echo "  E2E_SNI_CONTROLLED  Set to 1 on the hosted lifecycle run only to validate the controlled SNI fixture and include its suite"
+    echo "  E2E_SNI_CONTROLLED  Set to 1 on the hosted lifecycle run only to validate the controlled SNI fixture and include its suites"
     exit 0
 fi
 
@@ -256,8 +256,10 @@ echo "=================================================================="
 # self-hosted DEV runner. tests/e2e/runner_map.toml records the split and
 # tests/test_e2e_runner_map.py fails if the two disagree.
 # The Stage 3 list is the original manual lifecycle selection. The hosted-only
-# SNI suite joins it only when E2E_SNI_CONTROLLED=1 validated and prepared its
-# fixture, so a manual invocation never requires the fixture.
+# SNI suites join it only when E2E_SNI_CONTROLLED=1 validated and prepared its
+# fixture, so a manual invocation never requires the fixture. The integrated
+# country workflow suite runs first: its teardown restores only what it added so
+# the shared fixture remains prepared and served for the component suite.
 if pytest "$REPO_ROOT/tests/e2e/test_users.py" \
           "$REPO_ROOT/tests/e2e/test_connections.py" \
           "$REPO_ROOT/tests/e2e/test_my_connections.py" \
@@ -268,7 +270,7 @@ if pytest "$REPO_ROOT/tests/e2e/test_users.py" \
           "$REPO_ROOT/tests/e2e/test_vpn_health_surface.py" \
           "$REPO_ROOT/tests/e2e/test_traffic.py" \
           "$REPO_ROOT/tests/e2e/test_multiprotocol_server.py" \
-          ${SNI_OPT_IN:+"$REPO_ROOT/tests/e2e/test_sni_controlled_verification.py"} \
+          ${SNI_OPT_IN:+"$REPO_ROOT/tests/e2e/test_sni_country_workflow.py" "$REPO_ROOT/tests/e2e/test_sni_controlled_verification.py"} \
           -v -m e2e "$@"; then
     STAGE3_STATUS="PASSED"
     echo "==> Stage 3 PASSED: All functional E2E tests succeeded."
