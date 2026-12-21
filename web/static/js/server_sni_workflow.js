@@ -85,8 +85,16 @@
         return err;
     }
 
+    // The shipped server page binds SERVER_ID as a top-level lexical constant in
+    // its classic bootstrap script. That binding is the page identity every
+    // server-page controller consumes, and it is not a property on the global
+    // object, so read the shared binding rather than a synthetic window field.
     function apiPath(suffix) {
-        return WORKFLOW_PREFIX + String(root.SERVER_ID) + '/reality/' + suffix;
+        return WORKFLOW_PREFIX + String(SERVER_ID) + '/reality/' + suffix;
+    }
+
+    function notifyAuthorizationChanged() {
+        if (typeof root.vlessSniAuthorizationChanged === 'function') root.vlessSniAuthorizationChanged();
     }
 
     function isCount(value) {
@@ -555,7 +563,7 @@
             applyLoadedState(fresh, {});
             setAuthStatus('');
             setAuthError(composeFailure(translate('sni_auth_failed'), detail));
-            if (changed && typeof root.vlessSniAuthorizationChanged === 'function') root.vlessSniAuthorizationChanged();
+            if (changed) notifyAuthorizationChanged();
             syncActions();
             // The refusal rebuilt every row, so the control the operator
             // activated no longer exists. Restore focus on the rebuilt control
@@ -569,7 +577,7 @@
 
     function commitAuthorizationState(parsed, action, domain) {
         applyLoadedState(parsed, {});
-        if (typeof root.vlessSniAuthorizationChanged === 'function') root.vlessSniAuthorizationChanged();
+        notifyAuthorizationChanged();
         setAuthError('');
         if (action === 'authorize') {
             setAuthStatus(translate('sni_auth_authorized', { domain: domain }));
@@ -609,12 +617,24 @@
             payload = await root.API.post(apiPath(endpoint), { domain: domain }, { silent: true });
         } catch (err) {
             authInFlight = false;
-            if (session !== sessionSeq) return;
+            if (session !== sessionSeq) {
+                // The answer arrived after the panel session ended; its failure
+                // does not prove the grant is unchanged, so retire prior
+                // report-derived evidence instead of leaving old consent live.
+                notifyAuthorizationChanged();
+                return;
+            }
             await reconcileAfterAuthFailure(err, session, beforeKey, domain);
             return;
         }
         authInFlight = false;
-        if (session !== sessionSeq) return;
+        if (session !== sessionSeq) {
+            // A resolved mutation committed in this install session even though
+            // its panel session was closed; retire report-derived evidence and
+            // choices without rendering the stale panel.
+            notifyAuthorizationChanged();
+            return;
+        }
         var parsed = parseWorkflowState(payload);
         if (!parsed) {
             await reconcileAfterAuthFailure(malformedError(), session, beforeKey, domain);
@@ -723,6 +743,10 @@
     }
 
     function closePanel() {
+        // A pending grant mutation in this install session may still commit
+        // after the disclosure collapses; retire prior report-derived evidence
+        // and choices now, preserving manually entered targets.
+        if (authInFlight) notifyAuthorizationChanged();
         sessionSeq += 1;
         loadSeq += 1;
         if (loadAbort) {

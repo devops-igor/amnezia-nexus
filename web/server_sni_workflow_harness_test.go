@@ -4,6 +4,14 @@ package web
 // panel tests. The Node scenario bodies live in server_sni_workflow_test.go;
 // this const is kept apart so each Go test file stays below the size ceiling.
 
+import "regexp"
+
+// The server page's classic bootstrap script binds the selected server ID as a
+// lexical constant; tests load that same rendered script after the controllers.
+var serverSniBootstrapScriptRe = regexp.MustCompile(`(?s)<script>\s*(const SERVER_ID\s*=\s*\d+\s*;\s*initServerTelemetry\(\);)\s*</script>`)
+
+var serverSniBootstrapServerIDRe = regexp.MustCompile(`const SERVER_ID\s*=\s*42\s*;`)
+
 const sniWorkflowHarnessPrelude = `
 const markup = markupRaw;
 const enDict = enDictRaw;
@@ -27,13 +35,14 @@ const docHtml = '<!DOCTYPE html><html lang="en"><head><meta name="csrf-token" co
   '<script>' + apiJs + '</script>' +
   '<script>' + vlessJs + '</script>' +
   '<script>' + actionsJs + '</script>' +
-  '<script>' + workflowJs + '</script></body></html>';
+  '<script>' + workflowJs + '</script>' +
+  '<script>' + bootstrapJs + '</script></body></html>';
 const dom = new JSDOM(docHtml, {
   runScripts: 'dangerously',
   pretendToBeVisual: true,
   url: 'https://nexus.invalid/server/42',
   beforeParse(w) {
-    w.SERVER_ID = 42;
+    w.initServerTelemetry = function() {};
     w._ = function(k) { return Object.prototype.hasOwnProperty.call(enDict, k) ? enDict[k] : 'MISSING:' + k; };
     w.UI = {
       toast: function(message, type) { toasts.push({ message: message, type: type }); },

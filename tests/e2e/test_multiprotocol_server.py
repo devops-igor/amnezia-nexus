@@ -523,7 +523,7 @@ def test_reality_sni_scanner_ui_flow(
             body=json.dumps(sni_workflow_body),
         )
 
-    page.route("**/api/servers/*/reality/sni-workflow", handle_sni_workflow_request)
+    page.route(f"**/api/servers/{server_id}/reality/sni-workflow", handle_sni_workflow_request)
 
     install_requests: list[Dict[str, Any]] = []
 
@@ -619,7 +619,7 @@ def test_reality_sni_scanner_ui_flow(
         assert scan_intercepted, "REALITY scan API route was not triggered by UI button"
     finally:
         page.unroute("**/api/servers/*/reality/scan-sni")
-        page.unroute("**/api/servers/*/reality/sni-workflow")
+        page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         page.unroute("**/api/servers/*/install")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
@@ -669,7 +669,7 @@ def test_reality_sni_scan_evidence_states(
             body=json.dumps(sni_workflow_body),
         )
 
-    page.route("**/api/servers/*/reality/sni-workflow", handle_sni_workflow_request)
+    page.route(f"**/api/servers/{server_id}/reality/sni-workflow", handle_sni_workflow_request)
 
     try:
         opener = modal.locator("#vlessScanBtn")
@@ -801,7 +801,7 @@ def test_reality_sni_scan_evidence_states(
         expect(sni_input).to_have_value("typed.example.com")
     finally:
         page.unroute("**/api/servers/*/reality/scan-sni")
-        page.unroute("**/api/servers/*/reality/sni-workflow")
+        page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
 

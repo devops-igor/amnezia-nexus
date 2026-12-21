@@ -291,9 +291,9 @@ var sniWorkflowEnglishCopy = map[string]string{
 	"sni_auth_confirm_title":               "Authorize scan target?",
 	"sni_auth_confirm_body":                "Authorize {domain} to be probed from server {server}? Scanning connects to this domain from that server and records the result as evidence. Nothing is scanned until you start a scan.",
 	"sni_revoke_confirm_title":             "Revoke scan authorization?",
-	"sni_revoke_confirm_body":              "Revoke authorization for {domain} on server {server}? Future scans from this server will not probe it, and current scan results will be cleared. The SNI target field is not changed.",
+	"sni_revoke_confirm_body":              "Revoke the local scan authorization for {domain} on server {server}? This removes only this server's local grant for {domain}; current scan results on this panel will be cleared and the SNI target field is not changed. If {domain} is also listed in REALITY_SCAN_DOMAINS, global authorization still allows scans to probe it. No scan starts automatically.",
 	"sni_auth_authorized":                  "Authorized {domain} for scanning from this server. No probe has run yet.",
-	"sni_auth_revoked":                     "Revoked authorization for {domain} for this server. Future scans will not probe it.",
+	"sni_auth_revoked":                     "Revoked the local scan authorization for {domain} on this server. If {domain} is also listed in REALITY_SCAN_DOMAINS, global authorization still allows it to be probed. No scan starts automatically.",
 	"sni_auth_failed":                      "Could not update scan authorization.",
 	"sni_auth_no_local":                    "No candidates are authorized for this server yet.",
 	"sni_auth_no_any":                      "No candidates are authorized for this server, and REALITY_SCAN_DOMAINS is empty. Authorize a candidate or configure REALITY_SCAN_DOMAINS.",
@@ -368,6 +368,17 @@ func runSNIWorkflowScript(t *testing.T, body, marker string) {
 	t.Helper()
 	nodePath := requireJSDOMForEditorRoundTrip(t)
 	adminMarkup := renderServerSniBlock(t, true, "content")
+	adminScripts := renderServerSniBlock(t, true, "scripts")
+	bootstrapMatch := serverSniBootstrapScriptRe.FindStringSubmatch(adminScripts)
+	if len(bootstrapMatch) != 2 {
+		t.Fatalf("rendered server scripts block has no telemetry/SERVER_ID bootstrap: %s", adminScripts)
+	}
+	bootstrapJS := strings.TrimSpace(bootstrapMatch[1])
+	workflowScriptIdx := strings.Index(adminScripts, "server_sni_workflow.js")
+	bootstrapIdx := strings.Index(adminScripts, bootstrapMatch[0])
+	if workflowScriptIdx < 0 || bootstrapIdx < 0 || workflowScriptIdx > bootstrapIdx {
+		t.Fatalf("server_sni_workflow.js must load before the SERVER_ID bootstrap in the rendered scripts block")
+	}
 	apiJS := readStaticForSNIWorkflow(t, "static/js/api.js")
 	vlessJS := readStaticForSNIWorkflow(t, "static/js/server_vless_sni.js")
 	actionsJS := readStaticForSNIWorkflow(t, "static/js/server_actions.js")
@@ -404,6 +415,7 @@ func runSNIWorkflowScript(t *testing.T, body, marker string) {
 	sb.WriteString("const vlessJs = " + encode(vlessJS) + ";\n")
 	sb.WriteString("const actionsJs = " + encode(actionsJS) + ";\n")
 	sb.WriteString("const workflowJs = " + encode(workflowJS) + ";\n")
+	sb.WriteString("const bootstrapJs = " + encode(bootstrapJS) + ";\n")
 	sb.WriteString(sniWorkflowHarnessPrelude)
 	sb.WriteString(body)
 
