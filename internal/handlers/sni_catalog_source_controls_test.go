@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -278,10 +279,15 @@ func TestSNICatalogSearchFreshnessSharesOneControlledClock(t *testing.T) {
 // the real download path without third-party network access: with the base set,
 // the handler's default importer lists and downloads only from that base and
 // stores its provenance, while an empty value keeps the pinned public upstream.
+// The fixture serves the current UTC month because the fallback importer keeps
+// the production wall clock, so a fixed month would expire at its freshness
+// boundary and fail this required regression.
 func TestSNICatalogConfiguredUpstreamBaseDrivesTheDownloadPath(t *testing.T) {
+	month := time.Now().UTC().Format("200601")
+	snapshotPath := "/data/country/us/" + month + ".csv.gz"
 	fixture := newSNICatalogFixtureServer(t, map[string][]byte{
-		"/data/country/us": sniCatalogListing(t, "202611.csv.gz"),
-		"/data/country/us/202611.csv.gz": sniCatalogGzipCSV(t,
+		"/data/country/us": sniCatalogListing(t, month+".csv.gz"),
+		snapshotPath: sniCatalogGzipCSV(t,
 			"origin,rank\n"+
 				"https://fixture-refresh.example,5000\n"+
 				"http://plain.example,1000\n"),
@@ -310,21 +316,112 @@ func TestSNICatalogConfiguredUpstreamBaseDrivesTheDownloadPath(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("refresh status = %d, body = %s", w.Code, w.Body.String())
 	}
-	wantSource := fixture.server.URL + "/data/country/us/202611.csv.gz"
-	if refresh.SourceURL != wantSource || refresh.Snapshot != "202611" ||
+	wantSource := fixture.server.URL + snapshotPath
+	if refresh.SourceURL != wantSource || refresh.Snapshot != month ||
 		refresh.Imported != 1 || refresh.Skipped != 1 || !refresh.ReferenceOnly {
-		t.Fatalf("refresh response = %+v, want source %q, snapshot 202611, one imported, one skipped, reference only", refresh, wantSource)
+		t.Fatalf("refresh response = %+v, want source %q, snapshot %s, one imported, one skipped, reference only", refresh, wantSource, month)
 	}
 	if got := fixture.requests(); got != 2 {
 		t.Fatalf("configured upstream received %d requests, want the directory listing and the snapshot file (2)", got)
 	}
 	entries, total, err := db.SearchSNICatalog(t.Context(), "fixture-refresh.example", "", 10)
 	if err != nil || total != 1 || len(entries) != 1 ||
-		entries[0].Country != "us" || entries[0].PopularityBucket != 5000 {
+		entries[0].Country != "us" || entries[0].Snapshot != month || entries[0].PopularityBucket != 5000 {
 		t.Fatalf("stored refresh entries = %+v total=%d err=%v", entries, total, err)
 	}
 	snapshots, err := db.GetSNICatalogSnapshots(t.Context())
-	if err != nil || len(snapshots) != 1 || snapshots[0].SourceURL != wantSource {
+	if err != nil || len(snapshots) != 1 || snapshots[0].Snapshot != month || snapshots[0].SourceURL != wantSource {
 		t.Fatalf("stored snapshots = %+v err=%v", snapshots, err)
+	}
+}
+
+// TestSNICatalogConfiguredFallbackHonorsImporterFreshnessBoundary proves the
+// configured upstream path keeps the real stale-snapshot guard instead of
+// ignoring freshness: the importer the handler fallback constructs accepts the
+// November 2026 fixture one second before 2027-01-15T00:00:00Z and refuses it
+// at that boundary, the same constructor's default wall clock accepts the
+// current UTC month at the current date, and a configured handler whose only
+// listed snapshot is stale answers 409 stale_snapshot before downloading or
+// storing anything.
+func TestSNICatalogConfiguredFallbackHonorsImporterFreshnessBoundary(t *testing.T) {
+	const fixedMonth = "202611"
+	month := time.Now().UTC().Format("200601")
+	files := map[string][]byte{
+		"/data/country/us":                           sniCatalogListing(t, fixedMonth+".csv.gz"),
+		"/data/country/us/" + fixedMonth + ".csv.gz": sniCatalogGzipCSV(t, "origin,rank\nhttps://boundary.example,5000\n"),
+	}
+	if month != fixedMonth {
+		files["/data/country/us/"+month+".csv.gz"] = sniCatalogGzipCSV(t, "origin,rank\nhttps://boundary.example,5000\n")
+	}
+	fixture := newSNICatalogFixtureServer(t, files)
+	cfg := &config.Config{SNICatalogUpstreamBaseURL: fixture.server.URL}
+
+	cases := []struct {
+		name    string
+		now     time.Time
+		wantErr error
+	}{
+		{"fresh before the boundary", time.Date(2027, 1, 14, 23, 59, 59, 0, time.UTC), nil},
+		{"refused at the boundary", time.Date(2027, 1, 15, 0, 0, 0, 0, time.UTC), snicatalog.ErrStaleSnapshot},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			imp := newSNICatalogImporter(cfg)
+			imp.Now = func() time.Time { return tc.now }
+			result, err := imp.Refresh(t.Context(), "us", fixedMonth)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) || result != nil {
+					t.Fatalf("Refresh at %s = result %+v err %v, want %v", tc.now, result, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Refresh at %s error = %v", tc.now, err)
+			}
+			if result.Snapshot.Snapshot != fixedMonth || len(result.Entries) != 1 || result.Entries[0].Hostname != "boundary.example" {
+				t.Fatalf("Refresh at %s result = %+v", tc.now, result)
+			}
+		})
+	}
+
+	// The same constructor with its default wall clock accepts the current UTC
+	// month at the current date.
+	current := newSNICatalogImporter(cfg)
+	if current.Now == nil {
+		t.Fatal("configured fallback importer has no default clock")
+	}
+	result, err := current.Refresh(t.Context(), "us", month)
+	if err != nil {
+		t.Fatalf("current-month refresh %s error = %v", month, err)
+	}
+	if result.Snapshot.Snapshot != month || len(result.Entries) != 1 || result.Entries[0].Hostname != "boundary.example" {
+		t.Fatalf("current-month refresh = %+v", result)
+	}
+
+	// A configured handler whose fallback sees only a snapshot that is stale
+	// at every date after 2020-03-15 refuses before the gzip download and
+	// stores nothing.
+	staleFixture := newSNICatalogFixtureServer(t, map[string][]byte{
+		"/data/country/us":               sniCatalogListing(t, "202001.csv.gz"),
+		"/data/country/us/202001.csv.gz": sniCatalogGzipCSV(t, "origin,rank\nhttps://stale.example,5000\n"),
+	})
+	h, db, staleCfg := setupTestHandlers(t)
+	staleCfg.SNICatalogRefreshEnabled = true
+	staleCfg.SNICatalogUpstreamBaseURL = staleFixture.server.URL
+	h.sniCatalogImporter = nil
+	h.sniCatalogNow = func() time.Time { return sniCatalogHandlerNow }
+	w, resp := performSNICatalogRefresh(t, h, `{"country":"us"}`)
+	if w.Code != http.StatusConflict || resp.Error != "stale_snapshot" {
+		t.Fatalf("stale fallback refresh status = %d error = %q body = %s", w.Code, resp.Error, w.Body.String())
+	}
+	if got := staleFixture.requests(); got != 1 {
+		t.Fatalf("stale fallback refresh requests = %d, want only the directory listing", got)
+	}
+	entries, total, err := db.SearchSNICatalog(t.Context(), "", "", 50)
+	if err != nil || total != 0 || len(entries) != 0 {
+		t.Fatalf("stale fallback refresh stored entries = %+v total=%d err=%v", entries, total, err)
+	}
+	if snapshots, err := db.GetSNICatalogSnapshots(t.Context()); err != nil || len(snapshots) != 0 {
+		t.Fatalf("stale fallback refresh stored snapshots = %+v err=%v", snapshots, err)
 	}
 }
