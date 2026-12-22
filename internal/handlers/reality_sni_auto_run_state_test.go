@@ -279,3 +279,189 @@ func TestSNIAutoScanExhaustsServerSideAtTenBatchesAndResets(t *testing.T) {
 		t.Fatalf("resolve commands after fresh run = %d, want %d", fixture.countMode("resolve"), sniAutoMaxAttempted+sniAutoBatchSize)
 	}
 }
+
+// A checked batch must never return to the run budget after its accounting
+// commit fails. The durable reservation made when the batch was claimed is
+// sealed as spent once the lease expires, so the same run cannot re-admit the
+// checked names or perform more than its 100-candidate budget.
+func TestSNIAutoScanPostWorkAccountingFailureKeepsBatchSpent(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	h.sniGeoDB = sniAutoTestGeoDB()
+	now := time.Date(2026, 12, 22, 16, 0, 0, 0, time.UTC)
+	h.sniCatalogNow = func() time.Time { return now }
+
+	hosts := make([]string, 0, sniAutoMaxAttempted+10)
+	for i := 0; i < sniAutoMaxAttempted+10; i++ {
+		hosts = append(hosts, fmt.Sprintf("spent%03d.example", i))
+	}
+	seedSNIAutoCatalog(t, db, hosts...)
+	fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
+		if scanExecMode(command) == "resolve" {
+			return scanExecReply{stdout: `{"status":"dns_failed"}`}
+		}
+		return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
+	})
+	server := registerScanSSHServer(t, db, sshAddr, signer)
+
+	resolvedHosts := func() []string {
+		var names []string
+		for _, command := range fixture.commandsSnapshot() {
+			if scanExecMode(command) == "resolve" {
+				names = append(names, scanExecArg(command, 3))
+			}
+		}
+		return names
+	}
+
+	first := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
+	if first.RunID == "" || first.Blocked || first.Exhausted || len(first.Attempted) != sniAutoBatchSize {
+		t.Fatalf("first batch = %+v, want a fresh run with one checked batch", first)
+	}
+	runID := first.RunID
+	body := sniAutoContinueBody(t, runID)
+	for batchNo := 2; batchNo <= sniAutoMaxBatches-1; batchNo++ {
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, body, models.RoleAdmin))
+		if resp.RunID != runID || resp.Blocked || resp.Exhausted ||
+			len(resp.Batch) != sniAutoBatchSize || len(resp.Attempted) != batchNo*sniAutoBatchSize {
+			t.Fatalf("batch %d = %+v, want %d checked names", batchNo, resp, batchNo*sniAutoBatchSize)
+		}
+	}
+	if got := fixture.countMode("resolve"); got != 90 {
+		t.Fatalf("resolve commands after nine batches = %d, want 90", got)
+	}
+
+	// Fail only the tenth batch's accounting commit, after its ten candidates
+	// have already been scanned.
+	if _, err := db.ExecContext(t.Context(),
+		`CREATE TEMP TRIGGER sni_auto_test_accounting_failure BEFORE UPDATE OF batches ON sni_auto_scan_runs BEGIN SELECT RAISE(ABORT, 'fixture bookkeeping write unavailable'); END`); err != nil {
+		t.Fatalf("create accounting failure trigger: %v", err)
+	}
+	failed := callSNIAutoScan(t, h, server.ID, body, models.RoleAdmin)
+	if _, err := db.ExecContext(t.Context(), `DROP TRIGGER sni_auto_test_accounting_failure`); err != nil {
+		t.Fatalf("drop accounting failure trigger: %v", err)
+	}
+	if failed.Code != http.StatusInternalServerError ||
+		!strings.Contains(failed.Body.String(), "Failed to record the checked automatic batch") {
+		t.Fatalf("post-work accounting failure status = %d body = %s, want honest 500", failed.Code, failed.Body.String())
+	}
+	checked := resolvedHosts()
+	if len(checked) != sniAutoMaxAttempted {
+		t.Fatalf("resolve commands after tenth batch = %d, want %d", len(checked), sniAutoMaxAttempted)
+	}
+	checkedSet := make(map[string]bool, len(checked))
+	for _, host := range checked {
+		if checkedSet[host] {
+			t.Fatalf("candidate %q was checked twice in one run", host)
+		}
+		checkedSet[host] = true
+	}
+	failedBatch := checked[90:]
+
+	// Before the lease expires the run is busy and admits no new work.
+	busy := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, body, models.RoleAdmin))
+	if !busy.Blocked || busy.BlockedReason != sniAutoBlockedRunBusy ||
+		len(busy.Batch) != 0 || len(busy.Attempted) != 90 {
+		t.Fatalf("continuation before lease expiry = %+v, want run_busy with no refunded work", busy)
+	}
+	if got := fixture.countMode("resolve"); got != sniAutoMaxAttempted {
+		t.Fatalf("busy continuation probed: resolve commands = %d, want %d", got, sniAutoMaxAttempted)
+	}
+
+	// After the lease expires the abandoned batch is sealed as spent instead
+	// of refunded, leaving the run exhausted at 100 checked names.
+	now = now.Add(models.SNIAutoRunLease + time.Second)
+	resumed := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, body, models.RoleAdmin))
+	if !resumed.Exhausted || resumed.Blocked || len(resumed.Batch) != 0 ||
+		resumed.Remaining != 0 || len(resumed.Attempted) != sniAutoMaxAttempted {
+		t.Fatalf("continuation after lease expiry = %+v, want exhausted at %d spent names", resumed, sniAutoMaxAttempted)
+	}
+	for _, host := range failedBatch {
+		if !containsString(resumed.Attempted, host) {
+			t.Fatalf("checked name %q was refunded after failed accounting; attempted=%v", host, resumed.Attempted)
+		}
+	}
+	if got := fixture.countMode("resolve"); got != sniAutoMaxAttempted {
+		t.Fatalf("continuation after lease expiry re-admitted work: resolve commands = %d, want %d", got, sniAutoMaxAttempted)
+	}
+	stored, err := db.GetSNIAutoScanRun(t.Context(), server.ID, runID, now)
+	if err != nil || len(stored.Attempted) != sniAutoMaxAttempted || stored.Batches != sniAutoMaxBatches {
+		t.Fatalf("stored run after lease expiry = %+v err=%v, want 100 spent names in 10 batches", stored, err)
+	}
+
+	// A fresh run still gets its own budget after the failed run is exhausted.
+	fresh := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
+	if fresh.RunID == "" || fresh.RunID == runID || fresh.Blocked || fresh.Exhausted ||
+		len(fresh.Batch) != sniAutoBatchSize || len(fresh.Attempted) != sniAutoBatchSize {
+		t.Fatalf("fresh run after accounting failure = %+v, want a new run with its own first batch", fresh)
+	}
+	if got := fixture.countMode("resolve"); got != sniAutoMaxAttempted+sniAutoBatchSize {
+		t.Fatalf("resolve commands after fresh run = %d, want %d", got, sniAutoMaxAttempted+sniAutoBatchSize)
+	}
+
+	// A known pre-check refusal still releases its reservation and consumes 0.
+	precheckID, err := db.CreateServer(t.Context(), &models.Server{Name: "precheck", Host: "127.0.0.1", SSHPort: 1})
+	if err != nil {
+		t.Fatalf("create pre-check server: %v", err)
+	}
+	refused := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, precheckID, sniAutoNewRunBody, models.RoleAdmin))
+	if !refused.Blocked || refused.BlockedReason != sniAutoBlockedSSHUnavailable ||
+		refused.RunID == "" || len(refused.Attempted) != 0 {
+		t.Fatalf("pre-check refusal = %+v, want ssh_unavailable with no consumed names", refused)
+	}
+	refusedState, err := db.GetSNIAutoScanRun(t.Context(), precheckID, refused.RunID, now)
+	if err != nil || len(refusedState.Attempted) != 0 || refusedState.Batches != 0 {
+		t.Fatalf("pre-check run state = %+v err=%v, want empty refunded reservation", refusedState, err)
+	}
+}
+
+// A scan error after candidate probing started is not proof that no candidate
+// was measured; the reservation must stay spent instead of being refunded.
+func TestSNIAutoScanAbortedMidScanKeepsReservationSpent(t *testing.T) {
+	h, db, _ := setupTestHandlers(t)
+	h.sniGeoDB = sniAutoTestGeoDB()
+	now := time.Date(2026, 12, 22, 17, 0, 0, 0, time.UTC)
+	h.sniCatalogNow = func() time.Time { return now }
+
+	hosts := make([]string, 0, sniAutoBatchSize)
+	for i := 0; i < sniAutoBatchSize; i++ {
+		hosts = append(hosts, fmt.Sprintf("abort%02d.example", i))
+	}
+	seedSNIAutoCatalog(t, db, hosts...)
+	fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
+		if scanExecMode(command) == "resolve" {
+			return scanExecReply{stdout: `{"status":"unexpected"}`}
+		}
+		return scanExecReply{stdout: `{"status":"invalid_request"}`, exitCode: 2}
+	})
+	server := registerScanSSHServer(t, db, sshAddr, signer)
+
+	w := callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `"scan_failed"`) {
+		t.Fatalf("mid-scan abort status = %d body = %s, want 500 scan_failed", w.Code, w.Body.String())
+	}
+	var runID string
+	if err := db.QueryRowContext(t.Context(), `SELECT run_id FROM sni_auto_scan_runs WHERE server_id = ?`, server.ID).Scan(&runID); err != nil {
+		t.Fatalf("read reserved run id: %v", err)
+	}
+	if fixture.countMode("resolve") == 0 {
+		t.Fatal("fixture never reached candidate probing")
+	}
+
+	// Before the lease expires the run cannot be resumed or re-admitted.
+	body := sniAutoContinueBody(t, runID)
+	busy := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, body, models.RoleAdmin))
+	if !busy.Blocked || busy.BlockedReason != sniAutoBlockedRunBusy || len(busy.Batch) != 0 {
+		t.Fatalf("continuation after mid-scan abort = %+v, want run_busy", busy)
+	}
+	resolves := fixture.countMode("resolve")
+
+	now = now.Add(models.SNIAutoRunLease + time.Second)
+	resumed := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, body, models.RoleAdmin))
+	if !resumed.Exhausted || resumed.Blocked || len(resumed.Batch) != 0 ||
+		len(resumed.Attempted) != sniAutoBatchSize || resumed.Remaining != 0 {
+		t.Fatalf("continuation after lease expiry = %+v, want the reserved batch sealed as spent", resumed)
+	}
+	if fixture.countMode("resolve") != resolves {
+		t.Fatalf("sealed continuation re-admitted work: resolves=%d want %d", fixture.countMode("resolve"), resolves)
+	}
+}

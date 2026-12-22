@@ -29,7 +29,9 @@ import (
 // remaining budget and next random batch from its own stored state, never from
 // caller-supplied history, and caps a run at 10 checked batches / 100 distinct
 // candidates. A blocked or failed-before-check request releases its reserved
-// batch, so only a successfully scanned batch consumes budget. The operator's
+// batch, so only a successfully scanned batch consumes budget; once a scan may
+// have checked its candidates, the durable reservation is never refunded even
+// if its accounting write fails. The operator's
 // click is the authorization for the run; nothing below writes a per-domain
 // grant, changes a server's SNI target or probes anything outside the selected
 // batch.
@@ -338,10 +340,10 @@ func (h *Handlers) sniAutoHandleClaimStatus(w http.ResponseWriter, r *http.Reque
 // response. The selected batch is the whole authorized inventory of this scan:
 // an automatic run authorizes its own bounded batch instead of per-domain
 // grants, and the scanner still enforces its destination, probe and resource
-// limits. A scan that fails before any candidate row exists releases the
-// reservation and is reported blocked, so the drawn hostnames consume no
-// budget. Only a successfully checked batch is committed to the server-side
-// run state.
+// limits. Only a scan proven to have done no candidate work releases its
+// reservation: a pre-flight refusal or a pre-candidate report. Once candidate
+// probing could have started, the reservation stays durably spent, so a failed
+// or unavailable accounting write can never re-admit checked candidates.
 func (h *Handlers) runSNIAutoMeasuredBatch(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -355,16 +357,31 @@ func (h *Handlers) runSNIAutoMeasuredBatch(
 ) {
 	authorization := scanAuthorizationSet{domains: batch, global: batch}
 	opts := scanner.ScannerOptions{Inventory: inventory, EngineProfile: profile}
-	report, capability, _, err := h.measureRealityScanWithCapability(ctx, server, opts, authorization)
+	report, capability, _, probingStarted, err := h.measureRealityScanWithPhase(ctx, server, opts, authorization)
 	response.HostCapability = capability
-	blockedReason := sniAutoScanBlockedReason(err)
-	if blockedReason == "" {
-		blockedReason = sniAutoPreCandidateReportReason(report)
-		if blockedReason != "" && response.HostCapability == nil && report != nil {
+	if err != nil {
+		blockedReason := sniAutoScanBlockedReason(err)
+		if probingStarted {
+			// Candidate work may have run before the scan aborted. Never
+			// refund the reserved batch as if it were unused; the durable
+			// reservation keeps it spent and an expired lease seals it.
+			h.JSONError(w, http.StatusInternalServerError, "scan_failed",
+				"Automatic scan failed after candidate work started; the reserved batch remains counted")
+			return
+		}
+		h.releaseSNIAutoRunClaim(ctx, claim)
+		response.Batch = []string{}
+		response.Attempted = claim.Attempted
+		response.Remaining = claim.PreviousRemaining
+		response.Exhausted = false
+		h.writeSNIAutoBlocked(w, r, response, blockedReason)
+		return
+	}
+	blockedReason := sniAutoPreCandidateReportReason(report)
+	if blockedReason != "" {
+		if response.HostCapability == nil && report != nil {
 			response.HostCapability = report.HostCapability
 		}
-	}
-	if blockedReason != "" {
 		h.releaseSNIAutoRunClaim(ctx, claim)
 		response.Batch = []string{}
 		response.Attempted = claim.Attempted
@@ -377,7 +394,9 @@ func (h *Handlers) runSNIAutoMeasuredBatch(
 	defer cancel()
 	state, err := h.db.CommitSNIAutoScanBatch(commitCtx, claim.RunID, claim.LeaseID, h.sniCatalogEvaluatedAt())
 	if err != nil {
-		h.releaseSNIAutoRunClaim(ctx, claim)
+		// The batch was already checked. Do not release the reservation: it
+		// stays durably spent and an expired lease seals it as a completed
+		// batch instead of refunding names that may have been checked.
 		h.writeSNIAutoRunStateError(w, err, "Failed to record the checked automatic batch")
 		return
 	}
@@ -391,9 +410,10 @@ func (h *Handlers) runSNIAutoMeasuredBatch(
 }
 
 // releaseSNIAutoRunClaim rolls back an uncommitted batch reservation under its
-// own bounded context, so a canceled or blocked request cannot leave budget
-// consumed. Release only acts for the matching lease; a late release after a
-// commit or a superseded lease is a safe no-op.
+// own bounded context, so a canceled or blocked request proven to have done no
+// work cannot leave budget consumed. Only a matching lease may release a
+// reservation; missing, committed or superseded releases are safe no-ops.
+// Never call this for a batch that may already have been checked.
 func (h *Handlers) releaseSNIAutoRunClaim(ctx context.Context, claim database.SNIAutoBatchClaim) {
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sniAutoRunStateTimeout)
 	defer cancel()

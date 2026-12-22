@@ -230,6 +230,35 @@ func TestSNIAutoScanRunReleaseAndLeaseRecovery(t *testing.T) {
 	if errors.Is(err, ErrSNIAutoRunLeaseLost) {
 		t.Fatal("unexpected lease-lost error on recovery")
 	}
+	if len(lease2.Batch) != models.SNIAutoBatchSize {
+		t.Fatalf("recovered lease batch = %+v, want %d new names", lease2, models.SNIAutoBatchSize)
+	}
+	for _, host := range lease2.Batch {
+		for _, sealed := range lease1.Batch {
+			if host == sealed {
+				t.Fatalf("expired-lease recovery re-admitted already reserved candidate %q", host)
+			}
+		}
+	}
+	// The abandoned lease is sealed as a spent batch: its reserved names stay
+	// counted and its batch count advances, so the recovered lease already
+	// reports one spent batch and only the first lease's names.
+	recovered, err := db.GetSNIAutoScanRun(ctx, 13, run.RunID, later)
+	if err != nil || recovered.Batches != 1 || len(recovered.Attempted) != models.SNIAutoBatchSize {
+		t.Fatalf("run after expired-lease seal = %+v err=%v, want one sealed batch", recovered, err)
+	}
+	sealedOnly := make(map[string]bool, len(lease1.Batch))
+	for _, host := range lease1.Batch {
+		sealedOnly[host] = true
+	}
+	if len(recovered.Attempted) != len(sealedOnly) {
+		t.Fatalf("sealed attempted = %v, want lease1 batch %v", recovered.Attempted, lease1.Batch)
+	}
+	for _, host := range recovered.Attempted {
+		if !sealedOnly[host] {
+			t.Fatalf("sealed attempted = %v, want lease1 batch %v", recovered.Attempted, lease1.Batch)
+		}
+	}
 	if _, err := db.CommitSNIAutoScanBatch(ctx, run.RunID, lease1.LeaseID, later); !errors.Is(err, ErrSNIAutoRunLeaseLost) {
 		t.Fatalf("commit with superseded lease err = %v, want lease lost", err)
 	}
@@ -237,19 +266,22 @@ func TestSNIAutoScanRunReleaseAndLeaseRecovery(t *testing.T) {
 		t.Fatalf("stale release should be a no-op, got %v", err)
 	}
 	state, err := db.CommitSNIAutoScanBatch(ctx, run.RunID, lease2.LeaseID, later)
-	if err != nil || len(state.Attempted) != models.SNIAutoBatchSize {
-		t.Fatalf("commit recovered lease = %+v err=%v", state, err)
+	if err != nil || len(state.Attempted) != 2*models.SNIAutoBatchSize || state.Batches != 2 {
+		t.Fatalf("commit recovered lease = %+v err=%v, want two spent batches", state, err)
+	}
+	sealedSet := make(map[string]bool, len(lease1.Batch))
+	for _, host := range lease1.Batch {
+		sealedSet[host] = true
+	}
+	for _, host := range lease2.Batch {
+		sealedSet[host] = true
+	}
+	if len(sealedSet) != 2*models.SNIAutoBatchSize {
+		t.Fatalf("sealed and recovered candidates overlapped: %v", state.Attempted)
 	}
 	for _, host := range state.Attempted {
-		found := false
-		for _, leased := range lease2.Batch {
-			if host == leased {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("recovered attempted contains uncommitted candidate %q; stale lease reservation was not rolled back", host)
+		if !sealedSet[host] {
+			t.Fatalf("committed attempted contains unaccounted candidate %q", host)
 		}
 	}
 }

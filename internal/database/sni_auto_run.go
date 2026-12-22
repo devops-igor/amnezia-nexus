@@ -222,13 +222,15 @@ func (d *DB) GetSNIAutoScanRun(ctx context.Context, serverID int64, runID string
 
 // ClaimSNIAutoScanBatch atomically reserves the next random batch for one
 // continuation. Under one write transaction it validates the run and its
-// server, rejects an expired run or an active lease, rolls back an expired
-// lease's reservation, refuses a run that already reached the batch or
-// candidate budget, draws a distinct batch from the retained catalog, and
-// records that batch as reserved under a fresh lease. Only a successfully
-// scanned batch is committed (CommitSNIAutoScanBatch); a blocked or failed
-// claim releases the reservation (ReleaseSNIAutoScanBatch), so neither
-// concurrent continuations nor blocked requests can double-spend the budget.
+// server, rejects an expired run or an active lease, seals an expired lease's
+// reservation as a spent batch (never refunding it, since the batch may have
+// been checked before the lease was abandoned), refuses a run that already
+// reached the batch or candidate budget, draws a distinct batch from the
+// retained catalog, and records that batch as reserved under a fresh lease.
+// Only a batch known to have done no work is released (ReleaseSNIAutoScanBatch);
+// a successfully scanned batch is committed (CommitSNIAutoScanBatch), so
+// concurrent continuations, abandoned leases and blocked requests cannot
+// double-spend the budget or re-admit checked candidates.
 func (d *DB) ClaimSNIAutoScanBatch(ctx context.Context, serverID int64, runID string, now time.Time) (SNIAutoBatchClaim, error) {
 	now = sniAutoRunTime(now)
 	d.writeMu.Lock()
@@ -311,9 +313,45 @@ func sniAutoApplyLeaseState(ctx context.Context, tx *sql.Tx, row *sniAutoRunRow,
 		}
 		return &claim, nil
 	}
-	row.attempted = sniAutoDifference(row.attempted, row.leaseBatch)
-	row.clearLease()
+	if err := sniAutoSealAbandonedBatch(ctx, tx, row, now); err != nil {
+		return nil, err
+	}
 	return nil, nil
+}
+
+// sniAutoSealAbandonedBatch settles an expired lease as a spent batch rather
+// than refunding its reservation. When a request held the lease long enough
+// to expire, the batch may already have been checked and only its accounting
+// write failed or was lost; keeping the reserved names in the attempted set
+// and counting the batch is the only accounting that cannot re-admit work
+// already performed.
+func sniAutoSealAbandonedBatch(ctx context.Context, tx *sql.Tx, row *sniAutoRunRow, now time.Time) error {
+	attempted := sniAutoUnion(row.attempted, row.leaseBatch)
+	attemptedJSON, err := encodeSNIRunList(attempted)
+	if err != nil {
+		return err
+	}
+	emptyBatchJSON, err := encodeSNIRunList([]string{})
+	if err != nil {
+		return err
+	}
+	batches := row.batches + 1
+	result, err := tx.ExecContext(ctx,
+		`UPDATE sni_auto_scan_runs
+		 SET attempted = ?, batches = ?, lease_id = '', lease_batch = ?, lease_until = '', last_used_at = ?
+		 WHERE run_id = ? AND lease_id = ?`,
+		attemptedJSON, batches, emptyBatchJSON, formatSNIAutoRunTime(now), row.runID, row.leaseID)
+	if err != nil {
+		return fmt.Errorf("sni auto run: seal abandoned batch: %w", err)
+	}
+	if err := sniAutoRequireOneRow(result); err != nil {
+		return err
+	}
+	row.attempted = attempted
+	row.batches = batches
+	row.clearLease()
+	row.lastUsedAt = now
+	return nil
 }
 
 func sniAutoStateForAttempted(ctx context.Context, tx *sql.Tx, country string, attempted []string, batches int) (SNIAutoBatchState, error) {
