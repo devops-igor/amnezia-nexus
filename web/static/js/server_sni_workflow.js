@@ -405,6 +405,9 @@
         } else if (reason === 'measurement_unavailable') {
             setError(translate('sni_scan_state_unavailable'));
             setRetryVisible(true);
+        } else if (reason === 'ssh_unavailable' || reason === 'managed_inventory_unavailable') {
+            setError(composeFailure(translate('sni_scan_state_unavailable'), reason));
+            setRetryVisible(true);
         } else {
             setError(translate('sni_auto_scan_failed'));
             setRetryVisible(true);

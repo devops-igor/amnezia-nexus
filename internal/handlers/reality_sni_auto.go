@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -59,6 +60,8 @@ const (
 	sniAutoBlockedProviderAbsent     = "provider_absent"
 	sniAutoBlockedScanBusy           = "scan_busy"
 	sniAutoBlockedMeasurementUnavail = "measurement_unavailable"
+	sniAutoBlockedSSHUnavailable     = "ssh_unavailable"
+	sniAutoBlockedManagedInventory   = "managed_inventory_unavailable"
 	sniAutoBlockedScanFailed         = "scan_failed"
 )
 
@@ -105,14 +108,17 @@ type sniAutoScanResponse struct {
 // POST /api/servers/{server_id}/reality/auto-scan {attempted: [...]}.
 //
 // After the server's country is known it ensures the retained country CrUX
-// snapshot through the existing licensed refresh path (refusing with the exact
-// gate when SNI_CATALOG_REFRESH_ENABLED is off), draws one random batch of up
-// to sniAutoBatchSize candidates from that snapshot without repeating any
-// hostname in attempted, scans them through the existing deployment-host
-// scanner and reports every candidate's failure reason plus the suitable
-// non-CDN compatible recommendations. Each request is bounded to one batch;
-// the caller carries the attempted set and stops when a recommendation is
-// returned or the run is exhausted.
+// snapshot through the existing licensed refresh path (downloading when the
+// snapshot is missing or stale and the refresh source is enabled; an explicit
+// false disables downloads and still refuses a missing snapshot), draws one
+// random batch of up to sniAutoBatchSize candidates from that snapshot without
+// repeating any hostname in attempted, scans them through the existing
+// deployment-host scanner and reports every candidate's failure reason plus
+// the suitable non-CDN compatible recommendations. Any known CDN address in a
+// candidate's complete resolved set makes it unsuitable automatically. A scan
+// that ends before measuring any drawn candidate is reported blocked. Each
+// request is bounded to one batch; the caller carries the attempted set and
+// stops when a recommendation is returned or the run is exhausted.
 func (h *Handlers) AutoScanRealitySNIBatchHandler(w http.ResponseWriter, r *http.Request) {
 	if !h.requireSNICatalogAdmin(w, r) {
 		return
@@ -202,15 +208,38 @@ func (h *Handlers) runSNIAutoBatch(
 	if !prepared {
 		return
 	}
-	// The selected batch is the whole authorized inventory of this scan: an
-	// automatic run authorizes its own bounded batch instead of per-domain
-	// grants, and the scanner still enforces its destination, probe and
-	// resource limits.
+	h.runSNIAutoMeasuredBatch(ctx, w, r, server, profile, response, batch, inventory, available)
+}
+
+// runSNIAutoMeasuredBatch measures one prepared batch and writes the resulting
+// response. The selected batch is the whole authorized inventory of this scan:
+// an automatic run authorizes its own bounded batch instead of per-domain
+// grants, and the scanner still enforces its destination, probe and resource
+// limits. A scan that fails before any candidate row exists is reported
+// blocked instead of counting the drawn hostnames as checked.
+func (h *Handlers) runSNIAutoMeasuredBatch(
+	ctx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	server *models.Server,
+	profile string,
+	response *sniAutoScanResponse,
+	batch []string,
+	inventory scanner.TargetInventory,
+	available int,
+) {
 	authorization := scanAuthorizationSet{domains: batch, global: batch}
 	opts := scanner.ScannerOptions{Inventory: inventory, EngineProfile: profile}
 	report, capability, _, err := h.measureRealityScanWithCapability(ctx, server, opts, authorization)
 	response.HostCapability = capability
 	if blockedReason := sniAutoScanBlockedReason(err); blockedReason != "" {
+		h.writeSNIAutoBlocked(w, r, response, blockedReason)
+		return
+	}
+	if blockedReason := sniAutoPreCandidateReportReason(report); blockedReason != "" {
+		if response.HostCapability == nil && report != nil {
+			response.HostCapability = report.HostCapability
+		}
 		h.writeSNIAutoBlocked(w, r, response, blockedReason)
 		return
 	}
@@ -311,11 +340,39 @@ func sniAutoScanBlockedReason(err error) string {
 	}
 }
 
+// sniAutoPreCandidateReportReason reports a scan that ended before measuring
+// any candidate of a non-empty batch (for example an SSH connection or managed
+// exclusion inventory failure). Those reports carry a nil Go error and zero
+// results; treating the drawn hostnames as a checked batch would falsely count
+// unmeasured candidates. It returns "" when the report carries candidate rows.
+func sniAutoPreCandidateReportReason(report *scanner.ScanReport) string {
+	if report == nil {
+		return sniAutoBlockedScanFailed
+	}
+	if len(report.Results) > 0 {
+		return ""
+	}
+	switch report.Reason {
+	case "ssh_unavailable":
+		return sniAutoBlockedSSHUnavailable
+	case "managed_inventory_unavailable":
+		return sniAutoBlockedManagedInventory
+	case "":
+		if report.Outcome == scanner.OutcomeUnavailable {
+			return sniAutoBlockedMeasurementUnavail
+		}
+		return sniAutoBlockedScanFailed
+	default:
+		return report.Reason
+	}
+}
+
 // sniAutoEnsureCountrySnapshot returns the retained snapshot for one country,
-// downloading it through the existing licensed refresh path when it is
-// missing. A missing snapshot on the disabled source, or a failed download,
-// is answered with the same typed error the catalog refresh endpoint uses; the
-// final boolean reports whether the caller may continue.
+// refreshing it through the existing licensed refresh path when it is missing
+// or stale and the refresh source is enabled. A missing snapshot on the
+// disabled source, or a failed download or validation, is answered with the
+// same typed error the catalog refresh endpoint uses and leaves any retained
+// snapshot intact; the final boolean reports whether the caller may continue.
 func (h *Handlers) sniAutoEnsureCountrySnapshot(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -328,13 +385,23 @@ func (h *Handlers) sniAutoEnsureCountrySnapshot(
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read the SNI catalog snapshot")
 		return nil, false, false
 	}
+	var retained *models.SNICatalogSnapshot
 	for i := range snapshots {
 		if snapshots[i].Country == country {
 			snapshot := snapshots[i]
-			return &snapshot, false, true
+			retained = &snapshot
+			break
 		}
 	}
+	if retained != nil && !snicatalog.SnapshotStale(retained.Snapshot, h.sniCatalogEvaluatedAt()) {
+		return retained, false, true
+	}
 	if !h.sniCatalogRefreshEnabled() {
+		if retained != nil {
+			// An explicit false disables downloads; keep serving the retained
+			// known-good snapshot with its stale freshness marker.
+			return retained, false, true
+		}
 		h.JSONError(w, http.StatusForbidden, "sni_catalog_disabled", sniCatalogRefreshDisabledDetail)
 		return nil, false, false
 	}
@@ -500,13 +567,58 @@ func sniAutoEvidenceCompatible(result scanner.ScanResult) bool {
 		scanner.EvidenceEligible(result)
 }
 
-// sniAutoSuitability returns the failure for a compatible multi-region CDN
-// candidate (never suitable), or "" when the candidate is recommendable.
+// sniAutoSuitability returns the failure for a candidate whose complete
+// admitted/resolved destination set includes a known multi-region CDN address
+// (never suitable automatically), or "" when the candidate is recommendable.
+// Representative metadata stays as-is for display and evidence ordering.
 func sniAutoSuitability(result scanner.ScanResult) string {
-	if geodb.IsMultiRegionCDNASN(result.ASN) {
+	if sniAutoKnownCDNAddress(result) {
 		return sniAutoFailureCDN
 	}
 	return ""
+}
+
+// sniAutoKnownCDNAddress reports whether the representative ASN or any address
+// in the complete resolved destination set belongs to a known multi-region
+// CDN. Unenriched addresses do not prove CDN membership.
+func sniAutoKnownCDNAddress(result scanner.ScanResult) bool {
+	if geodb.IsMultiRegionCDNASN(result.ASN) {
+		return true
+	}
+	geo, err := geodb.DefaultGeoDB()
+	if err != nil {
+		return false
+	}
+	for _, raw := range sniAutoResolvedAddresses(result) {
+		if sniAutoAddressKnownCDN(geo, raw) {
+			return true
+		}
+	}
+	return false
+}
+
+// sniAutoResolvedAddresses returns the complete admitted address set the
+// scanner recorded, falling back to the measured address rows.
+func sniAutoResolvedAddresses(result scanner.ScanResult) []string {
+	if len(result.ResolvedIPs) > 0 {
+		return result.ResolvedIPs
+	}
+	addresses := make([]string, 0, len(result.Addresses))
+	for _, measurement := range result.Addresses {
+		addresses = append(addresses, measurement.Address)
+	}
+	return addresses
+}
+
+// sniAutoAddressKnownCDN looks up one resolved address in the usable GeoDB and
+// reports a known multi-region CDN ASN.
+func sniAutoAddressKnownCDN(geo *geodb.GeoDB, raw string) bool {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return false
+	}
+	asn, _, found := geo.Lookup(ip)
+	return found && geodb.IsMultiRegionCDNASN(asn)
 }
 
 // classifySNIAutoReport splits a batch report into suitable recommendations

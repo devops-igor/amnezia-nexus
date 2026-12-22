@@ -53,11 +53,10 @@ type sniCatalogSnapshotResponse struct {
 // SNICatalogRefreshHandler handles POST /api/admin/sni-catalog/refresh.
 //
 // It downloads, validates and stores one country snapshot on demand. The
-// source is disabled unless the owner enables SNI_CATALOG_REFRESH_ENABLED:
-// the upstream cache declares no license, so a default-disabled server
-// refuses even an Admin refresh before any fetch or write. A failed refresh
-// writes nothing, so the previous snapshot and entries stay intact; there is
-// no background refresher for this source.
+// source is enabled by default and an explicit false disables it via
+// SNI_CATALOG_REFRESH_ENABLED: when disabled, a refresh is refused before any
+// fetch or write. A failed refresh writes nothing, so the previous snapshot and
+// entries stay intact; there is no background refresher for this source.
 func (h *Handlers) SNICatalogRefreshHandler(w http.ResponseWriter, r *http.Request) {
 	if !h.requireSNICatalogAdmin(w, r) {
 		return
@@ -96,10 +95,10 @@ func (h *Handlers) SNICatalogRefreshHandler(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// sniCatalogRefreshEnabled reports whether the owner has enabled the manual
-// CrUX refresh source. It is off by default because the upstream cache
-// declares no license; a disabled source refuses even an Admin refresh before
-// any request or write, while search over retained rows stays available.
+// sniCatalogRefreshEnabled reports whether the owner has allowed the CrUX
+// refresh source. It is enabled by default and an explicit false disables it;
+// a disabled source refuses even an Admin refresh before any request or write,
+// while search over retained rows stays available.
 func (h *Handlers) sniCatalogRefreshEnabled() bool {
 	return h != nil && h.cfg != nil && h.cfg.SNICatalogRefreshEnabled
 }

@@ -392,3 +392,102 @@ func TestSNIAutoRunPreservesManualTargetAndResetsOnModalOpen(t *testing.T) {
 })().catch(function(err) { console.error((err && err.stack) || err); process.exit(1); });
 `, "AUTO_SNI_RESET_PASS")
 }
+
+// A CDN-only batch reports only unsuitable failures; the automatic search must
+// continue with the next batch instead of terminating as a successful find.
+func TestSNIAutoRunContinuesAfterCDNOnlyBatch(t *testing.T) {
+	runSNIWorkflowScript(t, `
+(async () => {
+  const panel = $('vlessSniPanel');
+  const bodies = [];
+  let autoCalls = 0;
+  responder = function (entry) {
+    if (entry.method === 'GET' && entry.url === '/api/servers/42/reality/sni-workflow') {
+      return jsonResponse(200, workflowState({}));
+    }
+    if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
+      autoCalls += 1;
+      bodies.push(entry.body.attempted.slice());
+      if (autoCalls === 1) {
+        return jsonResponse(200, batchWith(
+          ['cdn1.example', 'cdn2.example'],
+          [
+            failedResult('cdn1.example', 'ok', { compatibility: 'compatible', asn: 13335 }),
+            failedResult('cdn2.example', 'ok', { compatibility: 'compatible', asn: 13335 })
+          ],
+          [{ hostname: 'cdn1.example', reason: 'cdn' }, { hostname: 'cdn2.example', reason: 'cdn' }],
+          [],
+          { remaining: 18, exhausted: false }
+        ));
+      }
+      assert.deepStrictEqual(entry.body.attempted, ['cdn1.example', 'cdn2.example'], 'the next batch echoes the CDN-only attempted set');
+      return jsonResponse(200, batchWith(
+        ['good.example'],
+        [okResult('good.example')],
+        [],
+        ['good.example'],
+        { attempted: ['cdn1.example', 'cdn2.example', 'good.example'], remaining: 17 }
+      ));
+    }
+    throw new Error('unexpected request ' + entry.method + ' ' + entry.url);
+  };
+
+  $('vlessScanBtn').click();
+  await until(function() { return panel.dataset.state === 'ready'; }, 'the batch after the CDN-only batch found a recommendation');
+
+  assert.strictEqual(autoCalls, 2, 'a CDN-only batch continues to the next batch');
+  assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-scan-item').length, 1, 'only the later direct candidate is selectable');
+  assert.strictEqual($('vlessScanResults').querySelector('li.sni-scan-item').dataset.domain, 'good.example');
+  assert.strictEqual($('vlessSniBatchLog').querySelectorAll('li.sni-auto-batch').length, 2);
+  assert.strictEqual($('vlessSniBatchLog').querySelectorAll('li.sni-auto-failure').length, 2);
+  assert.strictEqual($('vlessSniPanelStatus').textContent, tr('sni_auto_found', { count: 1, checked: 3 }));
+  console.log('AUTO_SNI_CDN_CONTINUE_PASS');
+  process.exit(0);
+})().catch(function(err) { console.error((err && err.stack) || err); process.exit(1); });
+`, "AUTO_SNI_CDN_CONTINUE_PASS")
+}
+
+// Before-candidate scanner failures arrive as typed blocked responses; the
+// panel routes them to its unavailable/failed path with the reason visible and
+// coherent Retry, never offering a recommendation or selectable result.
+func TestSNIAutoRunPreCandidateBlockedUnavailablePath(t *testing.T) {
+	runSNIWorkflowScript(t, `
+(async () => {
+  const panel = $('vlessSniPanel');
+  const opener = $('vlessScanBtn');
+  const reasons = ['ssh_unavailable', 'managed_inventory_unavailable'];
+  for (let i = 0; i < reasons.length; i += 1) {
+    const reason = reasons[i];
+    let autoCalls = 0;
+    responder = function (entry) {
+      if (entry.method === 'GET' && entry.url === '/api/servers/42/reality/sni-workflow') {
+        return jsonResponse(200, workflowState({}));
+      }
+      if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
+        autoCalls += 1;
+        return jsonResponse(200, baseBatch({
+          blocked: true, blocked_reason: reason, host_capability: { status: 'unknown' }
+        }));
+      }
+      throw new Error('unexpected request ' + entry.method + ' ' + entry.url);
+    };
+    resetPanel();
+    fetchCalls.length = 0;
+    opener.click();
+    await until(function() { return panel.dataset.state === 'blocked'; }, 'the pre-candidate failure settled blocked for ' + reason);
+
+    assert.strictEqual(autoCalls, 1, reason + ': the blocked response stops the batch loop');
+    assert.strictEqual($('vlessSniError').hidden, false, reason + ': the reason is shown');
+    assert.strictEqual($('vlessSniError').textContent, tr('sni_scan_state_unavailable') + ': ' + reason,
+      reason + ': the unavailable path shows the actionable reason');
+    assert.strictEqual($('vlessSniActions').hidden, false, reason + ': Retry is offered coherently');
+    assert.strictEqual($('vlessSniScanBlock').hidden, true, reason + ': no recommendation block is shown');
+    assert.strictEqual($('vlessSniBatchLog').children.length, 0, reason + ': no unmeasured batch is logged');
+    assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-scan-item').length, 0, reason + ': no selectable result');
+    assert.strictEqual($('installVlessSni').value, 'gateway.icloud.com', reason + ': the SNI input is unchanged');
+  }
+  console.log('AUTO_SNI_PRECANDIDATE_BLOCKED_PASS');
+  process.exit(0);
+})().catch(function(err) { console.error((err && err.stack) || err); process.exit(1); });
+`, "AUTO_SNI_PRECANDIDATE_BLOCKED_PASS")
+}

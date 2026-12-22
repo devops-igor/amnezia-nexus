@@ -95,6 +95,10 @@ func TestSNIAutoResultReasonVocabulary(t *testing.T) {
 	}
 	cdn := suitable
 	cdn.Domain, cdn.ASN = "cdn.example", 13335
+	mixedCDN := suitable
+	mixedCDN.Domain, mixedCDN.ASN, mixedCDN.ResolvedIPs = "mixed.example", 749, []string{"11.0.0.1", "1.1.1.1"}
+	directOnly := suitable
+	directOnly.Domain, directOnly.ASN, directOnly.ResolvedIPs = "direct.example", 749, []string{"11.0.0.1"}
 	partial := suitable
 	partial.Domain, partial.Partial = "partial.example", true
 	ineligible := suitable
@@ -110,7 +114,9 @@ func TestSNIAutoResultReasonVocabulary(t *testing.T) {
 		want   string
 	}{
 		{"suitable", suitable, ""},
+		{"direct-only resolved set", directOnly, ""},
 		{"cdn", cdn, sniAutoFailureCDN},
+		{"mixed resolved set with known cdn address", mixedCDN, sniAutoFailureCDN},
 		{"partial flag", partial, sniAutoFailurePartial},
 		{"partial status", scanner.ScanResult{Domain: "p.example", Status: "partial_evidence"}, sniAutoFailurePartial},
 		{"unsampled compatible", ineligible, sniAutoFailureUnknown},
@@ -148,6 +154,25 @@ func TestSNIAutoHelperDecisions(t *testing.T) {
 			{"other failure", errors.New("scan failed"), sniAutoBlockedScanFailed},
 		} {
 			if got := sniAutoScanBlockedReason(tc.err); got != tc.want {
+				t.Errorf("%s: reason = %q, want %q", tc.name, got, tc.want)
+			}
+		}
+	})
+	t.Run("pre-candidate report outcomes", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			report *scanner.ScanReport
+			want   string
+		}{
+			{"ssh unavailable", scanReport(scanner.OutcomeUnavailable, "ssh_unavailable"), sniAutoBlockedSSHUnavailable},
+			{"managed inventory unavailable", scanReport(scanner.OutcomeFailed, "managed_inventory_unavailable"), sniAutoBlockedManagedInventory},
+			{"unavailable without reason", scanReport(scanner.OutcomeUnavailable, ""), sniAutoBlockedMeasurementUnavail},
+			{"failed without reason", scanReport(scanner.OutcomeFailed, ""), sniAutoBlockedScanFailed},
+			{"nil report", nil, sniAutoBlockedScanFailed},
+			{"report with candidate rows", &scanner.ScanReport{Outcome: scanner.OutcomeMeasured, Results: []scanner.ScanResult{{Domain: "x.example"}}}, ""},
+		}
+		for _, tc := range cases {
+			if got := sniAutoPreCandidateReportReason(tc.report); got != tc.want {
 				t.Errorf("%s: reason = %q, want %q", tc.name, got, tc.want)
 			}
 		}

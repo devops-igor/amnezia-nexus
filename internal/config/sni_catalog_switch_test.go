@@ -6,8 +6,8 @@ import (
 )
 
 // TestSNICatalogRefreshSwitchEnvOverride covers SNI_CATALOG_REFRESH_ENABLED
-// parsing: the CrUX refresh source stays off unless the owner sets an explicit
-// truthy value, and an invalid value keeps it off.
+// parsing: download is on by default (owner decision), an explicit falsy
+// value disables it, an invalid value keeps it off, and truthy values enable it.
 func TestSNICatalogRefreshSwitchEnvOverride(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -15,16 +15,19 @@ func TestSNICatalogRefreshSwitchEnvOverride(t *testing.T) {
 		raw  string
 		want bool
 	}{
-		{"", false},
+		{"", true},
 		{"1", true},
 		{"true", true},
 		{"TRUE", true},
 		{"True", true},
 		{"0", false},
 		{"false", false},
+		{"False", false},
+		{"FALSE", false},
 		{"no", false},
 		{"garbage", false},
 		{" 1 ", true},
+		{" false ", false},
 	}
 
 	for _, tc := range cases {

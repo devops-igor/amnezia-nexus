@@ -56,9 +56,10 @@ type Config struct {
 	// Comma-separated IP addresses or CIDRs for managed infrastructure not
 	// visible in the panel's interfaces or inventory (e.g. a public NAT address).
 	RealityScanExcluded string
-	// SNICatalogRefreshEnabled turns on the manual CrUX SNI catalog refresh
-	// (SNI_CATALOG_REFRESH_ENABLED). It is off by default because the upstream
-	// cache declares no license; until the owner enables it, an admin refresh
+	// SNICatalogRefreshEnabled allows the CrUX SNI catalog refresh
+	// (SNI_CATALOG_REFRESH_ENABLED). It is enabled by default so the automatic
+	// finder can download the country catalog; an explicit false value still
+	// disables the source. While disabled, an admin or automatic refresh
 	// neither fetches nor stores catalog rows.
 	SNICatalogRefreshEnabled bool
 }
@@ -376,12 +377,12 @@ func LoadConfig() (*AppConfig, error) {
 }
 
 // sniCatalogRefreshEnabledFromEnv reads SNI_CATALOG_REFRESH_ENABLED. The CrUX
-// catalog refresh source is off unless the owner sets an explicit truthy value,
-// because the upstream cache declares no license.
+// catalog refresh source is enabled by default so automatic CrUX download works
+// out of the box; an explicit false (or an unparseable value) keeps it off.
 func sniCatalogRefreshEnabledFromEnv() bool {
 	raw := strings.TrimSpace(os.Getenv("SNI_CATALOG_REFRESH_ENABLED"))
 	if raw == "" {
-		return false
+		return true
 	}
 	parsed, err := strconv.ParseBool(raw)
 	return err == nil && parsed
