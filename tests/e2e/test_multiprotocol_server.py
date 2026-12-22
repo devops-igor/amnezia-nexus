@@ -122,7 +122,7 @@ def _sni_auto_batch(
     """Build one automatic Find Best SNIs batch response for the mocked panel."""
     hosts = [row["domain"] for row in results]
     payload: Dict[str, Any] = {
-        "server_name": "e2e-sni-server", "country": "us",
+        "server_name": "e2e-sni-server", "run_id": "e2e-auto-run-1", "country": "us",
         "snapshot": {
             "month": "202611", "stale": False, "freshness_known": True,
             "source_url": "https://example.invalid/data/country/us/202611.csv.gz",

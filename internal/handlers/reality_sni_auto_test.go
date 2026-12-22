@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/geodb"
@@ -27,6 +28,19 @@ func sniAutoTestGeoDB() *geodb.GeoDB {
 	return geodb.NewGeoDBFromRanges([]geodb.IPRange{
 		{StartIP: 0x7F000000, EndIP: 0x7F0000FF, ASN: 100, Country: [2]byte{'R', 'U'}},
 	})
+}
+
+const sniAutoNewRunBody = `{"new_run":true}`
+
+// sniAutoContinueBody builds the continuation request naming one server-issued
+// run. Continuations never send attempted history; the server owns it.
+func sniAutoContinueBody(t *testing.T, runID string) string {
+	t.Helper()
+	encoded, err := json.Marshal(map[string]any{"run_id": runID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
 }
 
 func callSNIAutoScan(t *testing.T, h *Handlers, serverID int64, body string, role models.UserRole) *httptest.ResponseRecorder {
@@ -177,25 +191,6 @@ func TestSNIAutoHelperDecisions(t *testing.T) {
 			}
 		}
 	})
-	t.Run("normalize attempted set", func(t *testing.T) {
-		got, err := normalizeSNIAttempted([]string{"SITE01.Example", "site01.example", "checked.example"})
-		if err != nil {
-			t.Fatalf("normalize: %v", err)
-		}
-		if len(got) != 2 || got[0] != "checked.example" || got[1] != "site01.example" {
-			t.Fatalf("normalized = %v, want sorted unique set", got)
-		}
-		if _, err := normalizeSNIAttempted([]string{"https://site01.example"}); err == nil {
-			t.Fatal("invalid hostname accepted")
-		}
-		over := make([]string, 0, sniAutoMaxAttempted+1)
-		for i := 0; i < sniAutoMaxAttempted+1; i++ {
-			over = append(over, fmt.Sprintf("host%03d.example", i))
-		}
-		if _, err := normalizeSNIAttempted(over); err == nil {
-			t.Fatal("over-budget attempted set accepted")
-		}
-	})
 }
 
 func TestSNIAutoScanClassifiesFailureReasonsAndSkipsCDN(t *testing.T) {
@@ -257,7 +252,10 @@ func TestSNIAutoScanClassifiesFailureReasonsAndSkipsCDN(t *testing.T) {
 	server := registerScanSSHServer(t, db, sshAddr, signer)
 	capture := captureAudit(t)
 
-	resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+	resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
+	if resp.RunID == "" {
+		t.Fatal("first automatic batch did not issue a run_id")
+	}
 	if resp.Blocked || resp.Country != "ru" {
 		t.Fatalf("first batch = %+v", resp)
 	}
@@ -358,17 +356,23 @@ func TestSNIAutoScanRandomTenWithoutRepeatsUntilExhaustion(t *testing.T) {
 
 	checked := []string{}
 	batches := 0
+	runID := ""
 	var resp sniAutoScanResponse
 	for {
-		body := `{}`
-		if len(checked) > 0 {
-			encoded, err := json.Marshal(map[string]any{"attempted": checked})
-			if err != nil {
-				t.Fatal(err)
-			}
-			body = string(encoded)
+		body := sniAutoNewRunBody
+		if runID != "" {
+			body = sniAutoContinueBody(t, runID)
 		}
 		resp = decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, body, models.RoleAdmin))
+		if runID == "" {
+			runID = resp.RunID
+			if runID == "" {
+				t.Fatal("automatic run did not issue a run_id")
+			}
+		}
+		if resp.RunID != runID {
+			t.Fatalf("continuation run_id = %q, want %q", resp.RunID, runID)
+		}
 		if resp.Blocked {
 			t.Fatalf("batch %d blocked: %s", batches+1, resp.BlockedReason)
 		}
@@ -422,8 +426,7 @@ func TestSNIAutoScanRandomTenWithoutRepeatsUntilExhaustion(t *testing.T) {
 	}
 	// A request after exhaustion is an empty, scan-free exhausted response.
 	measureBefore, resolveBefore := fixture.countMode("measure"), fixture.countMode("resolve")
-	encoded, _ := json.Marshal(map[string]any{"attempted": checked})
-	final := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, string(encoded), models.RoleAdmin))
+	final := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoContinueBody(t, runID), models.RoleAdmin))
 	if !final.Exhausted || len(final.Batch) != 0 || len(final.Attempted) != len(hosts) || final.Remaining != 0 {
 		t.Fatalf("post-exhaustion response = %+v", final)
 	}
@@ -467,7 +470,7 @@ func TestSNIAutoScanAutoDownloadsSnapshotAndRespectsGate(t *testing.T) {
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 		requestsBefore := fixture.requests()
 
-		w := callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin)
+		w := callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin)
 		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"sni_catalog_disabled"`) {
 			t.Fatalf("disabled refresh status = %d body = %s", w.Code, w.Body.String())
 		}
@@ -493,7 +496,7 @@ func TestSNIAutoScanAutoDownloadsSnapshotAndRespectsGate(t *testing.T) {
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 		requestsBefore := fixture.requests()
 
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 		if !resp.SnapshotRefreshed {
 			t.Fatalf("snapshot_refreshed = false, want true after automatic download: %+v", resp)
 		}
@@ -518,7 +521,7 @@ func TestSNIAutoScanAutoDownloadsSnapshotAndRespectsGate(t *testing.T) {
 		if err != nil || len(snapshots) != 1 || snapshots[0].EntryCount != 2 || snapshots[0].SourceURL != wantSource {
 			t.Fatalf("retained snapshot after auto download = %+v err=%v", snapshots, err)
 		}
-		second := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+		second := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 		if second.SnapshotRefreshed {
 			t.Fatal("second batch re-downloaded a retained snapshot")
 		}
@@ -535,7 +538,7 @@ func TestSNIAutoScanAutoDownloadsSnapshotAndRespectsGate(t *testing.T) {
 		scanFixture, sshAddr, signer := startScanSSHExecFixture(t, nil, scanHandler)
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 
-		w := callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin)
+		w := callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin)
 		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), `"sni_catalog_refresh_failed"`) {
 			t.Fatalf("failed automatic download status = %d body = %s", w.Code, w.Body.String())
 		}
@@ -560,8 +563,8 @@ func TestSNIAutoScanBlockedAndBudgetStates(t *testing.T) {
 	server.ID = id
 
 	t.Run("country unknown blocks without probe", func(t *testing.T) {
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
-		if !resp.Blocked || resp.BlockedReason != sniAutoBlockedCountryUnknown || resp.Country != "" {
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
+		if !resp.Blocked || resp.BlockedReason != sniAutoBlockedCountryUnknown || resp.Country != "" || resp.RunID != "" {
 			t.Fatalf("unknown-country response = %+v", resp)
 		}
 		if len(resp.Batch) != 0 || len(resp.Recommended) != 0 || len(resp.Failures) != 0 || resp.Exhausted {
@@ -569,19 +572,35 @@ func TestSNIAutoScanBlockedAndBudgetStates(t *testing.T) {
 		}
 	})
 
-	t.Run("budget reached before drawing a batch", func(t *testing.T) {
+	t.Run("budget reached server-side before drawing a batch", func(t *testing.T) {
 		fixture, sshAddr, signer := startScanSSHExecFixture(t, nil, func(command, _ string) scanExecReply {
 			return scanExecReply{stdout: scanResolveJSON(t, "11.0.0.1")}
 		})
 		scanServer := registerScanSSHServer(t, db, sshAddr, signer)
-		attempted := make([]string, 0, sniAutoMaxAttempted)
-		for i := 0; i < sniAutoMaxAttempted; i++ {
-			attempted = append(attempted, fmt.Sprintf("checked%03d.example", i))
+		hosts := make([]string, 0, sniAutoMaxAttempted+2)
+		for i := 0; i < sniAutoMaxAttempted+2; i++ {
+			hosts = append(hosts, fmt.Sprintf("budget%03d.example", i))
 		}
-		encoded, _ := json.Marshal(map[string]any{"attempted": attempted})
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, scanServer.ID, string(encoded), models.RoleAdmin))
-		if !resp.Exhausted || resp.Blocked || len(resp.Batch) != 0 || resp.Remaining != 2 {
-			t.Fatalf("budget response = %+v, want exhausted with remaining 2", resp)
+		seedSNIAutoCatalog(t, db, hosts...)
+		now := time.Now().UTC()
+		run, err := db.CreateSNIAutoScanRun(t.Context(), scanServer.ID, "ru", now)
+		if err != nil {
+			t.Fatalf("create exhausted-run fixture: %v", err)
+		}
+		for i := 0; i < sniAutoMaxBatches; i++ {
+			claim, err := db.ClaimSNIAutoScanBatch(t.Context(), scanServer.ID, run.RunID, now)
+			if err != nil || claim.Status != database.SNIAutoClaimAcquired || len(claim.Batch) != sniAutoBatchSize {
+				t.Fatalf("fixture batch %d claim = %+v err=%v", i+1, claim, err)
+			}
+			state, err := db.CommitSNIAutoScanBatch(t.Context(), run.RunID, claim.LeaseID, now)
+			if err != nil || len(state.Attempted) != (i+1)*sniAutoBatchSize {
+				t.Fatalf("fixture batch %d commit = %+v err=%v", i+1, state, err)
+			}
+		}
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, scanServer.ID, sniAutoContinueBody(t, run.RunID), models.RoleAdmin))
+		if !resp.Exhausted || resp.Blocked || len(resp.Batch) != 0 || resp.Remaining != 0 ||
+			len(resp.Attempted) != sniAutoMaxAttempted || resp.RunID != run.RunID {
+			t.Fatalf("budget response = %+v, want exhausted with 100 authoritative attempted", resp)
 		}
 		if fixture.countMode("resolve") != 0 || fixture.countMode("measure") != 0 {
 			t.Fatalf("budget-exhausted request scanned: %v", fixture.commandsSnapshot())
@@ -596,9 +615,9 @@ func TestSNIAutoScanBlockedAndBudgetStates(t *testing.T) {
 		scanSlots <- struct{}{}
 		scanSlots <- struct{}{}
 		defer func() { <-scanSlots; <-scanSlots }()
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, scanServer.ID, `{}`, models.RoleAdmin))
-		if !resp.Blocked || resp.BlockedReason != sniAutoBlockedScanBusy || len(resp.Batch) != 0 || len(resp.Attempted) != 0 {
-			t.Fatalf("busy response = %+v", resp)
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, scanServer.ID, sniAutoNewRunBody, models.RoleAdmin))
+		if !resp.Blocked || resp.BlockedReason != sniAutoBlockedScanBusy || len(resp.Batch) != 0 || len(resp.Attempted) != 0 || resp.RunID == "" {
+			t.Fatalf("busy response = %+v, want blocked with issued run id and no consumed candidates", resp)
 		}
 		if fixture.countMode("resolve") != 0 || fixture.countMode("measure") != 0 {
 			t.Fatalf("busy request still scanned: %v", fixture.commandsSnapshot())
@@ -617,19 +636,17 @@ func TestSNIAutoScanValidationAndRoles(t *testing.T) {
 	}
 	server.ID = id
 
-	tooMany := make([]string, 0, sniAutoMaxAttempted+1)
-	for i := 0; i < sniAutoMaxAttempted+1; i++ {
-		tooMany = append(tooMany, fmt.Sprintf("h%03d.example", i))
-	}
-	tooManyBody, _ := json.Marshal(map[string]any{"attempted": tooMany})
 	for name, body := range map[string]string{
-		"wrong type":         `{"attempted":"site01.example"}`,
-		"invalid hostname":   `{"attempted":["https://site01.example"]}`,
-		"ip literal":         `{"attempted":["1.2.3.4"]}`,
-		"unknown field":      `{"attempted":[],"extra":true}`,
-		"trailing json":      `{"attempted":[]} {}`,
-		"not json":           `not json`,
-		"over max attempted": string(tooManyBody),
+		"empty body":             ``,
+		"missing selector":       `{}`,
+		"both selectors":         `{"new_run":true,"run_id":"abc"}`,
+		"forged attempted only":  `{"attempted":["site01.example"]}`,
+		"attempted with new run": `{"new_run":true,"attempted":["site01.example"]}`,
+		"wrong type run_id":      `{"run_id":123}`,
+		"whitespace run_id":      `{"run_id":" forged "}`,
+		"unknown field":          `{"new_run":true,"extra":true}`,
+		"trailing json":          `{"new_run":true} {}`,
+		"not json":               `not json`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := callSNIAutoScan(t, h, server.ID, body, models.RoleAdmin)
@@ -640,13 +657,13 @@ func TestSNIAutoScanValidationAndRoles(t *testing.T) {
 	}
 
 	for _, role := range []models.UserRole{models.RoleSupport, models.RoleUser, ""} {
-		w := callSNIAutoScan(t, h, server.ID, `{}`, role)
+		w := callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, role)
 		if w.Code != http.StatusForbidden {
 			t.Errorf("role %q status = %d, want 403", role, w.Code)
 		}
 	}
 
-	w := callSNIAutoScan(t, h, 999999, `{}`, models.RoleAdmin)
+	w := callSNIAutoScan(t, h, 999999, sniAutoNewRunBody, models.RoleAdmin)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown server status = %d, want 404", w.Code)
 	}
@@ -663,24 +680,22 @@ func TestSNIAutoScanValidationAndRoles(t *testing.T) {
 		t.Fatalf("malformed server_id status = %d, want 400", bad.Code)
 	}
 
-	// Control: an empty body is accepted (no candidate checked yet) and a
-	// valid empty attempted list reaches the country-unknown block only
-	// because this fixture server is not resolvable without a geo entry.
+	// Control: a new_run request issues a server run_id and reaches the
+	// country-unknown block only because this fixture server is not resolvable
+	// without a geo entry.
 	h.sniGeoDB = sniAutoTestGeoDB()
-	resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+	resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 	if resp.Country != "ru" {
 		t.Fatalf("control request country = %q, want ru", resp.Country)
 	}
-	resp = decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{"attempted":[]}`, models.RoleAdmin))
-	if resp.Country != "ru" {
-		t.Fatalf("control attempted=[] country = %q, want ru", resp.Country)
+	if resp.RunID == "" {
+		t.Fatal("control new_run request did not issue a run_id")
 	}
 }
 
-// The automatic response echoes a normalized, deduplicated attempted set so a
-// client that submits a repeated or differently cased hostname cannot make the
-// server check it twice.
-func TestSNIAutoScanNormalizesAttemptedSet(t *testing.T) {
+// Caller-supplied attempted history is refused; only the server-issued run_id
+// advances a run, so a forged history cannot skip or extend the budget.
+func TestSNIAutoScanRejectsCallerSuppliedAttemptedHistory(t *testing.T) {
 	h, db, _ := setupTestHandlers(t)
 	h.sniGeoDB = sniAutoTestGeoDB()
 	seedSNIAutoCatalog(t, db, "site01.example", "site02.example")
@@ -694,23 +709,28 @@ func TestSNIAutoScanNormalizesAttemptedSet(t *testing.T) {
 	})
 	server := registerScanSSHServer(t, db, sshAddr, signer)
 
-	resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{"attempted":["SITE01.Example","site01.example","checked.example"]}`, models.RoleAdmin))
-	wantAttempted := []string{"checked.example", "site01.example"}
-	if len(resp.Attempted) != len(wantAttempted)+1 {
-		t.Fatalf("attempted = %v, want %v plus the drawn batch", resp.Attempted, wantAttempted)
+	first := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
+	if first.RunID == "" || len(first.Attempted) != 2 || !first.Exhausted {
+		t.Fatalf("first new-run batch = %+v, want two checked candidates and a run id", first)
 	}
-	if resp.Attempted[0] != wantAttempted[0] || resp.Attempted[1] != wantAttempted[1] {
-		t.Fatalf("attempted order = %v, want normalized set starting %v", resp.Attempted, wantAttempted)
+	resolveBefore, measureBefore := fixture.countMode("resolve"), fixture.countMode("measure")
+	for name, body := range map[string]string{
+		"forged attempted on continuation": `{"run_id":"` + first.RunID + `","attempted":["forged.example"]}`,
+		"attempted without selector":       `{"attempted":["site01.example"]}`,
+		"attempted with new run":           `{"new_run":true,"attempted":["site01.example"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := callSNIAutoScan(t, h, server.ID, body, models.RoleAdmin)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+			}
+		})
 	}
-	for _, host := range resp.Batch {
-		if host == "site01.example" {
-			t.Fatalf("batch re-checked an attempted candidate: %+v", resp)
-		}
+	if fixture.countMode("resolve") != resolveBefore || fixture.countMode("measure") != measureBefore {
+		t.Fatalf("rejected attempted history ran scan commands: %v", fixture.commandsSnapshot())
 	}
-	if len(resp.Batch) != 1 || resp.Batch[0] != "site02.example" || resp.Recommended != nil && len(resp.Recommended) != 0 {
-		t.Fatalf("batch after exclusion = %+v", resp)
-	}
-	if fixture.countMode("resolve") != 1 {
-		t.Fatalf("resolve commands = %d, want one for the only untried candidate", fixture.countMode("resolve"))
+	stored, err := db.GetSNIAutoScanRun(t.Context(), server.ID, first.RunID, time.Now().UTC())
+	if err != nil || len(stored.Attempted) != 2 {
+		t.Fatalf("stored run after rejected history = %+v err=%v, want authoritative two candidates", stored, err)
 	}
 }

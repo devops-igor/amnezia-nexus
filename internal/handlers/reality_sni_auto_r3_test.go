@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -199,7 +198,7 @@ func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 		server, scanFixture := registerSNIAutoRecommendableServer(t, db)
 
 		started := time.Now()
-		w := serveSNIAutoRoute(t, h, server.ID, `{}`, standardBudget, 0, nil)
+		w := serveSNIAutoRoute(t, h, server.ID, sniAutoNewRunBody, standardBudget, 0, nil)
 		elapsed := time.Since(started)
 		if elapsed <= standardBudget {
 			t.Fatalf("acquisition took %s, not past the standard %s route budget; the fixture no longer crosses the composed boundary", elapsed, standardBudget)
@@ -234,7 +233,7 @@ func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 
 		var routeDeadline time.Duration
 		var observed bool
-		resp := decodeSNIAutoResponse(t, serveSNIAutoRoute(t, h, server.ID, `{}`, standardBudget, 0, func(remaining time.Duration) {
+		resp := decodeSNIAutoResponse(t, serveSNIAutoRoute(t, h, server.ID, sniAutoNewRunBody, standardBudget, 0, func(remaining time.Duration) {
 			routeDeadline = remaining
 			observed = true
 		}))
@@ -267,7 +266,7 @@ func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 		h, db := setupSNIAutoRoutedHandlers(t, upstream, time.Date(2027, 2, 20, 0, 0, 0, 0, time.UTC))
 		server, scanFixture := registerSNIAutoRecommendableServer(t, db)
 
-		w := serveSNIAutoRoute(t, h, server.ID, `{}`, 0, 400*time.Millisecond, nil)
+		w := serveSNIAutoRoute(t, h, server.ID, sniAutoNewRunBody, 0, 400*time.Millisecond, nil)
 		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), `"sni_catalog_refresh_failed"`) {
 			t.Fatalf("expired acquisition status = %d body = %s", w.Code, w.Body.String())
 		}
@@ -289,7 +288,7 @@ func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 		h, db := setupSNIAutoRoutedHandlers(t, upstream, time.Date(2027, 2, 20, 0, 0, 0, 0, time.UTC))
 		server, scanFixture := registerSNIAutoRecommendableServer(t, db)
 
-		w := serveSNIAutoRoute(t, h, server.ID, `{}`, 0, 0, nil)
+		w := serveSNIAutoRoute(t, h, server.ID, sniAutoNewRunBody, 0, 0, nil)
 		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), `"sni_catalog_refresh_failed"`) {
 			t.Fatalf("refused acquisition status = %d body = %s", w.Code, w.Body.String())
 		}
@@ -317,11 +316,11 @@ func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 	}
 }
 
-// A blocked continuation that carries the caller's earlier attempted set must
-// audit the checks this request actually ran. The first batch completes with
-// ten unsuitable names and keeps the API continuation echo; once SSH is gone the
-// continuation reports blocked with batch=0 and checked=0, while the cumulative
-// caller-carried set is named separately.
+// A blocked continuation of a server-issued run must audit only the checks
+// this request actually ran. The first batch completes with ten unsuitable
+// names and persists them in the run state; once SSH is gone the
+// continuation reports blocked with batch=0 and checked=0, while the authoritative
+// cumulative attempted count is named separately.
 func TestSNIAutoScanBlockedContinuationAuditsRequestLocalChecks(t *testing.T) {
 	h, db, _ := setupTestHandlers(t)
 	h.sniGeoDB = sniAutoTestGeoDB()
@@ -345,7 +344,7 @@ func TestSNIAutoScanBlockedContinuationAuditsRequestLocalChecks(t *testing.T) {
 		firstFixture = fixture
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 		serverID = server.ID
-		first = decodeSNIAutoResponse(t, callSNIAutoScan(t, h, serverID, `{}`, models.RoleAdmin))
+		first = decodeSNIAutoResponse(t, callSNIAutoScan(t, h, serverID, sniAutoNewRunBody, models.RoleAdmin))
 		if first.Blocked || first.Exhausted || len(first.Batch) != sniAutoBatchSize ||
 			len(first.Attempted) != sniAutoBatchSize || len(first.Recommended) != 0 || len(first.Failures) != sniAutoBatchSize {
 			t.Fatalf("first batch = %+v, want ten checked unsuitable names and a continuation", first)
@@ -355,11 +354,8 @@ func TestSNIAutoScanBlockedContinuationAuditsRequestLocalChecks(t *testing.T) {
 	}
 	// The subtest cleanup closed the owned SSH listener, so the next request to
 	// the same server cannot start a batch.
-	payload, err := json.Marshal(sniAutoScanRequest{Attempted: first.Attempted})
-	if err != nil {
-		t.Fatal(err)
-	}
-	continuation := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, serverID, string(payload), models.RoleAdmin))
+	payload := sniAutoContinueBody(t, first.RunID)
+	continuation := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, serverID, payload, models.RoleAdmin))
 	if !continuation.Blocked || continuation.BlockedReason != sniAutoBlockedSSHUnavailable ||
 		len(continuation.Batch) != 0 || len(continuation.Failures) != 0 || len(continuation.Recommended) != 0 ||
 		continuation.Report != nil || continuation.Exhausted {

@@ -251,7 +251,7 @@ func TestSNIAutoWorkflowScriptContract(t *testing.T) {
 		}
 	}
 	for _, required := range []string{
-		"/api/servers/", "'sni-workflow'", "'auto-scan'", "attempted",
+		"/api/servers/", "'sni-workflow'", "'auto-scan'", "attempted", "run_id", "new_run", "run_busy",
 		"presentVlessSniReport", "resetVlessSniRunEvidence", "vlessSniRetryAction",
 		"addEventListener('click'", "sni_auto_reason_cdn", "sni_auto_exhausted",
 	} {

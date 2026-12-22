@@ -210,8 +210,8 @@ func TestSNIWorkflow_RBACAndCSRF(t *testing.T) {
 		{http.MethodGet, "/api/servers/999999/reality/sni-workflow", "", http.StatusNotFound},
 		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations", `{"domain":"example.com","permission_confirmed":true,"server_host":"198.51.100.10","host_fingerprint":""}`, http.StatusNotFound},
 		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations/revoke", `{"domain":"example.com"}`, http.StatusNotFound},
-		{http.MethodPost, "/api/servers/abc/reality/auto-scan", `{}`, http.StatusBadRequest},
-		{http.MethodPost, "/api/servers/999999/reality/auto-scan", `{}`, http.StatusNotFound},
+		{http.MethodPost, "/api/servers/abc/reality/auto-scan", `{"new_run":true}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/servers/999999/reality/auto-scan", `{"new_run":true}`, http.StatusNotFound},
 	} {
 		w := serve(newReq(tc.method, tc.path, tc.body, models.RoleAdmin, tc.method == http.MethodPost))
 		if w.Code != tc.wantCode {
@@ -236,16 +236,16 @@ func TestSNIWorkflow_RBACAndCSRF(t *testing.T) {
 		{"user", models.RoleUser, http.StatusForbidden},
 		{"support", models.RoleSupport, http.StatusForbidden},
 	} {
-		w := serve(newReq(http.MethodPost, autoURL, `{}`, tc.role, true))
+		w := serve(newReq(http.MethodPost, autoURL, `{"new_run":true}`, tc.role, true))
 		if w.Code != tc.wantCode {
 			t.Errorf("%s auto-scan status = %d, want %d (body: %s)", tc.name, w.Code, tc.wantCode, w.Body.String())
 		}
 	}
-	w = serve(newReq(http.MethodPost, autoURL, `{}`, models.RoleAdmin, false))
+	w = serve(newReq(http.MethodPost, autoURL, `{"new_run":true}`, models.RoleAdmin, false))
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "CSRF") {
 		t.Fatalf("auto-scan without CSRF status = %d body = %s", w.Code, w.Body.String())
 	}
-	w = serve(newReq(http.MethodPost, autoURL, `{}`, models.RoleAdmin, true))
+	w = serve(newReq(http.MethodPost, autoURL, `{"new_run":true}`, models.RoleAdmin, true))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"blocked":true`) ||
 		!strings.Contains(w.Body.String(), `"blocked_reason":"country_unknown"`) {
 		t.Fatalf("admin auto-scan status = %d body = %s", w.Code, w.Body.String())

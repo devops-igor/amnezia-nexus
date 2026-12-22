@@ -23,7 +23,7 @@ func TestSNIAutoRunOneClickFindsRecommendationAndSelectsExplicitly(t *testing.T)
     }
     if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
       autoCalls += 1;
-      assert.deepStrictEqual(entry.body, { attempted: [] }, 'the first batch sends an empty attempted set');
+      assert.deepStrictEqual(entry.body, { new_run: true }, 'the first batch starts a server-issued run');
       return jsonResponse(200, batchWith(
         ['ok.example', 'cdn.example'],
         [okResult('ok.example'), failedResult('cdn.example', 'ok', { compatibility: 'compatible', asn: 13335, reason: 'cdn edge' })],
@@ -109,6 +109,7 @@ func TestSNIAutoRunLoopsBatchesWithoutRepeatsAndReportsReasons(t *testing.T) {
     if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
       autoBodies.push(entry.body);
       if (autoBodies.length === 1) {
+        assert.deepStrictEqual(entry.body, { new_run: true }, 'the first batch starts a server-issued run');
         return jsonResponse(200, batchWith(
           ['cdn1.example', 'down.example'],
           [failedResult('cdn1.example', 'ok', { compatibility: 'compatible', asn: 13335 }), failedResult('down.example', 'tls_failed', { compatibility: 'transport_failure' })],
@@ -117,7 +118,8 @@ func TestSNIAutoRunLoopsBatchesWithoutRepeatsAndReportsReasons(t *testing.T) {
           { remaining: 20 }
         ));
       }
-      assert.deepStrictEqual(entry.body.attempted, ['cdn1.example', 'down.example'], 'the next batch echoes the attempted set');
+      assert.deepStrictEqual(entry.body, { run_id: 'run-1' }, 'the next batch names the server-issued run and sends no attempted history');
+      assert.strictEqual(entry.body.attempted, undefined, 'continuations never carry candidate history');
       return jsonResponse(200, batchWith(
         ['good.example', 'legacy.example'],
         [okResult('good.example'), failedResult('legacy.example', 'tls_failed', { compatibility: 'protocol_incompatible' })],
@@ -175,19 +177,18 @@ func TestSNIAutoRunExhaustionShowsSummaryAndRetriesFresh(t *testing.T) {
     if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
       autoBodies.push(entry.body);
       if (retried) {
-        assert.deepStrictEqual(entry.body, { attempted: [] }, 'Retry starts a fresh run with no attempted set');
-        return jsonResponse(200, batchWith(['fresh.example'], [okResult('fresh.example')], [], ['fresh.example'], { attempted: ['fresh.example'], remaining: 0 }));
+        assert.deepStrictEqual(entry.body, { new_run: true }, 'Retry starts a fresh server-issued run');
+        return jsonResponse(200, batchWith(['fresh.example'], [okResult('fresh.example')], [], ['fresh.example'], { run_id: 'run-2', attempted: ['fresh.example'], remaining: 0 }));
       }
       if (autoBodies.length === 1) {
+        assert.deepStrictEqual(entry.body, { new_run: true }, 'the first batch starts a server-issued run');
         const hosts = ['f1.example','f2.example','f3.example','f4.example','f5.example','f6.example','f7.example','f8.example','f9.example','f10.example'];
         return jsonResponse(200, batchWith(hosts,
           hosts.map(function(h) { return failedResult(h, 'dns_failed', { reason: 'DNS resolution failed' }); }),
           hosts.map(function(h) { return { hostname: h, reason: 'dns', detail: 'DNS resolution failed' }; }),
           [], { attempted: hosts.slice().sort(), remaining: 5 }));
       }
-      assert.deepStrictEqual(entry.body.attempted,
-        ['f1.example','f10.example','f2.example','f3.example','f4.example','f5.example','f6.example','f7.example','f8.example','f9.example'],
-        'the second batch echoes the normalized attempted set');
+      assert.deepStrictEqual(entry.body, { run_id: 'run-1' }, 'the second batch names the server-issued run without sending attempted history');
       return jsonResponse(200, batchWith(['f11.example','f12.example','f13.example','f14.example','f15.example'],
         ['f11.example','f12.example','f13.example','f14.example','f15.example'].map(function(h) {
           return failedResult(h, 'dns_failed', { reason: 'DNS resolution failed' });
@@ -407,8 +408,9 @@ func TestSNIAutoRunContinuesAfterCDNOnlyBatch(t *testing.T) {
     }
     if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
       autoCalls += 1;
-      bodies.push(entry.body.attempted.slice());
+      bodies.push(entry.body);
       if (autoCalls === 1) {
+        assert.deepStrictEqual(entry.body, { new_run: true }, 'the first batch starts a server-issued run');
         return jsonResponse(200, batchWith(
           ['cdn1.example', 'cdn2.example'],
           [
@@ -420,7 +422,7 @@ func TestSNIAutoRunContinuesAfterCDNOnlyBatch(t *testing.T) {
           { remaining: 18, exhausted: false }
         ));
       }
-      assert.deepStrictEqual(entry.body.attempted, ['cdn1.example', 'cdn2.example'], 'the next batch echoes the CDN-only attempted set');
+      assert.deepStrictEqual(entry.body, { run_id: 'run-1' }, 'the next batch names the CDN-only run without sending attempted history');
       return jsonResponse(200, batchWith(
         ['good.example'],
         [okResult('good.example')],
@@ -490,4 +492,53 @@ func TestSNIAutoRunPreCandidateBlockedUnavailablePath(t *testing.T) {
   process.exit(0);
 })().catch(function(err) { console.error((err && err.stack) || err); process.exit(1); });
 `, "AUTO_SNI_PRECANDIDATE_BLOCKED_PASS")
+}
+
+// A continuation response that names a different run id is refused whole: the
+// panel neither renders its candidates nor drops the run it already named.
+func TestSNIAutoRunRefusesMismatchedRunIdResponse(t *testing.T) {
+	runSNIWorkflowScript(t, `
+(async () => {
+  const panel = $('vlessSniPanel');
+  const autoBodies = [];
+  responder = function (entry) {
+    if (entry.method === 'GET' && entry.url === '/api/servers/42/reality/sni-workflow') {
+      return jsonResponse(200, workflowState({}));
+    }
+    if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
+      autoBodies.push(entry.body);
+      if (autoBodies.length === 1) {
+        assert.deepStrictEqual(entry.body, { new_run: true }, 'the first request starts a run');
+        return jsonResponse(200, batchWith(
+          ['cdn.example'],
+          [failedResult('cdn.example', 'ok', { compatibility: 'compatible', asn: 13335 })],
+          [{ hostname: 'cdn.example', reason: 'cdn' }],
+          [],
+          { run_id: 'run-1', attempted: ['cdn.example'], remaining: 10 }
+        ));
+      }
+      assert.deepStrictEqual(entry.body, { run_id: 'run-1' }, 'the continuation names the issued run without attempted history');
+      return jsonResponse(200, batchWith(
+        ['ok.example'],
+        [okResult('ok.example')],
+        [],
+        ['ok.example'],
+        { run_id: 'run-2', attempted: ['cdn.example', 'ok.example'], remaining: 9 }
+      ));
+    }
+    throw new Error('unexpected request ' + entry.method + ' ' + entry.url);
+  };
+
+  $('vlessScanBtn').click();
+  await until(function() { return panel.dataset.state === 'error'; }, 'a mismatched run id response is refused');
+
+  assert.strictEqual(autoBodies.length, 2, 'the continuation was attempted once');
+  assert.strictEqual($('vlessSniError').textContent, tr('sni_auto_scan_failed'), 'the response is rejected as a failed run');
+  assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-scan-item').length, 0, 'no candidate from the mismatched run is selectable');
+  assert.strictEqual($('installVlessSni').value, 'gateway.icloud.com', 'the mismatched response never writes the SNI input');
+  assert.strictEqual($('vlessSniActions').hidden, false, 'Retry is offered for a fresh run');
+  console.log('AUTO_SNI_RUN_MISMATCH_PASS');
+  process.exit(0);
+})().catch(function(err) { console.error((err && err.stack) || err); process.exit(1); });
+`, "AUTO_SNI_RUN_MISMATCH_PASS")
 }

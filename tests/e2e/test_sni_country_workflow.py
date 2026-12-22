@@ -569,7 +569,7 @@ def test_ui_automatic_run_recommends_selects_and_keeps_manual_target(
         # catalog; no per-domain authorization and no confirmation dialog.
         assert len(workflow_gets) == 1, workflow_gets
         assert len(auto_posts) == 1, auto_posts
-        assert auto_posts[0] == {"attempted": []}, auto_posts[0]
+        assert auto_posts[0] == {"new_run": True}, auto_posts[0]
         assert auth_posts == [], f"the automatic run wrote an authorization: {auth_posts}"
         expect(modal.locator("#vlessSniCountryValue")).to_have_text(COUNTRY)
         expect(modal.locator("#vlessSniSnapshotMonth")).to_have_text(country_env.seed["snapshot"])

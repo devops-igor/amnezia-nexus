@@ -136,7 +136,7 @@ function failedResult(domain, status, overrides) {
 }
 function baseBatch(overrides) {
   return Object.assign({
-    server_name: 'srv-alpha', country: 'ru', snapshot: baseSnapshot(),
+    server_name: 'srv-alpha', run_id: 'run-1', country: 'ru', snapshot: baseSnapshot(),
     snapshot_refreshed: false, blocked: false, blocked_reason: '',
     batch: [], attempted: [], batch_size: 10, max_batches: 10, max_candidates: 100,
     remaining: 0, exhausted: false, recommended: [], failures: []

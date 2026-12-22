@@ -42,7 +42,7 @@ func TestSNIAutoScanRefreshesStaleSnapshot(t *testing.T) {
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 		before := upstream.requests()
 
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 		if upstream.requests()-before != 2 {
 			t.Fatalf("stale refresh fetched %d URLs, want directory + snapshot", upstream.requests()-before)
 		}
@@ -76,7 +76,7 @@ func TestSNIAutoScanRefreshesStaleSnapshot(t *testing.T) {
 		})
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 
-		w := callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin)
+		w := callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin)
 		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), `"sni_catalog_refresh_failed"`) {
 			t.Fatalf("failed stale refresh status = %d body = %s", w.Code, w.Body.String())
 		}
@@ -110,7 +110,7 @@ func TestSNIAutoScanRefreshesStaleSnapshot(t *testing.T) {
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 		before := upstream.requests()
 
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 		if upstream.requests() != before {
 			t.Fatalf("explicit false stale flow fetched %d URLs, want none", upstream.requests()-before)
 		}
@@ -141,7 +141,7 @@ func TestSNIAutoScanRefreshesStaleSnapshot(t *testing.T) {
 		})
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 		if upstream.requests() != 0 || resp.SnapshotRefreshed {
 			t.Fatalf("fresh retained snapshot fetched %d URLs refreshed=%v, want none", upstream.requests(), resp.SnapshotRefreshed)
 		}
@@ -180,7 +180,7 @@ func TestSNIAutoScanRefreshesStaleSnapshot(t *testing.T) {
 		})
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 		if !resp.SnapshotRefreshed || resp.Snapshot == nil || resp.Snapshot.Month != "202611" || len(resp.Batch) != 2 {
 			t.Fatalf("default cold response = %+v", resp)
 		}
@@ -211,7 +211,7 @@ func TestSNIAutoScanExcludesMixedKnownCDNAddressSet(t *testing.T) {
 		})
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 		if len(resp.Recommended) != 1 || resp.Recommended[0] != "direct.example" {
 			t.Fatalf("recommended = %v, want only direct.example", resp.Recommended)
 		}
@@ -259,7 +259,7 @@ func TestSNIAutoScanExcludesMixedKnownCDNAddressSet(t *testing.T) {
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 		capture := captureAudit(t)
 
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 		if len(resp.Recommended) != 0 || !resp.Exhausted {
 			t.Fatalf("CDN-only batch = %+v, want no recommendation and exhausted", resp)
 		}
@@ -302,7 +302,7 @@ func TestSNIAutoScanPreCandidateReportsBlocked(t *testing.T) {
 		}
 		capture := captureAudit(t)
 
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, id, `{}`, models.RoleAdmin))
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, id, sniAutoNewRunBody, models.RoleAdmin))
 		if !resp.Blocked || resp.BlockedReason != sniAutoBlockedSSHUnavailable ||
 			len(resp.Batch) != 0 || len(resp.Attempted) != 0 || len(resp.Failures) != 0 ||
 			len(resp.Recommended) != 0 || resp.Report != nil || resp.Exhausted {
@@ -332,7 +332,7 @@ func TestSNIAutoScanPreCandidateReportsBlocked(t *testing.T) {
 		server := registerScanSSHServer(t, db, sshAddr, signer)
 		capture := captureAudit(t)
 
-		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, `{}`, models.RoleAdmin))
+		resp := decodeSNIAutoResponse(t, callSNIAutoScan(t, h, server.ID, sniAutoNewRunBody, models.RoleAdmin))
 		if !resp.Blocked || resp.BlockedReason != sniAutoBlockedManagedInventory ||
 			len(resp.Batch) != 0 || len(resp.Attempted) != 0 || len(resp.Failures) != 0 ||
 			len(resp.Recommended) != 0 || resp.Report != nil {

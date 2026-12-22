@@ -4,8 +4,10 @@
  * panel. One click on the opener starts the automatic run: the panel reads the
  * server's country, lets the server ensure the retained CrUX snapshot through
  * the existing licensed refresh path, and loops over bounded random batches
- * until the server reports suitable non-CDN compatible recommendations or the
- * run budget is exhausted. Each batch is scanned and classified by the existing
+ * named by the server-issued run_id until the server reports suitable non-CDN
+ * compatible recommendations or the run budget is exhausted. The server owns
+ * the run's attempted set and 10-batch / 100-candidate budget; the panel never
+ * sends candidate history. Each batch is scanned and classified by the existing
  * deployment-host scanner; the panel only renders the reported failure reasons
  * and hands the recommended rows to the existing evidence renderer. Nothing is
  * applied automatically: the operator still chooses an explicit "Use this
@@ -140,9 +142,16 @@
     // result per batch candidate, and only suitable candidates are marked
     // recommended. A response that contradicts itself is refused whole rather
     // than rendered as a partial truth.
-    function validAutoBatch(payload) {
+    function validAutoBatch(payload, expectedRunId) {
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
         if (typeof payload.server_name !== 'string') return false;
+        if (typeof payload.run_id !== 'string') return false;
+        if (expectedRunId) {
+            // A continuation may only report state for the run it named.
+            if (payload.run_id !== expectedRunId) return false;
+        } else if (!payload.blocked && payload.run_id === '') {
+            return false;
+        }
         if (typeof payload.country !== 'string' || (payload.country !== '' && !/^[a-z]{2}$/.test(payload.country))) return false;
         if (payload.snapshot !== null && payload.snapshot !== undefined && !validSnapshot(payload.snapshot)) return false;
         if (typeof payload.snapshot_refreshed !== 'boolean' || typeof payload.blocked !== 'boolean' || typeof payload.exhausted !== 'boolean') return false;
@@ -155,7 +164,15 @@
                 (payload.report === undefined || payload.report === null);
         }
         if (payload.batch.length === 0) {
-            return payload.failures.length === 0 && payload.recommended.length === 0 && payload.exhausted === true;
+            return payload.failures.length === 0 && payload.recommended.length === 0 && payload.exhausted === true &&
+                payload.attempted.length <= payload.max_candidates;
+        }
+        // The server's cumulative attempted set must include every candidate
+        // this batch reports as checked.
+        var attemptedSet = {};
+        payload.attempted.forEach(function (host) { attemptedSet[host] = true; });
+        for (var b = 0; b < payload.batch.length; b += 1) {
+            if (attemptedSet[payload.batch[b]] !== true) return false;
         }
         var report = payload.report;
         if (!report || typeof report !== 'object' || Array.isArray(report)) return false;
@@ -399,7 +416,7 @@
         if (reason === 'country_unknown') {
             setError(translate('sni_auto_country_unknown'));
             setRetryVisible(false);
-        } else if (reason === 'scan_busy') {
+        } else if (reason === 'scan_busy' || reason === 'run_busy') {
             setError(translate('sni_auto_scan_busy'));
             setRetryVisible(true);
         } else if (reason === 'measurement_unavailable') {
@@ -494,11 +511,11 @@
         });
     }
 
-    function postAutoBatch(attempted, signal) {
+    function postAutoBatch(body, signal) {
         if (!root.API || typeof root.API.post !== 'function') return Promise.reject(new Error('API client unavailable'));
         var opts = { silent: true };
         if (signal) opts.signal = signal;
-        return root.API.post(apiPath(AUTO_SCAN_SUFFIX), { attempted: attempted }, opts);
+        return root.API.post(apiPath(AUTO_SCAN_SUFFIX), body, opts);
     }
 
     async function runBatches(seq, signal, country) {
@@ -512,9 +529,10 @@
                 checked: runState.checked,
                 max_candidates: runState.maxCandidates
             }));
+            var requestBody = runState.runId === '' ? { new_run: true } : { run_id: runState.runId };
             var payload;
             try {
-                payload = await postAutoBatch(runState.attempted.slice(), signal);
+                payload = await postAutoBatch(requestBody, signal);
             } catch (err) {
                 if (seq !== runSeq) return;
                 if (err && err.name === 'AbortError') return;
@@ -523,7 +541,8 @@
                 return;
             }
             if (seq !== runSeq) return;
-            if (!validAutoBatch(payload)) { showRunError(translate('sni_auto_scan_failed'), '', true); return; }
+            if (!validAutoBatch(payload, runState.runId)) { showRunError(translate('sni_auto_scan_failed'), '', true); return; }
+            runState.runId = payload.run_id;
             if (payload.max_batches > 0) runState.batchMax = payload.max_batches;
             if (payload.max_candidates > 0) runState.maxCandidates = payload.max_candidates;
             if (payload.snapshot) renderSnapshot(payload.snapshot);
@@ -587,7 +606,7 @@
         setError('');
         hideAllSections();
         setStatus(translate('policy_panel_loading'));
-        runState = { attempted: [], batchMax: DEFAULT_MAX_BATCHES, maxCandidates: 0, checked: 0, batches: 0, counts: {}, country: '' };
+        runState = { runId: '', attempted: [], batchMax: DEFAULT_MAX_BATCHES, maxCandidates: 0, checked: 0, batches: 0, counts: {}, country: '' };
         if (typeof root.resetVlessSniRunEvidence === 'function') root.resetVlessSniRunEvidence();
         var signal = controller ? controller.signal : null;
         try {

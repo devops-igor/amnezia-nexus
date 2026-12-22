@@ -490,7 +490,7 @@ def test_ui_selection_and_manual_value_preservation_live(
     }
     hosts = [row["domain"] for row in results]
     batch_body = {
-        "server_name": "e2e-sni-verification", "country": "us", "snapshot": snapshot,
+        "server_name": "e2e-sni-verification", "run_id": "e2e-auto-run-1", "country": "us", "snapshot": snapshot,
         "snapshot_refreshed": False, "blocked": False,
         "batch": hosts, "attempted": sorted(hosts),
         "batch_size": 10, "max_batches": 10, "max_candidates": 100,
@@ -524,7 +524,7 @@ def test_ui_selection_and_manual_value_preservation_live(
         modal.locator("#vlessScanBtn").click()
         expect(panel).to_have_attribute("data-state", "ready", timeout=30_000)
         expect(modal.locator("#vlessScanRegion")).to_have_attribute("data-state", "complete")
-        assert auto_posts == [{"attempted": []}], auto_posts
+        assert auto_posts == [{"new_run": True}], auto_posts
         expect(modal.locator("#vlessScanRunBtn")).to_have_count(0)
         expect(sni_input).to_have_value("gateway.icloud.com")
         expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(2)

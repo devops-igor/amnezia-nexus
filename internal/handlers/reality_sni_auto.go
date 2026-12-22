@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
-	"slices"
 	"strings"
+	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
@@ -19,27 +21,34 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/snicatalog"
 )
 
-// The automatic Find Best SNIs run: one request checks one random batch of
-// retained-country CrUX candidates and reports the batch's recommendations and
-// per-candidate failure reasons. The caller repeats the request, echoing the
-// returned attempted hostnames, until a suitable non-CDN compatible candidate
-// is found or the bounded budget is exhausted. The operator's click is the
-// authorization for the run; nothing below writes a per-domain grant, changes
-// a server's SNI target or probes anything outside the selected batch.
+// The automatic Find Best SNIs run: the server issues an opaque run_id and
+// persists each run's attempted hostname set and checked-batch count. One
+// request checks one random server-drawn batch of retained-country CrUX
+// candidates and reports the batch's recommendations and per-candidate
+// failure reasons. The panel echoes only the run_id; the server derives the
+// remaining budget and next random batch from its own stored state, never from
+// caller-supplied history, and caps a run at 10 checked batches / 100 distinct
+// candidates. A blocked or failed-before-check request releases its reserved
+// batch, so only a successfully scanned batch consumes budget. The operator's
+// click is the authorization for the run; nothing below writes a per-domain
+// grant, changes a server's SNI target or probes anything outside the selected
+// batch.
 const (
-	sniAutoBatchSize  = 10
-	sniAutoMaxBatches = 10
+	sniAutoBatchSize  = models.SNIAutoBatchSize
+	sniAutoMaxBatches = models.SNIAutoMaxBatches
 	// sniAutoMaxAttempted is the whole-run budget in candidates: at most
 	// sniAutoMaxBatches batches of sniAutoBatchSize candidates.
-	sniAutoMaxAttempted = sniAutoBatchSize * sniAutoMaxBatches
-	// A request carries at most sniAutoMaxAttempted hostnames of up to 253
-	// bytes, plus the JSON envelope.
+	sniAutoMaxAttempted = models.SNIAutoMaxCandidates
+	// A run request carries only a run_id or new_run flag, with a bounded body.
 	sniAutoMaxBody = 40 * 1024
 	// A batch request may download one catalog snapshot (up to 90s) and then
 	// scan one bounded batch (up to 60s). The route context budget derives from
 	// the same work budget (middleware.SNIAutoScanRequestTimeout) so the route
 	// can never clip the handler below it.
 	sniAutoTimeout = middleware.SNIAutoScanWorkTimeout
+	// Reservation release/commit runs under its own bounded context so a
+	// canceled request can still release or record its batch.
+	sniAutoRunStateTimeout = 5 * time.Second
 )
 
 // Per-candidate failure vocabulary reported for a checked batch. Every scan
@@ -65,10 +74,17 @@ const (
 	sniAutoBlockedSSHUnavailable     = "ssh_unavailable"
 	sniAutoBlockedManagedInventory   = "managed_inventory_unavailable"
 	sniAutoBlockedScanFailed         = "scan_failed"
+	// sniAutoBlockedRunBusy reports another continuation already holds the
+	// run's batch reservation; nothing was drawn or consumed.
+	sniAutoBlockedRunBusy = "run_busy"
 )
 
 type sniAutoScanRequest struct {
-	Attempted []string `json:"attempted"`
+	// RunID names a server-issued automatic run to continue. NewRun starts a
+	// fresh server-issued run instead. Caller-supplied attempted history is
+	// not accepted; the server owns the run's attempted set.
+	RunID  string `json:"run_id"`
+	NewRun bool   `json:"new_run"`
 }
 
 // sniAutoBatchFailure names why one checked candidate is not suitable.
@@ -83,6 +99,10 @@ type sniAutoBatchFailure struct {
 // failures. Blocked responses carry no batch and no report.
 type sniAutoScanResponse struct {
 	ServerName string `json:"server_name"`
+	// RunID is the opaque server-issued identifier of this automatic run.
+	// Continuations send it back unchanged; blocked-before-run responses carry
+	// an empty id because no run state was created.
+	RunID string `json:"run_id"`
 	// ServerID is internal only: it names the audited server row without
 	// adding a field the panel does not need.
 	ServerID          int64                         `json:"-"`
@@ -93,8 +113,8 @@ type sniAutoScanResponse struct {
 	BlockedReason     string                        `json:"blocked_reason,omitempty"`
 	HostCapability    *scanner.HostCapabilityReport `json:"host_capability,omitempty"`
 	Batch             []string                      `json:"batch"`
-	// Attempted is the caller's attempted set plus this batch, sorted, for
-	// the next request to echo back.
+	// Attempted is the server-persisted cumulative set of candidates checked
+	// in this run (sorted), echoed for display; continuations never send it.
 	Attempted     []string              `json:"attempted"`
 	BatchSize     int                   `json:"batch_size"`
 	MaxBatches    int                   `json:"max_batches"`
@@ -107,61 +127,46 @@ type sniAutoScanResponse struct {
 }
 
 // AutoScanRealitySNIBatchHandler handles
-// POST /api/servers/{server_id}/reality/auto-scan {attempted: [...]}.
+// POST /api/servers/{server_id}/reality/auto-scan with either
+// {new_run: true} to start a server-issued automatic run or {run_id: "..."} to
+// continue one.
 //
 // After the server's country is known it ensures the retained country CrUX
 // snapshot through the existing licensed refresh path (downloading when the
 // snapshot is missing or stale and the refresh source is enabled; an explicit
-// false disables downloads and still refuses a missing snapshot), draws one
-// random batch of up to sniAutoBatchSize candidates from that snapshot without
-// repeating any hostname in attempted, scans them through the existing
-// deployment-host scanner and reports every candidate's failure reason plus
-// the suitable non-CDN compatible recommendations. Any known CDN address in a
-// candidate's complete resolved set makes it unsuitable automatically. A scan
-// that ends before measuring any drawn candidate is reported blocked. Each
-// request is bounded to one batch; the caller carries the attempted set and
-// stops when a recommendation is returned or the run is exhausted.
+// false disables downloads and still refuses a missing snapshot). A new run is
+// persisted server-side with a fresh opaque run_id; a continuation is validated
+// against that server's stored run before any catalog acquisition or probe.
+// The server then reserves one random batch of up to sniAutoBatchSize
+// candidates from the retained catalog excluding the run's own persisted
+// attempted set, scans them through the existing deployment-host scanner and
+// reports every candidate's failure reason plus the suitable non-CDN
+// compatible recommendations. Any known CDN address in a candidate's complete
+// resolved set makes it unsuitable automatically. A scan that ends before
+// measuring any drawn candidate releases its reservation and is reported
+// blocked without consuming budget. The server caps a run at 10 checked batches
+// / 100 distinct candidates; the panel continues with the returned run_id until
+// a recommendation is returned or the run is exhausted.
 func (h *Handlers) AutoScanRealitySNIBatchHandler(w http.ResponseWriter, r *http.Request) {
-	if !h.requireSNICatalogAdmin(w, r) {
+	serverID, ok := h.sniAutoRequireAdminAndServerID(w, r)
+	if !ok {
 		return
 	}
-	serverID, err := parseServerID(r)
-	if err != nil {
-		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
-		return
-	}
-	attempted, ok := h.decodeSNIAutoScanRequest(w, r)
+	req, ok := h.decodeSNIAutoScanRequest(w, r)
 	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), sniAutoTimeout)
 	defer cancel()
-	server, err := h.db.GetServer(ctx, serverID)
-	if err != nil || server == nil {
-		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
+	server, profile, ok := h.sniAutoLoadServerForScan(ctx, w, serverID)
+	if !ok {
 		return
 	}
-	profile, supported := scanEngineProfile(server)
-	if !supported {
-		h.refuseUnsupportedEngineProfile(w, profile)
+	response := newSNIAutoScanResponse(server, h.sniWorkflowServerCountry(server))
+	if !h.sniAutoValidateContinuation(ctx, w, server.ID, req, &response) {
 		return
 	}
-	response := sniAutoScanResponse{
-		ServerName:    server.Name,
-		ServerID:      server.ID,
-		Country:       h.sniWorkflowServerCountry(server),
-		Attempted:     attempted,
-		Batch:         []string{},
-		BatchSize:     sniAutoBatchSize,
-		MaxBatches:    sniAutoMaxBatches,
-		MaxCandidates: sniAutoMaxAttempted,
-		Recommended:   []string{},
-		Failures:      []sniAutoBatchFailure{},
-	}
-	if response.Country == "" {
-		response.Blocked = true
-		response.BlockedReason = sniAutoBlockedCountryUnknown
-		h.writeSNIAutoScanResponse(w, r, response)
+	if h.sniAutoBlockUnknownCountry(w, r, &response) {
 		return
 	}
 	snapshot, refreshed, ensured := h.sniAutoEnsureCountrySnapshot(w, r, ctx, server.ID, response.Country)
@@ -170,12 +175,100 @@ func (h *Handlers) AutoScanRealitySNIBatchHandler(w http.ResponseWriter, r *http
 	}
 	response.Snapshot = h.sniWorkflowSnapshotView(*snapshot)
 	response.SnapshotRefreshed = refreshed
-	h.runSNIAutoBatch(ctx, w, r, server, profile, &response)
+	runID, ok := h.sniAutoStartRunIfRequested(ctx, w, server.ID, req, &response)
+	if !ok {
+		return
+	}
+	h.runSNIAutoBatch(ctx, w, r, server, profile, &response, runID)
 }
 
-// runSNIAutoBatch draws and scans one random batch, filling response and
-// writing it. It acquires the shared scan slot before drawing candidates, so
-// a busy panel leaves the caller's attempted set and budget untouched.
+func (h *Handlers) sniAutoRequireAdminAndServerID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	if !h.requireSNICatalogAdmin(w, r) {
+		return 0, false
+	}
+	serverID, err := parseServerID(r)
+	if err != nil {
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
+		return 0, false
+	}
+	return serverID, true
+}
+
+func (h *Handlers) sniAutoLoadServerForScan(ctx context.Context, w http.ResponseWriter, serverID int64) (*models.Server, string, bool) {
+	server, err := h.db.GetServer(ctx, serverID)
+	if err != nil || server == nil {
+		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
+		return nil, "", false
+	}
+	profile, supported := scanEngineProfile(server)
+	if !supported {
+		h.refuseUnsupportedEngineProfile(w, profile)
+		return nil, "", false
+	}
+	return server, profile, true
+}
+
+func newSNIAutoScanResponse(server *models.Server, country string) sniAutoScanResponse {
+	return sniAutoScanResponse{
+		ServerName:    server.Name,
+		ServerID:      server.ID,
+		Country:       country,
+		Attempted:     []string{},
+		Batch:         []string{},
+		BatchSize:     sniAutoBatchSize,
+		MaxBatches:    sniAutoMaxBatches,
+		MaxCandidates: sniAutoMaxAttempted,
+		Recommended:   []string{},
+		Failures:      []sniAutoBatchFailure{},
+	}
+}
+
+func (h *Handlers) sniAutoValidateContinuation(ctx context.Context, w http.ResponseWriter, serverID int64, req sniAutoScanRequest, response *sniAutoScanResponse) bool {
+	if req.NewRun {
+		return true
+	}
+	run, err := h.db.GetSNIAutoScanRun(ctx, serverID, req.RunID, h.sniCatalogEvaluatedAt())
+	if err != nil {
+		h.writeSNIAutoRunStateError(w, err, "Failed to read automatic run state")
+		return false
+	}
+	if strings.TrimSpace(run.Country) != response.Country {
+		h.JSONError(w, http.StatusConflict, "sni_auto_run_invalid", "Automatic run no longer matches this server's country")
+		return false
+	}
+	response.RunID = run.RunID
+	response.Attempted = run.Attempted
+	return true
+}
+
+func (h *Handlers) sniAutoBlockUnknownCountry(w http.ResponseWriter, r *http.Request, response *sniAutoScanResponse) bool {
+	if response.Country != "" {
+		return false
+	}
+	response.Blocked = true
+	response.BlockedReason = sniAutoBlockedCountryUnknown
+	h.writeSNIAutoScanResponse(w, r, *response)
+	return true
+}
+
+func (h *Handlers) sniAutoStartRunIfRequested(ctx context.Context, w http.ResponseWriter, serverID int64, req sniAutoScanRequest, response *sniAutoScanResponse) (string, bool) {
+	if !req.NewRun {
+		return response.RunID, true
+	}
+	run, err := h.db.CreateSNIAutoScanRun(ctx, serverID, response.Country, h.sniCatalogEvaluatedAt())
+	if err != nil {
+		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to start automatic run")
+		return "", false
+	}
+	response.RunID = run.RunID
+	response.Attempted = run.Attempted
+	return run.RunID, true
+}
+
+// runSNIAutoBatch reserves and scans one random batch from the persisted run
+// state, filling response and writing it. It acquires the shared scan slot
+// before claiming, so a busy panel leaves the run's reservation and budget
+// untouched.
 func (h *Handlers) runSNIAutoBatch(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -183,10 +276,8 @@ func (h *Handlers) runSNIAutoBatch(
 	server *models.Server,
 	profile string,
 	response *sniAutoScanResponse,
+	runID string,
 ) {
-	if h.writeSNIAutoBudgetExhausted(ctx, w, r, response) {
-		return
-	}
 	if server.ProviderAbsent() {
 		h.writeSNIAutoBlocked(w, r, response, sniAutoBlockedProviderAbsent)
 		return
@@ -197,28 +288,60 @@ func (h *Handlers) runSNIAutoBatch(
 		return
 	}
 	defer release()
-	selected, available, sampled := h.sampleSNIAutoCandidates(ctx, w, response)
-	if !sampled {
+
+	claim, err := h.db.ClaimSNIAutoScanBatch(ctx, server.ID, runID, h.sniCatalogEvaluatedAt())
+	if err != nil {
+		h.writeSNIAutoRunStateError(w, err, "Failed to reserve the automatic batch")
 		return
 	}
-	if len(selected) == 0 {
-		response.Exhausted = true
-		h.writeSNIAutoScanResponse(w, r, *response)
+	if !h.sniAutoHandleClaimStatus(w, r, response, claim) {
 		return
 	}
-	batch, inventory, prepared := h.sniAutoPrepareInventory(w, selected)
-	if !prepared {
+	response.Attempted = claim.Attempted
+	response.Remaining = claim.PreviousRemaining
+	response.Exhausted = false
+
+	batch, inventory, err := prepareSNIAutoInventory(claim.Batch)
+	if err != nil {
+		h.releaseSNIAutoRunClaim(ctx, claim)
+		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to prepare scan candidates")
 		return
 	}
-	h.runSNIAutoMeasuredBatch(ctx, w, r, server, profile, response, batch, inventory, available)
+	h.runSNIAutoMeasuredBatch(ctx, w, r, server, profile, response, claim, batch, inventory)
 }
 
-// runSNIAutoMeasuredBatch measures one prepared batch and writes the resulting
+// sniAutoHandleClaimStatus answers non-acquired claim outcomes and reports
+// whether the caller should continue scanning the acquired batch.
+func (h *Handlers) sniAutoHandleClaimStatus(w http.ResponseWriter, r *http.Request, response *sniAutoScanResponse, claim database.SNIAutoBatchClaim) bool {
+	switch claim.Status {
+	case database.SNIAutoClaimBusy:
+		response.Attempted = claim.Attempted
+		response.Remaining = claim.Remaining
+		response.Exhausted = claim.Exhausted
+		h.writeSNIAutoBlocked(w, r, response, sniAutoBlockedRunBusy)
+		return false
+	case database.SNIAutoClaimExhausted:
+		response.Attempted = claim.Attempted
+		response.Remaining = claim.Remaining
+		response.Exhausted = true
+		h.writeSNIAutoScanResponse(w, r, *response)
+		return false
+	case database.SNIAutoClaimAcquired:
+		return true
+	default:
+		h.writeSNIAutoRunStateError(w, errors.New("sni auto run: unexpected claim status"), "Failed to reserve the automatic batch")
+		return false
+	}
+}
+
+// runSNIAutoMeasuredBatch measures one reserved batch and writes the resulting
 // response. The selected batch is the whole authorized inventory of this scan:
 // an automatic run authorizes its own bounded batch instead of per-domain
 // grants, and the scanner still enforces its destination, probe and resource
-// limits. A scan that fails before any candidate row exists is reported
-// blocked instead of counting the drawn hostnames as checked.
+// limits. A scan that fails before any candidate row exists releases the
+// reservation and is reported blocked, so the drawn hostnames consume no
+// budget. Only a successfully checked batch is committed to the server-side
+// run state.
 func (h *Handlers) runSNIAutoMeasuredBatch(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -226,55 +349,73 @@ func (h *Handlers) runSNIAutoMeasuredBatch(
 	server *models.Server,
 	profile string,
 	response *sniAutoScanResponse,
+	claim database.SNIAutoBatchClaim,
 	batch []string,
 	inventory scanner.TargetInventory,
-	available int,
 ) {
 	authorization := scanAuthorizationSet{domains: batch, global: batch}
 	opts := scanner.ScannerOptions{Inventory: inventory, EngineProfile: profile}
 	report, capability, _, err := h.measureRealityScanWithCapability(ctx, server, opts, authorization)
 	response.HostCapability = capability
-	if blockedReason := sniAutoScanBlockedReason(err); blockedReason != "" {
+	blockedReason := sniAutoScanBlockedReason(err)
+	if blockedReason == "" {
+		blockedReason = sniAutoPreCandidateReportReason(report)
+		if blockedReason != "" && response.HostCapability == nil && report != nil {
+			response.HostCapability = report.HostCapability
+		}
+	}
+	if blockedReason != "" {
+		h.releaseSNIAutoRunClaim(ctx, claim)
+		response.Batch = []string{}
+		response.Attempted = claim.Attempted
+		response.Remaining = claim.PreviousRemaining
+		response.Exhausted = false
 		h.writeSNIAutoBlocked(w, r, response, blockedReason)
 		return
 	}
-	if blockedReason := sniAutoPreCandidateReportReason(report); blockedReason != "" {
-		if response.HostCapability == nil && report != nil {
-			response.HostCapability = report.HostCapability
-		}
-		h.writeSNIAutoBlocked(w, r, response, blockedReason)
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sniAutoRunStateTimeout)
+	defer cancel()
+	state, err := h.db.CommitSNIAutoScanBatch(commitCtx, claim.RunID, claim.LeaseID, h.sniCatalogEvaluatedAt())
+	if err != nil {
+		h.releaseSNIAutoRunClaim(ctx, claim)
+		h.writeSNIAutoRunStateError(w, err, "Failed to record the checked automatic batch")
 		return
 	}
 	response.Batch = batch
-	response.Attempted = mergeSNIAutoAttempted(response.Attempted, batch)
-	response.Remaining = max(available-len(batch), 0)
-	response.Exhausted = response.Remaining == 0 || len(response.Attempted) >= sniAutoMaxAttempted
+	response.Attempted = state.Attempted
+	response.Remaining = state.Remaining
+	response.Exhausted = state.Exhausted
 	response.Recommended, response.Failures = classifySNIAutoReport(report)
 	response.Report = report
 	h.writeSNIAutoScanResponse(w, r, *response)
 }
 
-// writeSNIAutoBudgetExhausted answers a caller whose attempted set already
-// reached the whole-run budget without drawing or probing anything. It reports
-// whether it handled the request.
-func (h *Handlers) writeSNIAutoBudgetExhausted(
-	ctx context.Context,
-	w http.ResponseWriter,
-	r *http.Request,
-	response *sniAutoScanResponse,
-) bool {
-	if len(response.Attempted) < sniAutoMaxAttempted {
-		return false
+// releaseSNIAutoRunClaim rolls back an uncommitted batch reservation under its
+// own bounded context, so a canceled or blocked request cannot leave budget
+// consumed. Release only acts for the matching lease; a late release after a
+// commit or a superseded lease is a safe no-op.
+func (h *Handlers) releaseSNIAutoRunClaim(ctx context.Context, claim database.SNIAutoBatchClaim) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sniAutoRunStateTimeout)
+	defer cancel()
+	if err := h.db.ReleaseSNIAutoScanBatch(releaseCtx, claim.RunID, claim.LeaseID); err != nil {
+		slog.Error("Failed to release automatic SNI run batch reservation",
+			"run_id", claim.RunID, "err", err)
 	}
-	_, available, err := h.db.SampleSNICountryCatalogCandidates(ctx, response.Country, response.Attempted, 0)
-	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read SNI catalog candidates")
-		return true
+}
+
+// writeSNIAutoRunStateError answers a persisted automatic run state failure
+// with a safe typed response.
+func (h *Handlers) writeSNIAutoRunStateError(w http.ResponseWriter, err error, fallbackDetail string) {
+	switch {
+	case errors.Is(err, database.ErrSNIAutoRunNotFound):
+		h.JSONError(w, http.StatusNotFound, "sni_auto_run_not_found", "Automatic run was not found for this server")
+	case errors.Is(err, database.ErrSNIAutoRunExpired):
+		h.JSONError(w, http.StatusGone, "sni_auto_run_expired", "Automatic run expired; start a new run")
+	case errors.Is(err, database.ErrSNIAutoRunLeaseLost):
+		h.JSONError(w, http.StatusConflict, "sni_auto_run_conflict", "Automatic run changed while this batch was being recorded")
+	default:
+		h.JSONError(w, http.StatusInternalServerError, "database_error", fallbackDetail)
 	}
-	response.Remaining = available
-	response.Exhausted = true
-	h.writeSNIAutoScanResponse(w, r, *response)
-	return true
 }
 
 // sniAutoAcquireScanSlot takes one shared scan slot without queueing, so a
@@ -288,36 +429,18 @@ func sniAutoAcquireScanSlot() (func(), bool) {
 	}
 }
 
-// sampleSNIAutoCandidates draws the next random batch. A database failure is
-// answered here and reports false.
-func (h *Handlers) sampleSNIAutoCandidates(
-	ctx context.Context,
-	w http.ResponseWriter,
-	response *sniAutoScanResponse,
-) ([]string, int, bool) {
-	selected, available, err := h.db.SampleSNICountryCatalogCandidates(ctx, response.Country, response.Attempted, sniAutoBatchSize)
-	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read SNI catalog candidates")
-		return nil, 0, false
-	}
-	return selected, available, true
-}
-
-// sniAutoPrepareInventory normalizes the sampled hostnames and admits exactly
-// that bounded batch as this scan's inventory. A failure is answered here and
-// reports false.
-func (h *Handlers) sniAutoPrepareInventory(w http.ResponseWriter, selected []string) ([]string, scanner.TargetInventory, bool) {
+// prepareSNIAutoInventory normalizes the reserved hostnames and admits exactly
+// that bounded batch as this scan's inventory.
+func prepareSNIAutoInventory(selected []string) ([]string, scanner.TargetInventory, error) {
 	batch, err := scanner.NormalizedAuthorizedTargets(selected)
 	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to prepare scan candidates")
-		return nil, scanner.TargetInventory{}, false
+		return nil, scanner.TargetInventory{}, err
 	}
 	inventory, err := scanner.AdmitTargets(batch, nil)
 	if err != nil {
-		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to prepare scan candidates")
-		return nil, scanner.TargetInventory{}, false
+		return nil, scanner.TargetInventory{}, err
 	}
-	return batch, inventory, true
+	return batch, inventory, nil
 }
 
 // writeSNIAutoBlocked answers one blocked state and writes the response.
@@ -423,42 +546,36 @@ func (h *Handlers) sniAutoEnsureCountrySnapshot(
 	return &snapshot, true, true
 }
 
-// decodeSNIAutoScanRequest reads the bounded attempted set. An absent or empty
-// body means no candidate has been checked yet. Every hostname must be a valid
-// DNS hostname; duplicates are collapsed and the set is sorted so the echoed
-// attempted set is deterministic.
-func (h *Handlers) decodeSNIAutoScanRequest(w http.ResponseWriter, r *http.Request) ([]string, bool) {
-	req := sniAutoScanRequest{Attempted: []string{}}
-	if r.Body != nil && r.Body != http.NoBody {
-		parsed, ok := h.readSNIAutoScanBody(w, r)
-		if !ok {
-			return nil, false
-		}
-		req = parsed
+// decodeSNIAutoScanRequest reads the bounded run selector: either new_run to
+// start a fresh server-issued automatic run or a non-empty run_id to continue
+// one. Caller-supplied attempted history and any other unknown field are
+// rejected, so the server's stored state is the sole budget authority.
+func (h *Handlers) decodeSNIAutoScanRequest(w http.ResponseWriter, r *http.Request) (sniAutoScanRequest, bool) {
+	body, ok := h.readSNIAutoScanRequestBody(w, r)
+	if !ok {
+		return sniAutoScanRequest{}, false
 	}
-	normalized, err := normalizeSNIAttempted(req.Attempted)
-	if err != nil {
-		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", err.Error())
-		return nil, false
-	}
-	return normalized, true
+	return h.parseSNIAutoScanRequestBody(w, body)
 }
 
-// readSNIAutoScanBody reads and strictly decodes the bounded request body. A
-// failure is answered here and reports false.
-func (h *Handlers) readSNIAutoScanBody(w http.ResponseWriter, r *http.Request) (sniAutoScanRequest, bool) {
+func (h *Handlers) readSNIAutoScanRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, sniAutoMaxBody))
-	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooLarge):
-		h.JSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body is too large")
-		return sniAutoScanRequest{}, false
-	case err != nil:
-		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid request body")
-		return sniAutoScanRequest{}, false
+	if err == nil {
+		return body, true
 	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		h.JSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body is too large")
+		return nil, false
+	}
+	h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid request body")
+	return nil, false
+}
+
+func (h *Handlers) parseSNIAutoScanRequestBody(w http.ResponseWriter, body []byte) (sniAutoScanRequest, bool) {
 	if len(bytes.TrimSpace(body)) == 0 {
-		return sniAutoScanRequest{Attempted: []string{}}, true
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "run_id is required to continue an automatic run; set new_run to start one")
+		return sniAutoScanRequest{}, false
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
@@ -467,47 +584,31 @@ func (h *Handlers) readSNIAutoScanBody(w http.ResponseWriter, r *http.Request) (
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid request body")
 		return sniAutoScanRequest{}, false
 	}
-	if req.Attempted == nil {
-		req.Attempted = []string{}
+	if err := validateSNIAutoScanSelector(req); err != nil {
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", err.Error())
+		return sniAutoScanRequest{}, false
 	}
 	return req, true
 }
 
+func validateSNIAutoScanSelector(req sniAutoScanRequest) error {
+	switch {
+	case req.NewRun:
+		if req.RunID != "" {
+			return errors.New("run_id and new_run cannot be combined")
+		}
+		return nil
+	case req.RunID == "":
+		return errors.New("run_id is required to continue an automatic run; set new_run to start one")
+	case len(req.RunID) > 128 || strings.TrimSpace(req.RunID) != req.RunID:
+		return errors.New("run_id is invalid")
+	default:
+		return nil
+	}
+}
+
 func decodesToEOF(decoder *json.Decoder) bool {
 	return errors.Is(decoder.Decode(new(any)), io.EOF)
-}
-
-// normalizeSNIAttempted validates, de-duplicates and sorts one requested
-// attempted set so the echoed set is deterministic.
-func normalizeSNIAttempted(raw []string) ([]string, error) {
-	if len(raw) > sniAutoMaxAttempted {
-		return nil, errors.New("attempted carries more hostnames than one automatic run may check")
-	}
-	attempted := make([]string, 0, len(raw))
-	for _, entry := range raw {
-		name, err := snicatalog.NormalizeHostname(entry)
-		if err != nil {
-			return nil, errors.New("attempted must carry valid DNS hostnames")
-		}
-		if !slices.Contains(attempted, name) {
-			attempted = append(attempted, name)
-		}
-	}
-	slices.Sort(attempted)
-	return attempted, nil
-}
-
-// mergeSNIAutoAttempted returns the sorted union of the attempted set and the
-// drawn batch.
-func mergeSNIAutoAttempted(attempted, batch []string) []string {
-	merged := append([]string{}, attempted...)
-	for _, hostname := range batch {
-		if !slices.Contains(merged, hostname) {
-			merged = append(merged, hostname)
-		}
-	}
-	slices.Sort(merged)
-	return merged
 }
 
 // The automatic finder's failure vocabulary as data: one table per scan
@@ -654,7 +755,8 @@ func classifySNIAutoReport(report *scanner.ScanReport) ([]string, []sniAutoBatch
 // writeSNIAutoScanResponse audits the batch attempt and writes the response.
 // checked counts only candidates this request measured (the accepted batch), so
 // every blocked or scan-free request audits zero; attempted separately reports
-// the cumulative caller-carried set the response echoes back.
+// the authoritative server-persisted attempted count for the run (not
+// caller-supplied history).
 func (h *Handlers) writeSNIAutoScanResponse(w http.ResponseWriter, r *http.Request, response sniAutoScanResponse) {
 	h.audit(r, "server.reality_sni_auto_scan", map[string]any{
 		"server_id":      response.ServerID,
