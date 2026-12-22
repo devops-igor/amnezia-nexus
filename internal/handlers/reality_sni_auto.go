@@ -10,11 +10,11 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/geodb"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray/scanner"
+	"github.com/devops-igor/amnezia-nexus/internal/middleware"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/snicatalog"
 )
@@ -36,8 +36,10 @@ const (
 	// bytes, plus the JSON envelope.
 	sniAutoMaxBody = 40 * 1024
 	// A batch request may download one catalog snapshot (up to 90s) and then
-	// scan one bounded batch (up to 60s) inside the router's write timeout.
-	sniAutoTimeout = 3 * time.Minute
+	// scan one bounded batch (up to 60s). The route context budget derives from
+	// the same work budget (middleware.SNIAutoScanRequestTimeout) so the route
+	// can never clip the handler below it.
+	sniAutoTimeout = middleware.SNIAutoScanWorkTimeout
 )
 
 // Per-candidate failure vocabulary reported for a checked batch. Every scan
@@ -650,6 +652,9 @@ func classifySNIAutoReport(report *scanner.ScanReport) ([]string, []sniAutoBatch
 }
 
 // writeSNIAutoScanResponse audits the batch attempt and writes the response.
+// checked counts only candidates this request measured (the accepted batch), so
+// every blocked or scan-free request audits zero; attempted separately reports
+// the cumulative caller-carried set the response echoes back.
 func (h *Handlers) writeSNIAutoScanResponse(w http.ResponseWriter, r *http.Request, response sniAutoScanResponse) {
 	h.audit(r, "server.reality_sni_auto_scan", map[string]any{
 		"server_id":      response.ServerID,
@@ -657,7 +662,8 @@ func (h *Handlers) writeSNIAutoScanResponse(w http.ResponseWriter, r *http.Reque
 		"blocked":        response.Blocked,
 		"blocked_reason": response.BlockedReason,
 		"batch":          len(response.Batch),
-		"checked":        len(response.Attempted),
+		"checked":        len(response.Batch),
+		"attempted":      len(response.Attempted),
 		"recommended":    len(response.Recommended),
 		"failures":       len(response.Failures),
 		"exhausted":      response.Exhausted,
