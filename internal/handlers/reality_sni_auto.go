@@ -30,9 +30,9 @@ import (
 // remaining budget and next random batch from its own stored state, never from
 // caller-supplied history, and caps a run at 10 checked batches / 100 distinct
 // candidates. A blocked or failed-before-check request releases its reserved
-// batch, so only a successfully scanned batch consumes budget; once a scan may
-// have checked its candidates, the durable reservation is never refunded even
-// if its accounting write fails. The operator's
+// batch, so a request that did no candidate work consumes no budget; once a
+// scan may have checked its candidates, the durable reservation stays spent
+// even if its accounting write fails or its lease expires. The operator's
 // click is the authorization for the run; nothing below writes a per-domain
 // grant, changes a server's SNI target or probes anything outside the selected
 // batch.

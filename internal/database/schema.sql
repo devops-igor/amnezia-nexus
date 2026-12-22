@@ -319,10 +319,14 @@ CREATE INDEX IF NOT EXISTS idx_sni_catalog_entries_hostname ON sni_catalog_entri
 -- One row per administrator-started automatic run. The server issues the
 -- opaque run_id and owns the attempted hostname set and checked-batch count,
 -- so continuation requests only name the run and cannot extend its budget.
--- A lease reserves the drawn batch while it is being scanned; a failed or
--- expired lease rolls the reservation back, so blocked or unmeasured requests
--- consume no budget. Unused runs expire after SNIAutoRunTTL and are pruned on
--- run creation/claim, with active runs per server capped by the database layer.
+-- A lease reserves the drawn batch while it is being scanned. Only an explicit
+-- pre-check or no-work release may refund the reservation; uncertain or
+-- post-start failures and expired leases keep it spent (an expired lease is
+-- sealed as a checked batch whose reserved names stay attempted). Unused runs
+-- expire after SNIAutoRunTTL and are pruned on run creation/claim; at most five
+-- runs are retained per server, and a new run is refused with a typed limit
+-- error (HTTP 429) while five retained runs still hold unexpired lease
+-- protection.
 CREATE TABLE IF NOT EXISTS sni_auto_scan_runs (
     run_id TEXT PRIMARY KEY,
     server_id INTEGER NOT NULL,
