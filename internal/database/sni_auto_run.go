@@ -22,6 +22,10 @@ var (
 	ErrSNIAutoRunNotFound  = errors.New("sni auto run: not found")
 	ErrSNIAutoRunExpired   = errors.New("sni auto run: expired")
 	ErrSNIAutoRunLeaseLost = errors.New("sni auto run: lease lost")
+	// ErrSNIAutoRunLimit reports that this server already retains the
+	// maximum number of run records whose leases or unused state cannot be
+	// pruned safely, so a new run is refused instead of retained past it.
+	ErrSNIAutoRunLimit = errors.New("sni auto run: retained run limit reached")
 )
 
 // SNIAutoClaimStatus reports how one continuation attempt was answered.
@@ -86,7 +90,10 @@ type sniAutoRunQuerier interface {
 
 // CreateSNIAutoScanRun issues one new opaque run identifier and persists its
 // empty server-owned state. Unused rows past SNIAutoRunTTL are pruned together
-// with the oldest inactive rows of this server so abandoned runs stay bounded.
+// with the oldest safely prunable rows of this server; admission is refused
+// with ErrSNIAutoRunLimit when five retained rows still have unexpired leases
+// (or otherwise cannot be pruned safely), so failed starts and retries cannot
+// retain more than five run records for one server.
 func (d *DB) CreateSNIAutoScanRun(ctx context.Context, serverID int64, country string, now time.Time) (*models.SNIAutoScanRun, error) {
 	if err := sniAutoValidateRunCreation(serverID, country); err != nil {
 		return nil, err
@@ -103,6 +110,9 @@ func (d *DB) CreateSNIAutoScanRun(ctx context.Context, serverID int64, country s
 	defer func() { _ = tx.Rollback() }()
 
 	if err := sniAutoPruneBeforeCreate(ctx, tx, serverID, now); err != nil {
+		return nil, err
+	}
+	if err := sniAutoAdmitRunCapacity(ctx, tx, serverID); err != nil {
 		return nil, err
 	}
 	runID, err := sniAutoAllocateRunID(ctx, tx)
@@ -136,6 +146,22 @@ func sniAutoPruneBeforeCreate(ctx context.Context, tx *sql.Tx, serverID int64, n
 		return err
 	}
 	return sniAutoPruneServerRuns(ctx, tx, serverID, models.SNIAutoMaxActiveRunsPerServer-1, now)
+}
+
+// sniAutoAdmitRunCapacity enforces the retained-run bound inside the create
+// transaction after safe pruning. Only rows without an unexpired lease were
+// eligible for pruning, so a full set of protected leases refuses the new run
+// instead of retaining a sixth row; rolling back leaves every spent
+// reservation intact.
+func sniAutoAdmitRunCapacity(ctx context.Context, tx *sql.Tx, serverID int64) error {
+	total, err := sniAutoCountServerRuns(ctx, tx, serverID)
+	if err != nil {
+		return err
+	}
+	if total >= models.SNIAutoMaxActiveRunsPerServer {
+		return ErrSNIAutoRunLimit
+	}
+	return nil
 }
 
 func sniAutoAllocateRunID(ctx context.Context, tx *sql.Tx) (string, error) {

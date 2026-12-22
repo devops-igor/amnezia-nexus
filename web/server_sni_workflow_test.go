@@ -253,7 +253,7 @@ func TestSNIAutoWorkflowScriptContract(t *testing.T) {
 	for _, required := range []string{
 		"/api/servers/", "'sni-workflow'", "'auto-scan'", "attempted", "run_id", "new_run", "run_busy",
 		"presentVlessSniReport", "resetVlessSniRunEvidence", "vlessSniRetryAction",
-		"addEventListener('click'", "sni_auto_reason_cdn", "sni_auto_exhausted",
+		"addEventListener('click'", "sni_auto_reason_cdn", "sni_auto_exhausted", "sni_auto_run_limit",
 	} {
 		if !strings.Contains(script, required) {
 			t.Errorf("server_sni_workflow.js is missing %q", required)
@@ -298,6 +298,7 @@ var sniAutoLocaleKeys = []string{
 	"sni_auto_country_unknown",
 	"sni_auto_scan_busy",
 	"sni_auto_scan_failed",
+	"sni_auto_run_limit",
 	"sni_auto_snapshot_failed",
 	"sni_auto_batch_head",
 	"sni_auto_checked_counts",
@@ -322,6 +323,7 @@ var sniAutoEnglishCopy = map[string]string{
 	"sni_auto_country_unknown":           "The server's country is not known from the panel GeoDB, so no CrUX candidate list can be selected. Nothing was probed.",
 	"sni_auto_scan_busy":                 "Another scan is already running. Wait for it to finish, then press Retry.",
 	"sni_auto_scan_failed":               "The automatic search could not run.",
+	"sni_auto_run_limit":                 "All automatic run slots for this server are in use. Wait for an active run to finish or expire, then press Retry.",
 	"sni_auto_snapshot_failed":           "The CrUX snapshot could not be downloaded.",
 	"sni_auto_batch_head":                "Batch {batch}: {count} checked",
 	"sni_auto_checked_counts":            "Checked {checked} candidates: {reasons}",
@@ -425,7 +427,7 @@ func TestSNIAutoLocaleKeysCoverAllLocales(t *testing.T) {
 		seenStates := map[string]string{}
 		for _, key := range []string{
 			"sni_auto_country_unknown", "sni_auto_scan_busy", "sni_auto_scan_failed",
-			"sni_auto_snapshot_failed", "sni_auto_found", "sni_auto_exhausted",
+			"sni_auto_run_limit", "sni_auto_snapshot_failed", "sni_auto_found", "sni_auto_exhausted",
 		} {
 			value := dictionaries[locale][key]
 			if value == "" {

@@ -1279,7 +1279,7 @@
   "sni_auto_exhausted": "No suitable target was found after checking {checked} candidates in {batches} batches. Retry starts a new random set of candidates.",
   "sni_auto_country_unknown": "The server's country is not known from the panel GeoDB, so no CrUX candidate list can be selected. Nothing was probed.",
   "sni_auto_scan_busy": "Another scan is already running. Wait for it to finish, then press Retry.",
-  "sni_auto_scan_failed": "The automatic search could not run.",
+  "sni_auto_scan_failed": "The automatic search could not run.", "sni_auto_run_limit": "All automatic run slots for this server are in use. Wait for an active run to finish or expire, then press Retry.",
   "sni_auto_snapshot_failed": "The CrUX snapshot could not be downloaded.",
   "sni_auto_batch_head": "Batch {batch}: {count} checked",
   "sni_auto_checked_counts": "Checked {checked} candidates: {reasons}",

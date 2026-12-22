@@ -1279,7 +1279,7 @@
   "sni_auto_exhausted": "检查 {batches} 批共 {checked} 个候选后未找到合适目标。重试会重新随机抽取一组候选。",
   "sni_auto_country_unknown": "面板 GeoDB 未识别该服务器的国家/地区，因此无法选择 CrUX 候选列表。未进行任何探测。",
   "sni_auto_scan_busy": "已有另一个扫描正在运行。请等待其完成后按重试。",
-  "sni_auto_scan_failed": "无法执行自动搜索。",
+  "sni_auto_scan_failed": "无法执行自动搜索。", "sni_auto_run_limit": "该服务器的自动运行名额已满。请等待活动运行完成或过期，然后按重试。",
   "sni_auto_snapshot_failed": "无法下载 CrUX 快照。",
   "sni_auto_batch_head": "第 {batch} 批：已检查 {count} 个",
   "sni_auto_checked_counts": "已检查 {checked} 个候选：{reasons}",

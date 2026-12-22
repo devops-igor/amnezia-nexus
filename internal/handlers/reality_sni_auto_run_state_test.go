@@ -332,6 +332,7 @@ func TestSNIAutoScanPostWorkAccountingFailureKeepsBatchSpent(t *testing.T) {
 
 	// Fail only the tenth batch's accounting commit, after its ten candidates
 	// have already been scanned.
+	capture := captureAudit(t)
 	if _, err := db.ExecContext(t.Context(),
 		`CREATE TEMP TRIGGER sni_auto_test_accounting_failure BEFORE UPDATE OF batches ON sni_auto_scan_runs BEGIN SELECT RAISE(ABORT, 'fixture bookkeeping write unavailable'); END`); err != nil {
 		t.Fatalf("create accounting failure trigger: %v", err)
@@ -343,6 +344,17 @@ func TestSNIAutoScanPostWorkAccountingFailureKeepsBatchSpent(t *testing.T) {
 	if failed.Code != http.StatusInternalServerError ||
 		!strings.Contains(failed.Body.String(), "Failed to record the checked automatic batch") {
 		t.Fatalf("post-work accounting failure status = %d body = %s, want honest 500", failed.Code, failed.Body.String())
+	}
+	failureEvents := autoScanAuditEvents(capture)
+	if len(failureEvents) != 1 {
+		t.Fatalf("post-work accounting failure audit events = %d, want one structured failure event", len(failureEvents))
+	}
+	failureEvent := failureEvents[0]
+	if failureEvent["failed"] != true || failureEvent["failure_code"] != "database_error" ||
+		failureEvent["checked"] != int64(sniAutoBatchSize) || failureEvent["checked_known"] != true ||
+		failureEvent["attempted"] != int64(sniAutoMaxAttempted) ||
+		failureEvent["reserved"] != int64(sniAutoBatchSize) || failureEvent["batch"] != int64(0) {
+		t.Fatalf("post-work accounting failure audit = %+v, want known checked count and reserved spent batch", failureEvent)
 	}
 	checked := resolvedHosts()
 	if len(checked) != sniAutoMaxAttempted {

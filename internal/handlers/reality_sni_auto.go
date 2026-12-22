@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -259,6 +260,11 @@ func (h *Handlers) sniAutoStartRunIfRequested(ctx context.Context, w http.Respon
 	}
 	run, err := h.db.CreateSNIAutoScanRun(ctx, serverID, response.Country, h.sniCatalogEvaluatedAt())
 	if err != nil {
+		if errors.Is(err, database.ErrSNIAutoRunLimit) {
+			h.JSONError(w, http.StatusTooManyRequests, "sni_auto_run_limit",
+				fmt.Sprintf("%d automatic runs are already retained for this server", models.SNIAutoMaxActiveRunsPerServer))
+			return "", false
+		}
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to start automatic run")
 		return "", false
 	}
@@ -364,7 +370,11 @@ func (h *Handlers) runSNIAutoMeasuredBatch(
 		if probingStarted {
 			// Candidate work may have run before the scan aborted. Never
 			// refund the reserved batch as if it were unused; the durable
-			// reservation keeps it spent and an expired lease seals it.
+			// reservation keeps it spent and an expired lease seals it. The
+			// request-local checked count is unknown here, while attempted is
+			// the persisted set that includes the reserved batch.
+			h.auditSNIAutoScanFailure(r, response, "scan_failed", 0, false,
+				len(claim.ReservedAttempted), len(claim.Batch))
 			h.JSONError(w, http.StatusInternalServerError, "scan_failed",
 				"Automatic scan failed after candidate work started; the reserved batch remains counted")
 			return
@@ -397,7 +407,11 @@ func (h *Handlers) runSNIAutoMeasuredBatch(
 		// The batch was already checked. Do not release the reservation: it
 		// stays durably spent and an expired lease seals it as a completed
 		// batch instead of refunding names that may have been checked.
-		h.writeSNIAutoRunStateError(w, err, "Failed to record the checked automatic batch")
+		detail := "Failed to record the checked automatic batch"
+		_, failureCode, _ := sniAutoRunStateErrorResponse(err, detail)
+		h.auditSNIAutoScanFailure(r, response, failureCode, len(batch), true,
+			len(claim.ReservedAttempted), len(claim.Batch))
+		h.writeSNIAutoRunStateError(w, err, detail)
 		return
 	}
 	response.Batch = batch
@@ -426,15 +440,23 @@ func (h *Handlers) releaseSNIAutoRunClaim(ctx context.Context, claim database.SN
 // writeSNIAutoRunStateError answers a persisted automatic run state failure
 // with a safe typed response.
 func (h *Handlers) writeSNIAutoRunStateError(w http.ResponseWriter, err error, fallbackDetail string) {
+	status, code, detail := sniAutoRunStateErrorResponse(err, fallbackDetail)
+	h.JSONError(w, status, code, detail)
+}
+
+// sniAutoRunStateErrorResponse maps a persisted run-state error to its HTTP
+// status, error code and safe detail once, so the response and the failure
+// audit event cannot disagree about why the request ended.
+func sniAutoRunStateErrorResponse(err error, fallbackDetail string) (int, string, string) {
 	switch {
 	case errors.Is(err, database.ErrSNIAutoRunNotFound):
-		h.JSONError(w, http.StatusNotFound, "sni_auto_run_not_found", "Automatic run was not found for this server")
+		return http.StatusNotFound, "sni_auto_run_not_found", "Automatic run was not found for this server"
 	case errors.Is(err, database.ErrSNIAutoRunExpired):
-		h.JSONError(w, http.StatusGone, "sni_auto_run_expired", "Automatic run expired; start a new run")
+		return http.StatusGone, "sni_auto_run_expired", "Automatic run expired; start a new run"
 	case errors.Is(err, database.ErrSNIAutoRunLeaseLost):
-		h.JSONError(w, http.StatusConflict, "sni_auto_run_conflict", "Automatic run changed while this batch was being recorded")
+		return http.StatusConflict, "sni_auto_run_conflict", "Automatic run changed while this batch was being recorded"
 	default:
-		h.JSONError(w, http.StatusInternalServerError, "database_error", fallbackDetail)
+		return http.StatusInternalServerError, "database_error", fallbackDetail
 	}
 }
 
@@ -781,14 +803,42 @@ func (h *Handlers) writeSNIAutoScanResponse(w http.ResponseWriter, r *http.Reque
 	h.audit(r, "server.reality_sni_auto_scan", map[string]any{
 		"server_id":      response.ServerID,
 		"country":        response.Country,
+		"failed":         false,
 		"blocked":        response.Blocked,
 		"blocked_reason": response.BlockedReason,
 		"batch":          len(response.Batch),
 		"checked":        len(response.Batch),
+		"checked_known":  true,
 		"attempted":      len(response.Attempted),
+		"reserved":       0,
 		"recommended":    len(response.Recommended),
 		"failures":       len(response.Failures),
 		"exhausted":      response.Exhausted,
 	})
 	h.JSON(w, http.StatusOK, response)
+}
+
+// auditSNIAutoScanFailure emits the same structured automatic-scan event for a
+// post-start error response that bypasses writeSNIAutoScanResponse. checked is
+// the request-local measured count when checkedKnown is true, or zero/unknown
+// when candidate probing aborted; attempted is the authoritative persisted
+// attempted set including the uncommitted reservation, and reserved is how
+// many of those names belong to this request's still-spent lease.
+func (h *Handlers) auditSNIAutoScanFailure(r *http.Request, response *sniAutoScanResponse, failureCode string, checked int, checkedKnown bool, attempted, reserved int) {
+	h.audit(r, "server.reality_sni_auto_scan", map[string]any{
+		"server_id":      response.ServerID,
+		"country":        response.Country,
+		"failed":         true,
+		"failure_code":   failureCode,
+		"blocked":        false,
+		"blocked_reason": "",
+		"batch":          0,
+		"checked":        checked,
+		"checked_known":  checkedKnown,
+		"attempted":      attempted,
+		"reserved":       reserved,
+		"recommended":    0,
+		"failures":       0,
+		"exhausted":      false,
+	})
 }

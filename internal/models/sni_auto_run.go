@@ -17,8 +17,9 @@ const (
 	// SNIAutoRunLease bounds how long one in-flight continuation holds its
 	// reserved batch before another request may recover and release it.
 	SNIAutoRunLease = 4 * time.Minute
-	// SNIAutoMaxActiveRunsPerServer bounds abandoned runs kept per server;
-	// older runs beyond the newest entries are pruned when a new run starts.
+	// SNIAutoMaxActiveRunsPerServer bounds retained runs kept per server;
+	// a new run prunes the oldest inactive rows when it starts and is refused
+	// while five retained rows still have unexpired lease protection.
 	SNIAutoMaxActiveRunsPerServer = 5
 )
 

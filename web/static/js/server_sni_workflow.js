@@ -458,6 +458,12 @@
             showRunError(translate('sni_auto_snapshot_failed'), detail, true);
             return;
         }
+        if (code === 'sni_auto_run_limit') {
+            // Five retained runs still protect unexpired leases; Retry is
+            // offered and starts a fresh run once one finishes or expires.
+            showRunError(translate('sni_auto_run_limit'), detail, true);
+            return;
+        }
         showRunError(translate(isLoad ? 'sni_server_panel_load_failed' : 'sni_auto_scan_failed'), detail, true);
     }
 

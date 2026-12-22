@@ -1279,7 +1279,7 @@
   "sni_auto_exhausted": "Aucune cible appropriée trouvée après {checked} candidats testés en {batches} lots. Réessayer relance un nouvel ensemble aléatoire de candidats.",
   "sni_auto_country_unknown": "Le pays du serveur est inconnu du GeoDB du panneau ; aucune liste de candidats CrUX ne peut être sélectionnée. Aucune sonde n'a été effectuée.",
   "sni_auto_scan_busy": "Une autre analyse est déjà en cours. Attendez sa fin puis appuyez sur Réessayer.",
-  "sni_auto_scan_failed": "La recherche automatique n'a pas pu s'exécuter.",
+  "sni_auto_scan_failed": "La recherche automatique n'a pas pu s'exécuter.", "sni_auto_run_limit": "Toutes les places de recherche automatique de ce serveur sont occupées. Attendez qu'une recherche active se termine ou expire, puis appuyez sur Réessayer.",
   "sni_auto_snapshot_failed": "L'instantané CrUX n'a pas pu être téléchargé.",
   "sni_auto_batch_head": "Lot {batch} : {count} testés",
   "sni_auto_checked_counts": "{checked} candidats testés : {reasons}",
