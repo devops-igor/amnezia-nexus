@@ -127,14 +127,20 @@ func registerSNIAutoRecommendableServer(t *testing.T, db *database.DB) (*models.
 }
 
 // serveSNIAutoRoute dispatches one automatic batch through the production
-// OperationTimeout middleware at the shipped route path. A non-zero caller
-// deadline is attached on top of the admin session, like a client that stops
-// waiting before the route budget expires. observe, when non-nil, receives the
-// route context deadline remaining as it reaches the handler.
-func serveSNIAutoRoute(t *testing.T, h *Handlers, serverID int64, body string, callerDeadline time.Duration, observe func(time.Duration)) *httptest.ResponseRecorder {
+// OperationTimeout middleware at the shipped route path. standardBudget is the
+// middleware's standard-route budget (0 uses the production default); a
+// controlled short budget lets a routed fixture cross a real standard route
+// budget without spending a minute of wall time. A non-zero caller deadline is
+// attached on top of the admin session, like a client that stops waiting before
+// the route budget expires. observe, when non-nil, receives the route context
+// deadline remaining as it reaches the handler.
+func serveSNIAutoRoute(t *testing.T, h *Handlers, serverID int64, body string, standardBudget, callerDeadline time.Duration, observe func(time.Duration)) *httptest.ResponseRecorder {
 	t.Helper()
+	if standardBudget <= 0 {
+		standardBudget = middleware.DefaultRequestTimeout
+	}
 	r := chi.NewRouter()
-	r.Use(middleware.OperationTimeout(middleware.DefaultRequestTimeout))
+	r.Use(middleware.OperationTimeout(standardBudget))
 	if observe != nil {
 		r.Use(func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -172,25 +178,31 @@ func sniAutoRoutedSlowFixture(t *testing.T, slow time.Duration) (*sniAutoRouteUp
 // The composed route lifetime must cover the automatic finder's own bounded
 // acquisition-plus-scan budget. A valid refresh makes two sequential upstream
 // requests; each can finish inside the per-operation fetch budget while the
-// pair still outlives the standard 60-second route budget. With the production
-// middleware in front of the shipped path, that acquisition must still replace
-// the stale retained snapshot and start one bounded scan. The controls prove
-// the acquisition stays bounded above the standard budget and that an expired
-// or refused acquisition keeps the retained data without probing.
+// pair still outlives the middleware's standard route budget. The fixture lowers
+// only that standard budget to two seconds and delays each request by 1.5
+// seconds, so the acquisition crosses a real standard route budget in three
+// seconds while the production auto-scan budget remains four minutes. With the
+// production middleware in front of the shipped path, that acquisition must
+// still replace the stale retained snapshot and start one bounded scan. The
+// controls prove the acquisition stays bounded above the standard budget and
+// that an expired or refused acquisition keeps the retained data without
+// probing.
 func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 	t.Run("valid slow acquisition crossing the standard route budget completes and scans", func(t *testing.T) {
-		// Two 31-second responses: each stays inside the importer's per-request
-		// limit, while the pair crosses the 60-second standard route budget and
-		// stays inside the 90-second refresh budget.
-		upstream, now := sniAutoRoutedSlowFixture(t, 31*time.Second)
+		// Two 1.5-second responses: each stays inside the importer's per-request
+		// limit, while the pair crosses the controlled two-second standard route
+		// budget and stays inside the 90-second refresh budget. The production
+		// standard budget pin below keeps the cross-budget relationship honest.
+		const standardBudget = 2 * time.Second
+		upstream, now := sniAutoRoutedSlowFixture(t, 1500*time.Millisecond)
 		h, db := setupSNIAutoRoutedHandlers(t, upstream, now)
 		server, scanFixture := registerSNIAutoRecommendableServer(t, db)
 
 		started := time.Now()
-		w := serveSNIAutoRoute(t, h, server.ID, `{}`, 0, nil)
+		w := serveSNIAutoRoute(t, h, server.ID, `{}`, standardBudget, 0, nil)
 		elapsed := time.Since(started)
-		if elapsed <= middleware.DefaultRequestTimeout {
-			t.Fatalf("acquisition took %s, not past the standard %s route budget; the fixture no longer crosses the composed boundary", elapsed, middleware.DefaultRequestTimeout)
+		if elapsed <= standardBudget {
+			t.Fatalf("acquisition took %s, not past the standard %s route budget; the fixture no longer crosses the composed boundary", elapsed, standardBudget)
 		}
 		resp := decodeSNIAutoResponse(t, w)
 		if resp.Blocked || !resp.SnapshotRefreshed || resp.Snapshot == nil || resp.Snapshot.Month != "202701" {
@@ -215,13 +227,14 @@ func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 	})
 
 	t.Run("route context reaching the handler covers its work budget and stays bounded", func(t *testing.T) {
+		const standardBudget = 2 * time.Second
 		upstream, now := sniAutoRoutedSlowFixture(t, 0)
 		h, db := setupSNIAutoRoutedHandlers(t, upstream, now)
 		server, _ := registerSNIAutoRecommendableServer(t, db)
 
 		var routeDeadline time.Duration
 		var observed bool
-		resp := decodeSNIAutoResponse(t, serveSNIAutoRoute(t, h, server.ID, `{}`, 0, func(remaining time.Duration) {
+		resp := decodeSNIAutoResponse(t, serveSNIAutoRoute(t, h, server.ID, `{}`, standardBudget, 0, func(remaining time.Duration) {
 			routeDeadline = remaining
 			observed = true
 		}))
@@ -231,8 +244,8 @@ func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 		if !observed {
 			t.Fatal("route context carried no deadline to the handler")
 		}
-		if routeDeadline <= middleware.DefaultRequestTimeout {
-			t.Fatalf("route context deadline %s is still capped at the standard %s budget", routeDeadline, middleware.DefaultRequestTimeout)
+		if routeDeadline <= standardBudget {
+			t.Fatalf("route context deadline %s is still capped at the standard %s budget", routeDeadline, standardBudget)
 		}
 		if routeDeadline <= sniAutoTimeout {
 			t.Fatalf("route context deadline %s does not cover the handler work budget %s", routeDeadline, sniAutoTimeout)
@@ -254,7 +267,7 @@ func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 		h, db := setupSNIAutoRoutedHandlers(t, upstream, time.Date(2027, 2, 20, 0, 0, 0, 0, time.UTC))
 		server, scanFixture := registerSNIAutoRecommendableServer(t, db)
 
-		w := serveSNIAutoRoute(t, h, server.ID, `{}`, 400*time.Millisecond, nil)
+		w := serveSNIAutoRoute(t, h, server.ID, `{}`, 0, 400*time.Millisecond, nil)
 		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), `"sni_catalog_refresh_failed"`) {
 			t.Fatalf("expired acquisition status = %d body = %s", w.Code, w.Body.String())
 		}
@@ -276,7 +289,7 @@ func TestSNIAutoScanRouteCoversAcquisitionBudget(t *testing.T) {
 		h, db := setupSNIAutoRoutedHandlers(t, upstream, time.Date(2027, 2, 20, 0, 0, 0, 0, time.UTC))
 		server, scanFixture := registerSNIAutoRecommendableServer(t, db)
 
-		w := serveSNIAutoRoute(t, h, server.ID, `{}`, 0, nil)
+		w := serveSNIAutoRoute(t, h, server.ID, `{}`, 0, 0, nil)
 		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), `"sni_catalog_refresh_failed"`) {
 			t.Fatalf("refused acquisition status = %d body = %s", w.Code, w.Body.String())
 		}
