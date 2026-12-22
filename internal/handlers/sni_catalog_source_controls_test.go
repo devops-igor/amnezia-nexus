@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/devops-igor/amnezia-nexus/internal/config"
+	"github.com/devops-igor/amnezia-nexus/internal/snicatalog"
 )
 
 // TestSNICatalogRefreshMixedSourceSkipsUnsupportedRows proves that a
@@ -267,5 +270,61 @@ func TestSNICatalogSearchFreshnessSharesOneControlledClock(t *testing.T) {
 				t.Fatalf("at %s: snapshot = %q stale = %v, want stale %v", tc.evaluated, meta.Snapshot, meta.Stale, tc.wantStale)
 			}
 		})
+	}
+}
+
+// TestSNICatalogConfiguredUpstreamBaseDrivesTheDownloadPath proves the
+// SNI_CATALOG_UPSTREAM_BASE_URL seam the hosted Lifecycle E2E uses to exercise
+// the real download path without third-party network access: with the base set,
+// the handler's default importer lists and downloads only from that base and
+// stores its provenance, while an empty value keeps the pinned public upstream.
+func TestSNICatalogConfiguredUpstreamBaseDrivesTheDownloadPath(t *testing.T) {
+	fixture := newSNICatalogFixtureServer(t, map[string][]byte{
+		"/data/country/us": sniCatalogListing(t, "202611.csv.gz"),
+		"/data/country/us/202611.csv.gz": sniCatalogGzipCSV(t,
+			"origin,rank\n"+
+				"https://fixture-refresh.example,5000\n"+
+				"http://plain.example,1000\n"),
+	})
+	h, db, cfg := setupTestHandlers(t)
+	cfg.SNICatalogRefreshEnabled = true
+	cfg.SNICatalogUpstreamBaseURL = fixture.server.URL
+	// Leave the handler's own importer unset so the refresh takes the
+	// configured-default path under test.
+	h.sniCatalogImporter = nil
+	h.sniCatalogNow = func() time.Time { return sniCatalogHandlerNow }
+
+	// The importer NewHandlers wires keeps the public upstream when the
+	// override is absent, and adopts the override when it is set.
+	if got := newSNICatalogImporter(&config.Config{}); got.RawBaseURL != snicatalog.DefaultRawBaseURL || got.ContentsBaseURL != snicatalog.DefaultContentsBaseURL {
+		t.Fatalf("default importer bases = %q / %q, want the pinned public upstream", got.RawBaseURL, got.ContentsBaseURL)
+	}
+	wired := NewHandlers(Dependencies{Config: cfg, DB: db})
+	if wired.sniCatalogImporter == nil ||
+		wired.sniCatalogImporter.RawBaseURL != fixture.server.URL ||
+		wired.sniCatalogImporter.ContentsBaseURL != fixture.server.URL {
+		t.Fatalf("NewHandlers importer did not adopt the configured base: %+v", wired.sniCatalogImporter)
+	}
+
+	w, refresh := performSNICatalogRefresh(t, h, `{"country":"us"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("refresh status = %d, body = %s", w.Code, w.Body.String())
+	}
+	wantSource := fixture.server.URL + "/data/country/us/202611.csv.gz"
+	if refresh.SourceURL != wantSource || refresh.Snapshot != "202611" ||
+		refresh.Imported != 1 || refresh.Skipped != 1 || !refresh.ReferenceOnly {
+		t.Fatalf("refresh response = %+v, want source %q, snapshot 202611, one imported, one skipped, reference only", refresh, wantSource)
+	}
+	if got := fixture.requests(); got != 2 {
+		t.Fatalf("configured upstream received %d requests, want the directory listing and the snapshot file (2)", got)
+	}
+	entries, total, err := db.SearchSNICatalog(t.Context(), "fixture-refresh.example", "", 10)
+	if err != nil || total != 1 || len(entries) != 1 ||
+		entries[0].Country != "us" || entries[0].PopularityBucket != 5000 {
+		t.Fatalf("stored refresh entries = %+v total=%d err=%v", entries, total, err)
+	}
+	snapshots, err := db.GetSNICatalogSnapshots(t.Context())
+	if err != nil || len(snapshots) != 1 || snapshots[0].SourceURL != wantSource {
+		t.Fatalf("stored snapshots = %+v err=%v", snapshots, err)
 	}
 }

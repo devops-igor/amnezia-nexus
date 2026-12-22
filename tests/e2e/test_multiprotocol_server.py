@@ -84,7 +84,7 @@ def _sni_workflow_state(server_name: str) -> Dict[str, Any]:
             "imported_at": "2026-11-05T00:00:00Z",
             "attribution": "Chrome UX Report",
         },
-        "refresh_enabled": False,
+        "refresh_enabled": True,
         "candidates": [
             {
                 "hostname": "example.net",

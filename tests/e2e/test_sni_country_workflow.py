@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests.e2e import sni_catalog_refresh_fixture as catalog_refresh
 from tests.e2e import sni_country_db as dbseed
 from tests.e2e import sni_country_fixture as country_fixture
 from tests.e2e import sni_fixture as fixture
@@ -48,6 +49,7 @@ class CountryEnvironment:
 
     db_path: str
     seed: Dict[str, Any]
+    refresh: Any
 
 
 @dataclass
@@ -62,9 +64,10 @@ class ControlledServer:
 
 @pytest.fixture(scope="module")
 def country_env() -> Any:
-    """Own the country fixture rows and extra host literals; restore on exit."""
+    """Own the country fixture rows, catalog upstream and host literals; restore on exit."""
     resolver_stubbed = False
     db_path = ""
+    refresh: Any = None
     try:
         fixture.require_prepared()
         host_routes = country_fixture.prepare_host_addresses()
@@ -77,9 +80,12 @@ def country_env() -> Any:
         seed = country_fixture.seed_environment()
         seeded = country_fixture.seed_catalog(db_path, seed)
         status = country_fixture.fixture_status(db_path)
+        refresh = catalog_refresh.CatalogFixtureServer().start()
     except Exception as exc:
         with _suppress_evidence():
             _evidence_add("setup_error", error=f"{type(exc).__name__}: {exc}"[:300])
+        if refresh is not None:
+            refresh.stop()
         if resolver_stubbed:
             fixture.restore_resolv_conf()
         if db_path:
@@ -103,15 +109,23 @@ def country_env() -> Any:
         host_routes=host_routes,
         resolver=resolver,
         local_addresses=list(fixture.LOCAL_ADDRESSES),
+        catalog_upstream=catalog_refresh.base_url(),
+        catalog_country=catalog_refresh.COUNTRY,
+        catalog_snapshot=refresh.snapshot,
         tested_source_sha=os.environ.get("E2E_TESTED_SOURCE_SHA", ""),
         tested_image=os.environ.get("E2E_TESTED_IMAGE_LABEL", ""),
         github_run_id=os.environ.get("GITHUB_RUN_ID", ""),
     )
-    env = CountryEnvironment(db_path=db_path, seed=seed)
+    env = CountryEnvironment(db_path=db_path, seed=seed, refresh=refresh)
     try:
         yield env
     finally:
         steps: Dict[str, str] = {}
+        try:
+            refresh.stop()
+            steps["catalog_fixture"] = "stopped"
+        except Exception as exc:
+            steps["catalog_fixture"] = f"error:{exc}"
         try:
             steps["resolver"] = fixture.restore_resolv_conf()
         except Exception as exc:
@@ -150,6 +164,7 @@ def country_env() -> Any:
                 name == "host_addresses"
                 and not country_fixture.host_cleanup_complete(value)
             )
+            or (name == "catalog_fixture" and value != "stopped")
         ]
         assert not failed, f"country fixture teardown incomplete for {failed}: {steps}"
 
@@ -327,14 +342,14 @@ def xray_free_baseline(
 
 
 @pytest.mark.e2e
-def test_country_catalog_context_scan_admission_and_license_gate(
+def test_country_catalog_context_scan_admission_and_default_refresh(
     authenticated_page: Page,
     csrf_token: str,
     controlled_server: ControlledServer,
     country_env: CountryEnvironment,
     xray_free_baseline: Dict[str, Any],
 ) -> None:
-    """GeoDB country, retained snapshot provenance, reference rows, scan, license gate."""
+    """GeoDB country, retained snapshot provenance, reference rows, scan, default-on refresh."""
     page, sid = authenticated_page, controlled_server.sid
     state = _workflow(page, sid)
     assert state["server_name"] == SERVER_NAME
@@ -348,7 +363,10 @@ def test_country_catalog_context_scan_admission_and_license_gate(
     assert snapshot["source_url"] == country_env.seed["source_url"]
     assert "CrUX" in snapshot["attribution"]
     assert abs((datetime.now(timezone.utc) - _ts(snapshot["imported_at"])).total_seconds()) < 900
-    assert state["refresh_enabled"] is False
+    assert state["refresh_enabled"] is True, (
+        "the shipped default keeps the CrUX refresh source enabled; "
+        "the hosted workflow sets no SNI_CATALOG_REFRESH_ENABLED override"
+    )
     assert (state["count"], state["total"], state["limit"]) == (2, 2, 50)
     by_host = {candidate["hostname"]: candidate for candidate in state["candidates"]}
     assert set(by_host) == {OK_HOST, REFERENCE_HOST}
@@ -368,9 +386,12 @@ def test_country_catalog_context_scan_admission_and_license_gate(
     assert db_status["fixture_snapshots"] == 1 and db_status["entries"] == 2
     assert _server_row(country_env, sid)["sni_server_authorizations"] == 0
 
-    # The catalogue refresh stays behind the owner licence switch.
-    refresh = api_post(page, "/api/admin/sni-catalog/refresh", {"country": COUNTRY}, csrf_token)
-    assert (refresh["status"], _code(refresh["body"])) == (403, "sni_catalog_disabled"), refresh
+    # The refresh source is enabled by default, and reading the workflow or
+    # scanning never downloads a catalog snapshot on its own.
+    assert state["refresh_enabled"] is True
+    assert country_env.refresh.requests() == [], (
+        f"reading the workflow downloaded the catalog: {country_env.refresh.requests()}"
+    )
     assert country_fixture.fixture_status(country_env.db_path) == db_status
 
     # Default scan admits only the global inventory; the reference-only row is absent.
@@ -409,7 +430,8 @@ def test_country_catalog_context_scan_admission_and_license_gate(
         snapshot=snapshot,
         candidates=list(by_host),
         scan=_report_subset(report),
-        refresh_refusal={"status": refresh["status"], "error": _code(refresh["body"])},
+        refresh_enabled=state["refresh_enabled"],
+        catalog_requests=country_env.refresh.requests(),
     )
 
 
@@ -801,12 +823,13 @@ def test_host_and_fingerprint_binding_require_explicit_reauthorization(
 
 
 @pytest.mark.e2e
-def test_catalog_page_is_reference_only_and_refresh_stays_disabled(
+def test_catalog_page_is_reference_only_and_refresh_is_available(
     authenticated_page: Page,
     base_url: str,
     controlled_server: ControlledServer,
+    country_env: CountryEnvironment,
 ) -> None:
-    """Viewing/searching the catalog authorizes nothing and never probes."""
+    """Viewing/searching the catalog authorizes nothing, probes nothing, downloads nothing."""
     page, sid = authenticated_page, controlled_server.sid
     requests: List[Any] = []
     page.on("request", lambda request: requests.append((request.method, request.url)))
@@ -814,8 +837,11 @@ def test_catalog_page_is_reference_only_and_refresh_stays_disabled(
     page.wait_for_load_state("networkidle")
     card = page.locator("#sniCatalogCard")
     expect(card).to_have_attribute("data-reference-only", "true")
-    expect(card).to_have_attribute("data-refresh-enabled", "false")
-    expect(page.locator("#sniCatalogRefreshBtn")).to_be_disabled()
+    # The refresh source is enabled by default, so the operator's refresh
+    # control is offered; viewing the page still downloads nothing.
+    expect(card).to_have_attribute("data-refresh-enabled", "true")
+    expect(page.locator("#sniCatalogRefreshBtn")).to_be_enabled()
+    expect(page.locator("#sniCatalogRefreshDisabledHint")).to_be_hidden()
     expect(card).not_to_contain_text("Use this target")
     page.fill("#sniCatalogQuery", REFERENCE_HOST)
     page.click("#sniCatalogSearchBtn")
@@ -827,11 +853,98 @@ def test_catalog_page_is_reference_only_and_refresh_stays_disabled(
     api_urls = [url for _method, url in requests if "/api/" in url]
     assert api_urls, "the catalog search form issued no request"
     assert all("/api/admin/sni-catalog/search" in url for url in api_urls), api_urls
+    assert all("sni-catalog/refresh" not in url for _method, url in requests), requests
     for _method, url in requests:
         assert all(m not in url for m in ("scan-sni", INSTALL_SUFFIX, "sni-authorizations"))
+    assert country_env.refresh.requests() == [], (
+        f"viewing or searching the catalog downloaded a snapshot: {country_env.refresh.requests()}"
+    )
     state = _workflow(page, sid)
     assert state["authorized"] == []
     search = api_get(page, f"/api/admin/sni-catalog/search?q={REFERENCE_HOST}")
     assert search.get("reference_only") is True, search
     assert any(entry.get("hostname") == REFERENCE_HOST for entry in search.get("entries") or [])
     _evidence_add("catalog_reference_only", search_count=len(search.get("entries") or []))
+
+
+@pytest.mark.e2e
+def test_catalog_refresh_downloads_from_the_fixture_upstream(
+    authenticated_page: Page,
+    csrf_token: str,
+    controlled_server: ControlledServer,
+    country_env: CountryEnvironment,
+) -> None:
+    """The default-on refresh downloads, stores and exposes the fixture snapshot."""
+    page, sid = authenticated_page, controlled_server.sid
+    before = country_fixture.fixture_status(country_env.db_path)
+    assert (before["refresh_snapshots"], before["refresh_entries"]) == (0, 0), before
+    refresh = api_post(
+        page,
+        "/api/admin/sni-catalog/refresh",
+        {"country": catalog_refresh.COUNTRY},
+        csrf_token,
+        timeout=120_000,
+    )
+    assert refresh["status"] == 200, refresh
+    body = refresh["body"]
+    snapshot = country_env.refresh.snapshot
+    assert body["country"] == catalog_refresh.COUNTRY, body
+    assert body["snapshot"] == snapshot, body
+    assert body["source_url"] == catalog_refresh.snapshot_url(snapshot), body
+    assert (body["imported"], body["skipped"]) == (1, 1), body
+    assert body["reference_only"] is True and "CrUX" in body["attribution"], body
+    # The panel listed the country directory and downloaded the snapshot from
+    # the authorized fixture only.
+    directory = f"/data/country/{catalog_refresh.COUNTRY}"
+    assert country_env.refresh.requests() == [directory, f"{directory}/{snapshot}.csv.gz"], (
+        country_env.refresh.requests()
+    )
+    after = country_fixture.fixture_status(country_env.db_path)
+    assert (after["refresh_snapshots"], after["refresh_entries"]) == (1, 1), after
+    # The seeded country snapshot the other checks assert is untouched.
+    assert (after["fixture_snapshots"], after["entries"]) == (
+        before["fixture_snapshots"],
+        before["entries"],
+    ), after
+    # The downloaded row is searchable reference data only and authorizes nothing.
+    search = api_get(
+        page,
+        f"/api/admin/sni-catalog/search?q={catalog_refresh.HOSTNAME}"
+        f"&country={catalog_refresh.COUNTRY}",
+    )
+    assert search.get("reference_only") is True, search
+    entries = search.get("entries") or []
+    assert [entry.get("hostname") for entry in entries] == [catalog_refresh.HOSTNAME], entries
+    assert entries[0].get("popularity_bucket") == catalog_refresh.BUCKET, entries[0]
+    state = _workflow(page, sid)
+    assert state["authorized"] == []
+    assert catalog_refresh.HOSTNAME not in {
+        candidate["hostname"] for candidate in state["candidates"]
+    }
+    # An honest failure: a country the fixture does not serve fails the refresh
+    # and stores nothing, leaving the downloaded snapshot in place.
+    missing = api_post(
+        page,
+        "/api/admin/sni-catalog/refresh",
+        {"country": "at"},
+        csrf_token,
+        timeout=120_000,
+    )
+    assert (missing["status"], _code(missing["body"])) == (
+        502,
+        "sni_catalog_refresh_failed",
+    ), missing
+    assert country_env.refresh.requests()[-1] == "/data/country/at", country_env.refresh.requests()
+    final = country_fixture.fixture_status(country_env.db_path)
+    assert (final["refresh_snapshots"], final["refresh_entries"]) == (1, 1), final
+    _evidence_add(
+        "catalog_refresh_download",
+        country=body["country"],
+        snapshot=snapshot,
+        source_url=body["source_url"],
+        imported=body["imported"],
+        skipped=body["skipped"],
+        fixture_requests=country_env.refresh.requests(),
+        search_entries=[entry.get("hostname") for entry in entries],
+        honest_failure={"status": missing["status"], "error": _code(missing["body"])},
+    )

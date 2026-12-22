@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/middleware"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -36,6 +37,20 @@ const sniCatalogRefreshDisabledDetail = "The CrUX catalog refresh source is disa
 // distinct status mapping for it while a fetch or validation refusal stays a
 // catalog refresh error.
 type sniCatalogStoreError struct{ err error }
+
+// newSNICatalogImporter builds the catalog importer for one configuration. An
+// explicit SNI_CATALOG_UPSTREAM_BASE_URL replaces both pinned public upstream
+// bases (raw files and the directory listing) with that one base, which the
+// hosted Lifecycle E2E points at its local fixture server; empty keeps the
+// pinned public upstream.
+func newSNICatalogImporter(cfg *config.Config) *snicatalog.Importer {
+	imp := snicatalog.NewImporter()
+	if cfg != nil && cfg.SNICatalogUpstreamBaseURL != "" {
+		imp.RawBaseURL = cfg.SNICatalogUpstreamBaseURL
+		imp.ContentsBaseURL = cfg.SNICatalogUpstreamBaseURL
+	}
+	return imp
+}
 
 func (e sniCatalogStoreError) Error() string { return e.err.Error() }
 func (e sniCatalogStoreError) Unwrap() error { return e.err }
@@ -130,7 +145,7 @@ func (h *Handlers) decodeSNICatalogRefreshRequest(w http.ResponseWriter, r *http
 func (h *Handlers) refreshSNICountryCatalog(ctx context.Context, country, snapshot string) (*snicatalog.Result, error) {
 	importer := h.sniCatalogImporter
 	if importer == nil {
-		importer = snicatalog.NewImporter()
+		importer = newSNICatalogImporter(h.cfg)
 	}
 	fetchCtx, cancelFetch := context.WithTimeout(ctx, sniCatalogRefreshTimeout)
 	defer cancelFetch()

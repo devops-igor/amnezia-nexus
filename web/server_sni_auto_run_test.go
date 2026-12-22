@@ -273,10 +273,15 @@ func TestSNIAutoRunBlockedErrorsAndMalformedResponses(t *testing.T) {
   assert.strictEqual($('vlessSniActions').hidden, false);
   assert.strictEqual($('vlessSniScanBlock').hidden, true);
 
-  // Disabled refresh gate: the exact switch is named and no retry is offered.
+  // Disabled refresh gate: the exact switch is named once in a single <code>
+  // node and no retry is offered. The server detail names the same switch, so
+  // the message must still carry it while only one element is a <code>.
   responder = function (entry) {
     if (entry.url === '/api/servers/42/reality/sni-workflow') return jsonResponse(200, workflowState({ snapshot: null }));
-    return jsonResponse(403, { error: 'sni_catalog_disabled', detail: 'refresh source is disabled' });
+    return jsonResponse(403, {
+      error: 'sni_catalog_disabled',
+      detail: 'the owner must set SNI_CATALOG_REFRESH_ENABLED before this source is used',
+    });
   };
   await startAndSettle();
   assert.strictEqual(panel.dataset.state, 'blocked');
@@ -284,9 +289,12 @@ func TestSNIAutoRunBlockedErrorsAndMalformedResponses(t *testing.T) {
   const errorNode = $('vlessSniError');
   assert.strictEqual(errorNode.hidden, false);
   assert(errorNode.textContent.indexOf(tr('sni_server_refresh_disabled')) === 0, 'the gate copy is shown: ' + errorNode.textContent);
-  assert(errorNode.textContent.indexOf('refresh source is disabled') !== -1, 'the server detail is kept');
-  const code = errorNode.querySelector('code');
-  assert(code && code.textContent === 'SNI_CATALOG_REFRESH_ENABLED', 'the literal switch identifier is isolated in <code>');
+  assert(errorNode.textContent.indexOf('the owner must set SNI_CATALOG_REFRESH_ENABLED before this source is used') !== -1, 'the server detail is kept');
+  const codeNodes = errorNode.querySelectorAll('code');
+  assert.strictEqual(codeNodes.length, 1, 'the switch identifier is isolated in exactly one <code> node: ' + errorNode.innerHTML);
+  assert.strictEqual(codeNodes[0].textContent, 'SNI_CATALOG_REFRESH_ENABLED');
+  assert.strictEqual(codeNodes[0].getAttribute('dir'), 'ltr');
+  assert(errorNode.textContent.indexOf('before this source is used') !== -1, 'the repeated mention stays readable text');
   assert.strictEqual($('vlessSniActions').hidden, true, 'a disabled source is not offered as a blind retry');
 
   // Snapshot download failure: named error with a retry.

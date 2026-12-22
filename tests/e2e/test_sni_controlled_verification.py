@@ -416,8 +416,11 @@ def test_catalog_is_reference_only_and_cannot_authorize(
     page.wait_for_load_state("networkidle")
     card = page.locator("#sniCatalogCard")
     expect(card).to_have_attribute("data-reference-only", "true")
-    expect(card).to_have_attribute("data-refresh-enabled", "false")
-    expect(page.locator("#sniCatalogRefreshBtn")).to_be_disabled()
+    # The shipped default enables the refresh source, so the page offers the
+    # operator's refresh control; browsing it still downloads and probes nothing.
+    expect(card).to_have_attribute("data-refresh-enabled", "true")
+    expect(page.locator("#sniCatalogRefreshBtn")).to_be_enabled()
+    expect(page.locator("#sniCatalogRefreshDisabledHint")).to_be_hidden()
     expect(card).not_to_contain_text("Use this target")
     page.fill("#sniCatalogQuery", fixture.OK_HOST)
     page.click("#sniCatalogSearchBtn")
@@ -431,10 +434,9 @@ def test_catalog_is_reference_only_and_cannot_authorize(
         assert "/api/admin/sni-catalog/search" in url, f"unexpected catalog API call: {url}"
     for url in requests:
         assert "scan-sni" not in url and "install" not in url, f"catalog page probed: {url}"
+        assert "sni-catalog/refresh" not in url, f"catalog page downloaded a snapshot: {url}"
     search = api_get(page, f"/api/admin/sni-catalog/search?q={fixture.OK_HOST}")
     assert (search.get("reference_only"), search.get("entries")) == (True, []), search
-    refresh = api_post(page, "/api/admin/sni-catalog/refresh", {"country": "ru"}, csrf_token)
-    assert refresh["status"] == 403 and _code(refresh["body"]) == "sni_catalog_disabled", refresh
     status, body = _scan(page, csrf_token, sid, ["not-authorized.sni-fixture.test"])
     _evidence_add("unauthorized_target", http_status=status, error=_code(body))
     assert status == 403 and _code(body) == "unauthorized_scan_target", body
@@ -485,7 +487,7 @@ def test_ui_selection_and_manual_value_preservation_live(
     workflow_body = {
         "server_name": "e2e-sni-verification", "server_host": "172.17.0.1",
         "host_fingerprint": "SHA256:e2e-sni-fixture", "country": "us", "snapshot": snapshot,
-        "refresh_enabled": False, "candidates": [], "count": 0, "total": 0, "limit": 50,
+        "refresh_enabled": True, "candidates": [], "count": 0, "total": 0, "limit": 50,
         "authorized": [], "global_authorized_count": 0, "scan_eligible": False,
     }
     hosts = [row["domain"] for row in results]

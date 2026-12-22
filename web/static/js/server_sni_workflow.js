@@ -277,20 +277,28 @@
         }
     }
 
+    // Only the FIRST occurrence of the literal becomes a <code> node. The gate
+    // message and the server detail both name the switch, and two <code>
+    // elements inside one error region make a locator ambiguous while telling
+    // the operator nothing extra; later mentions stay plain text.
     function appendWithLiterals(node, text, literal) {
         String(text).split(literal).forEach(function (part, index) {
             if (index > 0) {
-                var code = doc().createElement('code');
-                code.setAttribute('dir', 'ltr');
-                code.textContent = literal;
-                node.appendChild(code);
+                if (index === 1) {
+                    var code = doc().createElement('code');
+                    code.setAttribute('dir', 'ltr');
+                    code.textContent = literal;
+                    node.appendChild(code);
+                } else {
+                    node.appendChild(doc().createTextNode(literal));
+                }
             }
             if (part) node.appendChild(doc().createTextNode(part));
         });
     }
 
-    // The disabled-refresh gate names the exact switch inside a <code> node so
-    // the operator sees the literal identifier that has to change.
+    // The disabled-refresh gate names the exact switch inside one <code> node
+    // so the operator sees the literal identifier that has to change.
     function setLiteralError(text, detail) {
         var node = byId('vlessSniError');
         if (!node) return;
