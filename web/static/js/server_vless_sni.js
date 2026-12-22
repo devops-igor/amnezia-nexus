@@ -491,7 +491,12 @@ function vlessSniRenderActions(actionsEl, state) {
     } else {
         btn.id = 'vlessScanRetryBtn';
         btn.textContent = vlessSniLabel('deploy_retry_btn');
-        btn.addEventListener('click', startVlessSniScan);
+        // The automatic Find Best SNIs controller supplies the retry action
+        // for its own report; the manual scan stays the fallback.
+        const retry = (typeof window !== 'undefined' && typeof window.vlessSniRetryAction === 'function')
+            ? window.vlessSniRetryAction
+            : startVlessSniScan;
+        btn.addEventListener('click', retry);
     }
     actionsEl.appendChild(btn);
 }
@@ -771,6 +776,25 @@ async function startVlessSniScan() {
     }
     vlessSniReport = res;
     vlessSniRender(vlessSniClassify(res, Date.now()), { report: res });
+}
+
+// Publish a report produced by the automatic Find Best SNIs controller and
+// render it through the same classification, selection gate and evidence row
+// renderer as a manual scan, so one report shape and one selection path serve
+// both entry points. Returns the derived dialog state.
+function presentVlessSniReport(report) {
+    vlessSniReport = report;
+    const state = vlessSniClassify(report, Date.now());
+    vlessSniRender(state, { report: report });
+    return state;
+}
+
+// Clear the evidence region and any report-derived target choice when an
+// automatic run starts. A deliberate manual target is left untouched.
+function resetVlessSniRunEvidence() {
+    vlessSniRetireRequest();
+    vlessSniDiscardReport();
+    vlessSniRender('idle', {});
 }
 
 function initVlessSniScan() {

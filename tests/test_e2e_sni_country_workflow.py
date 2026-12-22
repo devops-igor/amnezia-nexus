@@ -594,7 +594,8 @@ def test_country_suite_establishes_xray_free_baseline_before_scanning() -> None:
         if name.startswith("test_")
         and (
             "_scan(" in (ast.get_source_segment(source, node) or "")
-            or "#vlessScanRunBtn" in (ast.get_source_segment(source, node) or "")
+            or "#vlessScanBtn" in (ast.get_source_segment(source, node) or "")
+            or "/reality/auto-scan" in (ast.get_source_segment(source, node) or "")
         )
     }
     assert scanning, "no scanning country tests found"

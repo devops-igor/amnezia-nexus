@@ -210,10 +210,51 @@ func TestSNIWorkflow_RBACAndCSRF(t *testing.T) {
 		{http.MethodGet, "/api/servers/999999/reality/sni-workflow", "", http.StatusNotFound},
 		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations", `{"domain":"example.com","permission_confirmed":true,"server_host":"198.51.100.10","host_fingerprint":""}`, http.StatusNotFound},
 		{http.MethodPost, "/api/servers/999999/reality/sni-authorizations/revoke", `{"domain":"example.com"}`, http.StatusNotFound},
+		{http.MethodPost, "/api/servers/abc/reality/auto-scan", `{}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/servers/999999/reality/auto-scan", `{}`, http.StatusNotFound},
 	} {
 		w := serve(newReq(tc.method, tc.path, tc.body, models.RoleAdmin, tc.method == http.MethodPost))
 		if w.Code != tc.wantCode {
 			t.Errorf("%s %s status = %d, want %d (body: %s)", tc.method, tc.path, w.Code, tc.wantCode, w.Body.String())
 		}
+	}
+
+	// The automatic finder has the same Admin + CSRF boundary. A server whose
+	// country the GeoDB cannot resolve blocks without probing, so the routed
+	// success path is exercised without a deployment host.
+	autoServerID, err := db.CreateServer(ctx, &models.Server{Name: "auto-server", Host: "198.51.100.10", SSHPort: 22})
+	if err != nil {
+		t.Fatalf("create auto-scan server: %v", err)
+	}
+	autoURL := fmt.Sprintf("/api/servers/%d/reality/auto-scan", autoServerID)
+	for _, tc := range []struct {
+		name     string
+		role     models.UserRole
+		wantCode int
+	}{
+		{"anonymous", "", http.StatusUnauthorized},
+		{"user", models.RoleUser, http.StatusForbidden},
+		{"support", models.RoleSupport, http.StatusForbidden},
+	} {
+		w := serve(newReq(http.MethodPost, autoURL, `{}`, tc.role, true))
+		if w.Code != tc.wantCode {
+			t.Errorf("%s auto-scan status = %d, want %d (body: %s)", tc.name, w.Code, tc.wantCode, w.Body.String())
+		}
+	}
+	w = serve(newReq(http.MethodPost, autoURL, `{}`, models.RoleAdmin, false))
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "CSRF") {
+		t.Fatalf("auto-scan without CSRF status = %d body = %s", w.Code, w.Body.String())
+	}
+	w = serve(newReq(http.MethodPost, autoURL, `{}`, models.RoleAdmin, true))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"blocked":true`) ||
+		!strings.Contains(w.Body.String(), `"blocked_reason":"country_unknown"`) {
+		t.Fatalf("admin auto-scan status = %d body = %s", w.Code, w.Body.String())
+	}
+	if records, err := db.ListSNIServerAuthorizations(ctx, autoServerID); err != nil || len(records) != 0 {
+		t.Fatalf("auto-scan wrote per-server authorizations: %+v err=%v", records, err)
+	}
+	// The automatic endpoint must never be reachable as a GET route.
+	if w := serve(newReq(http.MethodGet, autoURL, "", models.RoleAdmin, false)); w.Code != http.StatusMethodNotAllowed && w.Code != http.StatusNotFound {
+		t.Fatalf("GET auto-scan status = %d, want method-not-allowed or not-found", w.Code)
 	}
 }
