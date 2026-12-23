@@ -3,13 +3,12 @@
 //
 // The upstream repository declares no license; the README states the files are
 // a cache of Google's public Chrome UX Report (CrUX) data, which Google
-// licenses under CC BY 4.0 regardless of how it is obtained. Because the
-// cache's own reuse terms are not established, the refresh stays disabled by
-// default until the owner enables it explicitly (see the handler's
-// SNI_CATALOG_REFRESH_ENABLED switch): no fetch and no write happens while it
-// is off. No snapshot is bundled with this repository: data is fetched at run
-// time, only when an administrator asks for a refresh on an enabled source,
-// and every response carries attribution.
+// licenses under CC BY 4.0 regardless of how it is obtained. The refresh source
+// is enabled by default per the owner decision so the automatic finder can
+// download CrUX; an explicit false (see the handler's SNI_CATALOG_REFRESH_ENABLED
+// switch) disables it: no fetch and no write happens while it is off. No
+// snapshot is bundled with this repository: data is fetched at run time, only
+// on an enabled source, and every response carries attribution.
 //
 // Real country files contain ordinary http:// origins as well as eligible one
 // https origin per host. A structurally valid row whose origin is not a bare

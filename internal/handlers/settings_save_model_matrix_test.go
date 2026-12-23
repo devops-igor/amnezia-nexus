@@ -89,23 +89,25 @@ async function mxPage() {
   const w2 = dom2.window;
   w2.I18N = CFG.dict;
   w2._ = k => w2.I18N[k] || k;
-  const p = {w: w2, doc: w2.document, mode: 'ok', gate: null, writes: 0, held: 0, toasts: 0};
+  const p = {w: w2, doc: w2.document, mode: 'ok', gate: null, writes: 0, held: 0, toasts: 0, pending: 0};
   w2.fetch = async (u, o) => {
-    if (mxIsWrite(u, o)) {
-      p.writes++;
-      if (p.mode === 'fail') throw new TypeError('Failed to fetch');
-      if (p.gate) { p.held++; await p.gate; }
-      if (p.mode === 'refuse') return jsonResponse({error: 'validation_failed', detail: 'refused by the matrix'}, 422);
-    }
-    const fake = policyAnswer(u, o);
-    if (fake) return fake;
-    return realFetch(CFG.base + u, o);
+    p.pending++;
+    try {
+      if (mxIsWrite(u, o)) {
+        p.writes++;
+        if (p.mode === 'fail') throw new TypeError('Failed to fetch');
+        if (p.gate) { p.held++; await p.gate; }
+        if (p.mode === 'refuse') return jsonResponse({error: 'validation_failed', detail: 'refused by the matrix'}, 422);
+      }
+      const fake = policyAnswer(u, o);
+      if (fake) return fake;
+      return await realFetch(CFG.base + u, o);
+    } finally { p.pending--; }
   };
   for (const s of CFG.scripts) { w2.eval(s.source); }
   const toast = w2.UI.toast;
   w2.UI.toast = (...a) => { p.toasts++; return toast(...a); };
   await new Promise(r => { if (w2.document.readyState === 'complete') r(); else w2.addEventListener('load', r); });
-  await sleep(900);
   return p;
 }
 
@@ -174,9 +176,24 @@ async function mxCell(cardId, outcome) {
   p.card = p.doc.getElementById(cardId);
   try {
     if (!p.card) throw new Error('card is not on the page');
+    const before = await mxStored(cfg);
+    // The page is ready once its controllers have made their first reads and
+    // applied their own records. The notification and policy cards load their
+    // value asynchronously, so wait for that value and for every fetch the page
+    // started to settle; the server-rendered settings cards are ready after
+    // their first reads settle. This waits for those real signals instead of a
+    // fixed per-cell delay, which is what made this matrix slow in the race
+    // suite.
+    if (cfg.own) {
+      await until(() => String(mxValue(p, cfg)) === String(before) && p.pending === 0,
+        cardId + ' to load its stored value', 4000);
+    } else {
+      await until(() => p.pending === 0, cardId + ' initial reads to settle', 4000);
+      await sleep(50);
+    }
+    await settled();
     const commit = mxCommit(p);
     ok(commit.disabled === true, 'a loaded card has nothing staged, so its commit is disabled');
-    const before = await mxStored(cfg);
     // The cross-card focus case needs an editable field in a DIFFERENT card on the
     // page under test. The policy card lives on /routing, where the appearance card
     // is not rendered, so its neighbour is the override textarea beside it. The

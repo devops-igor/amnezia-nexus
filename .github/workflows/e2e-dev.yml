@@ -113,6 +113,13 @@ jobs:
           PR_TAG="pr-${{ github.event.pull_request.number || 'manual' }}"
           sed -i "s|image: ghcr.io/devops-igor/amnezia-nexus:.*|image: ghcr.io/devops-igor/amnezia-nexus:${PR_TAG}|" ~/docker-compose.yaml
           SCAN_DOMAINS="sni-ok.sni-fixture.test,sni-badcert.sni-fixture.test,sni-dead.sni-fixture.test,sni-moved.sni-fixture.test,sni-refused.sni-fixture.test"
+          # The panel's CrUX catalog importer downloads from this fixture base
+          # (the docker bridge gateway the panel already reaches), so the hosted
+          # run exercises the real refresh download without third-party network
+          # access. SNI_CATALOG_REFRESH_ENABLED is deliberately NOT set: the
+          # shipped default-on behavior is what this run validates.
+          SNI_CATALOG_BASE="http://172.17.0.1:18080"
+          echo "E2E_SNI_CATALOG_BASE_URL=${SNI_CATALOG_BASE}" >> "$GITHUB_ENV"
           cat << EOF > ~/docker-compose.override.yaml
           services:
             amnezia-panel:
@@ -122,6 +129,7 @@ jobs:
                 - GIGAHOST_CALL_TIMING=1
                 - REALITY_SCAN_DOMAINS=${SCAN_DOMAINS}
                 - SSL_CERT_FILE=/e2e/sni-ca-bundle.pem
+                - SNI_CATALOG_UPSTREAM_BASE_URL=${SNI_CATALOG_BASE}
               volumes:
                 - ${HOME}/sni-fixture/ca-bundle.pem:/e2e/sni-ca-bundle.pem:ro
           EOF
@@ -177,6 +185,18 @@ jobs:
           echo "Verifying controlled SNI fixture CA bundle is mounted..."
           if ! docker exec amnezia-panel test -s /e2e/sni-ca-bundle.pem; then
             echo "Error: the fixture CA bundle is not mounted inside the container" >&2
+            exit 1
+          fi
+          # The catalog refresh download runs inside the panel process: assert
+          # the fixture upstream base arrived and that no environment override
+          # replaced the shipped default-on refresh switch.
+          echo "Verifying catalog refresh fixture wiring inside container..."
+          if [ "$(docker exec amnezia-panel printenv SNI_CATALOG_UPSTREAM_BASE_URL)" != "${SNI_CATALOG_BASE}" ]; then
+            echo "Error: SNI_CATALOG_UPSTREAM_BASE_URL is not the fixture catalog base inside container" >&2
+            exit 1
+          fi
+          if docker exec amnezia-panel printenv SNI_CATALOG_REFRESH_ENABLED >/dev/null 2>&1; then
+            echo "Error: SNI_CATALOG_REFRESH_ENABLED is set inside container; the shipped default-on switch must be exercised unset" >&2
             exit 1
           fi
 

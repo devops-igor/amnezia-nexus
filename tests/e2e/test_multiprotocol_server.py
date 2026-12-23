@@ -84,7 +84,7 @@ def _sni_workflow_state(server_name: str) -> Dict[str, Any]:
             "imported_at": "2026-11-05T00:00:00Z",
             "attribution": "Chrome UX Report",
         },
-        "refresh_enabled": False,
+        "refresh_enabled": True,
         "candidates": [
             {
                 "hostname": "example.net",
@@ -110,6 +110,38 @@ def _sni_workflow_state(server_name: str) -> Dict[str, Any]:
         "global_authorized_count": 0,
         "scan_eligible": True,
     }
+
+
+def _sni_auto_batch(
+    results: list[Dict[str, Any]],
+    failures: list[Dict[str, Any]],
+    recommended: list[str],
+    scanned_at: str = "",
+    **overrides: Any,
+) -> Dict[str, Any]:
+    """Build one automatic Find Best SNIs batch response for the mocked panel."""
+    hosts = [row["domain"] for row in results]
+    payload: Dict[str, Any] = {
+        "server_name": "e2e-sni-server", "run_id": "e2e-auto-run-1", "country": "us",
+        "snapshot": {
+            "month": "202611", "stale": False, "freshness_known": True,
+            "source_url": "https://example.invalid/data/country/us/202611.csv.gz",
+            "imported_at": "2026-11-05T00:00:00Z", "attribution": "Chrome UX Report",
+        },
+        "snapshot_refreshed": False, "blocked": False,
+        "batch": hosts, "attempted": sorted(hosts),
+        "batch_size": 10, "max_batches": 10, "max_candidates": 100,
+        "remaining": 0, "exhausted": True,
+        "recommended": recommended, "failures": failures,
+        "report": {
+            "outcome": "measured" if not failures else "partial",
+            "scope": "deployment_host_native", "engine_profile": "legacy",
+            "scanned_at": scanned_at or _utc_now_iso(), "server_ip": "198.51.100.1",
+            "server_country": "US", "server_asn": 714, "results": results,
+        },
+    }
+    payload.update(overrides)
+    return payload
 
 
 def _create_scoped_user(
@@ -441,19 +473,17 @@ def test_vless_reality_install_modal_ui(
 
 
 @pytest.mark.e2e
+@pytest.mark.e2e
 def test_reality_sni_scanner_ui_flow(
     authenticated_page: Page,
     base_url: str,
 ) -> None:
-    """Verify REALITY SNI scan evidence and explicit target selection in the dialog.
+    """Verify the automatic Find Best SNIs panel's recommendation and selection.
 
-    Validates that:
-    - Triggering the scan requests candidates from the backend scanner.
-    - Evidence is shown compactly: origin, timestamp, compatibility, samples,
-      observed duration and the rejection reason of every rejected candidate.
-    - The prefilled target is never overwritten by a scan.
-    - Selection is explicit: only the candidate's Use this target button writes
-      the input, and a manually typed target survives a rescan.
+    The panel is driven against one mocked automatic batch: recommended non-CDN
+    compatible candidates are shown with the existing evidence renderer and
+    explicit selection, every unsuitable candidate is reported in the batch log
+    with its failure reason, and the prefilled target is never overwritten.
     """
     page = authenticated_page
     result = api_get(page, "/api/servers")
@@ -470,49 +500,52 @@ def test_reality_sni_scanner_ui_flow(
     expect(modal).to_be_visible()
 
     scanned_at = _utc_now_iso()
-    mock_candidates = {
-        "scope": "deployment_host_native",
-        "outcome": "partial",
-        "engine_profile": "legacy",
-        "scanned_at": scanned_at,
-        "server_ip": "198.51.100.1",
-        "server_country": "US",
-        "server_asn": 714,
-        "results": [
-            _sni_ok_result("ok-one.example.net"),
-            _sni_ok_result(
-                "ok-two.example.net", rtt_ms=26, country="DE", asn=15169,
-                reason="server country=US (AS714), candidate country=DE (AS15169), non-CDN ASN",
-            ),
-            _sni_classified_result(
-                "bad-tls.example.net", "tls_failed", "protocol_incompatible",
-                "requires ALPN h2 negotiation",
-                rtt_ms=22, country="US", asn=714, tls13=True, x25519=True,
-                alpn="http/1.1", alpn_h2=False, negotiation_measured=True,
-            ),
-            {
-                "domain": "destination-rejected.example.net",
-                "status": "rejected_destination",
-                "reason": "destination address is not permitted",
-            },
-            _sni_classified_result(
-                "timeout.example.net", "tls_failed", "transport_failure", "tcp dial failed",
-            ),
+    results = [
+        _sni_ok_result("ok-one.example.net", recommended=True),
+        _sni_ok_result(
+            "ok-two.example.net", rtt_ms=26, country="DE", asn=15169, recommended=True,
+            reason="server country=US (AS714), candidate country=DE (AS15169), non-CDN ASN",
+        ),
+        _sni_classified_result(
+            "bad-tls.example.net", "tls_failed", "protocol_incompatible",
+            "requires ALPN h2 negotiation", recommended=False,
+            rtt_ms=22, country="US", asn=714, tls13=True, x25519=True,
+            alpn="http/1.1", alpn_h2=False, negotiation_measured=True,
+        ),
+        {
+            "domain": "destination-rejected.example.net",
+            "status": "rejected_destination",
+            "recommended": False,
+            "reason": "destination address is not permitted",
+        },
+        _sni_classified_result(
+            "timeout.example.net", "tls_failed", "transport_failure", "tcp dial failed",
+            recommended=False,
+        ),
+    ]
+    batch_body = _sni_auto_batch(
+        results,
+        failures=[
+            {"hostname": "bad-tls.example.net", "reason": "incompatible", "detail": "requires ALPN h2 negotiation"},
+            {"hostname": "destination-rejected.example.net", "reason": "disallowed", "detail": "destination address is not permitted"},
+            {"hostname": "timeout.example.net", "reason": "unreachable", "detail": "tcp dial failed"},
         ],
-    }
+        recommended=["ok-one.example.net", "ok-two.example.net"],
+        scanned_at=scanned_at,
+    )
 
-    scan_intercepted = False
+    auto_intercepted = False
 
-    def handle_scan_request(route: Route) -> None:
-        nonlocal scan_intercepted
-        scan_intercepted = True
+    def handle_auto_scan_request(route: Route) -> None:
+        nonlocal auto_intercepted
+        auto_intercepted = True
         route.fulfill(
             status=200,
             content_type="application/json",
-            body=json.dumps(mock_candidates),
+            body=json.dumps(batch_body),
         )
 
-    page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
+    page.route("**/api/servers/*/reality/auto-scan", handle_auto_scan_request)
 
     sni_workflow_body = _sni_workflow_state("e2e-sni-server")
 
@@ -545,53 +578,60 @@ def test_reality_sni_scanner_ui_flow(
         expect(sni_input).to_be_visible()
         expect(sni_input).to_have_value("gateway.icloud.com")
 
-        # Find Best SNIs discloses the workflow panel; its explicit scan control
-        # starts the mocked scan.
+        # One click starts the automatic run: the panel reads the workflow and
+        # checks its first batch without any separate scan control.
         opener.click()
-        expect(modal.locator("#vlessSniPanel")).to_be_visible()
-        scan_btn = modal.locator("#vlessScanRunBtn")
-        expect(scan_btn).to_be_enabled()
-        scan_btn.click()
+        panel = modal.locator("#vlessSniPanel")
+        expect(panel).to_be_visible()
+        expect(panel).to_have_attribute("data-state", "ready")
+        expect(modal.locator("#vlessScanRunBtn")).to_have_count(0)
 
         region = modal.locator("#vlessScanRegion")
         expect(region).to_be_visible()
-        expect(region).to_have_attribute("data-state", "partial")
+        expect(region).to_have_attribute("data-state", "complete")
 
         # The prefilled target is neither replaced nor applied silently.
         expect(sni_input).to_have_value("gateway.icloud.com")
 
-        # Scan plus an untouched prefill must not install: the submit is refused
+        # Run plus an untouched prefill must not install: the submit is refused
         # before any install request and the form stays visible.
         modal.locator("#installBtn").click()
         expect(modal.locator("#installForm")).to_be_visible()
-        assert install_requests == [], (
-            "scan plus untouched prefill must not dispatch an install request"
-        )
+        assert install_requests == [], "automatic run plus untouched prefill dispatched an install"
 
-        # Evidence metadata and every rejection reason are shown.
+        # Evidence metadata of the recommended rows is rendered by the existing
+        # scanner evidence renderer.
         expect(region).to_contain_text("Measured natively on the deployment host")
         expect(region).to_contain_text("connect and TLS durations are observed there")
         expect(region).not_to_contain_text("Measured from the panel host")
-        # Probe counts are per candidate: a probed row states its own count and a
-        # never-probed row says it was not measured; the report meta carries no
-        # aggregate count that could read as per-candidate.
         expect(region).to_contain_text("Probe attempts: 1")
-        expect(region).to_contain_text("Probe attempts: Not measured")
-        expect(region.locator("#vlessScanMeta")).not_to_contain_text("Probe attempts")
         expect(region).to_contain_text("Address: 198.51.100.1")
-        expect(region).to_contain_text("2 compatible, 2 rejected, 1 inconclusive")
+        expect(region).to_contain_text("2 compatible, 0 rejected, 0 inconclusive")
         expect(region.locator("time")).to_have_attribute("datetime", scanned_at)
-        expect(region).to_contain_text("requires ALPN h2 negotiation")
         expect(region).to_contain_text("candidate country=DE (AS15169)")
-        expect(region).to_contain_text("destination address is not permitted")
-        expect(region).to_contain_text("tcp dial failed")
-        expect(region).to_contain_text("Duration: Not measured")
 
-        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(5)
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(2)
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(2)
-        inconclusive_row = modal.locator('#vlessScanResults li[data-domain="timeout.example.net"]')
-        expect(inconclusive_row.locator(".badge")).to_have_text("Inconclusive")
-        expect(inconclusive_row.locator("button[data-sni-select]")).to_have_count(0)
+        expect(modal.locator('#vlessScanResults li[data-recommended="true"]')).to_have_count(2)
+
+        # Every unsuitable candidate and its failure reason is reported in the
+        # per-batch log and the cumulative summary.
+        log = modal.locator("#vlessSniBatchLog")
+        expect(log.locator("li.sni-auto-failure")).to_have_count(3)
+        bad_row = log.locator('li[data-domain="bad-tls.example.net"]')
+        expect(bad_row).to_have_attribute("data-reason", "incompatible")
+        expect(bad_row.locator(".badge")).to_have_text("Incompatible protocol")
+        expect(bad_row).to_contain_text("requires ALPN h2 negotiation")
+        rejected_row = log.locator('li[data-domain="destination-rejected.example.net"]')
+        expect(rejected_row).to_have_attribute("data-reason", "disallowed")
+        expect(rejected_row.locator(".badge")).to_have_text("Destination not permitted")
+        timeout_row = log.locator('li[data-domain="timeout.example.net"]')
+        expect(timeout_row).to_have_attribute("data-reason", "unreachable")
+        expect(timeout_row.locator(".badge")).to_have_text("Unreachable")
+        expect(timeout_row).to_contain_text("tcp dial failed")
+        expect(modal.locator("#vlessSniFailureSummary")).to_contain_text("Checked 5 candidates")
+        expect(modal.locator("#vlessSniFailureSummary")).to_contain_text("Incompatible protocol: 1")
+        expect(modal.locator("#vlessSniFailureSummary")).to_contain_text("Unreachable: 1")
 
         # Selecting a candidate is an explicit click.
         modal.locator('button[data-sni-select="ok-two.example.net"]').click()
@@ -601,24 +641,24 @@ def test_reality_sni_scanner_ui_flow(
         ).to_have_attribute("data-selected", "true")
         expect(region).to_contain_text("Selected ok-two.example.net as the target.")
 
-        # A manually typed target is preserved across a rescan.
+        # A manually typed target is preserved across a rerun triggered from the
+        # evidence region's own retry control.
         sni_input.fill("manual.example.com")
         expect(
             modal.locator('#vlessScanResults li[data-domain="ok-two.example.net"]')
         ).to_have_attribute("data-selected", "false")
-        scan_btn.click()
-        expect(region).to_have_attribute("data-state", "partial")
+        modal.locator("#vlessScanRetryBtn").click()
+        expect(panel).to_have_attribute("data-state", "ready")
+        expect(region).to_have_attribute("data-state", "complete")
         expect(sni_input).to_have_value("manual.example.com")
 
-        # Choosing after the rescan is again explicit.
+        # Choosing after the rerun is again explicit.
         modal.locator('button[data-sni-select="ok-one.example.net"]').click()
         expect(sni_input).to_have_value("ok-one.example.net")
 
-        # Verify scan button is re-enabled
-        expect(scan_btn).to_be_enabled()
-        assert scan_intercepted, "REALITY scan API route was not triggered by UI button"
+        assert auto_intercepted, "REALITY automatic batch route was not triggered by the opener"
     finally:
-        page.unroute("**/api/servers/*/reality/scan-sni")
+        page.unroute("**/api/servers/*/reality/auto-scan")
         page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         page.unroute("**/api/servers/*/install")
         modal.locator(".modal-close").click()
@@ -626,15 +666,16 @@ def test_reality_sni_scanner_ui_flow(
 
 
 @pytest.mark.e2e
+@pytest.mark.e2e
 def test_reality_sni_scan_evidence_states(
     authenticated_page: Page,
     base_url: str,
 ) -> None:
-    """Browser coverage for the scan states the operator actually reaches.
+    """Automatic failure reporting, exhaustion, retry and the refresh gate.
 
-    Empty (no candidates), all rejected, SSH failure (panel-side fallback is
-    unavailable evidence) and stale evidence each say what they mean, offer no
-    selectable candidate, and preserve the target the operator typed.
+    Every failure reason is reported with its own label, an exhausted run
+    offers no selectable candidate and a Retry, and a disabled snapshot source
+    names the exact switch without a blind retry.
     """
     page = authenticated_page
     result = api_get(page, "/api/servers")
@@ -651,14 +692,14 @@ def test_reality_sni_scan_evidence_states(
 
     state: Dict[str, Any] = {"body": {}}
 
-    def handle_scan_request(route: Route) -> None:
+    def handle_auto_scan_request(route: Route) -> None:
         route.fulfill(
             status=200,
             content_type="application/json",
             body=json.dumps(state["body"]),
         )
 
-    page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
+    page.route("**/api/servers/*/reality/auto-scan", handle_auto_scan_request)
 
     sni_workflow_body = _sni_workflow_state("e2e-sni-states-server")
 
@@ -673,145 +714,111 @@ def test_reality_sni_scan_evidence_states(
 
     try:
         opener = modal.locator("#vlessScanBtn")
-        opener.click()
-        expect(modal.locator("#vlessSniPanel")).to_be_visible()
-        scan_btn = modal.locator("#vlessScanRunBtn")
-        expect(scan_btn).to_be_enabled()
+        panel = modal.locator("#vlessSniPanel")
         region = modal.locator("#vlessScanRegion")
         sni_input = modal.locator("#installVlessSni")
         sni_input.fill("typed.example.com")
 
-        # No candidates tested.
-        state["body"] = {
-            "outcome": "unavailable",
-            "reason": "no_authorized_targets",
-            "results": [],
-        }
-        scan_btn.click()
-        expect(region).to_have_attribute("data-state", "empty")
-        expect(region).to_contain_text("tested no candidates")
+        failures = [
+            {"hostname": "cert-failed.example.net", "reason": "incompatible", "detail": "certificate verification failed"},
+            {"hostname": "tls-failed.example.net", "reason": "incompatible", "detail": "requires X25519 key exchange"},
+            {"hostname": "timeout.example.net", "reason": "unreachable", "detail": "tcp dial failed"},
+            {"hostname": "unknown.example.net", "reason": "unknown", "detail": "required handshake evidence was not measured"},
+            {"hostname": "dns-failed.example.net", "reason": "dns", "detail": "DNS resolution failed"},
+            {"hostname": "many.example.net", "reason": "too_many_addresses", "detail": "DNS resolution returned too many addresses"},
+        ]
+        results = [
+            _sni_classified_result(
+                "cert-failed.example.net", "tls_failed", "certificate_failure",
+                "certificate verification failed", recommended=False, cert_failure_kind="hostname",
+            ),
+            _sni_classified_result(
+                "tls-failed.example.net", "tls_failed", "protocol_incompatible",
+                "requires X25519 key exchange", recommended=False,
+                rtt_ms=31, negotiation_measured=True, tls13=True, x25519=False,
+                alpn="h2", alpn_h2=True,
+            ),
+            _sni_classified_result(
+                "timeout.example.net", "tls_failed", "transport_failure", "tcp dial failed",
+                recommended=False,
+            ),
+            _sni_classified_result(
+                "unknown.example.net", "measurement_unavailable", "unknown_capability",
+                "required handshake evidence was not measured", recommended=False,
+            ),
+            {"domain": "dns-failed.example.net", "status": "dns_failed", "recommended": False, "reason": "DNS resolution failed"},
+            {"domain": "many.example.net", "status": "dns_failed", "recommended": False, "reason": "DNS resolution returned too many addresses"},
+        ]
+        state["body"] = _sni_auto_batch(results, failures=failures, recommended=[])
+        opener.click()
+        expect(panel).to_have_attribute("data-state", "exhausted")
+        log = modal.locator("#vlessSniBatchLog")
+        expect(log.locator("li.sni-auto-failure")).to_have_count(6)
+        expect(log.locator('li[data-domain="cert-failed.example.net"] .badge')).to_have_text("Incompatible protocol")
+        expect(log.locator('li[data-domain="timeout.example.net"] .badge')).to_have_text("Unreachable")
+        expect(log.locator('li[data-domain="unknown.example.net"] .badge')).to_have_text("Inconclusive evidence")
+        expect(log.locator('li[data-domain="dns-failed.example.net"] .badge')).to_have_text("DNS lookup failed")
+        expect(log.locator('li[data-domain="many.example.net"] .badge')).to_have_text("Too many DNS addresses")
+        summary = modal.locator("#vlessSniFailureSummary")
+        expect(summary).to_contain_text("Checked 6 candidates")
+        expect(summary).to_contain_text("Incompatible protocol: 2")
+        expect(summary).to_contain_text("Too many DNS addresses: 1")
+        expect(modal.locator("#vlessSniPanelStatus")).to_contain_text("No suitable target was found")
         expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(0)
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
-        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
+        expect(modal.locator("#vlessSniRetryBtn")).to_be_visible()
         expect(sni_input).to_have_value("typed.example.com")
 
-        # All tested candidates definitively rejected.
-        state["body"] = {
-            "scope": "deployment_host_native",
-            "outcome": "no-compatible-target",
-            "engine_profile": "legacy",
-            "scanned_at": _utc_now_iso(),
-            "server_ip": "198.51.100.1",
-            "server_country": "US",
-            "server_asn": 714,
-            "results": [
-                _sni_classified_result(
-                    "cert-failed.example.net", "tls_failed", "certificate_failure",
-                    "tls handshake failed: certificate verification failed",
-                    cert_failure_kind="hostname",
-                ),
-                _sni_classified_result(
-                    "tls-failed.example.net", "tls_failed", "protocol_incompatible",
-                    "requires X25519 key exchange",
-                    rtt_ms=31, negotiation_measured=True, tls13=True, x25519=False,
-                    alpn="h2", alpn_h2=True,
-                ),
-            ],
-        }
-        scan_btn.click()
-        expect(region).to_have_attribute("data-state", "all_rejected")
-        expect(region).to_contain_text("0 compatible, 2 rejected, 0 inconclusive")
-        expect(region).to_contain_text("Compatibility: Certificate failure (hostname mismatch)")
-        expect(region).to_contain_text("Compatibility: Protocol incompatible")
-        expect(region).to_contain_text("tls handshake failed: certificate verification failed")
-        expect(region).to_contain_text("requires X25519 key exchange")
-        expect(region).to_contain_text("Country and ASN are descriptive metadata")
-        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
-        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
-        expect(sni_input).to_have_value("typed.example.com")
-
-        # Every candidate inconclusive: temporary failures are never rejected.
-        state["body"] = {
-            "scope": "deployment_host_native",
-            "outcome": "failed",
-            "engine_profile": "legacy",
-            "scanned_at": _utc_now_iso(),
-            "server_ip": "198.51.100.1",
-            "results": [
-                _sni_classified_result(
-                    "timeout.example.net", "tls_failed", "transport_failure", "tcp dial failed",
-                ),
-                _sni_classified_result(
-                    "unknown-capability.example.net", "measurement_unavailable",
-                    "unknown_capability", "presented certificate chain size was not measured",
-                ),
-                {
-                    "domain": "dns-failed.example.net",
-                    "status": "dns_failed",
-                    "reason": "DNS resolution failed: no such host",
-                },
-            ],
-        }
-        scan_btn.click()
-        expect(region).to_have_attribute("data-state", "inconclusive")
-        expect(region).to_contain_text("0 compatible, 0 rejected, 3 inconclusive")
-        expect(region).to_contain_text("No candidate was conclusively measured")
-        expect(region).to_contain_text("Compatibility: Transport failure")
-        expect(region).to_contain_text("Compatibility: Unknown capability")
-        expect(region).to_contain_text("tcp dial failed")
-        expect(modal.locator('#vlessScanResults li[data-domain="timeout.example.net"] .badge')).to_have_text("Inconclusive")
-        expect(modal.locator('#vlessScanResults li[data-domain="unknown-capability.example.net"] .badge')).to_have_text("Inconclusive")
-        expect(modal.locator('#vlessScanResults li[data-domain="dns-failed.example.net"] .badge')).to_have_text("Inconclusive")
-        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(3)
-        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
-        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
-        expect(sni_input).to_have_value("typed.example.com")
-
-        # SSH failure: the API fell back to panel-side probing.
-        state["body"] = {
-            "scope": "panel_side_proximity",
-            "fallback_to_panel": True,
-            "warning": "SSH tunnel unavailable; probe conducted from panel host",
-            "scanned_at": _utc_now_iso(),
-            "server_ip": "198.51.100.1",
-            "results": [_sni_ok_result("panel-ok.example.net")],
-        }
-        scan_btn.click()
-        expect(region).to_have_attribute("data-state", "unavailable")
-        expect(region).to_contain_text("No measurement from the deployment environment is available")
-        expect(region).to_contain_text("Measured from the panel host, not the deployment host")
-        expect(region).to_contain_text("SSH tunnel unavailable; probe conducted from panel host")
+        # Retry runs a fresh batch; a recommended row becomes selectable.
+        state["body"] = _sni_auto_batch(
+            [_sni_ok_result("recovered.example.net", recommended=True)],
+            failures=[], recommended=["recovered.example.net"], exhausted=True,
+        )
+        modal.locator("#vlessSniRetryBtn").click()
+        expect(panel).to_have_attribute("data-state", "ready")
+        expect(region).to_have_attribute("data-state", "complete")
         expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(1)
-        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
+        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(1)
         expect(sni_input).to_have_value("typed.example.com")
 
-        # Stale evidence cannot be selected.
-        state["body"] = {
-            "scope": "deployment_host_native",
-            "scanned_at": "2020-01-01T00:00:00Z",
-            "server_ip": "198.51.100.1",
-            "results": [_sni_ok_result("old.example.net")],
-        }
-        scan_btn.click()
-        expect(region).to_have_attribute("data-state", "stale")
-        expect(region).to_contain_text("stale or its measurement time cannot be verified")
-        expect(region).to_contain_text("Run the scan again")
-        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
-        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
+        # A disabled refresh source names the exact switch and offers no retry.
+        state["body"] = {"blocked": True}
+        page.unroute("**/api/servers/*/reality/auto-scan")
+
+        def handle_disabled_gate(route: Route) -> None:
+            route.fulfill(
+                status=403,
+                content_type="application/json",
+                body=json.dumps({
+                    "error": "sni_catalog_disabled",
+                    "detail": "the owner must set SNI_CATALOG_REFRESH_ENABLED before this source is used",
+                }),
+            )
+
+        page.route("**/api/servers/*/reality/auto-scan", handle_disabled_gate)
+        modal.locator("#vlessScanRetryBtn").click()
+        expect(panel).to_have_attribute("data-state", "blocked")
+        error = modal.locator("#vlessSniError")
+        expect(error).to_be_visible()
+        expect(error).to_contain_text("Snapshot refresh is disabled")
+        expect(error.locator("code")).to_have_text("SNI_CATALOG_REFRESH_ENABLED")
+        expect(modal.locator("#vlessSniRetryBtn")).to_be_hidden()
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(0)
         expect(sni_input).to_have_value("typed.example.com")
     finally:
-        page.unroute("**/api/servers/*/reality/scan-sni")
+        page.unroute("**/api/servers/*/reality/auto-scan")
         page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
 
 
 @pytest.mark.e2e
+@pytest.mark.e2e
 def test_reality_sni_scan_can_be_cancelled(
     authenticated_page: Page,
     base_url: str,
 ) -> None:
-    """Cancelling an in-flight scan keeps the target and offers a retry."""
+    """The opener collapses the automatic panel and a second open reruns it."""
     page = authenticated_page
     result = api_get(page, "/api/servers")
     servers = result if isinstance(result, list) else result.get("servers", [])
@@ -825,21 +832,19 @@ def test_reality_sni_scan_can_be_cancelled(
     modal = page.locator("#installModal")
     expect(modal).to_be_visible()
 
-    report = {
-        "scope": "deployment_host_native",
-        "scanned_at": _utc_now_iso(),
-        "server_ip": "198.51.100.1",
-        "results": [_sni_ok_result("ok.example.net")],
-    }
+    batch = _sni_auto_batch(
+        [_sni_ok_result("ok.example.net", recommended=True)],
+        failures=[], recommended=["ok.example.net"],
+    )
 
-    def handle_scan_request(route: Route) -> None:
+    def handle_auto_scan_request(route: Route) -> None:
         route.fulfill(
             status=200,
             content_type="application/json",
-            body=json.dumps(report),
+            body=json.dumps(batch),
         )
 
-    page.route("**/api/servers/*/reality/scan-sni", handle_scan_request)
+    page.route("**/api/servers/*/reality/auto-scan", handle_auto_scan_request)
 
     sni_workflow_body = _sni_workflow_state("e2e-sni-cancel-server")
 
@@ -854,35 +859,30 @@ def test_reality_sni_scan_can_be_cancelled(
 
     try:
         opener = modal.locator("#vlessScanBtn")
-        opener.click()
-        expect(modal.locator("#vlessSniPanel")).to_be_visible()
-        expect(modal.locator("#vlessScanRunBtn")).to_be_enabled()
+        panel = modal.locator("#vlessSniPanel")
         region = modal.locator("#vlessScanRegion")
         sni_input = modal.locator("#installVlessSni")
         expect(sni_input).to_have_value("gateway.icloud.com")
 
-        # Start the scan and cancel it in the same browser task, so the abort is
-        # exercised without a timing race on a fast local server.
-        page.evaluate(
-            """() => {
-                document.getElementById('vlessScanRunBtn').click();
-                document.getElementById('vlessScanCancelBtn').click();
-            }"""
-        )
-        expect(region).to_have_attribute("data-state", "cancelled")
-        expect(modal.locator("#vlessScanStatus")).to_have_text("Cancelled")
-        expect(modal).to_contain_text("A scan never changes this field")
-        expect(modal.locator("#vlessScanCancelBtn")).to_have_count(0)
-        expect(modal.locator("#vlessScanRetryBtn")).to_be_visible()
-        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(0)
+        opener.click()
+        expect(panel).to_be_visible()
+        expect(panel).to_have_attribute("data-state", "ready")
+        expect(region).to_have_attribute("data-state", "complete")
+
+        # A second click collapses the panel; the SNI input is untouched.
+        opener.click()
+        expect(panel).to_be_hidden()
+        expect(opener).to_have_attribute("aria-expanded", "false")
         expect(sni_input).to_have_value("gateway.icloud.com")
 
-        # Retry from the cancelled state completes a fresh scan.
-        modal.locator("#vlessScanRetryBtn").click()
+        # Reopening starts a fresh automatic run with the same clean result.
+        opener.click()
+        expect(panel).to_be_visible()
+        expect(panel).to_have_attribute("data-state", "ready")
         expect(region).to_have_attribute("data-state", "complete")
         expect(sni_input).to_have_value("gateway.icloud.com")
     finally:
-        page.unroute("**/api/servers/*/reality/scan-sni")
+        page.unroute("**/api/servers/*/reality/auto-scan")
         page.unroute(f"**/api/servers/{server_id}/reality/sni-workflow")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()

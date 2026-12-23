@@ -228,6 +228,11 @@ func NewRouterWithOptions(opts Options) *chi.Mux {
 				r.Post("/{server_id}/clear", h.ClearServerHandler)
 				r.Post("/{server_id}/reality/scan-sni", h.ScanRealitySNIHandler)
 				r.Get("/{server_id}/reality/scan-evidence", h.SNIEvidenceHandler)
+				// Automatic Find Best SNIs: one bounded random batch of
+				// retained-country CrUX candidates per request. The click is
+				// the authorization for the automatic run; no per-domain grant
+				// is written, and nothing is applied to the server.
+				r.Post("/{server_id}/reality/auto-scan", h.AutoScanRealitySNIBatchHandler)
 				// Server-scoped SNI workflow: retained country catalog context
 				// and explicit per-server scan authorizations. Reading performs
 				// no probe or catalog fetch; authorizing/revoking writes only the

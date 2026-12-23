@@ -314,6 +314,34 @@ CREATE TABLE IF NOT EXISTS sni_catalog_entries (
 
 CREATE INDEX IF NOT EXISTS idx_sni_catalog_entries_hostname ON sni_catalog_entries(hostname);
 
+-- Persisted automatic Find Best SNIs run state.
+--
+-- One row per administrator-started automatic run. The server issues the
+-- opaque run_id and owns the attempted hostname set and checked-batch count,
+-- so continuation requests only name the run and cannot extend its budget.
+-- A lease reserves the drawn batch while it is being scanned. Only an explicit
+-- pre-check or no-work release may refund the reservation; uncertain or
+-- post-start failures and expired leases keep it spent (an expired lease is
+-- sealed as a checked batch whose reserved names stay attempted). Unused runs
+-- expire after SNIAutoRunTTL and are pruned on run creation/claim; at most five
+-- runs are retained per server, and a new run is refused with a typed limit
+-- error (HTTP 429) while five retained runs still hold unexpired lease
+-- protection.
+CREATE TABLE IF NOT EXISTS sni_auto_scan_runs (
+    run_id TEXT PRIMARY KEY,
+    server_id INTEGER NOT NULL,
+    country TEXT NOT NULL,
+    attempted TEXT NOT NULL,
+    batches INTEGER NOT NULL DEFAULT 0,
+    lease_id TEXT NOT NULL DEFAULT '',
+    lease_batch TEXT NOT NULL DEFAULT '[]',
+    lease_until TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sni_auto_scan_runs_server ON sni_auto_scan_runs(server_id, last_used_at);
+
 -- Scoped, bounded-retention scan evidence cache.
 --
 -- One row exists per (server, engine profile, deployment host, network

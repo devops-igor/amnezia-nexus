@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests.e2e import sni_catalog_refresh_fixture as catalog_refresh
 from tests.e2e import sni_country_db as dbseed
 from tests.e2e import sni_country_fixture as country_fixture
 from tests.e2e import sni_fixture as fixture
@@ -48,6 +49,7 @@ class CountryEnvironment:
 
     db_path: str
     seed: Dict[str, Any]
+    refresh: Any
 
 
 @dataclass
@@ -62,9 +64,10 @@ class ControlledServer:
 
 @pytest.fixture(scope="module")
 def country_env() -> Any:
-    """Own the country fixture rows and extra host literals; restore on exit."""
+    """Own the country fixture rows, catalog upstream and host literals; restore on exit."""
     resolver_stubbed = False
     db_path = ""
+    refresh: Any = None
     try:
         fixture.require_prepared()
         host_routes = country_fixture.prepare_host_addresses()
@@ -77,9 +80,12 @@ def country_env() -> Any:
         seed = country_fixture.seed_environment()
         seeded = country_fixture.seed_catalog(db_path, seed)
         status = country_fixture.fixture_status(db_path)
+        refresh = catalog_refresh.CatalogFixtureServer().start()
     except Exception as exc:
         with _suppress_evidence():
             _evidence_add("setup_error", error=f"{type(exc).__name__}: {exc}"[:300])
+        if refresh is not None:
+            refresh.stop()
         if resolver_stubbed:
             fixture.restore_resolv_conf()
         if db_path:
@@ -103,15 +109,23 @@ def country_env() -> Any:
         host_routes=host_routes,
         resolver=resolver,
         local_addresses=list(fixture.LOCAL_ADDRESSES),
+        catalog_upstream=catalog_refresh.base_url(),
+        catalog_country=catalog_refresh.COUNTRY,
+        catalog_snapshot=refresh.snapshot,
         tested_source_sha=os.environ.get("E2E_TESTED_SOURCE_SHA", ""),
         tested_image=os.environ.get("E2E_TESTED_IMAGE_LABEL", ""),
         github_run_id=os.environ.get("GITHUB_RUN_ID", ""),
     )
-    env = CountryEnvironment(db_path=db_path, seed=seed)
+    env = CountryEnvironment(db_path=db_path, seed=seed, refresh=refresh)
     try:
         yield env
     finally:
         steps: Dict[str, str] = {}
+        try:
+            refresh.stop()
+            steps["catalog_fixture"] = "stopped"
+        except Exception as exc:
+            steps["catalog_fixture"] = f"error:{exc}"
         try:
             steps["resolver"] = fixture.restore_resolv_conf()
         except Exception as exc:
@@ -150,6 +164,7 @@ def country_env() -> Any:
                 name == "host_addresses"
                 and not country_fixture.host_cleanup_complete(value)
             )
+            or (name == "catalog_fixture" and value != "stopped")
         ]
         assert not failed, f"country fixture teardown incomplete for {failed}: {steps}"
 
@@ -327,14 +342,14 @@ def xray_free_baseline(
 
 
 @pytest.mark.e2e
-def test_country_catalog_context_scan_admission_and_license_gate(
+def test_country_catalog_context_scan_admission_and_default_refresh(
     authenticated_page: Page,
     csrf_token: str,
     controlled_server: ControlledServer,
     country_env: CountryEnvironment,
     xray_free_baseline: Dict[str, Any],
 ) -> None:
-    """GeoDB country, retained snapshot provenance, reference rows, scan, license gate."""
+    """GeoDB country, retained snapshot provenance, reference rows, scan, default-on refresh."""
     page, sid = authenticated_page, controlled_server.sid
     state = _workflow(page, sid)
     assert state["server_name"] == SERVER_NAME
@@ -348,7 +363,10 @@ def test_country_catalog_context_scan_admission_and_license_gate(
     assert snapshot["source_url"] == country_env.seed["source_url"]
     assert "CrUX" in snapshot["attribution"]
     assert abs((datetime.now(timezone.utc) - _ts(snapshot["imported_at"])).total_seconds()) < 900
-    assert state["refresh_enabled"] is False
+    assert state["refresh_enabled"] is True, (
+        "the shipped default keeps the CrUX refresh source enabled; "
+        "the hosted workflow sets no SNI_CATALOG_REFRESH_ENABLED override"
+    )
     assert (state["count"], state["total"], state["limit"]) == (2, 2, 50)
     by_host = {candidate["hostname"]: candidate for candidate in state["candidates"]}
     assert set(by_host) == {OK_HOST, REFERENCE_HOST}
@@ -368,9 +386,12 @@ def test_country_catalog_context_scan_admission_and_license_gate(
     assert db_status["fixture_snapshots"] == 1 and db_status["entries"] == 2
     assert _server_row(country_env, sid)["sni_server_authorizations"] == 0
 
-    # The catalogue refresh stays behind the owner licence switch.
-    refresh = api_post(page, "/api/admin/sni-catalog/refresh", {"country": COUNTRY}, csrf_token)
-    assert (refresh["status"], _code(refresh["body"])) == (403, "sni_catalog_disabled"), refresh
+    # The refresh source is enabled by default, and reading the workflow or
+    # scanning never downloads a catalog snapshot on its own.
+    assert state["refresh_enabled"] is True
+    assert country_env.refresh.requests() == [], (
+        f"reading the workflow downloaded the catalog: {country_env.refresh.requests()}"
+    )
     assert country_fixture.fixture_status(country_env.db_path) == db_status
 
     # Default scan admits only the global inventory; the reference-only row is absent.
@@ -409,7 +430,8 @@ def test_country_catalog_context_scan_admission_and_license_gate(
         snapshot=snapshot,
         candidates=list(by_host),
         scan=_report_subset(report),
-        refresh_refusal={"status": refresh["status"], "error": _code(refresh["body"])},
+        refresh_enabled=state["refresh_enabled"],
+        catalog_requests=country_env.refresh.requests(),
     )
 
 
@@ -525,7 +547,8 @@ def test_permission_attestation_and_revocation_scan_admission(
 
 
 @pytest.mark.e2e
-def test_ui_permission_confirmation_scan_selection_and_revocation(
+@pytest.mark.e2e
+def test_ui_automatic_run_recommends_selects_and_keeps_manual_target(
     authenticated_page: Page,
     csrf_token: str,
     base_url: str,
@@ -533,24 +556,21 @@ def test_ui_permission_confirmation_scan_selection_and_revocation(
     country_env: CountryEnvironment,
     xray_free_baseline: Dict[str, Any],
 ) -> None:
-    """Browser workflow: confirm/cancel, explicit selection, manual kept, no auto-apply."""
+    """One click runs the automatic batch; selection is explicit and manual typing wins."""
     page, sid = authenticated_page, controlled_server.sid
     workflow_gets: List[str] = []
+    auto_posts: List[Any] = []
     auth_posts: List[Any] = []
-    revoke_posts: List[Any] = []
-    scan_posts: List[Any] = []
     install_posts: List[str] = []
 
     def on_request(request: Any) -> None:
         url = request.url
         if request.method == "GET" and url.endswith("/reality/sni-workflow"):
             workflow_gets.append(url)
-        elif request.method == "POST" and url.endswith("/sni-authorizations/revoke"):
-            revoke_posts.append(request.post_data_json)
+        elif request.method == "POST" and url.endswith("/reality/auto-scan"):
+            auto_posts.append(request.post_data_json)
         elif request.method == "POST" and url.endswith("/sni-authorizations"):
             auth_posts.append(request.post_data_json)
-        elif request.method == "POST" and url.endswith("/reality/scan-sni"):
-            scan_posts.append(request.post_data_json)
         elif request.method == "POST" and url.endswith(INSTALL_SUFFIX):
             install_posts.append(url)
 
@@ -565,169 +585,47 @@ def test_ui_permission_confirmation_scan_selection_and_revocation(
         panel = modal.locator("#vlessSniPanel")
         sni_input = modal.locator("#installVlessSni")
         modal.locator("#vlessScanBtn").click()
-        expect(panel).to_have_attribute("data-state", "ready", timeout=15_000)
+        expect(panel).to_have_attribute("data-state", "ready", timeout=180_000)
+
+        # One click: one read and one bounded batch covering the seeded country
+        # catalog; no per-domain authorization and no confirmation dialog.
         assert len(workflow_gets) == 1, workflow_gets
+        assert len(auto_posts) == 1, auto_posts
+        assert auto_posts[0] == {"new_run": True}, auto_posts[0]
+        assert auth_posts == [], f"the automatic run wrote an authorization: {auth_posts}"
         expect(modal.locator("#vlessSniCountryValue")).to_have_text(COUNTRY)
-        expect(modal.locator("#vlessSniCountryUnknown")).to_be_hidden()
         expect(modal.locator("#vlessSniSnapshotMonth")).to_have_text(country_env.seed["snapshot"])
-        expect(modal.locator("#vlessSniSnapshotFreshness")).to_have_attribute(
-            "data-freshness", "current"
-        )
-        expect(modal.locator("#vlessSniSnapshotSource")).to_have_text(
-            country_env.seed["source_url"]
-        )
+        expect(modal.locator("#vlessSniSnapshotFreshness")).to_have_attribute("data-freshness", "current")
+        expect(modal.locator("#vlessSniSnapshotSource")).to_have_text(country_env.seed["source_url"])
         expect(modal.locator("#vlessSniStaleNotice")).to_be_hidden()
-        expect(modal.locator("#vlessSniRefreshBtn")).to_be_hidden()
-        expect(panel).to_have_attribute("data-refresh-enabled", "false")
 
-        ok_row = modal.locator(f'#vlessSniCandidates li[data-hostname="{OK_HOST}"]')
-        ref_row = modal.locator(f'#vlessSniCandidates li[data-hostname="{REFERENCE_HOST}"]')
+        # The compatible catalog candidate is recommended and offered for
+        # explicit selection; the unreachable catalog candidate is a failure.
+        ok_row = modal.locator(f'#vlessScanResults li[data-domain="{OK_HOST}"]')
         expect(ok_row).to_have_count(1)
-        expect(ref_row).to_have_count(1)
-        expect(ok_row).to_have_attribute("data-global-authorized", "true")
-        expect(ok_row.locator("button[data-sni-auth-action]")).to_have_count(0)
-        expect(ref_row).to_have_attribute("data-authorized", "false")
-        expect(ref_row.locator('button[data-sni-auth-action="authorize"]')).to_have_count(1)
-        expect(modal.locator("#vlessSniAuthorized li")).to_have_count(0)
-        expect(modal.locator("#vlessSniAuthEmpty")).to_contain_text(
-            "No candidates are authorized for this server yet"
-        )
-        expect(modal.locator("#vlessScanRunBtn")).to_be_enabled()
+        expect(ok_row).to_have_attribute("data-recommended", "true")
+        expect(modal.locator(f'#vlessScanResults li[data-domain="{REFERENCE_HOST}"]')).to_have_count(0)
+        failure = modal.locator(f'#vlessSniBatchLog li[data-domain="{REFERENCE_HOST}"]')
+        expect(failure).to_have_count(1)
+        expect(failure).to_have_attribute("data-reason", "unreachable")
+        expect(failure.locator(".badge")).to_have_text("Unreachable")
+        expect(modal.locator("#vlessSniFailureSummary")).to_contain_text("Unreachable: 1")
+        expect(sni_input).to_have_value("gateway.icloud.com")
+        assert install_posts == [], "the automatic run dispatched an install"
 
-        sni_input.fill("manual.sni-fixture.test")
-        assert (auth_posts, scan_posts, install_posts) == ([], [], [])
-
-        # Cancelling the permission confirmation sends no request.
-        ref_row.locator('button[data-sni-auth-action="authorize"]').click()
-        confirm_modal = page.locator("#nexusConfirmModal")
-        expect(confirm_modal).to_be_visible()
-        expect(page.locator("#nexusConfirmTitle")).to_have_text(
-            "Confirm permission and authorize scan target?"
-        )
-        expect(page.locator("#nexusConfirmBody")).to_contain_text(REFERENCE_HOST)
-        expect(page.locator("#nexusConfirmBody")).to_contain_text(SERVER_NAME)
-        expect(page.locator("#nexusConfirmBody")).to_contain_text(PRIMARY_HOST)
-        expect(page.locator("#nexusConfirmBody")).to_contain_text(controlled_server.fingerprint)
-        expect(page.locator("#nexusConfirmBody")).to_contain_text("permission")
-        page.locator("#nexusConfirmCancelBtn").click()
-        expect(confirm_modal).to_be_hidden()
-        assert auth_posts == [], f"cancel dispatched an authorization: {auth_posts}"
-        expect(ref_row).to_have_attribute("data-authorized", "false")
-        expect(sni_input).to_have_value("manual.sni-fixture.test")
-
-        # Confirming sends exactly one attested POST and starts no scan.
-        ref_row.locator('button[data-sni-auth-action="authorize"]').click()
-        expect(confirm_modal).to_be_visible()
-        with page.expect_response(
-            lambda r: r.request.method == "POST" and r.url.endswith("/sni-authorizations")
-        ) as auth_resp:
-            page.locator("#nexusConfirmOkBtn").click()
-        assert auth_resp.value.status == 200, auth_resp.value.text()[:300]
-        assert auth_posts == [
-            {
-                "domain": REFERENCE_HOST,
-                "permission_confirmed": True,
-                "server_host": PRIMARY_HOST,
-                "host_fingerprint": controlled_server.fingerprint,
-            }
-        ], auth_posts
-        expect(confirm_modal).to_be_hidden()
-        expect(ref_row).to_have_attribute("data-authorized", "true")
-        auth_item = modal.locator(f'#vlessSniAuthorized li[data-domain="{REFERENCE_HOST}"]')
-        expect(auth_item).to_have_count(1)
-        expect(auth_item).to_contain_text(
-            f"from {COUNTRY} snapshot {country_env.seed['snapshot']}"
-        )
-        expect(modal.locator("#vlessSniAuthStatus")).to_contain_text(REFERENCE_HOST)
-        expect(sni_input).to_have_value("manual.sni-fixture.test")
-        assert scan_posts == [] and install_posts == []
-
-        scan_btn = modal.locator("#vlessScanRunBtn")
-        region = modal.locator("#vlessScanRegion")
-        expect(scan_btn).to_be_enabled()
-        with page.expect_response(
-            lambda r: r.request.method == "POST" and r.url.endswith("/reality/scan-sni"),
-            timeout=180_000,
-        ) as scan_resp:
-            scan_btn.click()
-        assert scan_resp.value.status == 200, scan_resp.value.text()[:300]
-        report = scan_resp.value.json()
-        assert scan_posts == [{}], f"workflow scan payload was not empty: {scan_posts}"
-        expect(region).to_have_attribute("data-state", re.compile(r"^(partial|complete)$"))
-        rows = {row["domain"]: row for row in report.get("results") or []}
-        assert REFERENCE_HOST in rows, f"authorized candidate not scanned: {sorted(rows)}"
-        assert OK_HOST in rows
-        expect(modal.locator(f'#vlessScanResults li[data-domain="{REFERENCE_HOST}"]')).to_have_count(
-            1
-        )
-        expect(modal.locator('#vlessScanResults li[data-recommended="true"]')).to_have_count(1)
-        compatible = [
-            domain for domain, row in rows.items() if row.get("compatibility") == "compatible"
-        ]
-        expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(
-            len(compatible)
-        )
-        expect(sni_input).to_have_value("manual.sni-fixture.test")
-        assert install_posts == [], "scan auto-dispatched an install"
-
-        # Selection is explicit; manual typing clears it and survives a rescan.
+        # Selection is explicit; manual typing clears it and is preserved.
         modal.locator(f'button[data-sni-select="{OK_HOST}"]').click()
         expect(sni_input).to_have_value(OK_HOST)
-        expect(modal.locator(f'#vlessScanResults li[data-domain="{OK_HOST}"]')).to_have_attribute(
-            "data-selected", "true"
-        )
+        expect(ok_row).to_have_attribute("data-selected", "true")
         sni_input.fill("manual.sni-fixture.test")
-        expect(modal.locator(f'#vlessScanResults li[data-domain="{OK_HOST}"]')).to_have_attribute(
-            "data-selected", "false"
-        )
-        with page.expect_response(
-            lambda r: r.request.method == "POST" and r.url.endswith("/reality/scan-sni"),
-            timeout=180_000,
-        ) as scan_again:
-            scan_btn.click()
-        assert scan_again.value.status == 200
-        expect(region).to_have_attribute("data-state", re.compile(r"^(partial|complete)$"))
+        expect(ok_row).to_have_attribute("data-selected", "false")
         expect(sni_input).to_have_value("manual.sni-fixture.test")
-        assert install_posts == []
-
-        # Revoke clears the report and the manual input stays untouched.
-        auth_item.locator('button[data-sni-auth-action="revoke"]').click()
-        expect(confirm_modal).to_be_visible()
-        expect(page.locator("#nexusConfirmTitle")).to_have_text("Revoke scan authorization?")
-        with page.expect_response(
-            lambda r: r.request.method == "POST" and r.url.endswith("/sni-authorizations/revoke")
-        ) as revoke_resp:
-            page.locator("#nexusConfirmOkBtn").click()
-        assert revoke_resp.value.status == 200
-        expect(confirm_modal).to_be_hidden()
-        expect(modal.locator(f'#vlessSniAuthorized li[data-domain="{REFERENCE_HOST}"]')).to_have_count(
-            0
-        )
-        expect(region).to_have_attribute("data-state", "authorization_changed")
-        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(0)
-        expect(sni_input).to_have_value("manual.sni-fixture.test")
-        assert revoke_posts == [{"domain": REFERENCE_HOST}], revoke_posts
-
-        with page.expect_response(
-            lambda r: r.request.method == "POST" and r.url.endswith("/reality/scan-sni"),
-            timeout=180_000,
-        ) as scan_after_revoke:
-            scan_btn.click()
-        assert scan_after_revoke.value.status == 200
-        report_after = scan_after_revoke.value.json()
-        assert REFERENCE_HOST not in {row["domain"] for row in report_after["results"]}
-        assert {row["domain"] for row in report_after["results"]} == set(fixture.FIXTURE_HOSTS)
-        assert install_posts == []
-        refused = _scan(page, csrf_token, sid, [REFERENCE_HOST])
-        assert (refused["status"], _code(refused["body"])) == (403, "unauthorized_scan_target")
+        assert install_posts == [], "selection dispatched an install"
         _evidence_add(
-            "ui_workflow",
+            "ui_automatic_run",
             workflow_gets=len(workflow_gets),
-            authorize_payload=auth_posts[0],
-            revoke_payload=revoke_posts[0],
-            scan_payload=scan_posts[0],
-            scan=_report_subset(report),
-            post_revoke_scan=_report_subset(report_after),
+            auto_batches=len(auto_posts),
+            batch_payload=auto_posts[0],
             manual_target_kept=True,
             auto_install_requests=len(install_posts),
         )
@@ -736,6 +634,7 @@ def test_ui_permission_confirmation_scan_selection_and_revocation(
             page.locator("#installModal .modal-close").click()
 
 
+@pytest.mark.e2e
 @pytest.mark.e2e
 def test_ui_selected_recommendation_preflight_refusal_is_safe(
     authenticated_page: Page,
@@ -752,16 +651,15 @@ def test_ui_selected_recommendation_preflight_refusal_is_safe(
     page.evaluate("openInstallModal('vless')")
     modal = page.locator("#installModal")
     expect(modal).to_be_visible()
-    modal.locator("#vlessScanBtn").click()
-    expect(modal.locator("#vlessSniPanel")).to_have_attribute("data-state", "ready", timeout=15_000)
-    scan_btn = modal.locator("#vlessScanRunBtn")
     with page.expect_response(
-        lambda r: r.request.method == "POST" and r.url.endswith("/reality/scan-sni"),
+        lambda r: r.request.method == "POST" and r.url.endswith("/reality/auto-scan"),
         timeout=180_000,
     ) as scan_resp:
-        scan_btn.click()
-    assert scan_resp.value.status == 200
-    report = scan_resp.value.json()
+        modal.locator("#vlessScanBtn").click()
+    assert scan_resp.value.status == 200, scan_resp.value.text()[:300]
+    expect(modal.locator("#vlessSniPanel")).to_have_attribute("data-state", "ready", timeout=15_000)
+    batch = scan_resp.value.json()
+    report = batch["report"]
     assert _row(report, OK_HOST)["compatibility"] == "compatible"
     sni_input = modal.locator("#installVlessSni")
     modal.locator(f'button[data-sni-select="{OK_HOST}"]').click()
@@ -803,6 +701,7 @@ def test_ui_selected_recommendation_preflight_refusal_is_safe(
 
 
 @pytest.mark.e2e
+@pytest.mark.e2e
 def test_host_and_fingerprint_binding_require_explicit_reauthorization(
     authenticated_page: Page,
     csrf_token: str,
@@ -813,8 +712,8 @@ def test_host_and_fingerprint_binding_require_explicit_reauthorization(
 ) -> None:
     """A changed fingerprint or replacement host hides and excludes the old grant.
 
-    Explicit re-authorization goes through a fresh UI confirmation that names
-    the replacement host and SSH fingerprint and sends the new identity tuple.
+    Explicit re-authorization on the replacement host records the new identity
+    tuple; the old tuple is always refused.
     """
     page, sid = authenticated_page, controlled_server.sid
     first = _authorize(
@@ -889,59 +788,20 @@ def test_host_and_fingerprint_binding_require_explicit_reauthorization(
         "sni_candidate_changed",
     ), stale_host_attempt
 
-    # The fresh UI confirmation names the replacement host and fingerprint and
-    # sends that exact tuple only after explicit confirmation.
-    auth_posts: List[Any] = []
-
-    def record_auth(request: Any) -> None:
-        if request.method == "POST" and request.url.endswith("/sni-authorizations"):
-            auth_posts.append(request.post_data_json)
-
-    page.on("request", record_auth)
-    page.goto(f"{base_url}/server/{sid}")
-    page.wait_for_load_state("networkidle")
-    page.evaluate("openInstallModal('vless')")
-    modal = page.locator("#installModal")
-    expect(modal).to_be_visible()
-    try:
-        modal.locator("#vlessScanBtn").click()
-        panel = modal.locator("#vlessSniPanel")
-        expect(panel).to_have_attribute("data-state", "ready", timeout=15_000)
-        ref_row = modal.locator(f'#vlessSniCandidates li[data-hostname="{REFERENCE_HOST}"]')
-        expect(ref_row).to_have_attribute("data-authorized", "false")
-        ref_row.locator('button[data-sni-auth-action="authorize"]').click()
-        confirm_modal = page.locator("#nexusConfirmModal")
-        expect(confirm_modal).to_be_visible()
-        confirm_body = page.locator("#nexusConfirmBody")
-        expect(confirm_body).to_contain_text(REFERENCE_HOST)
-        expect(confirm_body).to_contain_text(SERVER_NAME)
-        expect(confirm_body).to_contain_text(REPLACEMENT_HOST)
-        expect(confirm_body).to_contain_text(controlled_server.fingerprint)
-        assert PRIMARY_HOST not in confirm_body.inner_text(), (
-            "fresh confirmation must name the replacement host only"
-        )
-        with page.expect_response(
-            lambda r: r.request.method == "POST" and r.url.endswith("/sni-authorizations")
-        ) as auth_resp:
-            page.locator("#nexusConfirmOkBtn").click()
-        assert auth_resp.value.status == 200, auth_resp.value.text()[:300]
-        assert auth_posts == [
-            {
-                "domain": REFERENCE_HOST,
-                "permission_confirmed": True,
-                "server_host": REPLACEMENT_HOST,
-                "host_fingerprint": controlled_server.fingerprint,
-            }
-        ], auth_posts
-        reauthorized = auth_resp.value.json()
-        expect(ref_row).to_have_attribute("data-authorized", "true")
-    finally:
-        if modal.is_visible():
-            modal.locator(".modal-close").click()
-
-    assert reauthorized["server_host"] == REPLACEMENT_HOST
-    assert reauthorized["host_fingerprint"] == controlled_server.fingerprint
-    record = reauthorized["authorized"][0]
+    # Explicit re-authorization names the replacement host and fingerprint.
+    reauthorized = _authorize(
+        page,
+        csrf_token,
+        sid,
+        REFERENCE_HOST,
+        REPLACEMENT_HOST,
+        controlled_server.fingerprint,
+    )
+    assert reauthorized["status"] == 200, reauthorized
+    state = reauthorized["body"]
+    assert state["server_host"] == REPLACEMENT_HOST
+    assert state["host_fingerprint"] == controlled_server.fingerprint
+    record = state["authorized"][0]
     assert (record["server_host"], record["host_fingerprint"]) == (
         REPLACEMENT_HOST,
         controlled_server.fingerprint,
@@ -963,12 +823,13 @@ def test_host_and_fingerprint_binding_require_explicit_reauthorization(
 
 
 @pytest.mark.e2e
-def test_catalog_page_is_reference_only_and_refresh_stays_disabled(
+def test_catalog_page_is_reference_only_and_refresh_is_available(
     authenticated_page: Page,
     base_url: str,
     controlled_server: ControlledServer,
+    country_env: CountryEnvironment,
 ) -> None:
-    """Viewing/searching the catalog authorizes nothing and never probes."""
+    """Viewing/searching the catalog authorizes nothing, probes nothing, downloads nothing."""
     page, sid = authenticated_page, controlled_server.sid
     requests: List[Any] = []
     page.on("request", lambda request: requests.append((request.method, request.url)))
@@ -976,8 +837,11 @@ def test_catalog_page_is_reference_only_and_refresh_stays_disabled(
     page.wait_for_load_state("networkidle")
     card = page.locator("#sniCatalogCard")
     expect(card).to_have_attribute("data-reference-only", "true")
-    expect(card).to_have_attribute("data-refresh-enabled", "false")
-    expect(page.locator("#sniCatalogRefreshBtn")).to_be_disabled()
+    # The refresh source is enabled by default, so the operator's refresh
+    # control is offered; viewing the page still downloads nothing.
+    expect(card).to_have_attribute("data-refresh-enabled", "true")
+    expect(page.locator("#sniCatalogRefreshBtn")).to_be_enabled()
+    expect(page.locator("#sniCatalogRefreshDisabledHint")).to_be_hidden()
     expect(card).not_to_contain_text("Use this target")
     page.fill("#sniCatalogQuery", REFERENCE_HOST)
     page.click("#sniCatalogSearchBtn")
@@ -989,11 +853,98 @@ def test_catalog_page_is_reference_only_and_refresh_stays_disabled(
     api_urls = [url for _method, url in requests if "/api/" in url]
     assert api_urls, "the catalog search form issued no request"
     assert all("/api/admin/sni-catalog/search" in url for url in api_urls), api_urls
+    assert all("sni-catalog/refresh" not in url for _method, url in requests), requests
     for _method, url in requests:
         assert all(m not in url for m in ("scan-sni", INSTALL_SUFFIX, "sni-authorizations"))
+    assert country_env.refresh.requests() == [], (
+        f"viewing or searching the catalog downloaded a snapshot: {country_env.refresh.requests()}"
+    )
     state = _workflow(page, sid)
     assert state["authorized"] == []
     search = api_get(page, f"/api/admin/sni-catalog/search?q={REFERENCE_HOST}")
     assert search.get("reference_only") is True, search
     assert any(entry.get("hostname") == REFERENCE_HOST for entry in search.get("entries") or [])
     _evidence_add("catalog_reference_only", search_count=len(search.get("entries") or []))
+
+
+@pytest.mark.e2e
+def test_catalog_refresh_downloads_from_the_fixture_upstream(
+    authenticated_page: Page,
+    csrf_token: str,
+    controlled_server: ControlledServer,
+    country_env: CountryEnvironment,
+) -> None:
+    """The default-on refresh downloads, stores and exposes the fixture snapshot."""
+    page, sid = authenticated_page, controlled_server.sid
+    before = country_fixture.fixture_status(country_env.db_path)
+    assert (before["refresh_snapshots"], before["refresh_entries"]) == (0, 0), before
+    refresh = api_post(
+        page,
+        "/api/admin/sni-catalog/refresh",
+        {"country": catalog_refresh.COUNTRY},
+        csrf_token,
+        timeout=120_000,
+    )
+    assert refresh["status"] == 200, refresh
+    body = refresh["body"]
+    snapshot = country_env.refresh.snapshot
+    assert body["country"] == catalog_refresh.COUNTRY, body
+    assert body["snapshot"] == snapshot, body
+    assert body["source_url"] == catalog_refresh.snapshot_url(snapshot), body
+    assert (body["imported"], body["skipped"]) == (1, 1), body
+    assert body["reference_only"] is True and "CrUX" in body["attribution"], body
+    # The panel listed the country directory and downloaded the snapshot from
+    # the authorized fixture only.
+    directory = f"/data/country/{catalog_refresh.COUNTRY}"
+    assert country_env.refresh.requests() == [directory, f"{directory}/{snapshot}.csv.gz"], (
+        country_env.refresh.requests()
+    )
+    after = country_fixture.fixture_status(country_env.db_path)
+    assert (after["refresh_snapshots"], after["refresh_entries"]) == (1, 1), after
+    # The seeded country snapshot the other checks assert is untouched.
+    assert (after["fixture_snapshots"], after["entries"]) == (
+        before["fixture_snapshots"],
+        before["entries"],
+    ), after
+    # The downloaded row is searchable reference data only and authorizes nothing.
+    search = api_get(
+        page,
+        f"/api/admin/sni-catalog/search?q={catalog_refresh.HOSTNAME}"
+        f"&country={catalog_refresh.COUNTRY}",
+    )
+    assert search.get("reference_only") is True, search
+    entries = search.get("entries") or []
+    assert [entry.get("hostname") for entry in entries] == [catalog_refresh.HOSTNAME], entries
+    assert entries[0].get("popularity_bucket") == catalog_refresh.BUCKET, entries[0]
+    state = _workflow(page, sid)
+    assert state["authorized"] == []
+    assert catalog_refresh.HOSTNAME not in {
+        candidate["hostname"] for candidate in state["candidates"]
+    }
+    # An honest failure: a country the fixture does not serve fails the refresh
+    # and stores nothing, leaving the downloaded snapshot in place.
+    missing = api_post(
+        page,
+        "/api/admin/sni-catalog/refresh",
+        {"country": "at"},
+        csrf_token,
+        timeout=120_000,
+    )
+    assert (missing["status"], _code(missing["body"])) == (
+        502,
+        "sni_catalog_refresh_failed",
+    ), missing
+    assert country_env.refresh.requests()[-1] == "/data/country/at", country_env.refresh.requests()
+    final = country_fixture.fixture_status(country_env.db_path)
+    assert (final["refresh_snapshots"], final["refresh_entries"]) == (1, 1), final
+    _evidence_add(
+        "catalog_refresh_download",
+        country=body["country"],
+        snapshot=snapshot,
+        source_url=body["source_url"],
+        imported=body["imported"],
+        skipped=body["skipped"],
+        fixture_requests=country_env.refresh.requests(),
+        search_entries=[entry.get("hostname") for entry in entries],
+        honest_failure={"status": missing["status"], "error": _code(missing["body"])},
+    )

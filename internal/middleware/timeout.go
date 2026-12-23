@@ -16,12 +16,27 @@ const (
 
 	// UninstallRequestTimeout is the context timeout for protocol uninstallation operations.
 	UninstallRequestTimeout = 5 * time.Minute
+
+	// SNIAutoScanWorkTimeout bounds the automatic Find Best SNIs handler's own
+	// work for one request: a catalog acquisition (one directory listing and
+	// one snapshot download, each bounded below) followed by one bounded
+	// candidate batch. The handler applies it as its work context deadline.
+	SNIAutoScanWorkTimeout = 3 * time.Minute
+
+	// SNIAutoScanRequestTimeout is the route context budget for the automatic
+	// Find Best SNIs batch endpoint, POST /api/servers/{server_id}/reality/auto-scan.
+	// It covers the handler's work budget plus a margin, so the handler reports
+	// its typed acquisition or scan error before the route context expires
+	// instead of being cut off below its declared budget.
+	SNIAutoScanRequestTimeout = SNIAutoScanWorkTimeout + time.Minute
 )
 
 // RequestTimeout returns the configured timeout duration based on the request URL path.
-// - Routes ending in /install, /deploy, or /setup receive InstallRequestTimeout (15 minutes).
-// - Routes ending in /uninstall receive UninstallRequestTimeout (5 minutes).
-// - All other routes receive defaultTimeout (or DefaultRequestTimeout if defaultTimeout <= 0).
+//   - Routes ending in /install, /deploy, or /setup receive InstallRequestTimeout (15 minutes).
+//   - Routes ending in /uninstall receive UninstallRequestTimeout (5 minutes).
+//   - Routes ending in /reality/auto-scan receive SNIAutoScanRequestTimeout, which covers the
+//     handler's own SNIAutoScanWorkTimeout acquisition-plus-scan budget.
+//   - All other routes receive defaultTimeout (or DefaultRequestTimeout if defaultTimeout <= 0).
 func RequestTimeout(path string, defaultTimeout time.Duration) time.Duration {
 	if defaultTimeout <= 0 {
 		defaultTimeout = DefaultRequestTimeout
@@ -32,6 +47,9 @@ func RequestTimeout(path string, defaultTimeout time.Duration) time.Duration {
 	}
 	if strings.HasSuffix(trimmed, "/uninstall") {
 		return UninstallRequestTimeout
+	}
+	if strings.HasSuffix(trimmed, "/reality/auto-scan") {
+		return SNIAutoScanRequestTimeout
 	}
 	return defaultTimeout
 }

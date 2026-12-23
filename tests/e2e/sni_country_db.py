@@ -18,7 +18,7 @@ import json
 import re
 import sqlite3
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 CATALOG_SOURCE_PREFIX = "https://sni-fixture.invalid/crux-country"
 SERVER_NAME_PREFIX = "sni-country-e2e-"
@@ -157,13 +157,36 @@ def _fixture_server_ids(conn: sqlite3.Connection, server_prefix: str) -> List[in
     return [int(row[0]) for row in rows]
 
 
-def remove(db_path: str, country: str, server_prefix: str = SERVER_NAME_PREFIX) -> Dict[str, Any]:
+def _owned_source_prefix(country: str, source_prefix: Optional[str]) -> str:
+    """Return the source_url prefix that marks fixture-owned snapshots.
+
+    The seeded country snapshot carries the fixture marker. A panel refresh
+    downloads from the hosted fixture HTTP server instead, so its stored
+    source_url names that base; the caller passes that base as the prefix so
+    cleanup still recognises exactly the rows it owns.
+    """
+    if source_prefix is None:
+        return f"{CATALOG_SOURCE_PREFIX}/{country}/"
+    trimmed = source_prefix.strip()
+    if not trimmed.startswith(("http://", "https://")) or not trimmed.endswith("/"):
+        raise FixtureSeedError(
+            f"source_prefix {source_prefix!r} is not an http(s) base URL prefix"
+        )
+    return trimmed
+
+
+def remove(
+    db_path: str,
+    country: str,
+    server_prefix: str = SERVER_NAME_PREFIX,
+    source_prefix: Optional[str] = None,
+) -> Dict[str, Any]:
     """Delete exactly this fixture's catalog rows and fixture-named servers."""
     if not _valid_country(country):
         raise FixtureSeedError(f"country {country!r} is not a lowercase two-letter code")
     if not server_prefix:
         raise FixtureSeedError("server_prefix is required")
-    prefix = f"{CATALOG_SOURCE_PREFIX}/{country}/"
+    prefix = _owned_source_prefix(country, source_prefix)
     conn = _connect(db_path)
     try:
         with conn:
@@ -208,11 +231,16 @@ def remove(db_path: str, country: str, server_prefix: str = SERVER_NAME_PREFIX) 
         conn.close()
 
 
-def status(db_path: str, country: str, server_prefix: str = SERVER_NAME_PREFIX) -> Dict[str, Any]:
+def status(
+    db_path: str,
+    country: str,
+    server_prefix: str = SERVER_NAME_PREFIX,
+    source_prefix: Optional[str] = None,
+) -> Dict[str, Any]:
     """Report the current fixture-owned and surrounding rows without mutating anything."""
     if not _valid_country(country):
         raise FixtureSeedError(f"country {country!r} is not a lowercase two-letter code")
-    prefix = f"{CATALOG_SOURCE_PREFIX}/{country}/"
+    prefix = _owned_source_prefix(country, source_prefix)
     conn = _connect(db_path)
     try:
         snapshots = [
@@ -332,10 +360,20 @@ def main(argv: List[str]) -> int:
     try:
         if command == "seed" and len(argv) >= 7:
             result = seed(db_path, argv[3], argv[4], argv[5], argv[6], argv[7:])
-        elif command == "remove" and len(argv) in (4, 5):
-            result = remove(db_path, argv[3], argv[4] if len(argv) == 5 else SERVER_NAME_PREFIX)
-        elif command == "status" and len(argv) in (4, 5):
-            result = status(db_path, argv[3], argv[4] if len(argv) == 5 else SERVER_NAME_PREFIX)
+        elif command == "remove" and len(argv) in (4, 5, 6):
+            result = remove(
+                db_path,
+                argv[3],
+                argv[4] if len(argv) >= 5 else SERVER_NAME_PREFIX,
+                argv[5] if len(argv) == 6 else None,
+            )
+        elif command == "status" and len(argv) in (4, 5, 6):
+            result = status(
+                db_path,
+                argv[3],
+                argv[4] if len(argv) >= 5 else SERVER_NAME_PREFIX,
+                argv[5] if len(argv) == 6 else None,
+            )
         elif command == "fingerprint-get" and len(argv) == 4:
             result = get_fingerprint(db_path, int(argv[3]))
         elif command == "fingerprint-set" and len(argv) == 5:

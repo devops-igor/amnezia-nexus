@@ -339,8 +339,14 @@ func TestSNICatalogPageIsReferenceOnlyAndTargetSeparated(t *testing.T) {
 		t.Errorf("reference notice carries class %q, want the warning notice classes", mustAttr(notice, "class"))
 	}
 	noticeText := textOf(notice)
-	if !strings.Contains(noticeText, "REALITY_SCAN_DOMAINS") {
-		t.Errorf("reference notice does not name the authorized scan-target list: %q", noticeText)
+	if !strings.Contains(noticeText, "Find Best SNIs") {
+		t.Errorf("reference notice does not name the automatic finder: %q", noticeText)
+	}
+	if !strings.Contains(noticeText, "never contacts an origin") {
+		t.Errorf("reference notice does not keep the no-origin-contact rule: %q", noticeText)
+	}
+	if strings.Contains(noticeText, "REALITY_SCAN_DOMAINS") {
+		t.Errorf("reference notice still describes superseded per-domain authorization: %q", noticeText)
 	}
 	if !strings.Contains(noticeText, englishTranslation(t, "sni_catalog_reference_notice")[:40]) {
 		t.Errorf("reference notice copy is not the localized notice: %q", noticeText)
@@ -527,8 +533,13 @@ func TestSNICatalogTranslationKeysCoverAllLocales(t *testing.T) {
 		}
 	}
 	for _, lang := range languages {
-		if !strings.Contains(dictionaries[lang]["sni_catalog_reference_notice"], "REALITY_SCAN_DOMAINS") {
-			t.Errorf("%s.json notice changed the literal REALITY_SCAN_DOMAINS", lang)
+		// The reference notice now describes the automatic finder; no locale may
+		// keep a stale copy that still promises per-domain authorization.
+		if strings.Contains(dictionaries[lang]["sni_catalog_reference_notice"], "REALITY_SCAN_DOMAINS") {
+			t.Errorf("%s.json notice still describes superseded per-domain authorization", lang)
+		}
+		if !strings.Contains(dictionaries[lang]["sni_server_refresh_disabled"], "SNI_CATALOG_REFRESH_ENABLED=true") {
+			t.Errorf("%s.json refresh gate hint must keep the literal SNI_CATALOG_REFRESH_ENABLED=true", lang)
 		}
 		if !strings.Contains(dictionaries[lang]["sni_catalog_refresh_disabled"], "SNI_CATALOG_REFRESH_ENABLED=true") {
 			t.Errorf("%s.json disabled hint changed the literal SNI_CATALOG_REFRESH_ENABLED=true", lang)

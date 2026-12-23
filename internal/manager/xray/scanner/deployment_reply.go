@@ -15,6 +15,9 @@ type deploymentResolveReply struct {
 	Status   string                     `json:"status"`
 	Answers  *[]deploymentResolveAnswer `json:"answers"`
 	Families *deploymentResolveFamilies `json:"families"`
+	// Reason is the helper's explicit refusal token for a dns_failed reply;
+	// only the bounded answer-cap refusal is defined.
+	Reason *string `json:"reason"`
 }
 
 type deploymentResolveFamilies struct {
@@ -74,15 +77,32 @@ func parseResolveReply(raw []byte) (ResolveObservation, error) {
 	}
 	switch reply.Status {
 	case "ok":
-		return parseResolvedObservation(reply)
-	case "dns_failed":
-		if reply.Answers != nil || reply.Families != nil {
+		if reply.Reason != nil {
 			return ResolveObservation{}, deploymentReplyMalformed("resolve")
 		}
-		return ResolveObservation{}, errCandidateDNS
+		return parseResolvedObservation(reply)
+	case "dns_failed":
+		return parseDNSFailureReply(reply)
 	default:
 		return ResolveObservation{}, deploymentReplyMalformed("resolve")
 	}
+}
+
+// parseDNSFailureReply validates the dns_failed envelope. The helper refuses a
+// resolver answer that exceeds the bounded answer cap with the explicit
+// too_many_addresses token, which names an unusable candidate rather than an
+// unavailable helper.
+func parseDNSFailureReply(reply deploymentResolveReply) (ResolveObservation, error) {
+	if reply.Answers != nil || reply.Families != nil {
+		return ResolveObservation{}, deploymentReplyMalformed("resolve")
+	}
+	if reply.Reason == nil {
+		return ResolveObservation{}, errCandidateDNS
+	}
+	if *reply.Reason != "too_many_addresses" {
+		return ResolveObservation{}, deploymentReplyMalformed("resolve")
+	}
+	return ResolveObservation{}, errCandidateTooManyAddresses
 }
 
 func parseResolvedObservation(reply deploymentResolveReply) (ResolveObservation, error) {
@@ -197,7 +217,7 @@ func (s *resolveJSONScanner) objectKey() (string, error) {
 		return "", err
 	}
 	switch key, _ := keyToken.(string); key {
-	case "status", "answers", "families", "ipv4", "ipv6", "address", "family":
+	case "status", "answers", "families", "ipv4", "ipv6", "address", "family", "reason":
 		return key, nil
 	default:
 		return "", errors.New("unexpected resolve reply member name")

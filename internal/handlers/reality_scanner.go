@@ -215,6 +215,21 @@ func (h *Handlers) measureRealityScanWithCapability(
 	opts scanner.ScannerOptions,
 	authorization scanAuthorizationSet,
 ) (*scanner.ScanReport, *scanner.HostCapabilityReport, scanEvidenceAdmission, error) {
+	report, capability, admission, _, err := h.measureRealityScanWithPhase(ctx, server, opts, authorization)
+	return report, capability, admission, err
+}
+
+// measureRealityScanWithPhase is measureRealityScanWithCapability plus whether
+// the scan reached candidate probing. Callers that must decide whether a
+// reserved batch may already have done work use that fact instead of guessing
+// from the error value: an error after candidate probing started is not proof
+// that no candidate was measured, while a preflight error is.
+func (h *Handlers) measureRealityScanWithPhase(
+	ctx context.Context,
+	server *models.Server,
+	opts scanner.ScannerOptions,
+	authorization scanAuthorizationSet,
+) (*scanner.ScanReport, *scanner.HostCapabilityReport, scanEvidenceAdmission, bool, error) {
 	// This scan owns one serial connection generation. Whole-scan cancellation
 	// closes the current transport; one candidate's timeout cancels only its
 	// own helper invocation, with the capacity owner transferring the slot to
@@ -222,10 +237,10 @@ func (h *Handlers) measureRealityScanWithCapability(
 	// helper source arrives on stdin and creates no temporary files.
 	lane, report, err := newScanSSHLane(ctx, h, server, opts.EngineProfile, opts.Timeout, authorization)
 	if err != nil {
-		return nil, nil, scanEvidenceAdmission{}, err
+		return nil, nil, scanEvidenceAdmission{}, false, err
 	}
 	if report != nil {
-		return report, report.HostCapability, scanEvidenceAdmission{}, nil
+		return report, report.HostCapability, scanEvidenceAdmission{}, false, nil
 	}
 	defer lane.close()
 	stop := context.AfterFunc(ctx, lane.close)
@@ -250,7 +265,7 @@ func (h *Handlers) measureRealityScanWithCapability(
 		capability := lane.capability.Snapshot()
 		unavailable := scanReport(scanner.OutcomeUnavailable, "no_authorized_targets")
 		unavailable.HostCapability = capability
-		return unavailable, capability, scanEvidenceAdmission{}, nil
+		return unavailable, capability, scanEvidenceAdmission{}, false, nil
 	}
 
 	opts.Deployment = lane.deploymentProbe()
@@ -265,7 +280,7 @@ func (h *Handlers) measureRealityScanWithCapability(
 	// panel-side resolver or tunnel dial is configured for this scan.
 	opts.Concurrency = maxDeploymentSessionsPerConnection
 	scanReport, scanErr := scanner.ScanSNI(ctx, endpoint.Addr(), opts)
-	return scanReport, lane.capability.Snapshot(), lane.capturedAdmission(), scanErr
+	return scanReport, lane.capability.Snapshot(), lane.capturedAdmission(), true, scanErr
 }
 
 func scanConfigList(setting string) []string {

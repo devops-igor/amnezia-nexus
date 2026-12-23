@@ -292,6 +292,72 @@ def test_readiness_reason_ignores_appended_container_logs() -> None:
     assert install_failure.classify_reason(verification_with_timeout_logs) == "reality_verify"
 
 
+def test_readiness_state_failure_reason_comes_from_the_container_log() -> None:
+    """A container that exited before its probe reports its own startup cause.
+
+    The state check has no producer error ahead of the container log, so the log
+    is the only cause evidence: a bind conflict, a dest resolution failure and a
+    config refusal must be distinguishable from a generic exit, and the state is
+    the fallback when no cause marker matches.
+    """
+    cases = (
+        (
+            "xray container readiness check failed (attempt 1, state: false false, "
+            "logs: Failed to start: failed to listen on 0.0.0.0:443: listen tcp 0.0.0.0:443: "
+            "bind: address already in use)",
+            "bind_conflict",
+        ),
+        (
+            "xray container readiness check failed (attempt 1, state: false false, "
+            "logs: Failed to start: failed to resolve dest github.com:443: "
+            "lookup github.com: no such host)",
+            "dns_failure",
+        ),
+        (
+            "xray container readiness check failed (attempt 1, state: false false, "
+            "logs: Failed to start: main: failed to load config files: invalid config)",
+            "config_invalid",
+        ),
+        (
+            "xray container readiness check failed (attempt 1, state: false false, logs: )",
+            "container_exited",
+        ),
+        (
+            "xray container readiness check failed (attempt 2, state: true true, logs: )",
+            "container_restarting",
+        ),
+        (
+            "xray container readiness check failed (attempt 1, state: false true, logs: )",
+            "other",
+        ),
+    )
+    for err, want in cases:
+        assert install_failure.classify_step(err) == "container_not_running", err
+        assert install_failure.classify_reason(err) == want, err
+        assert want in install_failure.REASONS
+
+
+def test_readiness_state_failure_never_publishes_container_log_text(
+    tmp_path: Path, capsys
+) -> None:
+    """The container log is reduced to a label; secrets and hosts never reach the artifact."""
+    err = (
+        _FRESH_WRAPPER
+        + _READINESS_WRAPPER
+        + "xray container readiness check failed (attempt 1, state: false false, "
+        + f"logs: panic: bind: address already in use on {PRIVATE_HOST} token {SECRET_TOKEN})"
+    )
+    code, directory = run_collector(tmp_path, operator_log(failure_line(err)), capsys)
+    assert code == 0
+    text = (directory / "install-failure.json").read_text(encoding="utf-8")
+    payload = json.loads(text)
+    failure = payload["failures"][0]
+    assert failure["step"] == "container_not_running"
+    assert failure["reason"] == "bind_conflict"
+    for marker in (SECRET_TOKEN, PRIVATE_HOST, "panic", "already in use"):
+        assert marker not in text
+
+
 def test_reason_is_not_guessed_outside_a_subprocess_step() -> None:
     """Text that merely looks like a cause is not labelled outside build/pull/run."""
     err = "failed to acquire remote server lock on resource x (exit code 1): i/o timeout"
@@ -355,7 +421,7 @@ def test_wrapped_fresh_readiness_failure_keeps_stage_and_reason() -> None:
             + _READINESS_WRAPPER
             + "xray container readiness check failed (attempt 2, state: true true, logs: )",
             "container_not_running",
-            "other",
+            "container_restarting",
         ),
         (
             _FRESH_WRAPPER

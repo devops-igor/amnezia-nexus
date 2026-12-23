@@ -535,8 +535,8 @@ func resolveCandidateAddresses(ctx context.Context, opts ScannerOptions, domain 
 		if err != nil {
 			return nil, err
 		}
-		if len(ips) == 0 || len(ips) > maxDNSAnswers {
-			return nil, errCandidateDNS
+		if reason := candidateLookupFailure(len(ips)); reason != nil {
+			return nil, reason
 		}
 		addrs := make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {

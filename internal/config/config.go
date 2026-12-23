@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -56,11 +57,20 @@ type Config struct {
 	// Comma-separated IP addresses or CIDRs for managed infrastructure not
 	// visible in the panel's interfaces or inventory (e.g. a public NAT address).
 	RealityScanExcluded string
-	// SNICatalogRefreshEnabled turns on the manual CrUX SNI catalog refresh
-	// (SNI_CATALOG_REFRESH_ENABLED). It is off by default because the upstream
-	// cache declares no license; until the owner enables it, an admin refresh
+	// SNICatalogRefreshEnabled allows the CrUX SNI catalog refresh
+	// (SNI_CATALOG_REFRESH_ENABLED). It is enabled by default so the automatic
+	// finder can download the country catalog; an explicit false value still
+	// disables the source. While disabled, an admin or automatic refresh
 	// neither fetches nor stores catalog rows.
 	SNICatalogRefreshEnabled bool
+	// SNICatalogUpstreamBaseURL replaces both pinned public upstream bases (the
+	// raw snapshot file base and the snapshot directory listing base) with one
+	// absolute http(s) base (SNI_CATALOG_UPSTREAM_BASE_URL). Empty keeps the
+	// public CrUX cache; the hosted Lifecycle E2E points it at its local
+	// fixture server so the download path runs without third-party network
+	// access. An unusable value is refused at startup rather than silently
+	// falling back to the public upstream.
+	SNICatalogUpstreamBaseURL string
 }
 
 // AppConfig is an alias for Config to match specification naming.
@@ -352,36 +362,64 @@ func LoadConfig() (*AppConfig, error) {
 		return nil, fmt.Errorf("failed to resolve secret key: %w", err)
 	}
 
+	sniCatalogUpstreamBase, err := sniCatalogUpstreamBaseFromEnv()
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
-		AppVersion:               AppVersion,
-		AppCodename:              AppCodename,
-		Paths:                    paths,
-		Host:                     host,
-		Port:                     port,
-		DataDir:                  paths.DataDir,
-		DBPath:                   paths.DBPath,
-		SecretKey:                secretKey,
-		TrustedProxies:           trustedProxies,
-		TrustedCIDRs:             trustedCIDRs,
-		TrustedIPs:               trustedIPs,
-		LogLevel:                 logLevel,
-		CookieInsecure:           cookieInsecure,
-		VPNEnabled:               vpnEnabled,
-		VPNListenPort:            vpnListenPort,
-		VPNSubnet:                vpnSubnet,
-		RealityScanDomains:       os.Getenv("REALITY_SCAN_DOMAINS"),
-		RealityScanExcluded:      os.Getenv("REALITY_SCAN_EXCLUDED"),
-		SNICatalogRefreshEnabled: sniCatalogRefreshEnabledFromEnv(),
+		AppVersion:                AppVersion,
+		AppCodename:               AppCodename,
+		Paths:                     paths,
+		Host:                      host,
+		Port:                      port,
+		DataDir:                   paths.DataDir,
+		DBPath:                    paths.DBPath,
+		SecretKey:                 secretKey,
+		TrustedProxies:            trustedProxies,
+		TrustedCIDRs:              trustedCIDRs,
+		TrustedIPs:                trustedIPs,
+		LogLevel:                  logLevel,
+		CookieInsecure:            cookieInsecure,
+		VPNEnabled:                vpnEnabled,
+		VPNListenPort:             vpnListenPort,
+		VPNSubnet:                 vpnSubnet,
+		RealityScanDomains:        os.Getenv("REALITY_SCAN_DOMAINS"),
+		RealityScanExcluded:       os.Getenv("REALITY_SCAN_EXCLUDED"),
+		SNICatalogRefreshEnabled:  sniCatalogRefreshEnabledFromEnv(),
+		SNICatalogUpstreamBaseURL: sniCatalogUpstreamBase,
 	}, nil
 }
 
+// sniCatalogUpstreamBaseFromEnv reads SNI_CATALOG_UPSTREAM_BASE_URL, one
+// absolute http(s) base that replaces the pinned public CrUX upstream bases.
+// Empty keeps the public upstream. A value that cannot be used as a base URL is
+// refused here: silently falling back to the public upstream would download
+// from the network the operator (or the hosted E2E fixture) meant to avoid.
+func sniCatalogUpstreamBaseFromEnv() (string, error) {
+	raw := strings.TrimSpace(os.Getenv("SNI_CATALOG_UPSTREAM_BASE_URL"))
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" ||
+		parsed.User != nil ||
+		parsed.RawQuery != "" ||
+		parsed.Fragment != "" {
+		return "", fmt.Errorf("SNI_CATALOG_UPSTREAM_BASE_URL must be an absolute http(s) base URL without credentials, query or fragment")
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
 // sniCatalogRefreshEnabledFromEnv reads SNI_CATALOG_REFRESH_ENABLED. The CrUX
-// catalog refresh source is off unless the owner sets an explicit truthy value,
-// because the upstream cache declares no license.
+// catalog refresh source is enabled by default so automatic CrUX download works
+// out of the box; an explicit false (or an unparseable value) keeps it off.
 func sniCatalogRefreshEnabledFromEnv() bool {
 	raw := strings.TrimSpace(os.Getenv("SNI_CATALOG_REFRESH_ENABLED"))
 	if raw == "" {
-		return false
+		return true
 	}
 	parsed, err := strconv.ParseBool(raw)
 	return err == nil && parsed

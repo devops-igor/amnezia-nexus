@@ -272,6 +272,9 @@ func classifyResolutionFailure(ctx, parent context.Context, domain string, err e
 	if errors.Is(err, ssh.ErrSessionUnavailable) {
 		return ScanResult{Domain: domain, Status: "measurement_unavailable", Reason: deploymentSessionUnavailableReason}
 	}
+	if errors.Is(err, errCandidateTooManyAddresses) {
+		return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateTooManyAddresses.Error()}
+	}
 	if errors.Is(err, errCandidateDNS) {
 		return ScanResult{Domain: domain, Status: "dns_failed", Reason: errCandidateDNS.Error()}
 	}
@@ -285,8 +288,11 @@ func classifyResolutionFailure(ctx, parent context.Context, domain string, err e
 }
 
 func admitResolvedAddresses(raw []netip.Addr, excluded []netip.Prefix) ([]netip.Addr, string, string) {
-	if len(raw) == 0 || len(raw) > maxDNSAnswers {
+	if len(raw) == 0 {
 		return nil, "dns_failed", errCandidateDNS.Error()
+	}
+	if len(raw) > maxDNSAnswers {
+		return nil, "dns_failed", errCandidateTooManyAddresses.Error()
 	}
 	seen := make(map[netip.Addr]bool, len(raw))
 	admitted := make([]netip.Addr, 0, len(raw))
