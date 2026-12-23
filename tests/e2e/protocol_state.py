@@ -1,0 +1,236 @@
+"""Browser-free protocol-state oracle for the panel-management process suites.
+
+``POST /api/servers/{id}/check`` reports each protocol's fresh state from
+``internal/handlers/server_containers.go``:
+
+* AWG and telemt report ``container_exists`` together with
+  ``container_running`` (telemt is a host CLI, so it has no ``container_state``;
+  its absence is ``container_exists: false``, not a missing field);
+* VLESS and naive report ``container_running`` together with
+  ``container_state`` (``running``, ``stopped`` or ``absent``);
+* a protocol whose remote probe failed is reported as
+  ``{"status_unknown": true}`` and a protocol with no manager is omitted.
+
+An omitted entry, the unknown marker and any payload whose fields do not
+describe one measured state are ``unknown``: absence is only ever what an
+explicit field says. The healthy state of an unrelated protocol says nothing
+about the protocol asked about.
+
+Keeping the predicate free of Playwright and product imports lets the offline
+suite exercise exactly the code the live suites assert with.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Mapping, Optional
+
+PROTOCOLS = ("awg", "telemt", "vless", "naive")
+RUNNING = "running"
+STOPPED = "stopped"
+ABSENT = "absent"
+UNKNOWN = "unknown"
+STATES = (RUNNING, STOPPED, ABSENT, UNKNOWN)
+
+# Container states the container-protocol managers can report in
+# ``container_state``; anything else is not a measured state.
+_MEASURED_CONTAINER_STATES = (RUNNING, STOPPED, ABSENT)
+
+# The characters the pinned configuration parser drops from a directive before
+# comparing it (Go's ``unicode.IsSpace`` is not used; the Linux parser strips
+# these ASCII bytes). '#' starts a comment; ';' is part of the line.
+_STRIPPED_WHITESPACE = " \t\r\n\v\f"
+_PUBLIC_KEY_PREFIX = "PublicKey="
+
+
+def _entry(protocols: Any, proto: str) -> Optional[Mapping[str, Any]]:
+    if not isinstance(protocols, Mapping):
+        return None
+    entry = protocols.get(proto)
+    return entry if isinstance(entry, Mapping) else None
+
+
+def _state_from_container_state(entry: Mapping[str, Any]) -> str:
+    """Classify a payload that carries ``container_state`` (VLESS, naive)."""
+    state = entry.get("container_state")
+    if state not in _MEASURED_CONTAINER_STATES:
+        return UNKNOWN
+    if "container_running" in entry:
+        running = entry.get("container_running")
+        if not isinstance(running, bool) or running != (state == RUNNING):
+            return UNKNOWN
+    if "container_exists" in entry:
+        exists = entry.get("container_exists")
+        if not isinstance(exists, bool) or exists != (state != ABSENT):
+            return UNKNOWN
+    return state
+
+
+def _state_from_container_exists(entry: Mapping[str, Any]) -> str:
+    """Classify a payload that carries ``container_exists`` (AWG, telemt)."""
+    exists = entry.get("container_exists")
+    running = entry.get("container_running")
+    if not isinstance(exists, bool) or not isinstance(running, bool):
+        return UNKNOWN
+    if not exists:
+        return ABSENT if not running else UNKNOWN
+    return RUNNING if running else STOPPED
+
+
+def protocol_state(protocols: Any, proto: str) -> str:
+    """Classify one protocol's entry in a ``/check`` response.
+
+    Args:
+        protocols: The ``protocols`` map of the check response (or anything
+            else a caller passes by mistake; a non-mapping is unmeasured).
+        proto: One of :data:`PROTOCOLS`.
+
+    Returns:
+        ``running``, ``stopped``, ``absent`` or ``unknown``.
+
+    Raises:
+        ValueError: ``proto`` is not one of :data:`PROTOCOLS`, which is a
+            caller bug rather than an unmeasured state.
+    """
+    if proto not in PROTOCOLS:
+        raise ValueError(f"unknown protocol {proto!r}; expected one of {PROTOCOLS}")
+    entry = _entry(protocols, proto)
+    if entry is None:
+        return UNKNOWN
+    if entry.get("status_unknown"):
+        return UNKNOWN
+    if "container_state" in entry:
+        return _state_from_container_state(entry)
+    if "container_exists" in entry:
+        return _state_from_container_exists(entry)
+    return UNKNOWN
+
+
+def protocol_summary(protocols: Any, proto: str) -> Dict[str, Any]:
+    """Return the closed state fields ``/check`` reported for one protocol."""
+    entry = _entry(protocols, proto)
+    if entry is None:
+        return {}
+    fields = ("container_exists", "container_running", "container_state", "status_unknown")
+    return {key: entry[key] for key in fields if key in entry}
+
+
+def _line_identity(line: str) -> str:
+    """Return a line as the pinned parser compares it: comment and whitespace gone."""
+    hash_at = line.find("#")
+    if hash_at >= 0:
+        line = line[:hash_at]
+    return "".join(ch for ch in line if ch not in _STRIPPED_WHITESPACE)
+
+
+def _section_name(line: str) -> tuple[Optional[str], bool]:
+    """Return (name, bracketed) for a line under the pinned parser's identity."""
+    identity = _line_identity(line)
+    if not identity.startswith("["):
+        return None, False
+    lowered = identity.lower()
+    if lowered == "[interface]":
+        return "interface", True
+    if lowered == "[peer]":
+        return "peer", True
+    return None, True
+
+
+def _peer_block_lines(config_text: str) -> List[List[str]]:
+    """Split a configuration into the body lines of each ``[Peer]`` section.
+
+    A bracketed line that is neither ``[Interface]`` nor ``[Peer]`` is refused,
+    exactly as the pinned parser refuses it: guessing where a section ended
+    would make a declaration count describe the guess instead of the file.
+    """
+    if not isinstance(config_text, str):
+        raise TypeError("configuration text must be str")
+    blocks: List[List[str]] = []
+    current: Optional[List[str]] = None
+    for line in config_text.split("\n"):
+        name, bracketed = _section_name(line)
+        if bracketed and name is None:
+            raise ValueError(f"refusing to interpret configuration section {line.strip()!r}")
+        if name == "peer":
+            if current is not None:
+                blocks.append(current)
+            current = []
+        elif name == "interface":
+            if current is not None:
+                blocks.append(current)
+                current = None
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        blocks.append(current)
+    return blocks
+
+
+def _effective_key(block_lines: List[str]) -> Optional[str]:
+    """Return the last non-empty PublicKey assignment in one peer block."""
+    key: Optional[str] = None
+    for line in block_lines:
+        identity = _line_identity(line)
+        if len(identity) < len(_PUBLIC_KEY_PREFIX):
+            continue
+        if identity[: len(_PUBLIC_KEY_PREFIX)].lower() != _PUBLIC_KEY_PREFIX.lower():
+            continue
+        value = identity[len(_PUBLIC_KEY_PREFIX) :]
+        if value:
+            key = value
+    return key
+
+
+def effective_peer_keys(config_text: str) -> List[str]:
+    """Return the effective public key of every ``[Peer]`` section, in order.
+
+    This restates the pinned ``amneziawg-tools`` rule independently of the
+    product code: a ``#`` starts a comment, all whitespace is dropped, the
+    directive name is matched case-insensitively, and each non-empty assignment
+    overwrites the previous one, so the LAST assignment in a block is the peer
+    the tools act on.
+
+    Raises:
+        ValueError: a ``[Peer]`` section has no ``PublicKey`` assignment, or a
+            bracketed line names a section the parser does not support.
+    """
+    keys: List[str] = []
+    for index, block in enumerate(_peer_block_lines(config_text), start=1):
+        key = _effective_key(block)
+        if key is None:
+            raise ValueError(f"configuration [Peer] section {index} has no PublicKey")
+        keys.append(key)
+    return keys
+
+
+def _require_representable_key(key: str) -> str:
+    if not isinstance(key, str) or key == "":
+        raise ValueError("peer public key is empty")
+    if _line_identity(key) != key:
+        raise ValueError(f"peer public key {key!r} is not representable in the configuration grammar")
+    return key
+
+
+def count_effective_declarations(config_text: str, key: str) -> int:
+    """Count the ``[Peer]`` sections whose effective public key is ``key``.
+
+    Duplicate sections for the same key are counted separately, so a
+    configuration that appended a second section reports 2 rather than 1.
+    """
+    wanted = _require_representable_key(key)
+    return sum(1 for declared in effective_peer_keys(config_text) if declared == wanted)
+
+
+def parse_mtproxyl_doc_bytes(value: Any) -> bytes:
+    """Return the exact bytes a telemt settings document carries.
+
+    The panel returns the document as a JSON string; callers pass that string
+    (or the raw bytes read from the host) and get bytes with no trimming, no
+    newline conversion and no trailing-newline adjustment, for equality
+    assertions against the host file. A string that cannot be encoded as UTF-8
+    (a lone surrogate from a lossy JSON decode) is refused rather than replaced.
+    """
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8", "strict")
+    raise TypeError(f"telemt document must be str or bytes, got {type(value).__name__}")
