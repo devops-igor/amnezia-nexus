@@ -340,3 +340,14 @@ func (s *Service) PortalHostDetectionInFlightForTest() bool {
 	defer s.publicIP.mu.Unlock()
 	return s.publicIP.inflight != nil
 }
+
+// SetPortalHostDetectorForTest swaps the public-IP detector seam and returns a
+// restore function, so a test in another package can hold the optional public
+// address discovery at a known point. Test-only.
+func SetPortalHostDetectorForTest(fn func(context.Context) string) func() {
+	previous := externalIPDetector
+	externalIPDetector = fn
+	return func() {
+		externalIPDetector = previous
+	}
+}

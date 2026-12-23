@@ -66,6 +66,20 @@ type portalHostFlight struct {
 	done   chan struct{}
 	ip     string
 	source string
+	// seams are the detector/dial functions captured when this flight was
+	// admitted, so the detached flight goroutine never reads the package-level
+	// test seams after the admitting call has returned.
+	seams portalHostProbeSeams
+}
+
+// portalHostProbeSeams is the detection chain's injectable boundary.
+type portalHostProbeSeams struct {
+	externalIP   func(context.Context) string
+	outboundDial func(network, address string, timeout time.Duration) (net.Conn, error)
+}
+
+func currentPortalHostProbeSeams() portalHostProbeSeams {
+	return portalHostProbeSeams{externalIP: externalIPDetector, outboundDial: outboundDial}
 }
 
 // portalHostEntry is the outcome of entering the discovery state, decided in one
@@ -104,6 +118,9 @@ const (
 	endpointSourceIPService  = "detected(ip-service)"
 	endpointSourceOutbound   = "detected(outbound-interface)"
 	endpointSourceFallback   = "fallback(127.0.0.1)"
+	// endpointSourcePending marks an auto-detection that has been admitted but
+	// has no result yet. It is never logged as a resolved source.
+	endpointSourcePending = "pending"
 )
 
 // sanitizeLogValue makes untrusted text safe for single-line logs: control
@@ -150,8 +167,12 @@ func logWriter() io.Writer {
 // endpointSourceFallback when every stage fails; callers treat "" as
 // failure and fall back to 127.0.0.1 without caching.
 func detectPortalHostIPFallback(ctx context.Context) (string, string) {
-	if externalIPDetector != nil {
-		if ip := externalIPDetector(ctx); ip != "" {
+	return detectPortalHostIPWithSeams(ctx, currentPortalHostProbeSeams())
+}
+
+func detectPortalHostIPWithSeams(ctx context.Context, seams portalHostProbeSeams) (string, string) {
+	if seams.externalIP != nil {
+		if ip := seams.externalIP(ctx); ip != "" {
 			// Trust boundary: whatever the detector (or its test seam)
 			// returns is only usable if it is a validated global-unicast
 			// address; anything else counts as detection failure (issue #71).
@@ -161,7 +182,7 @@ func detectPortalHostIPFallback(ctx context.Context) (string, string) {
 			vpnDebugf("[vpn] portal host detection: ip-service returned non-public %q; rejected", sanitizeLogValue(ip))
 		}
 	}
-	if ip := detectOutboundInterfaceIP(); ip != "" {
+	if ip := detectOutboundInterfaceIPWithDial(seams.outboundDial); ip != "" {
 		return ip, endpointSourceOutbound
 	}
 	return "", endpointSourceFallback
@@ -236,11 +257,18 @@ func detectExternalPublicIP(ctx context.Context) string {
 }
 
 func detectOutboundInterfaceIP() string {
+	return detectOutboundInterfaceIPWithDial(outboundDial)
+}
+
+func detectOutboundInterfaceIPWithDial(dial func(network, address string, timeout time.Duration) (net.Conn, error)) string {
 	// Issue #71: the UDP dial to 8.8.8.8:80 returns the container's local
 	// IP inside Docker (observed: 172.19.0.3). Only a validated global
 	// unicast address may leave this function; anything else is treated
 	// as detection failure.
-	conn, err := outboundDial("udp", "8.8.8.8:80", 500*time.Millisecond)
+	if dial == nil {
+		dial = net.DialTimeout
+	}
+	conn, err := dial("udp", "8.8.8.8:80", 500*time.Millisecond)
 	if err != nil {
 		vpnDebugf("[vpn] outbound interface detection: UDP dial failed: %v", err)
 		return ""
@@ -275,22 +303,33 @@ func resolveClientEndpointInternal(ctx context.Context, s *Service, cfg *models.
 	return endpoint
 }
 
-// resolveClientEndpointWithSource applies the documented endpoint precedence —
-// configured, environment, detected, fallback — and reports which stage answered
-// so a consumer can refuse the loopback placeholder (issue #354).
-func resolveClientEndpointWithSource(ctx context.Context, s *Service, cfg *models.VPNConfig, listenPort int) (string, string) {
+// resolveExplicitClientEndpoint applies the first two endpoint stages —
+// configured, then environment — shared by the waiting and non-waiting
+// resolvers so their precedence can never drift. ok is false when neither
+// stage has a value and auto-detection is the remaining decision.
+func resolveExplicitClientEndpoint(cfg *models.VPNConfig, listenPort int) (endpoint, source string, ok bool) {
 	// 1. Configured cfg.PublicEndpoint
 	if cfg != nil && strings.TrimSpace(cfg.PublicEndpoint) != "" {
 		logEndpointSource(endpointSourceConfigured, cfg.PublicEndpoint)
-		return formatEndpoint(cfg.PublicEndpoint, listenPort), endpointSourceConfigured
+		return formatEndpoint(cfg.PublicEndpoint, listenPort), endpointSourceConfigured, true
 	}
 
 	// 2. Environment variables: VPN_PUBLIC_ENDPOINT, PUBLIC_ENDPOINT, PUBLIC_IP
 	for _, envKey := range []string{"VPN_PUBLIC_ENDPOINT", "PUBLIC_ENDPOINT", "PUBLIC_IP"} {
 		if envVal := strings.TrimSpace(os.Getenv(envKey)); envVal != "" {
 			logEndpointSource(endpointSourceEnv, envVal)
-			return formatEndpoint(envVal, listenPort), endpointSourceEnv
+			return formatEndpoint(envVal, listenPort), endpointSourceEnv, true
 		}
+	}
+	return "", "", false
+}
+
+// resolveClientEndpointWithSource applies the documented endpoint precedence —
+// configured, environment, detected, fallback — and reports which stage answered
+// so a consumer can refuse the loopback placeholder (issue #354).
+func resolveClientEndpointWithSource(ctx context.Context, s *Service, cfg *models.VPNConfig, listenPort int) (string, string) {
+	if endpoint, source, ok := resolveExplicitClientEndpoint(cfg, listenPort); ok {
+		return endpoint, source
 	}
 
 	// 3. Portal Host Auto-Detection (validated public IPs only; see #71)
@@ -305,6 +344,37 @@ func resolveClientEndpointWithSource(ctx context.Context, s *Service, cfg *model
 	}
 	logEndpointSource(source, hostIP)
 	return net.JoinHostPort(hostIP, strconv.Itoa(listenPort)), source
+}
+
+// resolveKnownClientEndpoint resolves the endpoint for the bounded shared
+// viewer status sample. Precedence is identical to
+// resolveClientEndpointWithSource, but the optional auto-detection stage never
+// blocks: when no result is known yet the detection flight is admitted (or
+// joined) and the endpoint is reported as unknown instead of holding the
+// known local listener/forwarder state behind public-IP discovery.
+func resolveKnownClientEndpoint(_ context.Context, s *Service, cfg *models.VPNConfig, listenPort int) string {
+	return resolveKnownClientEndpointInternal(s, cfg, listenPort)
+}
+
+func resolveKnownClientEndpointInternal(s *Service, cfg *models.VPNConfig, listenPort int) string {
+	if endpoint, _, ok := resolveExplicitClientEndpoint(cfg, listenPort); ok {
+		return endpoint
+	}
+	if s == nil {
+		return ""
+	}
+	hostIP, source := s.detectPortalHostIPAvailable()
+	if hostIP == "" {
+		if source != endpointSourceFallback {
+			// Discovery was admitted/joined but has not answered yet. Reporting
+			// the loopback fallback here would present an unresolved question as
+			// a detected failure, so leave the endpoint unknown.
+			return ""
+		}
+		hostIP = "127.0.0.1"
+	}
+	logEndpointSource(source, hostIP)
+	return net.JoinHostPort(hostIP, strconv.Itoa(listenPort))
 }
 
 // resolveClientConfigEndpoint resolves the endpoint a generated client profile
@@ -367,20 +437,43 @@ func (s *Service) detectPortalHostIP(ctx context.Context) (string, string) {
 	if entry.decided {
 		return entry.ip, entry.source
 	}
-	if entry.leader {
-		// The flight owns its lifetime: this context is created for the flight
-		// itself, detached from the request that happened to admit it, and the
-		// flight terminates on its own budget rather than on any caller's
-		// cancellation (issue #354 review findings #354-R2-01 and G118).
-		flightCtx, cancelFlight := context.WithTimeout(context.Background(), portalHostDetectionTimeout)
-		go func() {
-			defer cancelFlight()
-			s.runPortalHostFlight(flightCtx, entry.flight)
-		}()
-	}
+	s.launchPortalHostFlight(entry)
 	// Every caller waits on the flight with its own request context: the leader
 	// included, so ending any request's context ends only that request's wait.
 	return s.awaitPortalHostFlight(ctx, entry.flight, entry.leader)
+}
+
+// detectPortalHostIPAvailable is the non-blocking counterpart of
+// detectPortalHostIP for callers that cannot wait for discovery. It returns a
+// decided cache/negative-window answer, starts or joins the shared flight when
+// the question is still open, and reports endpointSourcePending when the
+// answer is not known yet.
+func (s *Service) detectPortalHostIPAvailable() (string, string) {
+	if s == nil {
+		return "", endpointSourcePending
+	}
+	entry := s.enterPortalHostDiscovery()
+	if entry.decided {
+		return entry.ip, entry.source
+	}
+	s.launchPortalHostFlight(entry)
+	return "", endpointSourcePending
+}
+
+// launchPortalHostFlight starts the shared detection flight on its own
+// goroutine when this caller admitted it. The flight owns its lifetime:
+// its context is detached from the request that happened to admit it, and it
+// terminates on its own budget rather than on any caller's cancellation
+// (issue #354 review findings #354-R2-01 and G118).
+func (s *Service) launchPortalHostFlight(entry portalHostEntry) {
+	if !entry.leader {
+		return
+	}
+	flightCtx, cancelFlight := context.WithTimeout(context.Background(), portalHostDetectionTimeout)
+	go func() {
+		defer cancelFlight()
+		s.runPortalHostFlight(flightCtx, entry.flight)
+	}()
 }
 
 // enterPortalHostDiscovery decides how this caller participates in detection.
@@ -401,7 +494,7 @@ func (s *Service) enterPortalHostDiscovery() portalHostEntry {
 	if flight := s.publicIP.inflight; flight != nil {
 		return portalHostEntry{flight: flight}
 	}
-	flight := &portalHostFlight{done: make(chan struct{})}
+	flight := &portalHostFlight{done: make(chan struct{}), seams: currentPortalHostProbeSeams()}
 	s.publicIP.inflight = flight
 	return portalHostEntry{flight: flight, leader: true}
 }
@@ -449,7 +542,7 @@ func (s *Service) runPortalHostFlight(ctx context.Context, flight *portalHostFli
 		s.finishPortalHostFlight(flight, detected, source)
 	}()
 
-	detected, source = detectPortalHostIPFallback(ctx)
+	detected, source = detectPortalHostIPWithSeams(ctx, flight.seams)
 }
 
 // finishPortalHostFlight publishes a flight's own result to the callers that

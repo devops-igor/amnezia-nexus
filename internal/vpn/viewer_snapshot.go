@@ -83,7 +83,6 @@ type viewerSampleSeed struct {
 	cfg        *models.VPNConfig
 	startedAt  time.Time
 	inputs     diagnosticsInputs
-	routes     []forwarder.RouteInfo
 }
 
 type viewerSample struct {
@@ -263,6 +262,12 @@ func (s *Service) invalidateViewerSamples() {
 	cache.mu.Unlock()
 }
 
+// captureViewerSampleSeed snapshots the lifecycle/session inputs shared by the
+// status and sessions parts of one sample. Route pressure is deliberately NOT
+// observed here: InspectRoutes advances the forwarder's per-route recency
+// baseline, so sampling it while creating a sessions-only sample would consume
+// a just-drained route's delta before any status response could report it.
+// The status builder observes routes itself, once per status response.
 func (s *Service) captureViewerSampleSeed() viewerSampleSeed {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -273,9 +278,6 @@ func (s *Service) captureViewerSampleSeed() viewerSampleSeed {
 		db:         s.db,
 		startedAt:  s.startedAt,
 		inputs:     inputs,
-	}
-	if inputs.forwarder != nil {
-		seed.routes = inputs.forwarder.InspectRoutes()
 	}
 	if s.cfg != nil {
 		seed.cfg = &models.VPNConfig{
@@ -293,7 +295,7 @@ func (s *Service) buildStatusSample(ctx context.Context, seed viewerSampleSeed) 
 			return nil, err
 		}
 	}
-	return s.buildStatusFromSeed(ctx, seed)
+	return s.buildSharedStatusFromSeed(ctx, seed)
 }
 
 func (s *Service) buildSessionsSample(ctx context.Context, seed viewerSampleSeed) ([]models.EnrichedVPNSession, error) {
@@ -561,11 +563,37 @@ func awaitViewerSamplePart[T any](ctx context.Context, flight *viewerSamplePartF
 	}
 }
 
-// captureViewerSampleSeedLocked is the Service.GetStatus capture boundary kept
-// in this file so both direct status builds and shared samples take exactly one
-// diagnostics/session/route snapshot under Service.mu.
+// buildStatusFromSeed assembles the full status response for direct Service
+// callers (GetStatus, and therefore /api/health). It keeps the historical
+// endpoint behavior: configured/environment/cached/detected resolution may
+// wait for public-address discovery.
 func (s *Service) buildStatusFromSeed(ctx context.Context, seed viewerSampleSeed) (*Status, error) {
+	return s.buildStatusFromSeedWithEndpoint(ctx, seed, resolveClientEndpointInternal)
+}
+
+// buildSharedStatusFromSeed assembles the status part of a shared viewer
+// sample. The viewer wait is bounded, so optional public-address discovery
+// must not hold back the known local listener/forwarder state: unresolved
+// discovery leaves the endpoint unknown until a later sample observes it.
+func (s *Service) buildSharedStatusFromSeed(ctx context.Context, seed viewerSampleSeed) (*Status, error) {
+	return s.buildStatusFromSeedWithEndpoint(ctx, seed, resolveKnownClientEndpoint)
+}
+
+// buildStatusFromSeedWithEndpoint is the Service.GetStatus/shared-sample
+// assembly boundary. Both callers pass the same captured seed and take the
+// forwarder route-pressure snapshot here, exactly once per status response:
+// route pressure is a status-owned consuming observation, and a sessions-only
+// sample must never advance the recency baseline a later status response needs.
+func (s *Service) buildStatusFromSeedWithEndpoint(
+	ctx context.Context,
+	seed viewerSampleSeed,
+	resolveEndpoint func(context.Context, *Service, *models.VPNConfig, int) string,
+) (*Status, error) {
 	inputs := seed.inputs
+	var routes []forwarder.RouteInfo
+	if inputs.forwarder != nil {
+		routes = inputs.forwarder.InspectRoutes()
+	}
 	listenPort := resolveStatusListenPort(ctx, seed)
 	status := &Status{
 		SchemaVersion:              VPNStatusSchemaVersion,
@@ -583,7 +611,7 @@ func (s *Service) buildStatusFromSeed(ctx context.Context, seed viewerSampleSeed
 		status.ConnectedSessions = len(inputs.sessions)
 	}
 
-	populateForwarderStatusFromRoutes(status, inputs.forwarder, seed.routes)
+	populateForwarderStatusFromRoutes(status, inputs.forwarder, routes)
 	status.DroppedPackets = s.backendDeviceDropTotal(inputs.backendDevices)
 	if status.DroppedPackets > 0 {
 		prev := s.lastLoggedDrops.Load()
@@ -595,8 +623,8 @@ func (s *Service) buildStatusFromSeed(ctx context.Context, seed viewerSampleSeed
 		}
 	}
 
-	status.PublicEndpoint = resolveClientEndpointInternal(ctx, s, seed.cfg, listenPort)
-	s.populateOperationalDiagnosticsFromInputs(status, seed.routes, inputs)
+	status.PublicEndpoint = resolveEndpoint(ctx, s, seed.cfg, listenPort)
+	s.populateOperationalDiagnosticsFromInputs(status, routes, inputs)
 	return status, nil
 }
 
