@@ -7,12 +7,28 @@ the pinned AWG peer-key grammar, with no Playwright, SSH, Docker or network.
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Callable, Dict, List
 
 import pytest
 
 from tests.e2e import protocol_state
+from tests.e2e.awg_redaction import (
+    Redacted,
+    SensitiveDict,
+    SensitiveList,
+    SensitiveStr,
+    assert_sensitive_contains,
+    assert_sensitive_equal,
+    describe_sensitive,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 AWG_RUNNING = {"protocol": "awg", "container_exists": True, "container_running": True}
 AWG_STOPPED = {"protocol": "awg", "container_exists": True, "container_running": False}
@@ -196,7 +212,10 @@ def test_semicolon_is_not_a_comment_in_the_pinned_grammar() -> None:
     text = INTERFACE + "\n[Peer]\nPublicKey = " + PEER_A + "; # note\n"
     with pytest.raises(ValueError) as excinfo:
         protocol_state.effective_peer_keys(text)
-    assert PEER_A + ";" in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "invalid PublicKey value" in message
+    assert PEER_A not in message and PEER_A + ";" not in message
+    assert "sha256:" in message
 
 
 def test_key_grammar_refusals() -> None:
@@ -387,3 +406,301 @@ def test_canonical_live_config_refuses_unrepresentable_text(text: str) -> None:
 def test_canonical_live_config_refuses_non_text(value: Any) -> None:
     with pytest.raises(TypeError, match="configuration text must be str"):
         protocol_state.canonical_live_config(value)
+
+
+# ── Sensitive AWG diagnostics redaction (#1072) ──────────────────────
+#
+# Synthetic AWG material: distinctive server PrivateKey, peer PresharedKey,
+# canonical PublicKey (base64 of "SYNTH_PUBLIC_KEY_MARKER_00000001") and a
+# TEST-NET-3 endpoint. None of these may appear in a failed comparison report
+# or a helper exception, while every comparison stays exact.
+SENSITIVE_PRIVATE = "SYNTH_PRIVATE_KEY_MARKER_7A1C4E9F"
+SENSITIVE_PSK = "SYNTH_PRESHARED_KEY_MARKER_3B8D2F6A"
+SENSITIVE_PUBLIC = "U1lOVEhfUFVCTElDX0tFWV9NQVJLRVJfMDAwMDAwMDE="
+SENSITIVE_ENDPOINT = "203.0.113.9:51820"
+SENSITIVE_CONFIG = (
+    f"[Interface]\nPrivateKey = {SENSITIVE_PRIVATE}\nListenPort = 55424\n"
+    f"\n[Peer]\nPublicKey = {SENSITIVE_PUBLIC}\nPresharedKey = {SENSITIVE_PSK}\n"
+    f"Endpoint = {SENSITIVE_ENDPOINT}\nAllowedIPs = 10.99.0.2/32\n"
+)
+_SENSITIVE_VALUES = (SENSITIVE_PRIVATE, SENSITIVE_PSK, SENSITIVE_PUBLIC, SENSITIVE_ENDPOINT)
+_RAW_CONFIG_FRAGMENTS = (
+    "PrivateKey =",
+    "PresharedKey =",
+    "PublicKey =",
+    "Endpoint =",
+    "AllowedIPs =",
+    "[Interface]\\nPrivateKey",
+    "[Interface]\nPrivateKey",
+)
+
+
+def _assert_no_awg_material(text: str) -> None:
+    for value in _SENSITIVE_VALUES:
+        assert value not in text, "sensitive AWG value echoed in diagnostics"
+    for fragment in _RAW_CONFIG_FRAGMENTS:
+        assert fragment not in text, f"raw AWG configuration echoed in diagnostics: {fragment!r}"
+
+
+def _redacted_assertion_failure(left: Any, right: Any, message: str) -> str:
+    """Return the failure text pytest writes for bound wrapped operands."""
+    left_wrapped = Redacted(left)
+    right_wrapped = Redacted(right)
+    try:
+        assert left_wrapped == right_wrapped, message
+    except AssertionError as exc:
+        return str(exc)
+    raise AssertionError("the sensitive comparison unexpectedly passed")
+
+
+def test_sensitive_equality_is_exact_and_hides_values() -> None:
+    live = protocol_state.canonical_live_config(SENSITIVE_CONFIG)
+    assert_sensitive_equal(SENSITIVE_CONFIG, SENSITIVE_CONFIG, "saved config")
+    assert_sensitive_equal(live, protocol_state.canonical_live_config(SENSITIVE_CONFIG), "live")
+    assert_sensitive_contains(SENSITIVE_CONFIG, SENSITIVE_PSK, "peer block membership")
+    respaced = SENSITIVE_CONFIG.replace("ListenPort = 55424", "ListenPort =  55424")
+    with pytest.raises(AssertionError) as excinfo:
+        assert_sensitive_equal(SENSITIVE_CONFIG, respaced, "saved config mismatch")
+    report = str(excinfo.value)
+    assert "saved config mismatch" in report and "sha256:" in report
+    _assert_no_awg_material(report)
+    other_peer = SENSITIVE_CONFIG.replace(SENSITIVE_PUBLIC, PEER_A)
+    with pytest.raises(AssertionError):
+        assert_sensitive_equal(live, protocol_state.canonical_live_config(other_peer), "live")
+    with pytest.raises(AssertionError) as excinfo:
+        assert_sensitive_contains(
+            SENSITIVE_CONFIG[SENSITIVE_CONFIG.index("[Peer]") :],
+            "AllowedIPs = 203.0.113.99/32",
+            "peer block membership",
+        )
+    _assert_no_awg_material(str(excinfo.value))
+    described = describe_sensitive(SENSITIVE_CONFIG, "saved config")
+    assert described.startswith("saved config: <redacted str len=") and "sha256:" in described
+    for rendered in (described, repr(Redacted(SENSITIVE_CONFIG)), str(Redacted(live))):
+        assert "sha256:" in rendered
+        _assert_no_awg_material(rendered)
+    with pytest.raises(TypeError):
+        _ = Redacted(SENSITIVE_CONFIG) == SENSITIVE_CONFIG
+
+
+def test_redacted_wrapper_stays_safe_under_pytest_rewriting() -> None:
+    report = _redacted_assertion_failure(
+        SENSITIVE_CONFIG,
+        SENSITIVE_CONFIG.replace(SENSITIVE_PSK, SENSITIVE_PSK + "_X"),
+        "wrapped comparison mismatch",
+    )
+    assert "wrapped comparison mismatch" in report
+    assert "<redacted str len=" in report
+    _assert_no_awg_material(report)
+
+
+def test_sensitive_wrappers_keep_behaviour_and_redact_every_view() -> None:
+    config = SensitiveStr(SENSITIVE_CONFIG)
+    clients = SensitiveList(
+        [
+            SensitiveDict(
+                {
+                    "clientId": SENSITIVE_PUBLIC,
+                    "userData": {"clientPrivateKey": SENSITIVE_PRIVATE, "psk": SENSITIVE_PSK},
+                }
+            )
+        ]
+    )
+    assert config == SENSITIVE_CONFIG and config.split("\n")[0] == "[Interface]"
+    assert "10.99.0.2/32" in config
+    assert describe_sensitive(config, "live") == describe_sensitive(SENSITIVE_CONFIG, "live")
+    wire = json.dumps({"protocol": "awg", "client_id": SensitiveStr(SENSITIVE_PUBLIC)})
+    assert json.loads(wire)["client_id"] == SENSITIVE_PUBLIC, "JSON must carry the raw key"
+    assert protocol_state.effective_peer_keys(config) == [SENSITIVE_PUBLIC]
+    assert_sensitive_equal(
+        protocol_state.canonical_live_config(config),
+        protocol_state.canonical_live_config(SENSITIVE_CONFIG),
+        "canonical live config",
+    )
+    assert (clients[0].get("clientId") or "") == SENSITIVE_PUBLIC
+    assert len(clients) == 1
+    for rendered in (
+        repr(config),
+        str(config),
+        f"{config}",
+        repr(clients),
+        str(clients),
+        repr(clients[0]),
+    ):
+        assert "<redacted" in rendered and "sha256:" in rendered
+        _assert_no_awg_material(rendered)
+
+
+@pytest.mark.parametrize(
+    "left, right, message",
+    [
+        pytest.param(
+            SENSITIVE_CONFIG,
+            SENSITIVE_CONFIG.replace(SENSITIVE_PSK, SENSITIVE_PSK + "_X"),
+            "repeat enable rewrote the AWG configuration",
+            id="config",
+        ),
+        pytest.param(
+            SENSITIVE_CONFIG[SENSITIVE_CONFIG.index("[Peer]") :],
+            SENSITIVE_CONFIG[SENSITIVE_CONFIG.index("[Peer]") :].replace(
+                SENSITIVE_ENDPOINT, "203.0.113.10:51820"
+            ),
+            "peer block bytes drifted",
+            id="peer-block",
+        ),
+        pytest.param(
+            protocol_state.canonical_live_config(SENSITIVE_CONFIG),
+            protocol_state.canonical_live_config(
+                SENSITIVE_CONFIG.replace(SENSITIVE_PUBLIC, PEER_A)
+            ),
+            "repeat enable changed the running interface",
+            id="live-canonical",
+        ),
+    ],
+)
+def test_failed_sensitive_comparison_reports_mismatch_without_values(
+    left: Any, right: Any, message: str
+) -> None:
+    with pytest.raises(AssertionError) as excinfo:
+        assert_sensitive_equal(left, right, message)
+    report = str(excinfo.value)
+    assert message in report
+    assert "sha256:" in report
+    _assert_no_awg_material(report)
+
+
+_PYTEST_REPORT_PROBE = '''\
+from tests.e2e.awg_redaction import (
+    SensitiveDict,
+    SensitiveList,
+    SensitiveStr,
+    assert_sensitive_equal,
+)
+from tests.e2e.protocol_state import canonical_live_config
+
+CONFIG = __CONFIG__
+CHANGED = CONFIG.replace("10.99.0.2/32", "10.99.0.3/32")
+
+
+def test_config_mismatch() -> None:
+    assert_sensitive_equal(CONFIG, CHANGED, "config bytes drifted")
+
+
+def test_live_mismatch() -> None:
+    assert_sensitive_equal(
+        canonical_live_config(CONFIG),
+        canonical_live_config(CHANGED),
+        "running interface drifted",
+    )
+
+
+def test_helper_error() -> None:
+    canonical_live_config(CHANGED + "\\n[Group] # trailing marker\\n")
+
+
+PAYLOAD = SensitiveList(
+    [
+        SensitiveDict(
+            {
+                "clientId": __PUBLIC__,
+                "userData": {
+                    "clientPrivateKey": __PRIVATE__,
+                    "psk": __PSK__,
+                },
+            }
+        )
+    ]
+)
+
+
+def _find_client(clients, key):
+    found = [c for c in clients if (c.get("clientId") or c.get("client_id")) == key]
+    assert len(found) == 1, "expected one panel client for the peer key"
+    return found[0]
+
+
+def test_payload_mismatch() -> None:
+    _find_client(PAYLOAD, SensitiveStr("SYNTH-OTHER-PEER-KEY"))
+'''
+
+
+def test_pytest_failure_report_omits_awg_config_and_key_material(tmp_path: Path) -> None:
+    probe = tmp_path / "test_sensitive_diagnostics_probe.py"
+    source = (
+        _PYTEST_REPORT_PROBE.replace("__CONFIG__", repr(SENSITIVE_CONFIG))
+        .replace("__PRIVATE__", repr(SENSITIVE_PRIVATE))
+        .replace("__PUBLIC__", repr(SENSITIVE_PUBLIC))
+        .replace("__PSK__", repr(SENSITIVE_PSK))
+    )
+    probe.write_text(source, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", str(probe)],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1
+    assert "config bytes drifted" in output
+    assert "running interface drifted" in output
+    assert "refusing to interpret configuration section" in output
+    assert "expected one panel client for the peer key" in output
+    assert "4 failed" in output
+    assert "sha256:" in output
+    _assert_no_awg_material(output)
+
+
+def test_protocol_state_helper_errors_redact_awg_key_material() -> None:
+    invalid_public = SENSITIVE_PUBLIC + ";"
+    malformed = SENSITIVE_CONFIG.replace(SENSITIVE_PUBLIC, invalid_public)
+    spaced_public = SENSITIVE_PUBLIC[:20] + " " + SENSITIVE_PUBLIC[20:]
+    calls: List[tuple[Callable[[], Any], str]] = [
+        (lambda: protocol_state.effective_peer_keys(malformed), "invalid PublicKey value"),
+        (
+            lambda: protocol_state.count_effective_declarations(malformed, SENSITIVE_PUBLIC),
+            "invalid PublicKey value",
+        ),
+        (
+            lambda: protocol_state.count_effective_declarations(SENSITIVE_CONFIG, spaced_public),
+            "not representable",
+        ),
+        (
+            lambda: protocol_state.count_effective_declarations(SENSITIVE_CONFIG, invalid_public),
+            "not a valid peer public key",
+        ),
+        (
+            lambda: protocol_state.effective_peer_keys(
+                SENSITIVE_CONFIG + f"\n[Group] # {SENSITIVE_PRIVATE}\n"
+            ),
+            "refusing to interpret configuration section",
+        ),
+        (
+            lambda: protocol_state.effective_peer_keys(
+                SENSITIVE_CONFIG + f"PublicKey = # {SENSITIVE_PSK}\n"
+            ),
+            "empty PublicKey assignment",
+        ),
+        (
+            lambda: protocol_state.canonical_live_config(
+                SENSITIVE_CONFIG + f"\n[Group] # {SENSITIVE_PRIVATE}\n"
+            ),
+            "refusing to interpret configuration section",
+        ),
+        (
+            lambda: protocol_state.canonical_live_config(
+                f"PrivateKey = {SENSITIVE_PRIVATE}\n" + SENSITIVE_CONFIG
+            ),
+            "line outside any section",
+        ),
+        (lambda: protocol_state.canonical_live_config(malformed), "invalid PublicKey value"),
+    ]
+    for call, match in calls:
+        with pytest.raises(ValueError, match=match) as excinfo:
+            call()
+        error = str(excinfo.value)
+        assert "sha256:" in error, "helper error lacks safe sha256 context"
+        _assert_no_awg_material(error)

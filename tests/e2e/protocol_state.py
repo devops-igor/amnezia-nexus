@@ -25,6 +25,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from tests.e2e.awg_redaction import SensitiveStr, describe_sensitive
+
 PROTOCOLS = ("awg", "telemt", "vless", "naive")
 RUNNING = "running"
 STOPPED = "stopped"
@@ -119,16 +121,32 @@ def protocol_summary(protocols: Any, proto: str) -> Dict[str, Any]:
     return {key: entry[key] for key in fields if key in entry}
 
 
+def _lines(config_text: str) -> List[str]:
+    """Split configuration text into lines whose repr is redacted.
+
+    Pytest renders the function arguments of every frame in a failing
+    traceback, so internal helpers must never receive raw line strings.
+    """
+    return [SensitiveStr(line) for line in config_text.split("\n")]
+
+
+def _mask_text(value: str) -> str:
+    """Return ``value`` as a redacting str subclass so frame args never echo it."""
+    return value if isinstance(value, SensitiveStr) else SensitiveStr(value)
+
+
 def _line_identity(line: str) -> str:
     """Return a line as the pinned parser compares it: comment and whitespace gone."""
+    line = _mask_text(line) if isinstance(line, str) else line
     hash_at = line.find("#")
     if hash_at >= 0:
         line = line[:hash_at]
-    return "".join(ch for ch in line if ch not in _STRIPPED_WHITESPACE)
+    return SensitiveStr("".join(ch for ch in line if ch not in _STRIPPED_WHITESPACE))
 
 
 def _section_name(line: str) -> tuple[Optional[str], bool]:
     """Return (name, bracketed) for a line under the pinned parser's identity."""
+    line = _mask_text(line) if isinstance(line, str) else line
     identity = _line_identity(line)
     if not identity.startswith("["):
         return None, False
@@ -149,12 +167,15 @@ def _peer_block_lines(config_text: str) -> List[List[str]]:
     """
     if not isinstance(config_text, str):
         raise TypeError("configuration text must be str")
+    config_text = _mask_text(config_text)
     blocks: List[List[str]] = []
     current: Optional[List[str]] = None
-    for line in config_text.split("\n"):
+    for line in _lines(config_text):
         name, bracketed = _section_name(line)
         if bracketed and name is None:
-            raise ValueError(f"refusing to interpret configuration section {line.strip()!r}")
+            raise ValueError(
+                f"refusing to interpret configuration section {describe_sensitive(line.strip())}"
+            )
         if name == "peer":
             if current is not None:
                 blocks.append(current)
@@ -178,6 +199,7 @@ def _effective_key(block_lines: List[str]) -> Optional[str]:
     key, and aborts the whole file before any earlier key can take effect.
     """
     key: Optional[str] = None
+    block_lines = [_mask_text(line) if isinstance(line, str) else line for line in block_lines]
     for line in block_lines:
         identity = _line_identity(line)
         if len(identity) < len(_PUBLIC_KEY_PREFIX):
@@ -187,13 +209,15 @@ def _effective_key(block_lines: List[str]) -> Optional[str]:
         value = identity[len(_PUBLIC_KEY_PREFIX) :]
         if value == "":
             raise ValueError(
-                f"refusing to read configuration with an empty PublicKey assignment: {line.strip()!r}"
+                "refusing to read configuration with an empty PublicKey assignment: "
+                f"{describe_sensitive(line.strip())}"
             )
         if not _VALID_PEER_KEY.match(value):
             raise ValueError(
-                f"refusing to read configuration with an invalid PublicKey value {value!r}"
+                "refusing to read configuration with an invalid PublicKey value "
+                f"{describe_sensitive(value)}"
             )
-        key = value
+        key = SensitiveStr(value)
     return key
 
 
@@ -213,6 +237,7 @@ def effective_peer_keys(config_text: str) -> List[str]:
             bracketed line names a section the parser does not support.
     """
     keys: List[str] = []
+    config_text = _mask_text(config_text) if isinstance(config_text, str) else config_text
     for index, block in enumerate(_peer_block_lines(config_text), start=1):
         key = _effective_key(block)
         if key is None:
@@ -224,11 +249,17 @@ def effective_peer_keys(config_text: str) -> List[str]:
 def _require_representable_key(key: str) -> str:
     if not isinstance(key, str) or key == "":
         raise ValueError("peer public key is empty")
+    key = _mask_text(key)
     if _line_identity(key) != key:
-        raise ValueError(f"peer public key {key!r} is not representable in the configuration grammar")
+        raise ValueError(
+            f"peer public key {describe_sensitive(key)} is not representable in the "
+            "configuration grammar"
+        )
     if not _VALID_PEER_KEY.match(key):
-        raise ValueError(f"peer public key {key!r} is not a valid peer public key")
-    return key
+        raise ValueError(
+            f"peer public key {describe_sensitive(key)} is not a valid peer public key"
+        )
+    return SensitiveStr(key)
 
 
 CanonicalLiveConfig = Tuple[Tuple[str, ...], Tuple[Tuple[str, ...], ...]]
@@ -236,7 +267,8 @@ CanonicalLiveConfig = Tuple[Tuple[str, ...], Tuple[Tuple[str, ...], ...]]
 
 def _canonical_section_lines(lines: List[str]) -> Tuple[str, ...]:
     """Return one section's lines as the pinned parser compares them, blanks dropped."""
-    identities = (_line_identity(line) for line in lines)
+    masked = [_mask_text(line) if isinstance(line, str) else line for line in lines]
+    identities = (_line_identity(line) for line in masked)
     return tuple(identity for identity in identities if identity)
 
 
@@ -260,16 +292,20 @@ def canonical_live_config(config_text: str) -> CanonicalLiveConfig:
     """
     if not isinstance(config_text, str):
         raise TypeError("configuration text must be str")
+    config_text = _mask_text(config_text)
     sections: List[Tuple[str, List[str]]] = []
-    for line in config_text.split("\n"):
+    for line in _lines(config_text):
         name, bracketed = _section_name(line)
         if bracketed and name is None:
-            raise ValueError(f"refusing to interpret configuration section {line.strip()!r}")
+            raise ValueError(
+                f"refusing to interpret configuration section {describe_sensitive(line.strip())}"
+            )
         if bracketed and name is not None:
             sections.append((name, []))
         elif _line_identity(line) and not sections:
             raise ValueError(
-                f"refusing to read configuration line outside any section: {line.strip()!r}"
+                "refusing to read configuration line outside any section: "
+                f"{describe_sensitive(line.strip())}"
             )
         elif sections:
             sections[-1][1].append(line)
@@ -294,6 +330,7 @@ def count_effective_declarations(config_text: str, key: str) -> int:
     configuration that appended a second section reports 2 rather than 1.
     """
     wanted = _require_representable_key(key)
+    config_text = _mask_text(config_text) if isinstance(config_text, str) else config_text
     return sum(1 for declared in effective_peer_keys(config_text) if declared == wanted)
 
 

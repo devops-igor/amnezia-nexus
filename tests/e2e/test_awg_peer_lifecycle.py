@@ -20,6 +20,15 @@ from playwright.sync_api import Page, expect
 
 from tests.e2e import protocol_fixtures
 from tests.e2e.api import api_get, api_post
+from tests.e2e.awg_redaction import (
+    Redacted,
+    SensitiveDict,
+    SensitiveList,
+    SensitiveStr,
+    assert_sensitive_contains,
+    assert_sensitive_equal,
+    describe_payload,
+)
 from tests.e2e.connections_payload import awg_clients_from_payload
 from tests.e2e.prerequisites import require
 from tests.e2e.protocol_state import (
@@ -28,6 +37,7 @@ from tests.e2e.protocol_state import (
     count_effective_declarations,
     effective_peer_keys,
     protocol_state,
+    protocol_summary,
 )
 from tests.e2e.status_labels import normalize_status_label
 
@@ -61,15 +71,15 @@ def _config_text(container: str) -> str:
     for path in CONFIG_PATHS:
         proc = _sudo(["docker", "exec", container, "cat", path], check=False)
         if proc.returncode == 0:
-            return proc.stdout.decode("utf-8")
+            return SensitiveStr(proc.stdout.decode("utf-8"))
         errors.append(f"{path}: {proc.stderr.decode('utf-8', 'replace').strip()}")
     raise AssertionError(f"cannot read AWG configuration in {container}: {'; '.join(errors)}")
 
 
 def _live_text(container: str) -> str:
     """Return the running interface's own configuration readback."""
-    return _sudo(["docker", "exec", container, "awg", "showconf", "awg0"]).stdout.decode(
-        "utf-8"
+    return SensitiveStr(
+        _sudo(["docker", "exec", container, "awg", "showconf", "awg0"]).stdout.decode("utf-8")
     )
 
 
@@ -90,9 +100,14 @@ def _clients(page: Page, server_id: int) -> List[Dict[str, Any]]:
     """Return the panel's AWG client list, treating null clients as empty."""
     body = api_get(page, f"/api/servers/{server_id}/connections?protocol=awg")
     try:
-        return awg_clients_from_payload(body)
+        clients = awg_clients_from_payload(body)
     except ValueError as exc:
-        raise AssertionError(f"unexpected AWG connections payload: {body!r} ({exc})") from exc
+        # ``from None``: the helper's frame carries the raw payload argument,
+        # which pytest would render in the chained traceback.
+        raise AssertionError(
+            f"unexpected AWG connections payload: {describe_payload(body)} ({exc})"
+        ) from None
+    return SensitiveList(SensitiveDict(client) for client in clients)
 
 
 def _find_client(clients: List[Dict[str, Any]], key: str) -> Dict[str, Any]:
@@ -118,7 +133,10 @@ def _expected_blocks(clients: List[Dict[str, Any]]) -> int:
 def _membership(clients: List[Dict[str, Any]]) -> List[Tuple[str, bool]]:
     """Return the stable identity/enabled projection of the panel client list."""
     return sorted(
-        ((c.get("clientId") or c.get("client_id") or "", _enabled(c)) for c in clients)
+        (
+            (SensitiveStr(c.get("clientId") or c.get("client_id") or ""), _enabled(c))
+            for c in clients
+        )
     )
 
 
@@ -129,12 +147,12 @@ def _sections(config: str) -> List[str]:
     for line in config.split("\n"):
         if _SECTION_LINE.match(line):
             if current:
-                chunks.append("\n".join(current))
+                chunks.append(SensitiveStr("\n".join(current)))
             current = [line]
         elif current:
             current.append(line)
     if current:
-        chunks.append("\n".join(current))
+        chunks.append(SensitiveStr("\n".join(current)))
     return chunks
 
 
@@ -291,9 +309,11 @@ def _click_toggle(page: Page, row, server_id: int, key: str, enable: bool):
         _toggle_button(row).click()
     response = info.value
     payload = response.request.post_data_json or {}
-    assert payload.get("protocol") == "awg", payload
-    assert payload.get("client_id") == key, payload
-    assert payload.get("enable") is enable, payload
+    assert payload.get("protocol") == "awg", describe_payload(payload)
+    assert_sensitive_equal(
+        payload.get("client_id"), key, f"toggle request client_id: {describe_payload(payload)}"
+    )
+    assert payload.get("enable") is enable, describe_payload(payload)
     return response
 
 
@@ -326,9 +346,9 @@ def _ui_toggle(
 ) -> Dict[str, Any]:
     """Drive one successful UI toggle and assert toast, row and oracle."""
     response = _click_toggle(page, row, server_id, key, enable)
-    assert response.status == 200, f"toggle answered {response.status}: {response.text()[:200]}"
+    assert response.status == 200, f"toggle answered {response.status}"
     body = response.json()
-    assert body.get("status") == "ok" and body.get("enabled") is enable, body
+    assert body.get("status") == "ok" and body.get("enabled") is enable, describe_payload(body)
     _expect_success(page, labels, enable)
     expect(row).to_have_attribute(
         "data-status", "active" if enable else "stopped", timeout=TOGGLE_TIMEOUT_MS
@@ -354,8 +374,9 @@ def _connection_key(page: Page, user_id: str, conn_name: str) -> str:
     found = [c for c in connections if c.get("name") == conn_name]
     assert len(found) == 1, f"expected one connection named {conn_name!r}, found {len(found)}"
     key = found[0].get("client_id") or ""
-    assert isinstance(key, str) and key, f"connection has no client public key: {found[0]!r}"
-    return key
+    if not isinstance(key, str) or not key:
+        raise AssertionError(f"connection has no client public key: {describe_payload(found[0])}")
+    return SensitiveStr(key)
 
 
 def _api_toggle(page: Page, server_id: int, key: str, csrf_token: str, enable: bool):
@@ -399,7 +420,9 @@ def _teardown(
             client = _find_client(clients, key)
             if not _enabled(client):
                 result = _api_toggle(page, server_id, key, csrf_token, True)
-                assert result["status"] == 200, f"teardown enable answered {result}"
+                assert result["status"] == 200, (
+                    f"teardown enable answered {describe_payload(result)}"
+                )
             _assert_converged(page, server_id, container, key, True)
 
         step("peer enabled before cleanup", ensure_enabled)
@@ -414,7 +437,7 @@ def _teardown(
                 csrf_token,
                 timeout=TOGGLE_TIMEOUT_MS,
             )
-            assert result["status"] == 200, f"delete test user answered {result}"
+            assert result["status"] == 200, f"delete test user answered {describe_payload(result)}"
 
         step("delete test user", delete_user)
 
@@ -422,7 +445,11 @@ def _teardown(
             clients = _clients(page, server_id)
             ids = [c.get("clientId") or c.get("client_id") for c in clients]
             if key is not None:
-                assert key not in ids, "deleted user's peer is still listed by the panel"
+                if key in ids:
+                    raise AssertionError(
+                        "deleted user's peer is still listed by the panel: "
+                        f"{Redacted(key)} among {len(ids)} listed clients"
+                    )
                 oracle = _oracle(container, key)
                 assert oracle["file_key"] == 0 and oracle["live_key"] == 0, (
                     f"deleted peer still declared: file={oracle['file_key']} "
@@ -461,12 +488,12 @@ def test_awg_peer_lifecycle(
     )
     require(
         check.get("status") == 200 and isinstance(check.get("body"), dict),
-        f"server {server_id} check failed before the AWG suite: {check}",
+        f"server {server_id} check failed before the AWG suite: {describe_payload(check)}",
     )
     require(
         protocol_state(check["body"].get("protocols"), "awg") == RUNNING,
         f"AWG is not running on server {server_id}: "
-        f"{(check['body'].get('protocols') or {}).get('awg')!r}",
+        f"{protocol_summary(check['body'].get('protocols'), 'awg')!r}",
     )
     container = protocol_fixtures.awg_container(page, base_url, csrf_token, server_id)
 
@@ -489,7 +516,9 @@ def test_awg_peer_lifecycle(
             },
             csrf_token,
         )
-        assert added_user["status"] == 200, f"could not create test user: {added_user}"
+        assert added_user["status"] == 200, (
+            f"could not create test user: {describe_payload(added_user)}"
+        )
         user_id = _user_id(page, username)
 
         added_conn = api_post(
@@ -499,7 +528,9 @@ def test_awg_peer_lifecycle(
             csrf_token,
             timeout=TOGGLE_TIMEOUT_MS,
         )
-        assert added_conn["status"] == 200, f"could not add AWG connection: {added_conn}"
+        assert added_conn["status"] == 200, (
+            f"could not add AWG connection: {describe_payload(added_conn)}"
+        )
         key = _connection_key(page, user_id, conn_name)
 
         # P1-A: initial row, badge, locale label and oracle equality.
@@ -512,8 +543,12 @@ def test_awg_peer_lifecycle(
         oracle, clients = _assert_converged(page, server_id, container, key, True)
         client = _find_client(clients, key)
         peer_ip = (client.get("userData") or {}).get("clientIp") or ""
-        assert peer_ip, f"panel client has no peer IP: {client!r}"
-        assert f"AllowedIPs = {peer_ip}/32" in _peer_block(oracle["config"], key)
+        assert peer_ip, f"panel client has no peer IP: {describe_payload(client)}"
+        assert_sensitive_contains(
+            _peer_block(oracle["config"], key),
+            f"AllowedIPs = {peer_ip}/32",
+            "peer block lacks the panel client's AllowedIPs line",
+        )
 
         # P1-B: disable through the row toggle; file, interface and flag agree.
         stopped_oracle = _ui_toggle(page, row, server_id, container, key, False, labels_en)
@@ -531,17 +566,26 @@ def test_awg_peer_lifecycle(
         baseline_block = _peer_block(enabled_oracle["config"], key)
         before_repeat = _oracle(container, key)
         repeated = _api_toggle(page, server_id, key, csrf_token, True)
-        assert repeated["status"] == 200 and (repeated["body"] or {}).get("enabled") is True, (
-            f"repeat enable answered {repeated}"
+        repeated_body = repeated.get("body") if isinstance(repeated.get("body"), dict) else {}
+        assert repeated["status"] == 200 and repeated_body.get("enabled") is True, (
+            f"repeat enable answered {describe_payload(repeated)}"
         )
         after_repeat, _ = _assert_converged(page, server_id, container, key, True)
-        assert after_repeat["config"] == before_repeat["config"], (
-            "repeat enable rewrote the AWG configuration"
+        assert_sensitive_equal(
+            after_repeat["config"],
+            before_repeat["config"],
+            "repeat enable rewrote the AWG configuration",
         )
-        assert after_repeat["live_canonical"] == before_repeat["live_canonical"], (
-            "repeat enable changed the running interface"
+        assert_sensitive_equal(
+            after_repeat["live_canonical"],
+            before_repeat["live_canonical"],
+            "repeat enable changed the running interface",
         )
-        assert _peer_block(after_repeat["config"], key) == baseline_block
+        assert_sensitive_equal(
+            _peer_block(after_repeat["config"], key),
+            baseline_block,
+            "repeat enable rewrote the test peer block",
+        )
 
         # Locale assertions for the active row in all five shipped locales.
         for locale in LOCALES:
@@ -554,18 +598,28 @@ def test_awg_peer_lifecycle(
         for cycle in (1, 2):
             _ui_toggle(page, row, server_id, container, key, False, labels_en)
             cycle_oracle = _ui_toggle(page, row, server_id, container, key, True, labels_en)
-            assert _peer_block(cycle_oracle["config"], key) == baseline_block, (
-                f"cycle {cycle}: peer block bytes drifted"
+            assert_sensitive_equal(
+                _peer_block(cycle_oracle["config"], key),
+                baseline_block,
+                f"cycle {cycle}: peer block bytes drifted",
             )
             assert cycle_oracle["file_key"] == 1 and cycle_oracle["live_key"] == 1
             before_repeat = _oracle(container, key)
             repeated = _api_toggle(page, server_id, key, csrf_token, True)
-            assert repeated["status"] == 200, f"cycle {cycle} repeat enable: {repeated}"
-            after_repeat, _ = _assert_converged(page, server_id, container, key, True)
-            assert after_repeat["config"] == before_repeat["config"], (
-                f"cycle {cycle}: repeat enable rewrote the AWG configuration"
+            assert repeated["status"] == 200, (
+                f"cycle {cycle} repeat enable: {describe_payload(repeated)}"
             )
-            assert _peer_block(after_repeat["config"], key) == baseline_block
+            after_repeat, _ = _assert_converged(page, server_id, container, key, True)
+            assert_sensitive_equal(
+                after_repeat["config"],
+                before_repeat["config"],
+                f"cycle {cycle}: repeat enable rewrote the AWG configuration",
+            )
+            assert_sensitive_equal(
+                _peer_block(after_repeat["config"], key),
+                baseline_block,
+                f"cycle {cycle}: repeat enable rewrote the test peer block",
+            )
 
         # P1-F: the unsupported-protocol refusal leaves AWG and live untouched.
         _clear_toasts(page)
@@ -577,21 +631,34 @@ def test_awg_peer_lifecycle(
             {"protocol": "vless", "client_id": "probe"},
             csrf_token,
         )
-        assert refused["status"] == 400, f"vless toggle answered {refused}"
+        assert refused["status"] == 400, f"vless toggle answered {describe_payload(refused)}"
         refused_body = refused.get("body") or {}
-        assert refused_body.get("error") == "unsupported_action", refused_body
-        assert "not supported" in str(refused_body.get("detail", "")).lower(), refused_body
+        assert refused_body.get("error") == "unsupported_action", describe_payload(refused_body)
+        refused_detail = str(refused_body.get("detail", "")).lower()
+        has_honest_detail = "not supported" in refused_detail
+        assert has_honest_detail, describe_payload(refused_body)
         assert page.locator(".toast-success").count() == 0
         assert page.locator(".toast-error").count() == 0
         expect(row).to_have_attribute("data-status", "active")
         _assert_badge_label(row, labels_en["active"])
         post_refusal = _oracle(container, key)
-        for field in ("config", "file_key", "live_key", "file_total", "live_total"):
-            assert post_refusal[field] == pre_refusal[field], f"refusal changed {field}"
-        assert post_refusal["live_canonical"] == pre_refusal["live_canonical"], (
-            "refusal changed the running interface"
+        assert_sensitive_equal(
+            post_refusal["config"], pre_refusal["config"], "refusal changed config"
         )
-        assert _membership(_clients(page, server_id)) == _membership(pre_clients)
+        for field in ("file_key", "live_key", "file_total", "live_total"):
+            assert post_refusal[field] == pre_refusal[field], (
+                f"refusal changed {field}: {pre_refusal[field]} -> {post_refusal[field]}"
+            )
+        assert_sensitive_equal(
+            post_refusal["live_canonical"],
+            pre_refusal["live_canonical"],
+            "refusal changed the running interface",
+        )
+        assert_sensitive_equal(
+            _membership(_clients(page, server_id)),
+            _membership(pre_clients),
+            "refusal changed the panel client membership",
+        )
 
         if page.locator("#connProtoSelect option[value='vless']").count():
             # A vless row must render no toggle; create one only when vless runs.
@@ -603,7 +670,7 @@ def test_awg_peer_lifecycle(
                 timeout=TOGGLE_TIMEOUT_MS,
             )
             assert added_vless["status"] == 200, (
-                f"could not add vless probe connection: {added_vless}"
+                f"could not add vless probe connection: {describe_payload(added_vless)}"
             )
             _open_server(page, base_url, server_id, "en")
             page.select_option("#connProtoSelect", "vless")
@@ -612,10 +679,18 @@ def test_awg_peer_lifecycle(
             expect(vless_row).to_be_visible(timeout=READ_TIMEOUT_MS)
             assert vless_row.locator("button").count() >= 1
             assert vless_row.locator("button[onclick*='toggleConnection']").count() == 0
-            assert _oracle(container, key)["config"] == pre_refusal["config"]
+            assert_sensitive_equal(
+                _oracle(container, key)["config"],
+                pre_refusal["config"],
+                "vless probe changed the saved AWG configuration",
+            )
             page.select_option("#connProtoSelect", "awg")
             row = _row(page, conn_name, "active")
-            assert _oracle(container, key)["live_canonical"] == pre_refusal["live_canonical"]
+            assert_sensitive_equal(
+                _oracle(container, key)["live_canonical"],
+                pre_refusal["live_canonical"],
+                "vless probe changed the running interface",
+            )
 
         # P1-E: apply failure, observation failure, then retry convergence.
         _open_server(page, base_url, server_id, "en")
@@ -642,14 +717,18 @@ def test_awg_peer_lifecycle(
         _expect_refusal_toast(page)
         expect(row).to_have_attribute("data-status", "active", timeout=5000)
         assert _enabled(_find_client(_clients(page, server_id), key)) is True
-        assert _config_text(container) == after_apply_failure["config"], (
-            "failed observation rewrote the saved configuration"
+        assert_sensitive_equal(
+            _config_text(container),
+            after_apply_failure["config"],
+            "failed observation rewrote the saved configuration",
         )
         protocol_fixtures.restore_awg_binary(container, "awg")
         after_observe_failure = _oracle(container, key)
         assert after_observe_failure["file_key"] == 0 and after_observe_failure["live_key"] == 1
-        assert after_observe_failure["live_canonical"] == after_apply_failure["live_canonical"], (
-            "failed observation changed the running interface"
+        assert_sensitive_equal(
+            after_observe_failure["live_canonical"],
+            after_apply_failure["live_canonical"],
+            "failed observation changed the running interface",
         )
 
         retried = _ui_toggle(page, row, server_id, container, key, False, labels_en)
