@@ -296,6 +296,99 @@ func TestSNICompactResultPanelRtlTechnicalEvidenceUsesLtrWhileProseStaysRtl(t *t
 `, "RTL_EVIDENCE_PASS")
 }
 
+func TestSNICompactResultPanelAgedOutUseClearsPositiveOutcome(t *testing.T) {
+	runSNIWorkflowScript(t, `
+(async () => {
+  function hiddenByAncestor(el) {
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      if (node.hasAttribute('hidden')) return true;
+    }
+    return false;
+  }
+  function visibleRetries() {
+    return ['vlessSniRetryBtn', 'vlessScanRetryBtn'].filter(function(id) {
+      const el = $(id);
+      return !!el && !hiddenByAncestor(el);
+    });
+  }
+
+  const panel = $('vlessSniPanel');
+  const input = $('installVlessSni');
+  const domain = 'aged-candidate.example';
+  const t0 = Date.now();
+  w.Date.now = function() { return t0; };
+  let runs = 0;
+  responder = function(entry) {
+    if (entry.method === 'GET' && entry.url === '/api/servers/42/reality/sni-workflow') {
+      return jsonResponse(200, workflowState({}));
+    }
+    if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
+      runs += 1;
+      assert.deepStrictEqual(entry.body, { new_run: true });
+      const fresh = batchWith([domain], [okResult(domain)], [], [domain], { exhausted: true });
+      fresh.run_id = 'run-' + runs;
+      fresh.report.scanned_at = new Date(w.Date.now()).toISOString();
+      return jsonResponse(200, fresh);
+    }
+    throw new Error('unexpected request ' + entry.method + ' ' + entry.url);
+  };
+
+  $('vlessScanBtn').click();
+  await until(function() { return panel.dataset.state === 'ready'; }, 'the fresh automatic report settled as ready');
+  const found = tr('sni_auto_found', { count: 1, checked: 1 });
+  assert.strictEqual($('vlessSniPanelStatus').textContent, found, 'a fresh selectable report shows the positive outcome');
+  assert.strictEqual($('vlessScanRegion').dataset.state, 'complete');
+  assert.strictEqual($('vlessScanStatus').textContent, '');
+  const use = panel.querySelector('button[data-sni-select]');
+  assert(use && use.textContent === tr('sni_scan_use_button'), 'the fresh report offers the explicit Use control');
+  assert.strictEqual(fetchCalls.length, 2, 'the initial run issues exactly one GET and one batch POST');
+  const preservedInput = input.value;
+  const preservedRows = $('vlessScanResults').querySelectorAll('li.sni-scan-item').length;
+  assert.strictEqual(preservedRows, 1);
+  assert.strictEqual(w.vlessSniTargetConfirmed(), false);
+
+  // Age the displayed report past the ten-minute freshness window, then click
+  // the still-mounted Use control. The click must reclassify as stale and the
+  // automatic positive outcome line must retire with the removed control.
+  w.Date.now = function() { return t0 + 10 * 60 * 1000 + 1; };
+  use.focus();
+  assert.strictEqual(d.activeElement, use);
+  use.click();
+
+  assert.strictEqual($('vlessScanRegion').dataset.state, 'stale');
+  assert.strictEqual($('vlessSniPanelStatus').textContent, '',
+    'the aged-out automatic outcome must stop inviting a target choice');
+  assert.strictEqual($('vlessScanStatus').textContent, tr('sni_scan_state_stale'),
+    'the exact stale warning is the single visible status');
+  const panelText = panel.textContent;
+  assert.strictEqual(panelText.indexOf(found), -1, 'the positive found outcome line is gone');
+  assert.strictEqual(panelText.indexOf('Choose a target explicitly'), -1,
+    'no status tells the operator to choose a target that is no longer offered');
+  assert.strictEqual(panelText.split(tr('sni_scan_state_stale')).length - 1, 1,
+    'exactly one stale warning is rendered');
+  assert.strictEqual(panel.querySelectorAll('button[data-sni-select]').length, 0,
+    'zero Use controls remain after the stale reclassification');
+  const staleRows = $('vlessScanResults').querySelectorAll('li.sni-scan-item');
+  assert.strictEqual(staleRows.length, 1, 'the retained evidence row stays visible');
+  assert.strictEqual(staleRows[0].dataset.selected, 'false', 'no stale row is marked selected');
+  assert.deepStrictEqual(visibleRetries(), ['vlessScanRetryBtn'],
+    'one result Retry remains and no panel Retry appears');
+  assert.strictEqual($('vlessSniActions').hidden, true);
+  assert.strictEqual(d.activeElement.id, 'vlessSniPanelTitle', 'focus falls back to the panel title');
+  assert.strictEqual(input.value, preservedInput, 'the manual/prefilled input is unchanged');
+  assert.strictEqual(w.vlessSniTargetConfirmed(), false, 'the refused click grants no consent');
+  assert.deepStrictEqual(fetchCalls.map(function(entry) { return entry.method + ' ' + entry.url; }), [
+    'GET /api/servers/42/reality/sni-workflow',
+    'POST /api/servers/42/reality/auto-scan'
+  ], 'the stale click writes nothing and sends no extra refusal or install request');
+  assert.strictEqual(fetchCalls.length, 2);
+
+  console.log('COMPACT_AGED_USE_PASS');
+  process.exit(0);
+})().catch(function(err) { console.error((err && err.stack) || err); process.exit(1); });
+`, "COMPACT_AGED_USE_PASS")
+}
+
 func TestSNICompactResultPanelPageLocalScopeGuards(t *testing.T) {
 	head := renderServerSniBlock(t, true, "head_extra")
 	content := renderServerSniBlock(t, true, "content")

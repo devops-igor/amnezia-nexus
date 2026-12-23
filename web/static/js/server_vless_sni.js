@@ -602,6 +602,9 @@ function vlessSniRender(state, options) {
     const opts = options || {};
     const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
     vlessSniState = state;
+    // A report reclassified into a state that cannot offer selection must not
+    // leave the automatic controller's positive outcome line inviting a choice.
+    if (opts.report && def.selectable !== true) vlessSniRetireAutoOutcome();
 
     const region = vlessSniEl('vlessScanRegion');
     if (!region) return;
@@ -851,6 +854,15 @@ function vlessSniRetireRequest() {
     }
 }
 
+// Retire the automatic controller's positive outcome line, if it is shown, when
+// the report it describes is dropped or becomes non-selectable. The controller
+// owns that line, so it decides whether there is an outcome to clear.
+function vlessSniRetireAutoOutcome() {
+    if (typeof window !== 'undefined' && typeof window.retireVlessSniAutoOutcome === 'function') {
+        window.retireVlessSniAutoOutcome();
+    }
+}
+
 // Discard the scan report together with any choice made from it. A target
 // picked from a scan stops counting as chosen once that evidence is gone, so
 // Install cannot turn a lost observation into an implied manual entry; a
@@ -861,6 +873,7 @@ function vlessSniDiscardReport() {
     }
     vlessSniSelected = '';
     vlessSniReport = null;
+    vlessSniRetireAutoOutcome();
 }
 
 // Authorization changes invalidate the probe scope a report was measured under.

@@ -42,6 +42,10 @@
     var runAbort = null;
     var running = false;
     var runState = null;
+    // True only while the panel status carries the automatic positive outcome
+    // line, so a later report reclassification can retire exactly that line
+    // without touching loading/progress/error statuses.
+    var autoOutcomeVisible = false;
 
     function doc() { return root.document; }
     function byId(id) { return doc().getElementById(id); }
@@ -314,7 +318,19 @@
         setHidden(byId('vlessSniStaleNotice'), snapshot.stale !== true);
     }
 
-    function setStatus(text) { setText(byId('vlessSniPanelStatus'), text); }
+    function setStatus(text) {
+        autoOutcomeVisible = false;
+        setText(byId('vlessSniPanelStatus'), text);
+    }
+
+    // Once the automatic result is no longer selectable, its positive outcome
+    // line must stop inviting a choice. The renderer calls this when it
+    // reclassifies or drops the report, leaving the state warning as the
+    // single status.
+    function retireAutoOutcome() {
+        if (!autoOutcomeVisible) return;
+        setStatus('');
+    }
 
     function setError(text) {
         var node = byId('vlessSniError');
@@ -565,6 +581,7 @@
             : false;
         if (selectable) {
             setStatus(translate('sni_auto_found', { count: res.recommended.length, checked: runState.checked }));
+            autoOutcomeVisible = true;
         } else {
             setStatus('');
         }
@@ -786,6 +803,7 @@
     // The evidence region's own Retry control restarts the automatic run, so
     // both retry controls mean the same thing.
     root.vlessSniRetryAction = startAutomaticRun;
+    root.retireVlessSniAutoOutcome = retireAutoOutcome;
     root.initSniWorkflow = initSniWorkflow;
     if (root.document) {
         if (root.document.readyState === 'loading') {
