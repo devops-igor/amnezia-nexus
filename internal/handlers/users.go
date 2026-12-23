@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,29 +22,10 @@ import (
 	"github.com/google/uuid"
 )
 
-func matchUser(u *models.User, search, roleFilter string) bool {
-	if roleFilter != "" && roleFilter != "all" && strings.ToLower(string(u.Role)) != roleFilter {
-		return false
-	}
-	if search == "" {
-		return true
-	}
-	if strings.Contains(strings.ToLower(u.Username), search) {
-		return true
-	}
-	if u.Email != nil && strings.Contains(strings.ToLower(*u.Email), search) {
-		return true
-	}
-	if u.TelegramID != nil && strings.Contains(strings.ToLower(*u.TelegramID), search) {
-		return true
-	}
-	return strings.Contains(strings.ToLower(string(u.Role)), search)
-}
-
 // ListUsersHandler returns a paginated and filtered list of users.
 func (h *Handlers) ListUsersHandler(w http.ResponseWriter, r *http.Request) {
-	search := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("search")))
-	roleFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
+	// Filtering, ordering, paging, total and connection counts run in SQLite.
+	// ListUsers normalizes search/role exactly like the old in-memory match.
 	page := 1
 	if p, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && p > 0 {
 		page = p
@@ -53,76 +35,21 @@ func (h *Handlers) ListUsersHandler(w http.ResponseWriter, r *http.Request) {
 		size = s
 	}
 
-	ctx := r.Context()
-	allUsers, err := h.db.GetAllUsers(ctx)
+	users, total, err := h.db.ListUsers(r.Context(), database.ListUsersQuery{
+		Search: r.URL.Query().Get("search"),
+		Role:   r.URL.Query().Get("role"),
+		Limit:  size,
+		Offset: usersListOffset(page, size),
+	})
 	if err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "internal_error", "Failed to retrieve users")
 		return
 	}
 
-	allConns, _ := h.db.GetAllConnections(ctx)
-	connsCountMap := make(map[string]int)
-	for _, c := range allConns {
-		connsCountMap[c.UserID]++
-	}
-
-	filtered := make([]models.User, 0)
-	for _, u := range allUsers {
-		if matchUser(&u, search, roleFilter) {
-			filtered = append(filtered, u)
-		}
-	}
-
-	total := len(filtered)
-	start := min((page-1)*size, total)
-	end := min(start+size, total)
-
 	sess := h.GetSession(r)
-	items := filtered[start:end]
-	userItems := make([]models.UserItemResponse, len(items))
-	for i, u := range items {
-		source := "Local"
-
-		var expStr, expiresStr *string
-		if u.ExpirationDate != nil {
-			s := u.ExpirationDate.Format(time.RFC3339)
-			expStr = &s
-		}
-		if u.ExpiresAt != nil {
-			s := u.ExpiresAt.Format(time.RFC3339)
-			expiresStr = &s
-		}
-
-		shareToken := u.ShareToken
-		if sess != nil && sess.Role == models.RoleSupport && u.ID != sess.UserID {
-			shareToken = nil
-		}
-
-		mimicryStr := string(u.AWGMimicry)
-		userItems[i] = models.UserItemResponse{
-			ID:                     u.ID,
-			Username:               u.Username,
-			Role:                   string(u.Role),
-			Enabled:                u.Enabled,
-			CreatedAt:              u.CreatedAt.Format(time.RFC3339),
-			TelegramID:             u.TelegramID,
-			Email:                  u.Email,
-			Description:            u.Description,
-			ConnectionsCount:       connsCountMap[u.ID],
-			TrafficUsed:            u.TrafficUsed,
-			TrafficTotal:           u.TrafficTotal,
-			TrafficLimit:           u.TrafficLimit,
-			TrafficResetStrategy:   string(u.TrafficResetStrategy),
-			LastResetAt:            u.LastResetAt,
-			ExpirationDate:         expStr,
-			ExpiresAt:              expiresStr,
-			AWGMimicry:             &mimicryStr,
-			ShareEnabled:           u.ShareEnabled,
-			ShareToken:             shareToken,
-			HasSharePassword:       u.SharePasswordHash != nil && *u.SharePasswordHash != "",
-			ShareProtectionPending: u.ShareProtectionPending,
-			Source:                 source,
-		}
+	userItems := make([]models.UserItemResponse, len(users))
+	for i, u := range users {
+		userItems[i] = userListItem(u, sess)
 	}
 
 	pages := 0
@@ -137,6 +64,63 @@ func (h *Handlers) ListUsersHandler(w http.ResponseWriter, r *http.Request) {
 		Size:  size,
 		Pages: pages,
 	})
+}
+
+// usersListOffset computes the SQL OFFSET for a 1-based page without overflowing
+// on a very large page number; such an offset simply falls past the result set.
+func usersListOffset(page, size int) int {
+	if page <= 1 {
+		return 0
+	}
+	if page-1 > math.MaxInt/size {
+		return math.MaxInt
+	}
+	return (page - 1) * size
+}
+
+// userListItem maps one paginated database row to the admin list response,
+// applying credential redaction and timestamp rendering.
+func userListItem(u database.UserListRow, sess *models.SessionData) models.UserItemResponse {
+	var expStr, expiresStr *string
+	if u.ExpirationDate != nil {
+		s := u.ExpirationDate.Format(time.RFC3339)
+		expStr = &s
+	}
+	if u.ExpiresAt != nil {
+		s := u.ExpiresAt.Format(time.RFC3339)
+		expiresStr = &s
+	}
+
+	shareToken := u.ShareToken
+	if sess != nil && sess.Role == models.RoleSupport && u.ID != sess.UserID {
+		shareToken = nil
+	}
+
+	mimicryStr := string(u.AWGMimicry)
+	return models.UserItemResponse{
+		ID:                     u.ID,
+		Username:               u.Username,
+		Role:                   string(u.Role),
+		Enabled:                u.Enabled,
+		CreatedAt:              u.CreatedAt.Format(time.RFC3339),
+		TelegramID:             u.TelegramID,
+		Email:                  u.Email,
+		Description:            u.Description,
+		ConnectionsCount:       u.ConnectionsCount,
+		TrafficUsed:            u.TrafficUsed,
+		TrafficTotal:           u.TrafficTotal,
+		TrafficLimit:           u.TrafficLimit,
+		TrafficResetStrategy:   string(u.TrafficResetStrategy),
+		LastResetAt:            u.LastResetAt,
+		ExpirationDate:         expStr,
+		ExpiresAt:              expiresStr,
+		AWGMimicry:             &mimicryStr,
+		ShareEnabled:           u.ShareEnabled,
+		ShareToken:             shareToken,
+		HasSharePassword:       u.HasSharePassword,
+		ShareProtectionPending: u.ShareProtectionPending,
+		Source:                 "Local",
+	}
 }
 
 // AddUserHandler creates a new user account and optionally provisions an initial connection.
