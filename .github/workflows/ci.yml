@@ -61,13 +61,19 @@ jobs:
   test:
     name: Go Race Shard ${{ matrix.shard }}/3
     runs-on: ubuntu-latest
-    # Raised with the per-package timeout (15m -> 20m in the shard step below).
-    # Worst case is 20m of race tests + ~0.5m compile + the always-run shard-3
-    # steps measured at 5-6m (Caddy integration 6s, vision 18s, AWG admission
-    # 31s, Naive admission 8s) + ~2m setup/upload. 35m bounds that with margin;
-    # 25m would cut a shard off just as its package-level timeout fires, which
-    # reports the job timeout instead of the package that actually stalled.
-    timeout-minutes: 35
+    # Each shard runs two bounded phases: its whole packages and then its
+    # internal/handlers test group, each `go test` invocation carrying its own
+    # 20m per-package timeout (internal/handlers was split because a single
+    # 1200-test invocation reached 1200.195s against that cap). The measured
+    # weights are balanced at ~924s per shard and the package phase runs its
+    # packages in parallel, so the bound that matters is a hang: one phase can
+    # consume its 20m timeout after the other already ran (~10m measured) and
+    # then the always-run shard-3 steps add 5-6m (Caddy integration 6s,
+    # vision 18s, AWG admission 31s, Naive admission 8s) plus ~2m setup/upload
+    # = ~38m. 45m bounds that with margin; 35m could cut a shard off just as
+    # its package-level timeout fires, which reports the job timeout instead
+    # of the package that actually stalled.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -270,20 +276,38 @@ jobs:
       - name: Run Tests with Race Detector (shard ${{ matrix.shard }})
         run: |
           packages="$(python3 scripts/ci_go_shards.py --shard ${{ matrix.shard }} --shards 3)"
+          handler_groups="$(python3 scripts/ci_go_shards.py --shard ${{ matrix.shard }} --shards 3 --handler-groups)"
           echo "shard ${{ matrix.shard }} package count: $(echo "$packages" | wc -w)"
-          # The per-package timeout is sized from the slowest shard, not the
-          # average. internal/handlers carries the JSDOM page harnesses and runs
-          # its ~960 tests serially, so it dominates shard 2: on a hosted runner
-          # the shard step reached 998s and hit a 15m per-package limit. The
-          # hashing path no longer burns cost-12 bcrypt in test binaries, but
-          # that was only ~14% of the package's time and the timeout must not sit
-          # on the measurement. 20m leaves ~5m of headroom over the observed
-          # worst case; the job-level timeout-minutes below is what bounds the
-          # whole shard.
+          echo "shard ${{ matrix.shard }} internal/handlers groups: ${handler_groups:-none}"
+          # internal/handlers carries the JSDOM page harnesses and runs its 1208
+          # tests serially. One invocation measured 1147.301s in run 51384226684
+          # and hit the 20m per-package timeout at 1200.195s on the failing
+          # runner, so its tests are split into deterministic groups (see
+          # scripts/ci_go_shards.py). Each group runs as its own `go test`
+          # invocation under the same 20m cap; the measured split puts the
+          # slowest group near 408s (~6.8m), leaving >12m of headroom over that
+          # measurement, and the slowest whole package left is internal/vpn at
+          # 443.985s. The job-level timeout-minutes above bounds the shard.
+          profiles="coverage-shard-${{ matrix.shard }}-packages.out"
           go test -race -cover -count=1 -timeout=20m \
-            -coverprofile="coverage-shard-${{ matrix.shard }}.out" \
+            -coverprofile="$profiles" \
             -skip '^(TestS4ProductionContainerHostWANQualification|TestProductionWANDevice_PermissionsAndLifecycle|TestWANCaptureProductionPath|TestLinuxE2E_DirectEgress|TestLinuxE2E_PolicyEnablement|TestLinuxE2E_HTTP2OnlyEgress|TestWANReturnSegmentationDeliversOversizedRepliesInMTUPieces|TestIPTablesChild_NonRootConsumerGetsNetAdminOnly)$' \
             $packages
+          for group in $handler_groups; do
+            regex="$(python3 scripts/ci_go_shards.py --handler-group-regex "$group")"
+            size="$(python3 scripts/ci_go_shards.py --handler-group-size "$group")"
+            echo "internal/handlers group $group: $size tests"
+            profile="coverage-shard-${{ matrix.shard }}-handlers-$group.out"
+            go test -race -cover -count=1 -timeout=20m \
+              -coverprofile="$profile" \
+              -run "$regex" \
+              ./internal/handlers
+            profiles="$profiles $profile"
+          done
+          # Every invocation wrote its own profile; publish their merge under the
+          # shard profile name the aggregate job already names explicitly.
+          python3 scripts/merge_coverprofiles.py \
+            "coverage-shard-${{ matrix.shard }}.out" $profiles
 
       - name: Run Authentic Native Caddy Integration Tests
         if: always() && matrix.shard == 3
