@@ -410,3 +410,17 @@ def test_awg_lifecycle_clients_oracle_uses_the_payload_parser() -> None:
     source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
     assert "awg_clients_from_payload" in source
     assert 'isinstance(body.get("clients"), list)' not in source
+
+
+# ── AWG live peer comparison oracle (#1072) ──────────────────────────
+
+
+def test_awg_lifecycle_live_comparisons_use_the_canonical_oracle() -> None:
+    source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
+    assert "canonical_live_config" in source
+    assert '"live_canonical": canonical_live_config(live)' in source
+    assert 'post_refusal["live_canonical"] == pre_refusal["live_canonical"]' in source
+    for line in source.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("assert ") and '["live"]' in stripped:
+            raise AssertionError(f"raw live byte comparison remains: {line!r}")

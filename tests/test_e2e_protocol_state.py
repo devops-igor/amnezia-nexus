@@ -268,3 +268,122 @@ def test_parse_mtproxyl_doc_bytes_preserves_exact_bytes() -> None:
         protocol_state.parse_mtproxyl_doc_bytes("\udcff")
     with pytest.raises(TypeError):
         protocol_state.parse_mtproxyl_doc_bytes(443)
+
+
+# Canonical live-configuration comparison (#1072): `awg showconf` lists peers in
+# kernel order, so only the peer order is insignificant; every field stays exact.
+LIVE_INTERFACE = "[Interface]\nPrivateKey = serverPrivateKey=\nListenPort = 55424\n"
+LIVE_PSK = "cHJlc2hhcmVkLWtleS1ub3QtYS1wZWVyLWtleS0wMDE="
+LIVE_PSK_OTHER = "cHJlc2hhcmVkLWtleS1ub3QtYS1wZWVyLWtleS0wMDI="
+
+
+def _live_peer(key: str, *, allowed: str = "10.8.1.2/32", extra: str = "") -> str:
+    return f"\n[Peer]\nPublicKey = {key}\nAllowedIPs = {allowed}\n{extra}"
+
+
+def _live_config(*peers: str) -> str:
+    return LIVE_INTERFACE + "".join(peers)
+
+
+_LIVE_PEER_A = _live_peer(
+    PEER_A,
+    allowed="10.8.1.2/32",
+    extra=f"PresharedKey = {LIVE_PSK}\nEndpoint = 172.17.0.1:38661\n",
+)
+_LIVE_PEER_B = _live_peer(PEER_B, allowed="10.8.1.3/32", extra="PersistentKeepalive = 25\n")
+_LIVE_BASELINE = _live_config(_LIVE_PEER_A, _LIVE_PEER_B)
+
+
+def _live_mutation(old: str, new: str) -> str:
+    return _LIVE_BASELINE.replace(old, new, 1)
+
+
+def test_canonical_live_config_ignores_peer_order_blank_lines_and_spacing() -> None:
+    ordered = _live_config(_LIVE_PEER_A, _LIVE_PEER_B)
+    reordered = _live_config(_LIVE_PEER_B, _LIVE_PEER_A)
+    assert ordered != reordered, "the raw reads must differ only by peer order"
+    assert protocol_state.canonical_live_config(ordered) == protocol_state.canonical_live_config(
+        reordered
+    )
+    respaced = ordered.replace("\n[Peer]", "\n\n[Peer]").replace(" = ", "=  ").rstrip("\n")
+    assert protocol_state.canonical_live_config(respaced) == protocol_state.canonical_live_config(
+        ordered
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(_LIVE_BASELINE + _live_peer(PEER_C), id="added-peer"),
+        pytest.param(_live_config(_LIVE_PEER_A), id="missing-peer"),
+        pytest.param(_LIVE_BASELINE + _LIVE_PEER_B, id="duplicate-peer"),
+        pytest.param(_live_mutation(PEER_B, PEER_C), id="changed-peer-key"),
+        pytest.param(
+            _live_mutation("AllowedIPs = 10.8.1.3/32", "AllowedIPs = 10.8.1.4/32"),
+            id="changed-allowedips",
+        ),
+        pytest.param(
+            _live_mutation("Endpoint = 172.17.0.1:38661", "Endpoint = 172.17.0.1:38662"),
+            id="changed-endpoint",
+        ),
+        pytest.param(_live_mutation(LIVE_PSK, LIVE_PSK_OTHER), id="changed-preshared-key"),
+        pytest.param(_live_mutation("PersistentKeepalive = 25\n", ""), id="removed-field"),
+        pytest.param(
+            _live_mutation(
+                "PersistentKeepalive = 25\n", "PersistentKeepalive = 25\nPreUp = /bin/true\n"
+            ),
+            id="added-extra-field",
+        ),
+        pytest.param(
+            _live_mutation("ListenPort = 55424", "ListenPort = 55425"),
+            id="changed-interface-field",
+        ),
+    ],
+)
+def test_canonical_live_config_detects_real_changes(text: str) -> None:
+    assert protocol_state.canonical_live_config(text) != protocol_state.canonical_live_config(
+        _LIVE_BASELINE
+    ), "a real live change compared equal"
+
+
+def test_canonical_live_config_keeps_line_order_inside_a_peer() -> None:
+    first = protocol_state.canonical_live_config(
+        _live_config("\n[Peer]\nPublicKey = " + PEER_A + "\nPublicKey = " + PEER_B + "\n")
+    )
+    second = protocol_state.canonical_live_config(
+        _live_config("\n[Peer]\nPublicKey = " + PEER_B + "\nPublicKey = " + PEER_A + "\n")
+    )
+    assert first != second, "swapping last-wins PublicKey assignments compared equal"
+
+
+def test_canonical_live_config_accepts_an_interface_without_peers() -> None:
+    alone = protocol_state.canonical_live_config(LIVE_INTERFACE)
+    assert alone == protocol_state.canonical_live_config(LIVE_INTERFACE + "\n")
+    assert alone != protocol_state.canonical_live_config(_live_config(_live_peer(PEER_A)))
+
+
+_REFUSED_LIVE_CONFIGS = [
+    pytest.param("", id="empty"),
+    pytest.param("\n\n  \n", id="blank-only"),
+    pytest.param(_live_peer(PEER_A), id="no-interface-section"),
+    pytest.param(LIVE_INTERFACE + LIVE_INTERFACE, id="two-interface-sections"),
+    pytest.param("ListenPort = 55424\n" + LIVE_INTERFACE, id="line-before-any-section"),
+    pytest.param(LIVE_INTERFACE + "\n[Peer]\nAllowedIPs = 10.8.1.9/32\n", id="peer-no-key"),
+    pytest.param(LIVE_INTERFACE + "\n[Peer]\nPublicKey = not-a-key\n", id="invalid-key"),
+    pytest.param(LIVE_INTERFACE + "\n[Peer]\nPublicKey =\n", id="empty-key"),
+    pytest.param(
+        LIVE_INTERFACE + "\n[Group]\nPublicKey = " + PEER_A + "\n", id="unsupported-section"
+    ),
+]
+
+
+@pytest.mark.parametrize("text", _REFUSED_LIVE_CONFIGS)
+def test_canonical_live_config_refuses_unrepresentable_text(text: str) -> None:
+    with pytest.raises(ValueError):
+        protocol_state.canonical_live_config(text)
+
+
+@pytest.mark.parametrize("value", [None, b"[Interface]\n", 55424], ids=["none", "bytes", "int"])
+def test_canonical_live_config_refuses_non_text(value: Any) -> None:
+    with pytest.raises(TypeError, match="configuration text must be str"):
+        protocol_state.canonical_live_config(value)

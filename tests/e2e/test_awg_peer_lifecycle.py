@@ -24,6 +24,7 @@ from tests.e2e.connections_payload import awg_clients_from_payload
 from tests.e2e.prerequisites import require
 from tests.e2e.protocol_state import (
     RUNNING,
+    canonical_live_config,
     count_effective_declarations,
     effective_peer_keys,
     protocol_state,
@@ -152,12 +153,18 @@ def _peer_block(config: str, key: str) -> str:
 
 
 def _oracle(container: str, key: str) -> Dict[str, Any]:
-    """Read saved file, live interface and effective peer counts together."""
+    """Read saved file, live interface and effective peer counts together.
+
+    ``awg showconf`` lists peers in kernel order, so the saved file is compared
+    as exact bytes while the running interface is also exposed as
+    ``live_canonical``: the same peer set with its ``[Peer]`` blocks sorted.
+    """
     config = _config_text(container)
     live = _live_text(container)
     return {
         "config": config,
         "live": live,
+        "live_canonical": canonical_live_config(live),
         "file_key": count_effective_declarations(config, key),
         "live_key": count_effective_declarations(live, key),
         "file_total": len(effective_peer_keys(config)),
@@ -531,7 +538,7 @@ def test_awg_peer_lifecycle(
         assert after_repeat["config"] == before_repeat["config"], (
             "repeat enable rewrote the AWG configuration"
         )
-        assert after_repeat["live"] == before_repeat["live"], (
+        assert after_repeat["live_canonical"] == before_repeat["live_canonical"], (
             "repeat enable changed the running interface"
         )
         assert _peer_block(after_repeat["config"], key) == baseline_block
@@ -579,8 +586,11 @@ def test_awg_peer_lifecycle(
         expect(row).to_have_attribute("data-status", "active")
         _assert_badge_label(row, labels_en["active"])
         post_refusal = _oracle(container, key)
-        for field in ("config", "live", "file_key", "live_key", "file_total", "live_total"):
+        for field in ("config", "file_key", "live_key", "file_total", "live_total"):
             assert post_refusal[field] == pre_refusal[field], f"refusal changed {field}"
+        assert post_refusal["live_canonical"] == pre_refusal["live_canonical"], (
+            "refusal changed the running interface"
+        )
         assert _membership(_clients(page, server_id)) == _membership(pre_clients)
 
         if page.locator("#connProtoSelect option[value='vless']").count():
@@ -605,7 +615,7 @@ def test_awg_peer_lifecycle(
             assert _oracle(container, key)["config"] == pre_refusal["config"]
             page.select_option("#connProtoSelect", "awg")
             row = _row(page, conn_name, "active")
-            assert _oracle(container, key)["live"] == pre_refusal["live"]
+            assert _oracle(container, key)["live_canonical"] == pre_refusal["live_canonical"]
 
         # P1-E: apply failure, observation failure, then retry convergence.
         _open_server(page, base_url, server_id, "en")
@@ -638,7 +648,7 @@ def test_awg_peer_lifecycle(
         protocol_fixtures.restore_awg_binary(container, "awg")
         after_observe_failure = _oracle(container, key)
         assert after_observe_failure["file_key"] == 0 and after_observe_failure["live_key"] == 1
-        assert after_observe_failure["live"] == after_apply_failure["live"], (
+        assert after_observe_failure["live_canonical"] == after_apply_failure["live_canonical"], (
             "failed observation changed the running interface"
         )
 
