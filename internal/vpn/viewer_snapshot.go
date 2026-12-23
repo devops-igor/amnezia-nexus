@@ -1,0 +1,666 @@
+package vpn
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/devops-igor/amnezia-nexus/internal/database"
+	"github.com/devops-igor/amnezia-nexus/internal/models"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/forwarder"
+)
+
+// Shared admin-viewer samples (issue #1056).
+//
+// The VPN overview polls /api/vpn/status every five seconds and the activated
+// diagnostics section polls /api/vpn/sessions on the same cadence. Before this
+// change every viewer ran a full status build or a sessions DB enrichment on
+// every poll, so the work grew one-for-one with the number of open admin tabs.
+//
+// One short-lived, versioned sample now serves every concurrent viewer inside
+// viewerSampleWindow. A sample carries one coherent seed captured under
+// Service.mu (lifecycle generation + running state + diagnostics inputs +
+// session snapshot + route snapshot), so the status card count and the sessions
+// table population are the same population by construction. The status body and
+// the sessions enrichment are built lazily and at most once per sample: a
+// sessions-only consumer never pays for the status response and a status-only
+// consumer never pays for the sessions DB queries.
+//
+// The sample is bounded (one slot, replaced at expiry) and has no background
+// watcher. A slow or failed refresh is bounded by the request wait timeout and
+// the build timeout; a failed build is shared by the waiters that joined it and
+// is never turned into a successful fresh response. Expired samples are never
+// served. Authorization stays in the route middleware and is evaluated on every
+// request.
+const (
+	// viewerSampleWindow is the freshness window shared by concurrent admin
+	// viewers. It is deliberately shorter than the five-second poll cadence so
+	// a viewer can never read a sample older than one poll interval.
+	viewerSampleWindow = 2 * time.Second
+	// viewerSampleRequestTimeout bounds how long one request waits for another
+	// request's build. A slow build returns an honest error instead of wedging
+	// the handler; the build may still finish and serve later viewers.
+	viewerSampleRequestTimeout = time.Second
+	// viewerSampleBuildTimeout bounds a detached build so a stuck dependency
+	// cannot retain the build goroutine indefinitely.
+	viewerSampleBuildTimeout = 15 * time.Second
+	// viewerSampleBuildAttempts bounds retries after a lifecycle generation
+	// change invalidated the in-flight sample.
+	viewerSampleBuildAttempts = 3
+)
+
+var errViewerSampleSuperseded = errors.New("vpn viewer sample superseded by lifecycle change")
+
+// ViewerSampleMeta describes the shared sample a response was served from.
+// Version advances monotonically across samples and lifecycles; Generation is
+// the VPN lifecycle diagnostics generation the seed was captured in; Age is the
+// time since the sample was published.
+type ViewerSampleMeta struct {
+	Version    uint64
+	Generation uint64
+	Age        time.Duration
+}
+
+// ViewerSampleTestControls configures deterministic test hooks. Production
+// leaves every field zero.
+type ViewerSampleTestControls struct {
+	Now            func() time.Time
+	Window         time.Duration
+	RequestTimeout time.Duration
+	BuildTimeout   time.Duration
+	StatusHook     func(context.Context) error
+	SessionsHook   func(context.Context) error
+}
+
+type viewerSampleSeed struct {
+	generation diagGeneration
+	running    bool
+	db         *database.DB
+	cfg        *models.VPNConfig
+	startedAt  time.Time
+	inputs     diagnosticsInputs
+	routes     []forwarder.RouteInfo
+}
+
+type viewerSample struct {
+	generation diagGeneration
+	epoch      uint64
+	version    uint64
+	createdAt  time.Time
+	expiresAt  time.Time
+	seed       viewerSampleSeed
+
+	status   viewerSamplePart[*Status]
+	sessions viewerSamplePart[[]models.EnrichedVPNSession]
+}
+
+type viewerSamplePart[T any] struct {
+	mu     sync.Mutex
+	flight *viewerSamplePartFlight[T]
+	done   bool
+	value  T
+	err    error
+}
+
+type viewerSamplePartFlight[T any] struct {
+	done  chan struct{}
+	value T
+	err   error
+}
+
+type viewerSampleCreation struct {
+	generation diagGeneration
+	epoch      uint64
+	done       chan struct{}
+	sample     *viewerSample
+	err        error
+}
+
+type viewerSampleCache struct {
+	mu       sync.Mutex
+	epoch    uint64
+	sample   *viewerSample
+	creating *viewerSampleCreation
+	seq      uint64
+
+	now            func() time.Time
+	window         time.Duration
+	requestTimeout time.Duration
+	buildTimeout   time.Duration
+	disabled       bool
+	statusHook     func(context.Context) error
+	sessionsHook   func(context.Context) error
+
+	statusBuilds  atomic.Uint64
+	sessionBuilds atomic.Uint64
+}
+
+func (c *viewerSampleCache) nowLocked() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *viewerSampleCache) windowLocked() time.Duration {
+	if c.window > 0 {
+		return c.window
+	}
+	return viewerSampleWindow
+}
+
+func (c *viewerSampleCache) requestTimeoutLocked() time.Duration {
+	if c.requestTimeout > 0 {
+		return c.requestTimeout
+	}
+	return viewerSampleRequestTimeout
+}
+
+func (c *viewerSampleCache) buildTimeoutLocked() time.Duration {
+	if c.buildTimeout > 0 {
+		return c.buildTimeout
+	}
+	return viewerSampleBuildTimeout
+}
+
+// ConfigureViewerSamplesForTest installs deterministic clock/timeout hooks and
+// build interception. It starts a new sample epoch so existing cached or
+// in-flight samples cannot leak into the configured run.
+func (s *Service) ConfigureViewerSamplesForTest(c ViewerSampleTestControls) {
+	if s == nil {
+		return
+	}
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.epoch++
+	cache.sample = nil
+	cache.creating = nil
+	cache.now = c.Now
+	cache.window = c.Window
+	cache.requestTimeout = c.RequestTimeout
+	cache.buildTimeout = c.BuildTimeout
+	cache.statusHook = c.StatusHook
+	cache.sessionsHook = c.SessionsHook
+}
+
+// SetViewerSampleSharingEnabledForTest controls the negative-control path. With
+// sharing disabled, every request performs its own build, matching pre-change
+// behavior; production always enables sharing.
+func (s *Service) SetViewerSampleSharingEnabledForTest(enabled bool) {
+	if s == nil {
+		return
+	}
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.disabled = !enabled
+	cache.sample = nil
+	cache.creating = nil
+}
+
+// ViewerSampleBuildCountsForTest returns how many status and sessions builds
+// this service has attempted, including disabled-sharing builds.
+func (s *Service) ViewerSampleBuildCountsForTest() (statusBuilds, sessionBuilds uint64) {
+	if s == nil {
+		return 0, 0
+	}
+	return s.viewerSamples.statusBuilds.Load(), s.viewerSamples.sessionBuilds.Load()
+}
+
+func (s *Service) viewerSampleSharingDisabled() bool {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.disabled
+}
+
+func (s *Service) viewerSampleRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	timeout := cache.requestTimeoutLocked()
+	cache.mu.Unlock()
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (s *Service) viewerSampleBuildTimeout() time.Duration {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.buildTimeoutLocked()
+}
+
+func (s *Service) viewerSampleStatusHook() func(context.Context) error {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.statusHook
+}
+
+func (s *Service) viewerSampleSessionsHook() func(context.Context) error {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.sessionsHook
+}
+
+// invalidateViewerSamples starts a new sample epoch and drops the cached sample.
+// Any in-flight build from the previous epoch is discarded when it completes;
+// waiters retry against the new lifecycle state.
+func (s *Service) invalidateViewerSamples() {
+	if s == nil {
+		return
+	}
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	cache.epoch++
+	cache.sample = nil
+	cache.creating = nil
+	cache.mu.Unlock()
+}
+
+func (s *Service) captureViewerSampleSeed() viewerSampleSeed {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	inputs := s.diagnosticsInputsLocked()
+	seed := viewerSampleSeed{
+		generation: inputs.generation,
+		running:    s.running,
+		db:         s.db,
+		startedAt:  s.startedAt,
+		inputs:     inputs,
+	}
+	if inputs.forwarder != nil {
+		seed.routes = inputs.forwarder.InspectRoutes()
+	}
+	if s.cfg != nil {
+		seed.cfg = &models.VPNConfig{
+			ListenPort:     s.cfg.ListenPort,
+			PublicEndpoint: s.cfg.PublicEndpoint,
+		}
+	}
+	return seed
+}
+
+func (s *Service) buildStatusSample(ctx context.Context, seed viewerSampleSeed) (*Status, error) {
+	s.viewerSamples.statusBuilds.Add(1)
+	if hook := s.viewerSampleStatusHook(); hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s.buildStatusFromSeed(ctx, seed)
+}
+
+func (s *Service) buildSessionsSample(ctx context.Context, seed viewerSampleSeed) ([]models.EnrichedVPNSession, error) {
+	s.viewerSamples.sessionBuilds.Add(1)
+	if hook := s.viewerSampleSessionsHook(); hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s.buildSessionsLiveFromSeed(ctx, seed)
+}
+
+// SharedStatus returns the shared versioned status sample for the calling
+// viewer. The returned Status is shared and must be treated as read-only.
+func (s *Service) SharedStatus(ctx context.Context) (*Status, ViewerSampleMeta, error) {
+	if s == nil {
+		return nil, ViewerSampleMeta{}, errors.New("vpn service not initialized")
+	}
+	if s.viewerSampleSharingDisabled() {
+		seed := s.captureViewerSampleSeed()
+		status, err := s.buildStatusSample(ctx, seed)
+		return status, ViewerSampleMeta{Generation: uint64(seed.generation)}, err
+	}
+	return fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) (*Status, error) {
+		return sample.getStatus(reqCtx, s)
+	})
+}
+
+// SharedSessions returns the shared versioned live-session enrichment for the
+// calling viewer. The returned slice is shared and must be treated as read-only.
+func (s *Service) SharedSessions(ctx context.Context) ([]models.EnrichedVPNSession, ViewerSampleMeta, error) {
+	if s == nil {
+		return nil, ViewerSampleMeta{}, errors.New("vpn service not initialized")
+	}
+	if s.viewerSampleSharingDisabled() {
+		seed := s.captureViewerSampleSeed()
+		sessions, err := s.buildSessionsSample(ctx, seed)
+		return sessions, ViewerSampleMeta{Generation: uint64(seed.generation)}, err
+	}
+	return fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) ([]models.EnrichedVPNSession, error) {
+		return sample.getSessions(reqCtx, s)
+	})
+}
+
+func fetchSharedViewerSample[T any](
+	s *Service,
+	ctx context.Context,
+	get func(context.Context, *viewerSample) (T, error),
+) (T, ViewerSampleMeta, error) {
+	var zero T
+	reqCtx, cancel := s.viewerSampleRequestContext(ctx)
+	defer cancel()
+	var lastMeta ViewerSampleMeta
+	for attempt := 0; attempt < viewerSampleBuildAttempts; attempt++ {
+		sample, err := s.acquireViewerSample(reqCtx)
+		if err != nil {
+			if errors.Is(err, errViewerSampleSuperseded) && reqCtx.Err() == nil {
+				continue
+			}
+			return zero, ViewerSampleMeta{}, err
+		}
+		value, err := get(reqCtx, sample)
+		meta := s.viewerSampleMeta(sample)
+		lastMeta = meta
+		if s.viewerSampleCurrent(sample) {
+			if err != nil {
+				return zero, meta, err
+			}
+			return value, meta, nil
+		}
+		if reqCtx.Err() != nil {
+			return zero, meta, reqCtx.Err()
+		}
+	}
+	return zero, lastMeta, errViewerSampleSuperseded
+}
+
+func (s *Service) acquireViewerSample(ctx context.Context) (*viewerSample, error) {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	gen := s.currentDiagGeneration()
+	if sample := cache.validSampleLocked(gen, cache.nowLocked()); sample != nil {
+		cache.mu.Unlock()
+		return sample, nil
+	}
+	if creating := cache.pendingCreationLocked(gen); creating != nil {
+		cache.mu.Unlock()
+		return waitViewerSampleCreation(ctx, creating)
+	}
+	creating := &viewerSampleCreation{
+		generation: gen,
+		epoch:      cache.epoch,
+		done:       make(chan struct{}),
+	}
+	cache.creating = creating
+	cache.mu.Unlock()
+	return s.finishViewerSampleCreation(creating, s.captureViewerSampleSeed())
+}
+
+func (c *viewerSampleCache) validSampleLocked(gen diagGeneration, now time.Time) *viewerSample {
+	sample := c.sample
+	if sample == nil {
+		return nil
+	}
+	if sample.generation != gen || sample.epoch != c.epoch || !now.Before(sample.expiresAt) {
+		return nil
+	}
+	return sample
+}
+
+func (c *viewerSampleCache) pendingCreationLocked(gen diagGeneration) *viewerSampleCreation {
+	creating := c.creating
+	if creating == nil {
+		return nil
+	}
+	if creating.generation != gen || creating.epoch != c.epoch {
+		return nil
+	}
+	return creating
+}
+
+func waitViewerSampleCreation(ctx context.Context, creating *viewerSampleCreation) (*viewerSample, error) {
+	select {
+	case <-creating.done:
+		if creating.err != nil {
+			return nil, creating.err
+		}
+		return creating.sample, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Service) finishViewerSampleCreation(creating *viewerSampleCreation, seed viewerSampleSeed) (*viewerSample, error) {
+	sample, err := s.publishViewerSample(creating, seed)
+	if err != nil {
+		creating.err = err
+		close(creating.done)
+		return nil, err
+	}
+	close(creating.done)
+	return sample, nil
+}
+
+func (s *Service) publishViewerSample(creating *viewerSampleCreation, seed viewerSampleSeed) (*viewerSample, error) {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.creating == creating {
+		cache.creating = nil
+	}
+	if creating.epoch != cache.epoch || seed.generation != creating.generation ||
+		seed.generation != s.currentDiagGeneration() {
+		creating.err = errViewerSampleSuperseded
+		return nil, creating.err
+	}
+	now := cache.nowLocked()
+	cache.seq++
+	sample := &viewerSample{
+		generation: seed.generation,
+		epoch:      creating.epoch,
+		version:    cache.seq,
+		createdAt:  now,
+		expiresAt:  now.Add(cache.windowLocked()),
+		seed:       seed,
+	}
+	cache.sample = sample
+	creating.sample = sample
+	return sample, nil
+}
+
+func (s *Service) viewerSampleCurrent(sample *viewerSample) bool {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.sample == sample &&
+		sample.epoch == cache.epoch &&
+		sample.generation == s.currentDiagGeneration() &&
+		cache.nowLocked().Before(sample.expiresAt)
+}
+
+func (s *Service) viewerSampleMeta(sample *viewerSample) ViewerSampleMeta {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	now := cache.nowLocked()
+	cache.mu.Unlock()
+	age := now.Sub(sample.createdAt)
+	if age < 0 {
+		age = 0
+	}
+	return ViewerSampleMeta{
+		Version:    sample.version,
+		Generation: uint64(sample.generation),
+		Age:        age,
+	}
+}
+
+func (sample *viewerSample) getStatus(ctx context.Context, s *Service) (*Status, error) {
+	timeout := s.viewerSampleBuildTimeout()
+	return sample.status.get(ctx, timeout, func(buildCtx context.Context) (*Status, error) {
+		return s.buildStatusSample(buildCtx, sample.seed)
+	})
+}
+
+func (sample *viewerSample) getSessions(ctx context.Context, s *Service) ([]models.EnrichedVPNSession, error) {
+	timeout := s.viewerSampleBuildTimeout()
+	return sample.sessions.get(ctx, timeout, func(buildCtx context.Context) ([]models.EnrichedVPNSession, error) {
+		return s.buildSessionsSample(buildCtx, sample.seed)
+	})
+}
+
+func (p *viewerSamplePart[T]) get(
+	ctx context.Context,
+	buildTimeout time.Duration,
+	build func(context.Context) (T, error),
+) (T, error) {
+	p.mu.Lock()
+	if p.done {
+		value, err := p.value, p.err
+		p.mu.Unlock()
+		return value, err
+	}
+	if flight := p.flight; flight != nil {
+		p.mu.Unlock()
+		return awaitViewerSamplePart(ctx, flight)
+	}
+	flight := &viewerSamplePartFlight[T]{done: make(chan struct{})}
+	p.flight = flight
+	p.mu.Unlock()
+
+	buildCtx, cancel := context.WithTimeout(context.Background(), buildTimeout)
+	go func() {
+		defer cancel()
+		defer func() {
+			if r := recover(); r != nil {
+				flight.err = fmt.Errorf("vpn viewer sample build panic: %v", r)
+			}
+			p.mu.Lock()
+			p.done = true
+			p.value = flight.value
+			p.err = flight.err
+			if p.flight == flight {
+				p.flight = nil
+			}
+			p.mu.Unlock()
+			close(flight.done)
+		}()
+		flight.value, flight.err = build(buildCtx)
+	}()
+	return awaitViewerSamplePart(ctx, flight)
+}
+
+func awaitViewerSamplePart[T any](ctx context.Context, flight *viewerSamplePartFlight[T]) (T, error) {
+	select {
+	case <-flight.done:
+		return flight.value, flight.err
+	default:
+	}
+	select {
+	case <-flight.done:
+		return flight.value, flight.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
+
+// captureViewerSampleSeedLocked is the Service.GetStatus capture boundary kept
+// in this file so both direct status builds and shared samples take exactly one
+// diagnostics/session/route snapshot under Service.mu.
+func (s *Service) buildStatusFromSeed(ctx context.Context, seed viewerSampleSeed) (*Status, error) {
+	inputs := seed.inputs
+	listenPort := resolveStatusListenPort(ctx, seed)
+	status := &Status{
+		SchemaVersion:              VPNStatusSchemaVersion,
+		ConfiguredEngine:           ClientAWGEngineUpstream,
+		ActiveEngine:               "none",
+		ListenPort:                 listenPort,
+		ReturnRouteOwner:           "none",
+		RestartInvalidatedSessions: s.restartInvalidatedSessions.Load(),
+		FreshSessionRegistrations:  s.freshSessionRegistrations.Load(),
+	}
+	applyStatusLifetime(status, seed.startedAt)
+	applyStatusEngine(status, inputs, seed.running)
+	status.ActiveTunnels = countEligibleTunnels(inputs.tunnels)
+	if inputs.sessionMgr != nil {
+		status.ConnectedSessions = len(inputs.sessions)
+	}
+
+	populateForwarderStatusFromRoutes(status, inputs.forwarder, seed.routes)
+	status.DroppedPackets = s.backendDeviceDropTotal(inputs.backendDevices)
+	if status.DroppedPackets > 0 {
+		prev := s.lastLoggedDrops.Load()
+		if prev == 0 || status.DroppedPackets-prev >= 100 {
+			if s.lastLoggedDrops.CompareAndSwap(prev, status.DroppedPackets) {
+				// #nosec G706 -- integer counters only.
+				log.Printf("[vpn] warning: %d packets dropped across backend devices due to full queues", status.DroppedPackets)
+			}
+		}
+	}
+
+	status.PublicEndpoint = resolveClientEndpointInternal(ctx, s, seed.cfg, listenPort)
+	s.populateOperationalDiagnosticsFromInputs(status, seed.routes, inputs)
+	return status, nil
+}
+
+func resolveStatusListenPort(ctx context.Context, seed viewerSampleSeed) int {
+	const defaultListenPort = 51820
+	if seed.cfg != nil && seed.cfg.ListenPort > 0 {
+		return seed.cfg.ListenPort
+	}
+	if seed.db != nil {
+		dbCfg, err := seed.db.GetVPNConfig(ctx)
+		if err == nil && dbCfg != nil && dbCfg.ListenPort > 0 {
+			return dbCfg.ListenPort
+		}
+	}
+	return defaultListenPort
+}
+
+func applyStatusLifetime(status *Status, startedAt time.Time) {
+	if !startedAt.IsZero() {
+		status.CountersSince = startedAt.UTC().Format("2006-01-02 15:04 UTC")
+	}
+}
+
+func applyStatusEngine(status *Status, inputs diagnosticsInputs, running bool) {
+	if running && inputs.ingressEngine != nil && inputs.ingressEngine.Running() {
+		status.EngineRunning = true
+		status.ActiveEngine = ClientAWGEngineUpstream
+		syncStat := inputs.ingressEngine.PeerSyncStatus()
+		status.UpstreamDesiredPeers = syncStat.DesiredPeers
+		status.UpstreamActualPeers = syncStat.ActualPeers
+		status.PeerSync = &syncStat
+	}
+	status.ListenerRunning = status.EngineRunning
+	if status.EngineRunning && inputs.forwarder != nil {
+		status.ReturnRouteOwner = inputs.forwarder.ReturnRouteOwner()
+	}
+}
+
+func countEligibleTunnels(tunnels []*models.BackendTunnel) int {
+	count := 0
+	for _, tun := range tunnels {
+		if backendEligible(tun) {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *Service) backendDeviceDropTotal(devices map[int64]BackendDevice) uint64 {
+	var total uint64
+	for _, dev := range devices {
+		if dev != nil {
+			total += dev.DroppedPackets()
+		}
+	}
+	return total
+}
+
+func (s *Service) buildSessionsLiveFromSeed(ctx context.Context, seed viewerSampleSeed) ([]models.EnrichedVPNSession, error) {
+	if seed.db == nil {
+		return nil, errors.New("database not available")
+	}
+	if seed.inputs.sessionMgr == nil {
+		return nil, errors.New("session manager not initialized")
+	}
+	return s.enrichLiveSessions(ctx, seed.inputs.sessions)
+}

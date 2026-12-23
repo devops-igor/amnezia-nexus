@@ -92,6 +92,29 @@ type Status struct {
 	CountersSince      string                        `json:"counters_since,omitempty"`
 }
 
+// OverviewStatusSummary returns a shallow copy of a status snapshot with the
+// heavy detail collections omitted. It is opt-in through the status handler's
+// explicit summary view; the default response keeps every existing field. The
+// summary retains the overview's signals, health assessment, backend state and
+// capped problem-route list while dropping full route history and archive.
+func OverviewStatusSummary(status *Status) *Status {
+	if status == nil {
+		return nil
+	}
+	summary := *status
+	summary.ForwarderRouteQueues = nil
+	summary.AllRoutes = nil
+	summary.HistoricalSeries = HistoricalSeries{
+		Window1m:  []HistoryPoint{},
+		Window5m:  []HistoryPoint{},
+		Window15m: []HistoryPoint{},
+		Window1h:  []HistoryPoint{},
+		Window6h:  []HistoryPoint{},
+		Window24h: []HistoryPoint{},
+	}
+	return &summary
+}
+
 // UserVPNState represents the real-time VPN connection state for a specific user.
 type UserVPNState struct {
 	Connected       bool               `json:"connected"`
@@ -297,6 +320,9 @@ type Service struct {
 	diagDeltas    diagDeltaTrackers
 	historyStopCh chan struct{}
 	historyDoneCh chan struct{}
+	// viewerSamples is the shared short-lived admin-viewer sample slot
+	// (issue #1056). Zero value is usable; lifecycle Start/Stop invalidate it.
+	viewerSamples viewerSampleCache
 }
 
 // NewVPNService initializes the complete unified VPN subsystem.
@@ -597,112 +623,10 @@ func (s *Service) ReturnRouteOwner() string {
 }
 
 // GetStatus returns the operational status and telemetry of the VPN subsystem.
+// It always builds a fresh snapshot; admin HTTP viewers use SharedStatus to
+// share one sample per refresh window (issue #1056).
 func (s *Service) GetStatus(ctx context.Context) (*Status, error) {
-	s.mu.RLock()
-	inputs := s.diagnosticsInputsLocked()
-	// Structural membership shares the Service administrative boundary.
-	// These snapshot methods do no peer synchronization or external I/O.
-	var routeSnapshot []forwarder.RouteInfo
-	if inputs.forwarder != nil {
-		routeSnapshot = inputs.forwarder.InspectRoutes()
-	}
-	running, db := s.running, s.db
-	startedAt := s.startedAt
-	var cfg *models.VPNConfig
-	if s.cfg != nil {
-		cfg = &models.VPNConfig{ListenPort: s.cfg.ListenPort, PublicEndpoint: s.cfg.PublicEndpoint}
-	}
-	s.mu.RUnlock() // endpoint resolution below must stay unlocked: it can block on external HTTP (issue #354)
-
-	listenPort := 51820
-	if cfg != nil && cfg.ListenPort > 0 {
-		listenPort = cfg.ListenPort
-	} else if db != nil {
-		if dbCfg, err := db.GetVPNConfig(ctx); err == nil && dbCfg != nil && dbCfg.ListenPort > 0 {
-			listenPort = dbCfg.ListenPort
-		}
-	}
-
-	engineRunning := false
-	var upstreamDesiredPeers, upstreamActualPeers int
-	var peerSync *PeerSyncStatus
-
-	if running {
-		if inputs.ingressEngine != nil && inputs.ingressEngine.Running() {
-			engineRunning = true
-			syncStat := inputs.ingressEngine.PeerSyncStatus()
-			upstreamDesiredPeers = syncStat.DesiredPeers
-			upstreamActualPeers = syncStat.ActualPeers
-			peerSync = &syncStat
-		}
-	}
-
-	activeEngine := "none"
-	if engineRunning {
-		activeEngine = ClientAWGEngineUpstream
-	}
-
-	returnRouteOwner := "none"
-	if engineRunning && inputs.forwarder != nil {
-		returnRouteOwner = inputs.forwarder.ReturnRouteOwner()
-	}
-
-	status := &Status{
-		SchemaVersion:              VPNStatusSchemaVersion,
-		ConfiguredEngine:           ClientAWGEngineUpstream,
-		ActiveEngine:               activeEngine,
-		EngineRunning:              engineRunning,
-		ListenPort:                 listenPort,
-		ReturnRouteOwner:           returnRouteOwner,
-		ListenerRunning:            engineRunning,
-		RestartInvalidatedSessions: s.restartInvalidatedSessions.Load(),
-		FreshSessionRegistrations:  s.freshSessionRegistrations.Load(),
-		UpstreamDesiredPeers:       upstreamDesiredPeers,
-		UpstreamActualPeers:        upstreamActualPeers,
-		PeerSync:                   peerSync,
-	}
-
-	if !startedAt.IsZero() {
-		status.CountersSince = startedAt.UTC().Format("2006-01-02 15:04 UTC")
-	}
-
-	for _, tun := range inputs.tunnels {
-		if backendEligible(tun) {
-			status.ActiveTunnels++
-		}
-	}
-	if inputs.sessionMgr != nil {
-		status.ConnectedSessions = len(inputs.sessions)
-	}
-
-	// Capture per-route telemetry exactly once for this status response.
-	// Route pressure contains recency windows over monotonic counters, so a
-	// second read later in the same request is not merely another snapshot:
-	// it can advance the window and consume the incident. Both the legacy
-	// route-queue map and the redesigned diagnostics reuse this value.
-	populateForwarderStatusFromRoutes(status, inputs.forwarder, routeSnapshot)
-
-	var totalDrops uint64
-	for _, dev := range inputs.backendDevices {
-		if dev != nil {
-			totalDrops += dev.DroppedPackets()
-		}
-	}
-	status.DroppedPackets = totalDrops
-
-	if totalDrops > 0 {
-		prev := s.lastLoggedDrops.Load()
-		if prev == 0 || totalDrops-prev >= 100 {
-			if s.lastLoggedDrops.CompareAndSwap(prev, totalDrops) {
-				log.Printf("[vpn] warning: %d packets dropped across backend devices due to full queues", totalDrops)
-			}
-		}
-	}
-
-	status.PublicEndpoint = resolveClientEndpointInternal(ctx, s, cfg, listenPort)
-	s.populateOperationalDiagnosticsFromInputs(status, routeSnapshot, inputs)
-
-	return status, nil
+	return s.buildStatusFromSeed(ctx, s.captureViewerSampleSeed())
 }
 
 // populateForwarderStatusFromRoutes preserves the legacy status keys while
