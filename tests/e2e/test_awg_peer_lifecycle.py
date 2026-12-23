@@ -24,10 +24,12 @@ from tests.e2e.awg_redaction import (
     Redacted,
     SensitiveDict,
     SensitiveList,
+    SensitiveResponse,
     SensitiveStr,
     assert_sensitive_contains,
     assert_sensitive_equal,
     describe_payload,
+    wrap_payload,
 )
 from tests.e2e.connections_payload import awg_clients_from_payload
 from tests.e2e.prerequisites import require
@@ -98,7 +100,9 @@ def _command_v(container: str, binary: str) -> str:
 
 def _clients(page: Page, server_id: int) -> List[Dict[str, Any]]:
     """Return the panel's AWG client list, treating null clients as empty."""
-    body = api_get(page, f"/api/servers/{server_id}/connections?protocol=awg")
+    body = wrap_payload(
+        api_get(page, f"/api/servers/{server_id}/connections?protocol=awg")
+    )
     try:
         clients = awg_clients_from_payload(body)
     except ValueError as exc:
@@ -307,13 +311,16 @@ def _click_toggle(page: Page, row, server_id: int, key: str, enable: bool):
         timeout=TOGGLE_TIMEOUT_MS,
     ) as info:
         _toggle_button(row).click()
-    response = info.value
-    payload = response.request.post_data_json or {}
-    assert payload.get("protocol") == "awg", describe_payload(payload)
+    response = SensitiveResponse(info.value)
+    del info
+    payload = response.request_json()
+    protocol = payload.get("protocol")
+    requested = payload.get("enable")
+    assert protocol == "awg", describe_payload(payload)
     assert_sensitive_equal(
         payload.get("client_id"), key, f"toggle request client_id: {describe_payload(payload)}"
     )
-    assert payload.get("enable") is enable, describe_payload(payload)
+    assert requested is enable, describe_payload(payload)
     return response
 
 
@@ -348,7 +355,9 @@ def _ui_toggle(
     response = _click_toggle(page, row, server_id, key, enable)
     assert response.status == 200, f"toggle answered {response.status}"
     body = response.json()
-    assert body.get("status") == "ok" and body.get("enabled") is enable, describe_payload(body)
+    status = body.get("status")
+    enabled = body.get("enabled")
+    assert status == "ok" and enabled is enable, describe_payload(body)
     _expect_success(page, labels, enable)
     expect(row).to_have_attribute(
         "data-status", "active" if enable else "stopped", timeout=TOGGLE_TIMEOUT_MS
@@ -360,7 +369,7 @@ def _ui_toggle(
 
 def _user_id(page: Page, username: str) -> str:
     """Return the created test user's id from the users list."""
-    listing = api_get(page, "/api/users/?size=100")
+    listing = wrap_payload(api_get(page, "/api/users/?size=100"))
     users = listing if isinstance(listing, list) else listing.get("users", [])
     found = [u for u in users if u.get("username") == username]
     assert len(found) == 1, f"expected one user named {username!r}, found {len(found)}"
@@ -369,7 +378,7 @@ def _user_id(page: Page, username: str) -> str:
 
 def _connection_key(page: Page, user_id: str, conn_name: str) -> str:
     """Return the client public key of the unique connection for the user."""
-    body = api_get(page, f"/api/users/{user_id}/connections")
+    body = wrap_payload(api_get(page, f"/api/users/{user_id}/connections"))
     connections = body.get("connections", []) if isinstance(body, dict) else []
     found = [c for c in connections if c.get("name") == conn_name]
     assert len(found) == 1, f"expected one connection named {conn_name!r}, found {len(found)}"
@@ -382,12 +391,14 @@ def _connection_key(page: Page, user_id: str, conn_name: str) -> str:
 def _api_toggle(page: Page, server_id: int, key: str, csrf_token: str, enable: bool):
     """Call the existing toggle endpoint directly (repeat-enable control)."""
     body = {"protocol": "awg", "client_id": key, "enable": enable, "enabled": enable}
-    return api_post(
-        page,
-        f"/api/servers/{server_id}/connections/toggle",
-        body,
-        csrf_token,
-        timeout=TOGGLE_TIMEOUT_MS,
+    return wrap_payload(
+        api_post(
+            page,
+            f"/api/servers/{server_id}/connections/toggle",
+            body,
+            csrf_token,
+            timeout=TOGGLE_TIMEOUT_MS,
+        )
     )
 
 
@@ -430,12 +441,14 @@ def _teardown(
     if user_id is not None:
 
         def delete_user() -> None:
-            result = api_post(
-                page,
-                f"/api/users/{user_id}/delete",
-                {},
-                csrf_token,
-                timeout=TOGGLE_TIMEOUT_MS,
+            result = wrap_payload(
+                api_post(
+                    page,
+                    f"/api/users/{user_id}/delete",
+                    {},
+                    csrf_token,
+                    timeout=TOGGLE_TIMEOUT_MS,
+                )
             )
             assert result["status"] == 200, f"delete test user answered {describe_payload(result)}"
 
@@ -443,7 +456,9 @@ def _teardown(
 
         def verify_after() -> None:
             clients = _clients(page, server_id)
-            ids = [c.get("clientId") or c.get("client_id") for c in clients]
+            ids = SensitiveList(
+                c.get("clientId") or c.get("client_id") for c in clients
+            )
             if key is not None:
                 if key in ids:
                     raise AssertionError(
@@ -478,13 +493,15 @@ def test_awg_peer_lifecycle(
 ) -> None:
     """Exercise AWG peer enable/disable/retry/refusal on the real deployment."""
     page = authenticated_page
-    listing = api_get(page, "/api/servers/")
+    listing = wrap_payload(api_get(page, "/api/servers/"))
     servers = listing if isinstance(listing, list) else listing.get("servers", [])
     require(bool(servers), "No registered server available for the AWG lifecycle suite")
     server = next((s for s in servers if s.get("id") == 1), servers[0])
     server_id = int(server["id"])
-    check = api_post(
-        page, f"/api/servers/{server_id}/check", {}, csrf_token, timeout=TOGGLE_TIMEOUT_MS
+    check = wrap_payload(
+        api_post(
+            page, f"/api/servers/{server_id}/check", {}, csrf_token, timeout=TOGGLE_TIMEOUT_MS
+        )
     )
     require(
         check.get("status") == 200 and isinstance(check.get("body"), dict),
@@ -505,28 +522,32 @@ def test_awg_peer_lifecycle(
     key: Optional[str] = None
 
     try:
-        added_user = api_post(
-            page,
-            "/api/users/add",
-            {
-                "username": username,
-                "password": "TestPass123!",
-                "role": "user",
-                "enabled": True,
-            },
-            csrf_token,
+        added_user = wrap_payload(
+            api_post(
+                page,
+                "/api/users/add",
+                {
+                    "username": username,
+                    "password": "TestPass123!",
+                    "role": "user",
+                    "enabled": True,
+                },
+                csrf_token,
+            )
         )
         assert added_user["status"] == 200, (
             f"could not create test user: {describe_payload(added_user)}"
         )
         user_id = _user_id(page, username)
 
-        added_conn = api_post(
-            page,
-            f"/api/users/{user_id}/connections/add",
-            {"server_id": server_id, "protocol": "awg", "name": conn_name},
-            csrf_token,
-            timeout=TOGGLE_TIMEOUT_MS,
+        added_conn = wrap_payload(
+            api_post(
+                page,
+                f"/api/users/{user_id}/connections/add",
+                {"server_id": server_id, "protocol": "awg", "name": conn_name},
+                csrf_token,
+                timeout=TOGGLE_TIMEOUT_MS,
+            )
         )
         assert added_conn["status"] == 200, (
             f"could not add AWG connection: {describe_payload(added_conn)}"
@@ -567,7 +588,8 @@ def test_awg_peer_lifecycle(
         before_repeat = _oracle(container, key)
         repeated = _api_toggle(page, server_id, key, csrf_token, True)
         repeated_body = repeated.get("body") if isinstance(repeated.get("body"), dict) else {}
-        assert repeated["status"] == 200 and repeated_body.get("enabled") is True, (
+        repeated_enabled = repeated_body.get("enabled")
+        assert repeated["status"] == 200 and repeated_enabled is True, (
             f"repeat enable answered {describe_payload(repeated)}"
         )
         after_repeat, _ = _assert_converged(page, server_id, container, key, True)
@@ -625,15 +647,18 @@ def test_awg_peer_lifecycle(
         _clear_toasts(page)
         pre_refusal = _oracle(container, key)
         pre_clients = _clients(page, server_id)
-        refused = api_post(
-            page,
-            f"/api/servers/{server_id}/connections/toggle",
-            {"protocol": "vless", "client_id": "probe"},
-            csrf_token,
+        refused = wrap_payload(
+            api_post(
+                page,
+                f"/api/servers/{server_id}/connections/toggle",
+                {"protocol": "vless", "client_id": "probe"},
+                csrf_token,
+            )
         )
         assert refused["status"] == 400, f"vless toggle answered {describe_payload(refused)}"
         refused_body = refused.get("body") or {}
-        assert refused_body.get("error") == "unsupported_action", describe_payload(refused_body)
+        refused_error = refused_body.get("error")
+        assert refused_error == "unsupported_action", describe_payload(refused_body)
         refused_detail = str(refused_body.get("detail", "")).lower()
         has_honest_detail = "not supported" in refused_detail
         assert has_honest_detail, describe_payload(refused_body)
@@ -662,12 +687,14 @@ def test_awg_peer_lifecycle(
 
         if page.locator("#connProtoSelect option[value='vless']").count():
             # A vless row must render no toggle; create one only when vless runs.
-            added_vless = api_post(
-                page,
-                f"/api/users/{user_id}/connections/add",
-                {"server_id": server_id, "protocol": "vless", "name": vless_name},
-                csrf_token,
-                timeout=TOGGLE_TIMEOUT_MS,
+            added_vless = wrap_payload(
+                api_post(
+                    page,
+                    f"/api/users/{user_id}/connections/add",
+                    {"server_id": server_id, "protocol": "vless", "name": vless_name},
+                    csrf_token,
+                    timeout=TOGGLE_TIMEOUT_MS,
+                )
             )
             assert added_vless["status"] == 200, (
                 f"could not add vless probe connection: {describe_payload(added_vless)}"

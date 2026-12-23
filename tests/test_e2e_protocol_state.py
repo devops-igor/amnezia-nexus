@@ -22,10 +22,12 @@ from tests.e2e.awg_redaction import (
     Redacted,
     SensitiveDict,
     SensitiveList,
+    SensitiveResponse,
     SensitiveStr,
     assert_sensitive_contains,
     assert_sensitive_equal,
     describe_sensitive,
+    wrap_payload,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -704,3 +706,53 @@ def test_protocol_state_helper_errors_redact_awg_key_material() -> None:
         error = str(excinfo.value)
         assert "sha256:" in error, "helper error lacks safe sha256 context"
         _assert_no_awg_material(error)
+
+
+def test_wrap_payload_and_response_redact_nested_containers() -> None:
+    raw = {
+        "status": "ok",
+        "body": {
+            "config": SENSITIVE_CONFIG,
+            "vpn_link": "vpn://" + SENSITIVE_PRIVATE,
+            "clients": [{"clientId": SENSITIVE_PUBLIC, "psk": SENSITIVE_PSK}],
+        },
+    }
+    wrapped = wrap_payload(raw)
+    assert isinstance(wrapped, SensitiveDict) and wrapped == raw
+    assert isinstance(wrapped["body"], SensitiveDict)
+    assert isinstance(wrapped["body"]["clients"], SensitiveList)
+    assert isinstance(wrapped["body"]["clients"][0], SensitiveDict)
+    assert json.loads(json.dumps(wrapped)) == raw
+    for view in (
+        repr(wrapped),
+        str(wrapped),
+        f"{wrapped}",
+        repr(wrapped["body"]),
+        repr(wrapped["body"]["clients"]),
+        repr(wrapped["body"]["clients"][0]),
+    ):
+        assert "<redacted" in view and "sha256:" in view
+        _assert_no_awg_material(view)
+
+    class _Request:
+        def __init__(self) -> None:
+            self.post_data_json = {"protocol": "awg", "client_id": SENSITIVE_PUBLIC}
+
+    class _Response:
+        status = 200
+
+        def __init__(self) -> None:
+            self.request = _Request()
+
+        def json(self) -> Dict[str, Any]:
+            return {"status": "ok", "config": SENSITIVE_CONFIG}
+
+    response = SensitiveResponse(_Response())
+    assert response.status == 200
+    assert repr(response) == "<redacted response status=200>"
+    _assert_no_awg_material(repr(response))
+    assert response.request_json()["client_id"] == SENSITIVE_PUBLIC
+    assert response.json()["config"] == SENSITIVE_CONFIG
+    for payload in (response.request_json(), response.json()):
+        assert isinstance(payload, SensitiveDict)
+        _assert_no_awg_material(repr(payload))

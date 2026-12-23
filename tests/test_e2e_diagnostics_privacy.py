@@ -7,8 +7,12 @@ anything that fails validation.
 """
 
 import json
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
+from typing import List
 
 import pytest
 
@@ -19,6 +23,38 @@ SECRET_COOKIE = "sessionid-synthetic-cookie-marker"
 SECRET_TOKEN = "csrftoken-synthetic-token-marker"
 PRIVATE_HOST = "panel.internal.example.invalid"
 PRIVATE_QUERY = "user=synthetic-user&token=" + SECRET_TOKEN
+
+# Synthetic AWG material for the lifecycle failed-report regression (#1072).
+SENSITIVE_PRIVATE = "SYNTH_PRIVATE_KEY_MARKER_7A1C4E9F"
+SENSITIVE_PSK = "SYNTH_PRESHARED_KEY_MARKER_3B8D2F6A"
+SENSITIVE_PUBLIC = "U1lOVEhfUFVCTElDX0tFWV9NQVJLRVJfMDAwMDAwMDE="
+SENSITIVE_ENDPOINT = "203.0.113.9:51820"
+SENSITIVE_CONFIG = (
+    f"[Interface]\nPrivateKey = {SENSITIVE_PRIVATE}\nListenPort = 55424\n"
+    f"\n[Peer]\nPublicKey = {SENSITIVE_PUBLIC}\nPresharedKey = {SENSITIVE_PSK}\n"
+    f"Endpoint = {SENSITIVE_ENDPOINT}\nAllowedIPs = 10.99.0.2/32\n"
+)
+_SENSITIVE_VALUES = (
+    SENSITIVE_PRIVATE,
+    SENSITIVE_PSK,
+    SENSITIVE_PUBLIC,
+    SENSITIVE_ENDPOINT,
+)
+_RAW_CONFIG_FRAGMENTS = (
+    "PrivateKey =",
+    "PresharedKey =",
+    "PublicKey =",
+    "Endpoint =",
+    "[Interface]\\nPrivateKey",
+    "[Interface]\nPrivateKey",
+)
+
+
+def _assert_no_awg_material(text: str) -> None:
+    for value in _SENSITIVE_VALUES:
+        assert value not in text, "sensitive AWG value echoed in diagnostics"
+    for fragment in _RAW_CONFIG_FRAGMENTS:
+        assert fragment not in text, f"raw AWG configuration echoed in diagnostics: {fragment!r}"
 
 
 class FakeRequest:
@@ -512,3 +548,300 @@ def test_main_frame_detection_falls_back_to_false() -> None:
             raise RuntimeError("no main frame")
 
     assert diagnostics._is_mainframe(FakeFrame("https://panel.invalid/"), NoFrame()) is False
+
+
+# ── AWG lifecycle failed-report privacy (#1072) ──────────────────────
+# Drive the real suite functions through a real pytest subprocess and scan
+# the terminal default reporter, --showlocals and JUnit output.
+
+_AWG_REPORT_CHILD = r'''
+import sys
+import types
+from types import SimpleNamespace
+
+PRIVATE = __PRIVATE__
+PSK = __PSK__
+PUBLIC = __PUBLIC__
+ENDPOINT = __ENDPOINT__
+CONFIG = __CONFIG__
+
+_playwright = types.ModuleType("playwright")
+_sync_api = types.ModuleType("playwright.sync_api")
+
+
+class _Page:
+    pass
+
+
+def _expect(*args, **kwargs):
+    raise AssertionError("offline driver must not call Playwright expect")
+
+
+_sync_api.Page = _Page
+_sync_api.expect = _expect
+_playwright.sync_api = _sync_api
+sys.modules["playwright"] = _playwright
+sys.modules["playwright.sync_api"] = _sync_api
+
+from tests.e2e.awg_redaction import SensitiveStr, assert_sensitive_contains, assert_sensitive_equal
+from tests.e2e import test_awg_peer_lifecycle as suite
+
+
+class _ToggleResponse:
+    status = 200
+
+    def __init__(self, payload):
+        self.request = SimpleNamespace(post_data_json=payload)
+        self._body = {"status": "ok", "enabled": True}
+
+    def json(self):
+        return self._body
+
+    def __repr__(self):
+        return f"<ToggleResponse payload={self.request.post_data_json!r}>"
+
+
+class _TogglePage:
+    def __init__(self, response):
+        self.response = response
+
+    def evaluate(self, *args, **kwargs):
+        return None
+
+    def expect_response(self, *args, **kwargs):
+        response = self.response
+
+        class _Waiter:
+            def __enter__(self):
+                return SimpleNamespace(value=response)
+
+            def __exit__(self, *exc):
+                return False
+
+        return _Waiter()
+
+
+def _toggle_page(payload):
+    return _TogglePage(_ToggleResponse(payload))
+
+
+def _configure_toggle(monkeypatch):
+    monkeypatch.setattr(suite, "_clear_toasts", lambda page: None)
+    monkeypatch.setattr(suite, "_toggle_button", lambda row: SimpleNamespace(click=lambda: None))
+
+
+def _failing_toggle_page():
+    return _toggle_page({"protocol": "awg", "client_id": PUBLIC, "enable": True})
+
+
+def test_wrong_toggle_direction(monkeypatch):
+    _configure_toggle(monkeypatch)
+    page = _failing_toggle_page()
+    suite._click_toggle(page, object(), 1, SensitiveStr(PUBLIC), False)
+
+
+def test_control_matching_toggle_passes(monkeypatch):
+    _configure_toggle(monkeypatch)
+    page = _failing_toggle_page()
+    response = suite._click_toggle(page, object(), 1, SensitiveStr(PUBLIC), True)
+    assert response.status == 200
+    assert response.json()["status"] == "ok"
+
+
+def test_control_sensitive_equality_passes():
+    assert_sensitive_equal(CONFIG, CONFIG, "equal configuration")
+    assert_sensitive_contains(CONFIG, "PrivateKey = " + PRIVATE, "private key line")
+
+
+def _install_host_stubs(monkeypatch, *, cleanup_fails):
+    state = {"username": None, "conn_name": None}
+
+    def api_get(page, url, *args, **kwargs):
+        if url.endswith("/api/servers/"):
+            return [{"id": 1}]
+        if url.endswith("/api/users/?size=100"):
+            return {"users": [{"id": "fixture-user", "username": state["username"]}]}
+        if url.endswith("/api/users/fixture-user/connections"):
+            return {"connections": [{"name": state["conn_name"], "client_id": PUBLIC}]}
+        if url.endswith("/connections?protocol=awg"):
+            return {"status": "ok", "clients": [{"clientId": PUBLIC, "enabled": True}]}
+        raise AssertionError(f"unexpected GET {url}")
+
+    def api_post(page, url, data, *args, **kwargs):
+        if url.endswith("/check"):
+            return {
+                "status": 200,
+                "body": {
+                    "protocols": {
+                        "awg": {"container_exists": True, "container_running": True}
+                    }
+                },
+            }
+        if url == "/api/users/add":
+            state["username"] = data["username"]
+            return {"status": 200, "body": {"status": "ok"}}
+        if url.endswith("/connections/add"):
+            state["conn_name"] = data["name"]
+            return {
+                "status": 200,
+                "body": {"status": "ok", "config": CONFIG, "vpn_link": "vpn://" + PRIVATE},
+            }
+        if url.endswith("/delete"):
+            return {"status": 200, "body": {"status": "ok"}}
+        if url.endswith("/connections/toggle"):
+            return {"status": 200, "body": {"status": "ok", "enabled": True}}
+        raise AssertionError(f"unexpected POST {url}")
+
+    def later_failure(*args, **kwargs):
+        raise AssertionError("controlled later UI-step failure after successful add")
+
+    monkeypatch.setattr(suite, "api_get", api_get)
+    monkeypatch.setattr(suite, "api_post", api_post)
+    monkeypatch.setattr(suite, "_open_server", later_failure)
+    monkeypatch.setattr(suite, "_assert_converged", lambda *a, **k: ({}, []))
+    monkeypatch.setattr(suite, "_command_v", lambda container, binary: "/fixture/" + binary)
+    monkeypatch.setattr(suite.protocol_fixtures, "awg_container", lambda *a: "dummy")
+    monkeypatch.setattr(suite.protocol_fixtures, "restore_awg_binaries", lambda *a: None)
+    if not cleanup_fails:
+        monkeypatch.setattr(suite, "_teardown", lambda *a: [])
+
+
+def test_post_add_later_failure(monkeypatch):
+    _install_host_stubs(monkeypatch, cleanup_fails=False)
+    suite.test_awg_peer_lifecycle(object(), "http://example.invalid/", "not-a-token")
+
+
+def test_compound_primary_and_cleanup_failure(monkeypatch):
+    _install_host_stubs(monkeypatch, cleanup_fails=True)
+    suite.test_awg_peer_lifecycle(object(), "http://example.invalid/", "not-a-token")
+'''
+
+
+def _prepare_awg_report_child(tmp_path: Path) -> Path:
+    (tmp_path / "conftest.py").write_text(
+        'pytest_plugins = ["tests.e2e.log_privacy"]\n', encoding="utf-8"
+    )
+    source = (
+        _AWG_REPORT_CHILD.replace("__PRIVATE__", repr(SENSITIVE_PRIVATE))
+        .replace("__PSK__", repr(SENSITIVE_PSK))
+        .replace("__PUBLIC__", repr(SENSITIVE_PUBLIC))
+        .replace("__ENDPOINT__", repr(SENSITIVE_ENDPOINT))
+        .replace("__CONFIG__", repr(SENSITIVE_CONFIG))
+    )
+    child = tmp_path / "test_awg_report_child.py"
+    child.write_text(source, encoding="utf-8")
+    return child
+
+
+def _run_awg_report_child(
+    child: Path, tmp_path: Path, nodes: List[str], *extra: str
+) -> subprocess.CompletedProcess:
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS"):
+        env.pop(key, None)
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--tb=long",
+            "-p",
+            "no:cacheprovider",
+            *extra,
+            *(f"{child}::{node}" for node in nodes),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def test_real_pytest_toggle_failure_redacts_key_material(tmp_path: Path) -> None:
+    child = _prepare_awg_report_child(tmp_path)
+    for label, extra in (("default", ()), ("locals", ("--showlocals",))):
+        report = tmp_path / f"toggle_{label}.xml"
+        result = _run_awg_report_child(
+            child,
+            tmp_path,
+            ["test_wrong_toggle_direction"],
+            f"--junitxml={report}",
+            *extra,
+        )
+        console = result.stdout + result.stderr
+        xml = report.read_text(encoding="utf-8")
+        assert result.returncode == 1, console
+        assert "is False" in console and "is False" in xml
+        assert "test_wrong_toggle_direction" in xml
+        _assert_no_awg_material(console)
+        _assert_no_awg_material(xml)
+
+
+def test_real_pytest_post_add_failure_redacts_awg_material(tmp_path: Path) -> None:
+    child = _prepare_awg_report_child(tmp_path)
+    reason = "controlled later UI-step failure after successful add"
+    for label, extra in (("default", ()), ("locals", ("--showlocals",))):
+        report = tmp_path / f"post_add_{label}.xml"
+        result = _run_awg_report_child(
+            child,
+            tmp_path,
+            ["test_post_add_later_failure"],
+            f"--junitxml={report}",
+            *extra,
+        )
+        console = result.stdout + result.stderr
+        xml = report.read_text(encoding="utf-8")
+        assert result.returncode == 1, console
+        assert reason in console and reason in xml
+        _assert_no_awg_material(console)
+        _assert_no_awg_material(xml)
+
+
+def test_real_pytest_compound_failure_preserves_identities_without_leaks(
+    tmp_path: Path,
+) -> None:
+    child = _prepare_awg_report_child(tmp_path)
+    primary = "controlled later UI-step failure after successful add"
+    cleanup = "is still listed by the panel"
+    for label, extra in (("default", ()), ("locals", ("--showlocals",))):
+        report = tmp_path / f"compound_{label}.xml"
+        result = _run_awg_report_child(
+            child,
+            tmp_path,
+            ["test_compound_primary_and_cleanup_failure"],
+            f"--junitxml={report}",
+            *extra,
+        )
+        console = result.stdout + result.stderr
+        xml = report.read_text(encoding="utf-8")
+        assert result.returncode == 1, console
+        for text in (console, xml):
+            assert primary in text and cleanup in text
+            assert "teardown failure(s)" in text
+            _assert_no_awg_material(text)
+
+
+def test_real_pytest_awg_report_controls_pass(tmp_path: Path) -> None:
+    child = _prepare_awg_report_child(tmp_path)
+    report = tmp_path / "controls.xml"
+    result = _run_awg_report_child(
+        child,
+        tmp_path,
+        ["test_control_matching_toggle_passes", "test_control_sensitive_equality_passes"],
+        f"--junitxml={report}",
+    )
+    console = result.stdout + result.stderr
+    xml = report.read_text(encoding="utf-8")
+    assert result.returncode == 0, console
+    assert "2 passed" in console
+    assert "test_control_matching_toggle_passes" in xml
+    _assert_no_awg_material(console)
+    _assert_no_awg_material(xml)

@@ -22,7 +22,10 @@ Three layers keep raw values out of every pytest report sink:
   comparison, which would echo the raw value even though ``Redacted``'s own
   ``repr`` is safe.
 * ``describe_payload()`` renders panel JSON as field names, lengths and counts
-  without any string value.
+  without any string value. ``wrap_payload()`` applies the containers
+  recursively so a response body or a nested container reached through
+  ``.get()`` keeps redacting, and ``SensitiveResponse`` exposes a Playwright
+  response's status/JSON body with a redacted ``repr``.
 
 Keeping this module free of Playwright imports lets the offline suite exercise
 the exact helpers the live suite uses.
@@ -191,6 +194,54 @@ class SensitiveDict(dict):
 
     def __format__(self, format_spec: str) -> str:
         return describe_sensitive(self)
+
+
+def wrap_payload(value: Any) -> Any:
+    """Wrap panel payload containers so every nested value renders redacted.
+
+    Dictionaries become ``SensitiveDict`` and lists ``SensitiveList``
+    recursively; scalar values stay plain so comparisons, formatting, ``str()``
+    and JSON encoding keep their exact behaviour. A payload held in a test
+    frame, a traceback local or an assertion message therefore prints shapes
+    and digests instead of keys, PSKs or configurations.
+    """
+    if isinstance(value, dict):
+        return SensitiveDict({key: wrap_payload(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return SensitiveList(wrap_payload(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(wrap_payload(item) for item in value)
+    return value
+
+
+class SensitiveResponse:
+    """Expose a Playwright response without rendering its payload material.
+
+    ``repr`` reports only the status, ``request_json()`` returns the request's
+    parsed body wrapped by :func:`wrap_payload`, and ``json()`` wraps the
+    response body. The underlying response is kept private so a failing
+    traceback with ``--showlocals`` cannot echo its request or body.
+    """
+
+    __slots__ = ("_response",)
+
+    def __init__(self, response: Any) -> None:
+        self._response = response
+
+    @property
+    def status(self) -> int:
+        return self._response.status
+
+    def json(self) -> Any:
+        return wrap_payload(self._response.json())
+
+    def request_json(self) -> Any:
+        return wrap_payload(self._response.request.post_data_json or {})
+
+    def __repr__(self) -> str:
+        return f"<redacted response status={getattr(self._response, 'status', 'unknown')}>"
+
+    __str__ = __repr__
 
 
 def assert_sensitive_equal(actual: Any, expected: Any, what: str) -> None:
