@@ -98,10 +98,11 @@ var dialSites = []dialSite{
 	// ---- SSH accessors: inherit the transport refusal ----
 	{"internal/handlers/server_config.go", "GetSSHClient", viaBoundarySSH, "operator action over the guarded accessor"},
 	{"internal/handlers/server_containers.go", "GetSSHClient", viaBoundarySSH, "operator action over the guarded accessor"},
+	{"internal/handlers/server_stats.go", "GetSSHClient", viaBoundarySSH, "operator stats handler over the guarded accessor; the provider-absence refusal is reported as not measured without running the remote command, and host-key failures stay distinct"},
 	{"internal/handlers/reality_scan_lane.go", "ssh.DialFromServer", viaBoundarySSH, "scan-owned connection checks durable provider presence before dialing"},
 
 	// ---- sites that refuse before dialing on their own ----
-	{"internal/handlers/servers.go", "GetSSHClient", viaRefusesItself, "stats and check handlers answer an absent row without acquisition, and every other use inherits the transport refusal"},
+	{"internal/handlers/servers.go", "GetSSHClient", viaRefusesItself, "the check handler answers an absent row without acquisition, and every other use inherits the transport refusal"},
 	{"internal/handlers/server_reachability_probe.go", "net.DialTimeout", viaRefusesItself, "the detail-page measurement dial, called only after the handler's absent-row refusal"},
 	{"internal/handlers/servers.go", "ssh.Config{", viaRefusesItself, "single-server connection test in the detail flow, behind the row checks above"},
 	{"internal/handlers/servers.go", "ssh.Dial", viaNotAServer, "adding a brand-new host from a request body: no stored row exists yet, so no absence can apply"},
