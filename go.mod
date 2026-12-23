@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
-	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
+	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261221
 	github.com/andybalholm/brotli v1.3.0
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/go-chi/chi/v5 v5.5.0
