@@ -20,6 +20,7 @@ from playwright.sync_api import Page, expect
 
 from tests.e2e import protocol_fixtures
 from tests.e2e.api import api_get, api_post
+from tests.e2e.connections_payload import awg_clients_from_payload
 from tests.e2e.prerequisites import require
 from tests.e2e.protocol_state import (
     RUNNING,
@@ -85,12 +86,12 @@ def _command_v(container: str, binary: str) -> str:
 
 
 def _clients(page: Page, server_id: int) -> List[Dict[str, Any]]:
-    """Return the panel's AWG client list."""
+    """Return the panel's AWG client list, treating null clients as empty."""
     body = api_get(page, f"/api/servers/{server_id}/connections?protocol=awg")
-    assert isinstance(body, dict) and isinstance(body.get("clients"), list), (
-        f"unexpected AWG connections payload: {body!r}"
-    )
-    return body["clients"]
+    try:
+        return awg_clients_from_payload(body)
+    except ValueError as exc:
+        raise AssertionError(f"unexpected AWG connections payload: {body!r} ({exc})") from exc
 
 
 def _find_client(clients: List[Dict[str, Any]], key: str) -> Dict[str, Any]:

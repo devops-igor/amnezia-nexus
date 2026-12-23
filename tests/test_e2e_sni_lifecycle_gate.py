@@ -24,6 +24,7 @@ from typing import Dict, List, Optional
 
 import pytest
 
+from tests.e2e.connections_payload import awg_clients_from_payload
 from tests.e2e.status_labels import normalize_status_label
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -359,3 +360,53 @@ def test_awg_lifecycle_badge_assertions_use_the_normalized_helper() -> None:
     for line in source.splitlines():
         if "_badge_text(row) ==" in line:
             raise AssertionError(f"raw CSS-cased badge comparison remains: {line!r}")
+
+
+# ── AWG connections payload oracle (#1072) ───────────────────────────
+
+
+def test_awg_connections_payload_accepts_null_clients_as_empty() -> None:
+    assert awg_clients_from_payload({"status": "ok", "clients": None}) == []
+    assert awg_clients_from_payload(
+        {"status": "ok", "clients": None, "connections": None}
+    ) == []
+    assert awg_clients_from_payload(
+        {"status": "ok", "clients": None, "connections": []}
+    ) == []
+    clients = [{"clientId": "peer-key", "enabled": True}]
+    assert awg_clients_from_payload({"status": "ok", "clients": clients}) == clients
+    assert (
+        awg_clients_from_payload(
+            {"status": "ok", "clients": clients, "connections": clients}
+        )
+        == clients
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        ["not", "an", "object"],
+        {},
+        {"status": "ok"},
+        {"clients": []},
+        {"status": "error", "clients": []},
+        {"status": "ok", "clients": "not-a-list"},
+        {"status": "ok", "clients": {"clientId": "x"}},
+        {"status": "ok", "clients": [1]},
+        {"status": "ok", "clients": None, "connections": [{"clientId": "x"}]},
+        {"status": "ok", "clients": None, "connections": "not-a-list"},
+        {"status": "ok", "clients": [], "connections": "not-a-list"},
+        {"status": "ok", "clients": [], "connections": [1]},
+    ],
+)
+def test_awg_connections_payload_rejects_malformed_payloads(body: object) -> None:
+    with pytest.raises(ValueError):
+        awg_clients_from_payload(body)
+
+
+def test_awg_lifecycle_clients_oracle_uses_the_payload_parser() -> None:
+    source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
+    assert "awg_clients_from_payload" in source
+    assert 'isinstance(body.get("clients"), list)' not in source
