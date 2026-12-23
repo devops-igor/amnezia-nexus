@@ -139,10 +139,19 @@ func TestSharedStatusSlowEndpointDiscoveryKeepsKnownListenerAndForwarder(t *test
 	if meta.Version == 0 {
 		t.Fatal("successful bounded status sample has no version")
 	}
+	// Status is allowed to win the race against the detached discovery worker
+	// (admission is synchronous, invocation is asynchronous), so observe the
+	// worker actually entering its held detector call instead of assuming it
+	// was already scheduled when SharedStatus returned. The detector cannot
+	// finish until release is called below, so a bounded wait for its start
+	// proves the status succeeded while discovery was still blocked.
 	select {
 	case <-started:
-	default:
-		t.Fatal("slow discovery was never admitted")
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow discovery detector never started")
+	}
+	if !svc.PortalHostDetectionInFlightForTest() {
+		t.Fatal("discovery flight was not still held while the bounded status was produced")
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("detector calls = %d, want 1 shared admission", calls.Load())

@@ -624,9 +624,14 @@ func (s *Service) ReturnRouteOwner() string {
 
 // GetStatus returns the operational status and telemetry of the VPN subsystem.
 // It always builds a fresh snapshot; admin HTTP viewers use SharedStatus to
-// share one sample per refresh window (issue #1056).
+// share one sample per refresh window (issue #1056). The snapshot is assembled
+// from one coherent observation (session membership and route inventory read
+// together under Service.mu), and keeps the historical endpoint behavior:
+// configured/environment/cached/detected resolution may wait for
+// public-address discovery.
 func (s *Service) GetStatus(ctx context.Context) (*Status, error) {
-	return s.buildStatusFromSeed(ctx, s.captureViewerSampleSeed())
+	seed, routes, _ := s.observeViewerStatus(nil)
+	return s.buildStatusFromSeedWithRoutes(ctx, seed, routes, resolveClientEndpointInternal)
 }
 
 // populateForwarderStatusFromRoutes preserves the legacy status keys while

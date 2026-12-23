@@ -271,7 +271,12 @@ func (s *Service) invalidateViewerSamples() {
 func (s *Service) captureViewerSampleSeed() viewerSampleSeed {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	inputs := s.diagnosticsInputsLocked()
+	return s.viewerSampleSeedLocked(s.diagnosticsInputsLocked())
+}
+
+// viewerSampleSeedLocked builds the sample seed from an already-captured
+// diagnostics input snapshot. Requires Service.mu.
+func (s *Service) viewerSampleSeedLocked(inputs diagnosticsInputs) viewerSampleSeed {
 	seed := viewerSampleSeed{
 		generation: inputs.generation,
 		running:    s.running,
@@ -288,14 +293,125 @@ func (s *Service) captureViewerSampleSeed() viewerSampleSeed {
 	return seed
 }
 
-func (s *Service) buildStatusSample(ctx context.Context, seed viewerSampleSeed) (*Status, error) {
+// observeViewerStatus takes the ONE coherent observation a status response is
+// assembled from: lifecycle/session inputs and the forwarder route inventory
+// are read together under Service.mu, so a membership transition that removes
+// or adds a session and its route (administrative disconnect, admission,
+// revoke — all serialized by Service.mu) cannot split the two halves of one
+// response.
+//
+// expected is the seed of the shared sample being built, or nil for a direct
+// status read. A shared sample whose seeded session cohort no longer matches the
+// observed membership is reported as not coherent without inspecting the
+// forwarder at all: route inspection consumes the pressure recency baseline, so
+// a superseded attempt must not advance it. Callers replace the stale sample
+// with the observed cohort instead of joining old sessions to new routes.
+//
+// Route inspection happens exactly once per coherent status observation, which
+// is why sessions-only seed capture never calls this.
+func (s *Service) observeViewerStatus(expected *viewerSampleSeed) (viewerSampleSeed, []forwarder.RouteInfo, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	inputs := s.diagnosticsInputsLocked()
+	seed := s.viewerSampleSeedLocked(inputs)
+	if expected != nil && (seed.generation != expected.generation ||
+		!sameViewerSessionCohort(expected.inputs.sessions, inputs.sessions)) {
+		return seed, nil, false
+	}
+	var routes []forwarder.RouteInfo
+	if inputs.forwarder != nil {
+		routes = inputs.forwarder.InspectRoutes()
+	}
+	return seed, routes, true
+}
+
+// sameViewerSessionCohort reports whether two session snapshots describe the
+// same live membership. Per-session telemetry (LastSeen, byte counters, ...)
+// moves without a membership transition, so identity is compared per
+// (session, peer, assigned address) tuple rather than by whole struct equality.
+func sameViewerSessionCohort(a, b []Session) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	identity := func(sess Session) string {
+		return sess.ID + "\x00" + sess.PeerPublicKey + "\x00" + sess.AssignedIP
+	}
+	counts := make(map[string]int, len(a))
+	for _, sess := range a {
+		counts[identity(sess)]++
+	}
+	for _, sess := range b {
+		key := identity(sess)
+		if counts[key] == 0 {
+			return false
+		}
+		counts[key]--
+	}
+	return true
+}
+
+// replaceStaleViewerSample retires a cached shared sample whose seeded session
+// cohort no longer matches live membership and publishes a new version carrying
+// the observed cohort. Published viewers keep the version they already read;
+// later viewers (including the session table) read the new version, so a status
+// count and its session table row set still come from one cohort per version.
+// Returns true when this caller published the replacement.
+func (s *Service) replaceStaleViewerSample(stale *viewerSample, seed viewerSampleSeed) bool {
+	cache := &s.viewerSamples
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.sample != stale || stale.epoch != cache.epoch ||
+		seed.generation != stale.generation || seed.generation != s.currentDiagGeneration() {
+		return false
+	}
+	now := cache.nowLocked()
+	if !now.Before(stale.expiresAt) {
+		return false
+	}
+	cache.seq++
+	cache.sample = &viewerSample{
+		generation: seed.generation,
+		epoch:      cache.epoch,
+		version:    cache.seq,
+		createdAt:  now,
+		expiresAt:  now.Add(cache.windowLocked()),
+		seed:       seed,
+	}
+	return true
+}
+
+// buildStatusSample builds one status response part: it records the build, runs
+// the optional test hook and assembles the response from the caller's coherent
+// observation.
+func (s *Service) buildStatusSample(
+	ctx context.Context,
+	seed viewerSampleSeed,
+	routes []forwarder.RouteInfo,
+	resolveEndpoint func(context.Context, *Service, *models.VPNConfig, int) string,
+) (*Status, error) {
 	s.viewerSamples.statusBuilds.Add(1)
 	if hook := s.viewerSampleStatusHook(); hook != nil {
 		if err := hook(ctx); err != nil {
 			return nil, err
 		}
 	}
-	return s.buildSharedStatusFromSeed(ctx, seed)
+	return s.buildStatusFromSeedWithRoutes(ctx, seed, routes, resolveEndpoint)
+}
+
+// buildSharedStatusSample builds the status part of a shared viewer sample. The
+// response must describe one coherent cohort: session membership and route
+// inventory come from the same locked observation. When the observation's
+// cohort no longer matches the sample's seed (a completed disconnect, admission
+// or revoke inside the sample window), the sample is retired in favor of a new
+// version carrying the observed cohort and the requester retries against it —
+// never serving the old session count/table beside the new route inventory.
+func (s *Service) buildSharedStatusSample(ctx context.Context, sample *viewerSample) (*Status, error) {
+	seed, routes, coherent := s.observeViewerStatus(&sample.seed)
+	if !coherent {
+		s.replaceStaleViewerSample(sample, seed)
+		return nil, errViewerSampleSuperseded
+	}
+	return s.buildStatusSample(ctx, seed, routes, resolveKnownClientEndpoint)
 }
 
 func (s *Service) buildSessionsSample(ctx context.Context, seed viewerSampleSeed) ([]models.EnrichedVPNSession, error) {
@@ -315,8 +431,8 @@ func (s *Service) SharedStatus(ctx context.Context) (*Status, ViewerSampleMeta, 
 		return nil, ViewerSampleMeta{}, errors.New("vpn service not initialized")
 	}
 	if s.viewerSampleSharingDisabled() {
-		seed := s.captureViewerSampleSeed()
-		status, err := s.buildStatusSample(ctx, seed)
+		seed, routes, _ := s.observeViewerStatus(nil)
+		status, err := s.buildStatusSample(ctx, seed, routes, resolveKnownClientEndpoint)
 		return status, ViewerSampleMeta{Generation: uint64(seed.generation)}, err
 	}
 	return fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) (*Status, error) {
@@ -496,7 +612,7 @@ func (s *Service) viewerSampleMeta(sample *viewerSample) ViewerSampleMeta {
 func (sample *viewerSample) getStatus(ctx context.Context, s *Service) (*Status, error) {
 	timeout := s.viewerSampleBuildTimeout()
 	return sample.status.get(ctx, timeout, func(buildCtx context.Context) (*Status, error) {
-		return s.buildStatusSample(buildCtx, sample.seed)
+		return s.buildSharedStatusSample(buildCtx, sample)
 	})
 }
 
@@ -563,37 +679,20 @@ func awaitViewerSamplePart[T any](ctx context.Context, flight *viewerSamplePartF
 	}
 }
 
-// buildStatusFromSeed assembles the full status response for direct Service
-// callers (GetStatus, and therefore /api/health). It keeps the historical
-// endpoint behavior: configured/environment/cached/detected resolution may
-// wait for public-address discovery.
-func (s *Service) buildStatusFromSeed(ctx context.Context, seed viewerSampleSeed) (*Status, error) {
-	return s.buildStatusFromSeedWithEndpoint(ctx, seed, resolveClientEndpointInternal)
-}
-
-// buildSharedStatusFromSeed assembles the status part of a shared viewer
-// sample. The viewer wait is bounded, so optional public-address discovery
-// must not hold back the known local listener/forwarder state: unresolved
-// discovery leaves the endpoint unknown until a later sample observes it.
-func (s *Service) buildSharedStatusFromSeed(ctx context.Context, seed viewerSampleSeed) (*Status, error) {
-	return s.buildStatusFromSeedWithEndpoint(ctx, seed, resolveKnownClientEndpoint)
-}
-
-// buildStatusFromSeedWithEndpoint is the Service.GetStatus/shared-sample
-// assembly boundary. Both callers pass the same captured seed and take the
-// forwarder route-pressure snapshot here, exactly once per status response:
-// route pressure is a status-owned consuming observation, and a sessions-only
-// sample must never advance the recency baseline a later status response needs.
-func (s *Service) buildStatusFromSeedWithEndpoint(
+// buildStatusFromSeedWithRoutes is the Service.GetStatus/shared-sample
+// assembly boundary. Both callers pass ONE coherent observation captured under
+// Service.mu (session membership together with the forwarder route inventory),
+// so the status count, routing diagnostics and route pressure all describe the
+// same instant: route pressure is a status-owned consuming observation, and a
+// sessions-only sample must never advance the recency baseline a later status
+// response needs.
+func (s *Service) buildStatusFromSeedWithRoutes(
 	ctx context.Context,
 	seed viewerSampleSeed,
+	routes []forwarder.RouteInfo,
 	resolveEndpoint func(context.Context, *Service, *models.VPNConfig, int) string,
 ) (*Status, error) {
 	inputs := seed.inputs
-	var routes []forwarder.RouteInfo
-	if inputs.forwarder != nil {
-		routes = inputs.forwarder.InspectRoutes()
-	}
 	listenPort := resolveStatusListenPort(ctx, seed)
 	status := &Status{
 		SchemaVersion:              VPNStatusSchemaVersion,

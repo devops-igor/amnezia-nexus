@@ -110,10 +110,16 @@ func TestVPNStatusHandlerSlowEndpointDiscoveryKeepsKnownListenerRunning(t *testi
 	if ep, present := cold["public_endpoint"]; present && ep != "" {
 		t.Fatalf("pending discovery fabricated public_endpoint=%v", ep)
 	}
+	// The bounded status response may legitimately finish before the detached
+	// discovery worker is scheduled (admission is synchronous, invocation is
+	// not). Observe the worker entering its held detector call with a bounded
+	// wait instead of assuming it was already running; the detector stays
+	// blocked until finish() below, so this proves status succeeded while
+	// discovery was still unresolved.
 	select {
 	case <-started:
-	default:
-		t.Fatal("slow discovery was never admitted")
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow discovery detector never started")
 	}
 	if svc.PortalHostDetectionInFlightForTest() != true {
 		t.Fatal("discovery was not held while the cold status response was produced")
