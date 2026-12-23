@@ -149,17 +149,39 @@ func listUsersFilterArgs(search, role string) []any {
 	return []any{role, role, search, search, search, search, search}
 }
 
+// userListQuerier is the read surface ListUsers needs from its snapshot owner.
+// Both *sql.DB and *sql.Tx satisfy it, so the page and connection-count helpers
+// run on whichever single read view ListUsers opened.
+type userListQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // ListUsers returns one page of the filtered admin user list plus the filtered
 // total. Filtering, ordering, paging and the connection-count grouping all run
 // in SQLite; only the returned page rows (and one grouped row per returned user
 // with connections) are transferred to Go.
+//
+// The filtered total, selected page rows and grouped connection counts are read
+// inside one bounded read-only transaction so a concurrent write cannot produce
+// a total that disagrees with the returned page. The transaction holds no write
+// and performs only these reads; its deferred rollback releases the pooled
+// connection before ListUsers returns (and therefore before response
+// serialization or any later query). A queued writer simply waits on the
+// shared pool until that release rather than interleaving between statements.
 func (d *DB) ListUsers(ctx context.Context, q ListUsersQuery) ([]UserListRow, int, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
+	tx, err := d.sqlDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to begin user list read snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	filterArgs := listUsersFilterArgs(q.Search, q.Role)
 	var total int
-	if err := d.sqlDB.QueryRowContext(ctx, listUsersCountQuery, filterArgs...).Scan(&total); err != nil {
+	if err := tx.QueryRowContext(ctx, listUsersCountQuery, filterArgs...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("failed to count users: %w", err)
 	}
 	offset := max(q.Offset, 0)
@@ -167,21 +189,21 @@ func (d *DB) ListUsers(ctx context.Context, q ListUsersQuery) ([]UserListRow, in
 		return []UserListRow{}, total, nil
 	}
 
-	users, err := d.queryUserListPage(ctx, filterArgs, q.Limit, offset)
+	users, err := queryUserListPage(ctx, tx, filterArgs, q.Limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := d.attachConnectionCounts(ctx, users); err != nil {
+	if err := attachConnectionCounts(ctx, tx, users); err != nil {
 		return nil, 0, err
 	}
 	return users, total, nil
 }
 
-func (d *DB) queryUserListPage(ctx context.Context, filterArgs []any, limit, offset int) ([]UserListRow, error) {
+func queryUserListPage(ctx context.Context, q userListQuerier, filterArgs []any, limit, offset int) ([]UserListRow, error) {
 	pageArgs := make([]any, 0, len(filterArgs)+2)
 	pageArgs = append(pageArgs, filterArgs...)
 	pageArgs = append(pageArgs, limit, offset)
-	rows, err := d.sqlDB.QueryContext(ctx, listUsersPageQuery, pageArgs...)
+	rows, err := q.QueryContext(ctx, listUsersPageQuery, pageArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query users: %w", err)
 	}
@@ -201,7 +223,7 @@ func (d *DB) queryUserListPage(ctx context.Context, filterArgs []any, limit, off
 	return users, nil
 }
 
-func (d *DB) attachConnectionCounts(ctx context.Context, users []UserListRow) error {
+func attachConnectionCounts(ctx context.Context, q userListQuerier, users []UserListRow) error {
 	if len(users) == 0 {
 		return nil
 	}
@@ -209,7 +231,7 @@ func (d *DB) attachConnectionCounts(ctx context.Context, users []UserListRow) er
 	for i := range users {
 		ids[i] = users[i].ID
 	}
-	counts, err := d.connectionCountsByUserIDs(ctx, ids)
+	counts, err := connectionCountsByUserIDs(ctx, q, ids)
 	if err != nil {
 		return err
 	}
@@ -219,13 +241,13 @@ func (d *DB) attachConnectionCounts(ctx context.Context, users []UserListRow) er
 	return nil
 }
 
-func (d *DB) connectionCountsByUserIDs(ctx context.Context, userIDs []string) (map[string]int, error) {
+func connectionCountsByUserIDs(ctx context.Context, q userListQuerier, userIDs []string) (map[string]int, error) {
 	query := userConnectionCountsQuery(len(userIDs))
 	args := make([]any, len(userIDs))
 	for i, id := range userIDs {
 		args[i] = id
 	}
-	rows, err := d.sqlDB.QueryContext(ctx, query, args...)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to count user connections: %w", err)
 	}
