@@ -568,7 +568,7 @@ AllowedIPs = 10.66.66.200/32
 
 // TestSaveServerConfig_RejectsInvertedJunkSizesBeforeRemoteWrite pins that the
 // front-door validator runs before any remote command. The pinned upstream
-// engine (amneziawg-go v3.1.20261116) refuses jmin > jmax at UAPI commit, so an
+// engine (amneziawg-go v3.1.20261221) refuses jmin > jmax at UAPI commit, so an
 // accepted write would only fail later at awg-quick up inside the container.
 func TestSaveServerConfig_RejectsInvertedJunkSizesBeforeRemoteWrite(t *testing.T) {
 	ctx := context.Background()

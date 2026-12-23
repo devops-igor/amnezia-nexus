@@ -16,7 +16,7 @@ const (
 	// PinnedAWGGoVersion is the AmneziaWG release the panel compiles against
 	// and compares upstream releases with. It must equal the version required
 	// for AWGGoModulePath in go.mod.
-	PinnedAWGGoVersion = "v3.1.20261116"
+	PinnedAWGGoVersion = "v3.1.20261221"
 
 	// PinnedAWGToolsVersion is the pinned amneziawg-tools release.
 	PinnedAWGToolsVersion = "v3.1.20260812"
@@ -28,7 +28,7 @@ const (
 	// PinnedAWGImageRevision is the image build revision published under the
 	// pinned AmneziaWG source version. It changes only when the image is
 	// rebuilt from the same source.
-	PinnedAWGImageRevision = "2"
+	PinnedAWGImageRevision = "1"
 
 	// PinnedAWGBaseImage is the versioned multiarch (amd64 and arm64) base
 	// image used to build AWG backends. It is derived from the pinned source

@@ -15,7 +15,7 @@ func validateAWGParamRanges(params map[string]string) error {
 }
 
 // validateJunkSizeOrdering rejects an inverted junk-packet size pair. The
-// pinned upstream engine (amneziawg-go v3.1.20261116) commits jc/jmin/jmax
+// pinned upstream engine (amneziawg-go v3.1.20261221) commits jc/jmin/jmax
 // atomically and refuses jmin > jmax, so accepting the pair here would only
 // fail later at awg-quick up inside the backend container. An absent side is
 // the upstream default 0, which is what a freshly started device applies.
