@@ -12,6 +12,7 @@ selection and validation order without a host, container or network.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import stat
@@ -22,6 +23,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import pytest
+
+from tests.e2e.status_labels import normalize_status_label
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "run_e2e_lifecycle.sh"
@@ -327,3 +330,32 @@ def test_script_documents_the_opt_in_and_help_lists_it() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "E2E_SNI_CONTROLLED" in result.stdout
+
+
+# ── AWG peer lifecycle badge label contract (#1072) ──────────────────
+
+
+def test_status_label_normalization_ignores_css_uppercase_and_whitespace() -> None:
+    assert normalize_status_label("ACTIVE") == normalize_status_label("Active")
+    assert normalize_status_label("  Active\n") == normalize_status_label("Active")
+    assert normalize_status_label("ACTIVE") != normalize_status_label("Stopped")
+
+
+def test_status_label_normalization_matches_every_shipped_locale_label() -> None:
+    translations = REPO_ROOT / "web" / "translations"
+    for locale in ("en", "ru", "fr", "zh", "fa"):
+        labels = json.loads((translations / f"{locale}.json").read_text(encoding="utf-8"))
+        for key in ("active", "stop"):
+            authored = labels[key]
+            assert normalize_status_label(authored) == normalize_status_label(
+                authored.upper()
+            ), f"{locale}/{key}: CSS uppercase changed the label comparison"
+
+
+def test_awg_lifecycle_badge_assertions_use_the_normalized_helper() -> None:
+    source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
+    assert "normalize_status_label" in source
+    assert "_assert_badge_label(" in source
+    for line in source.splitlines():
+        if "_badge_text(row) ==" in line:
+            raise AssertionError(f"raw CSS-cased badge comparison remains: {line!r}")

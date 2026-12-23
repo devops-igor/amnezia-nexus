@@ -27,6 +27,7 @@ from tests.e2e.protocol_state import (
     effective_peer_keys,
     protocol_state,
 )
+from tests.e2e.status_labels import normalize_status_label
 
 LOCALES = ("en", "ru", "fr", "zh", "fa")
 TRANSLATIONS_DIR = Path(__file__).resolve().parents[2] / "web" / "translations"
@@ -242,6 +243,14 @@ def _badge_text(row) -> str:
     return row.locator("td").nth(2).locator(".badge").first.inner_text().strip()
 
 
+def _assert_badge_label(row, expected: str) -> None:
+    """Assert the rendered row badge equals one locale label across CSS casing."""
+    rendered = _badge_text(row)
+    assert normalize_status_label(rendered) == normalize_status_label(expected), (
+        f"row status badge rendered {rendered!r}, expected locale label {expected!r}"
+    )
+
+
 def _toggle_button(row):
     """Return the one row toggle control."""
     button = row.locator("button[onclick*='toggleConnection']")
@@ -253,7 +262,7 @@ def _assert_row_labels(row, locale: str, enabled: bool) -> None:
     """Assert the row status badge and toggle title match the shipped locale."""
     labels = _labels(locale)
     expect(row).to_have_attribute("data-status", "active" if enabled else "stopped")
-    assert _badge_text(row) == (labels["active"] if enabled else labels["stop"])
+    _assert_badge_label(row, labels["active"] if enabled else labels["stop"])
     title = labels["stop"] if enabled else labels["starting"]
     assert _toggle_button(row).get_attribute("title") == title
 
@@ -316,7 +325,7 @@ def _ui_toggle(
     expect(row).to_have_attribute(
         "data-status", "active" if enable else "stopped", timeout=TOGGLE_TIMEOUT_MS
     )
-    assert _badge_text(row) == (labels["active"] if enable else labels["stop"])
+    _assert_badge_label(row, labels["active"] if enable else labels["stop"])
     oracle, _ = _assert_converged(page, server_id, container, key, enable)
     return oracle
 
@@ -490,7 +499,7 @@ def test_awg_peer_lifecycle(
         _open_server(page, base_url, server_id, "en")
         _check_server(page, server_id)
         row = _row(page, conn_name, "active")
-        assert _badge_text(row) == labels_en["active"]
+        _assert_badge_label(row, labels_en["active"])
         assert _toggle_button(row).get_attribute("title") == labels_en["stop"]
         oracle, clients = _assert_converged(page, server_id, container, key, True)
         client = _find_client(clients, key)
@@ -567,7 +576,7 @@ def test_awg_peer_lifecycle(
         assert page.locator(".toast-success").count() == 0
         assert page.locator(".toast-error").count() == 0
         expect(row).to_have_attribute("data-status", "active")
-        assert _badge_text(row) == labels_en["active"]
+        _assert_badge_label(row, labels_en["active"])
         post_refusal = _oracle(container, key)
         for field in ("config", "live", "file_key", "live_key", "file_total", "live_total"):
             assert post_refusal[field] == pre_refusal[field], f"refusal changed {field}"
