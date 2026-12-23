@@ -148,6 +148,15 @@ func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
     'compatibility class retained');
   assert(evidenceOne.indexOf(tr('sni_scan_pq_capable')) !== -1, 'PQ capability retained');
   assert(evidenceOne.indexOf(tr('sni_scan_cert_chain', { bytes: 1200 })) !== -1, 'certificate chain bytes retained');
+  const durationLine = Array.from(rowOne.querySelectorAll('.sni-scan-item-meta')).find(function(el) {
+    return el.textContent.indexOf(tr('vpn_diag_duration') + ':') === 0;
+  });
+  assert(durationLine, 'the localized duration/probe line is mounted');
+  assert.strictEqual(durationLine.getAttribute('dir'), null,
+    'the localized duration/probe line keeps the document direction in an LTR locale');
+  const durationValues = Array.from(durationLine.querySelectorAll('span[dir="ltr"]')).map(function(el) { return el.textContent; });
+  assert.deepStrictEqual(durationValues, ['5' + ms, '3', 'ru · AS64512'],
+    'only the technical values are isolated in the localized duration/probe line');
   const addressLine = rowOne.querySelector('.sni-scan-address');
   assert(addressLine, 'per-IP observation retained');
   assert.strictEqual(addressLine.textContent,

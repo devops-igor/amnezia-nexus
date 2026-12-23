@@ -176,6 +176,10 @@
        the muted token, which is below 4.5:1 on card and input surfaces. */
     #vlessSniPanel .sni-scan-meta,
     #vlessSniPanel .sni-scan-item-meta { color: var(--text-secondary); }
+    /* Isolated technical value groups inside localized prose stay intact on
+       one line (for example a duration with its unit or a country with its
+       ASN) instead of wrapping mid-group. */
+    #vlessSniPanel .sni-scan-item-meta span[dir="ltr"] { white-space: nowrap; }
     #vlessSniPanel code { unicode-bidi: isolate; overflow-wrap: anywhere; }
     #vlessSniPanel .settings-notice { overflow-wrap: anywhere; margin-block: 0 var(--space-xs); }
     #vlessSniPanel .btn,

@@ -269,21 +269,41 @@ function vlessSniCompatDetails(result) {
     return parts.join(' · ');
 }
 
+// Splits a localized template around one value placeholder. A measured
+// technical value is returned as an isolated left-to-right segment so its
+// digits and unit stay in reading order; a localized word stays plain prose
+// in the page direction.
+function vlessSniTemplateSegments(template, placeholder, value, isolate) {
+    const parts = String(template).split('{' + placeholder + '}');
+    if (parts.length < 2) return [String(template)];
+    const tail = parts.slice(1).join('{' + placeholder + '}');
+    const rendered = isolate ? { ltr: String(value) } : String(value);
+    return [parts[0], rendered, tail];
+}
+
 // Descriptive measurements the scan recorded for a candidate: the negotiated
 // post-quantum group and the certificate chain length. Absent evidence is not
-// rendered as a negative claim.
-function vlessSniEvidenceAttributes(result) {
-    if (!result) return '';
-    const parts = [];
+// rendered as a negative claim. The labels are localized prose, so only the
+// byte count is isolated left-to-right.
+function vlessSniEvidenceAttributeSegments(result) {
+    if (!result) return [];
+    const segments = [];
+    const appendSeparator = function() {
+        if (segments.length > 0) segments.push(' · ');
+    };
     if (result.pq_capable === true) {
-        parts.push(vlessSniLabel('sni_scan_pq_capable'));
+        appendSeparator();
+        segments.push(vlessSniLabel('sni_scan_pq_capable'));
     } else if (result.pq_capable === false) {
-        parts.push(vlessSniLabel('sni_scan_pq_not_capable'));
+        appendSeparator();
+        segments.push(vlessSniLabel('sni_scan_pq_not_capable'));
     }
     if (typeof result.cert_chain_bytes === 'number' && Number.isFinite(result.cert_chain_bytes) && result.cert_chain_bytes > 0) {
-        parts.push(vlessSniLabel('sni_scan_cert_chain', { bytes: result.cert_chain_bytes }));
+        appendSeparator();
+        vlessSniTemplateSegments(vlessSniLabel('sni_scan_cert_chain'), 'bytes', result.cert_chain_bytes, true)
+            .forEach(function(segment) { segments.push(segment); });
     }
-    return parts.join(' · ');
+    return segments;
 }
 
 function vlessSniAppendText(parent, className, text, dir) {
@@ -291,6 +311,27 @@ function vlessSniAppendText(parent, className, text, dir) {
     el.className = className;
     if (dir) el.setAttribute('dir', dir);
     el.textContent = text;
+    parent.appendChild(el);
+    return el;
+}
+
+// Renders localized prose in the document direction, with each technical
+// value segment ({ ltr: '...' }) isolated left-to-right so numbers, units and
+// identifiers keep their reading order inside an RTL sentence.
+function vlessSniAppendProse(parent, className, segments) {
+    const el = document.createElement('div');
+    el.className = className;
+    segments.forEach(function(segment) {
+        if (segment === null || segment === undefined || segment === '') return;
+        if (typeof segment === 'object') {
+            const valueEl = document.createElement('span');
+            valueEl.setAttribute('dir', 'ltr');
+            valueEl.textContent = String(segment.ltr);
+            el.appendChild(valueEl);
+            return;
+        }
+        el.appendChild(document.createTextNode(String(segment)));
+    });
     parent.appendChild(el);
     return el;
 }
@@ -406,32 +447,44 @@ function vlessSniResultRow(result, selectable) {
     const observedDuration = (typeof result.median_ms === 'number' && Number.isFinite(result.median_ms))
         ? result.median_ms
         : ((typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms)) ? result.rtt_ms : null);
-    const duration = observedDuration !== null
+    const durationMeasured = observedDuration !== null;
+    const duration = durationMeasured
         ? observedDuration + ' ' + vlessSniLabel('vpn_unit_ms')
         : vlessSniLabel('vpn_diag_not_measured');
-    const metaParts = [vlessSniLabel('vpn_diag_duration') + ': ' + duration];
+    // The duration/probe labels are localized prose: the line keeps the page
+    // direction and only the measured numbers, the unit and the country/ASN
+    // group are isolated left-to-right, so `value + unit` cannot split around
+    // its label.
+    const metaSegments = [
+        vlessSniLabel('vpn_diag_duration') + ': ',
+        durationMeasured ? { ltr: duration } : duration,
+        ' · ',
+    ];
     // This row's own probe-attempt count; a row that was never probed says so
     // rather than inheriting the report's maximum.
-    const probes = (typeof result.sample_count === 'number' && Number.isFinite(result.sample_count))
-        ? String(result.sample_count)
-        : vlessSniLabel('vpn_diag_not_measured');
-    metaParts.push(vlessSniLabel('sni_scan_probes_row', { count: probes }));
+    const probesMeasured = typeof result.sample_count === 'number' && Number.isFinite(result.sample_count);
+    const probes = probesMeasured ? String(result.sample_count) : vlessSniLabel('vpn_diag_not_measured');
+    vlessSniTemplateSegments(vlessSniLabel('sni_scan_probes_row'), 'count', probes, probesMeasured)
+        .forEach(function(segment) { metaSegments.push(segment); });
     if (result.country || result.asn) {
-        metaParts.push([result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · '));
+        metaSegments.push(' · ');
+        metaSegments.push({ ltr: [result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · ') });
     }
-    vlessSniAppendText(evidence, 'sni-scan-item-meta', metaParts.join(' · '), 'ltr');
+    vlessSniAppendProse(evidence, 'sni-scan-item-meta', metaSegments);
 
+    // The negotiation line is pure technical evidence and keeps an LTR base.
     const compat = vlessSniCompatDetails(result);
     if (compat) {
         vlessSniAppendText(evidence, 'sni-scan-item-meta', compat, 'ltr');
     }
+    // The compatibility class is localized prose in the page direction.
     const classText = vlessSniCompatibilityText(result);
     if (classText) {
-        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-class', classText, 'ltr');
+        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-class', classText);
     }
-    const attributes = vlessSniEvidenceAttributes(result);
-    if (attributes) {
-        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-attributes', attributes, 'ltr');
+    const attributeSegments = vlessSniEvidenceAttributeSegments(result);
+    if (attributeSegments.length > 0) {
+        vlessSniAppendProse(evidence, 'sni-scan-item-meta sni-scan-attributes', attributeSegments);
     }
     const observations = (result && Array.isArray(result.addresses)) ? result.addresses : [];
     observations.forEach(function(observation) {

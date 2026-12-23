@@ -140,6 +140,7 @@ func TestSNICompactResultPanelRtlTechnicalEvidenceUsesLtrWhileProseStaysRtl(t *t
     ['ok-one.example', 'long-target.example'],
     [
       okResult('ok-one.example', {
+        reason: 'country match (ru)',
         addresses: [
           { address: '11.0.0.1', family: 'ipv4', status: 'ok', connect_ms: 5, tls_ms: 7, reason: 'edge sample' },
           { address: '2001:db8::2', family: 'ipv6', status: 'ok', connect_ms: 10, tls_ms: 11, reason: 'v6 edge' }
@@ -171,11 +172,93 @@ func TestSNICompactResultPanelRtlTechnicalEvidenceUsesLtrWhileProseStaysRtl(t *t
   assert.strictEqual(d.documentElement.getAttribute('dir'), 'rtl');
   assert.strictEqual(d.documentElement.getAttribute('lang'), 'fa');
 
-  const technical = panel.querySelectorAll('#vlessScanResults .sni-scan-item-meta, #vlessScanResults .sni-scan-item-reason');
-  assert(technical.length > 0, 'technical evidence lines are mounted');
-  technical.forEach(function(el) {
-    assert.strictEqual(el.getAttribute('dir'), 'ltr', 'technical evidence line is explicitly LTR: ' + el.textContent);
+  const ms = ' ' + tr('vpn_unit_ms');
+  const rows = Array.from(panel.querySelectorAll('#vlessScanResults li.sni-scan-item'));
+  assert.strictEqual(rows.length, 2, 'both candidates are mounted');
+  const rowOne = rows[0];
+  const rowTwo = rows[1];
+  function findMeta(row, prefix) {
+    return Array.from(row.querySelectorAll('.sni-scan-item-meta')).find(function(el) {
+      return el.textContent.indexOf(prefix) === 0;
+    });
+  }
+
+  // Localized duration/probe line: RTL prose with isolated technical values.
+  const durationOne = findMeta(rowOne, tr('vpn_diag_duration') + ':');
+  assert(durationOne, 'the duration/probe evidence line is mounted');
+  assert.strictEqual(durationOne.getAttribute('dir'), null,
+    'the localized duration/probe line keeps the RTL document direction');
+  const durationText = '5' + ms;
+  assert.strictEqual(durationOne.textContent,
+    tr('vpn_diag_duration') + ': ' + durationText + ' · ' +
+    tr('sni_scan_probes_row', { count: 3 }) + ' · ru · AS64512',
+    'the localized duration/probe line retains its exact text');
+  const durationValues = Array.from(durationOne.querySelectorAll('span[dir="ltr"]')).map(function(el) { return el.textContent; });
+  assert.deepStrictEqual(durationValues, [durationText, '3', 'ru · AS64512'],
+    'duration value+unit, probe count and country/ASN are isolated LTR in reading order');
+  assert.strictEqual(durationOne.childNodes[0].nodeType, 3,
+    'the localized duration label stays plain RTL prose');
+  assert.strictEqual(durationOne.childNodes[0].textContent, tr('vpn_diag_duration') + ': ');
+  assert.strictEqual(durationOne.childNodes[1].getAttribute('dir'), 'ltr',
+    'the measured duration value follows its label as an isolated group');
+  assert.strictEqual(durationOne.childNodes[1].textContent, durationText,
+    'the duration number and its unit stay adjacent inside one isolated group');
+  const probeCount = Array.from(durationOne.querySelectorAll('span[dir="ltr"]')).find(function(el) {
+    return el.textContent === '3';
   });
+  const probesPrefix = tr('sni_scan_probes_row').split('{count}')[0];
+  assert(probeCount && probeCount.previousSibling && probeCount.previousSibling.nodeType === 3 &&
+    probeCount.previousSibling.textContent.indexOf(probesPrefix) !== -1,
+    'the localized probe label stays RTL prose beside the isolated count');
+
+  // Pure technical negotiation and reason lines keep an explicit LTR base.
+  const compatLines = rows.map(function(row) { return findMeta(row, 'TLS 1.3 '); });
+  compatLines.forEach(function(el) {
+    assert(el, 'each candidate keeps a negotiation line');
+    assert.strictEqual(el.getAttribute('dir'), 'ltr', 'the technical negotiation line is explicitly LTR');
+    assert.strictEqual(el.querySelectorAll('span[dir="ltr"]').length, 0,
+      'the technical negotiation line needs no per-value isolation');
+  });
+  const reasonOne = rowOne.querySelector('.sni-scan-item-reason');
+  assert(reasonOne, 'the server reason is retained');
+  assert.strictEqual(reasonOne.getAttribute('dir'), 'ltr',
+    'the technical country-match reason is explicitly LTR');
+  assert.strictEqual(reasonOne.textContent, 'country match (ru)');
+
+  // Localized compatibility class prose stays in the RTL direction.
+  const classOne = rowOne.querySelector('.sni-scan-class');
+  assert(classOne, 'the compatibility class line is mounted');
+  assert.strictEqual(classOne.getAttribute('dir'), null,
+    'the localized compatibility class line keeps the RTL document direction');
+  assert.strictEqual(classOne.textContent,
+    tr('sni_scan_class_label', { value: tr('sni_scan_status_compatible') }));
+  assert.strictEqual(classOne.querySelectorAll('span[dir]').length, 0,
+    'localized class prose carries no direction override');
+
+  // Localized PQ/certificate sentence stays RTL with only its byte count isolated.
+  const attributesOne = rowOne.querySelector('.sni-scan-attributes');
+  assert(attributesOne, 'the certificate/PQ evidence line is mounted');
+  assert.strictEqual(attributesOne.getAttribute('dir'), null,
+    'the localized certificate/PQ line keeps the RTL document direction');
+  assert.strictEqual(attributesOne.textContent, tr('sni_scan_cert_chain', { bytes: 1200 }));
+  const certValueOne = attributesOne.querySelector('span[dir="ltr"]');
+  assert(certValueOne && certValueOne.textContent === '1200',
+    'the certificate byte count is isolated LTR');
+  const certParts = tr('sni_scan_cert_chain').split('{bytes}');
+  assert.strictEqual(certValueOne.previousSibling.textContent, certParts[0],
+    'the localized certificate-chain label stays RTL prose before the isolated count');
+  assert.strictEqual(certValueOne.nextSibling.textContent, certParts[1],
+    'the localized byte-unit word stays RTL prose after the isolated count');
+  const attributesTwo = rowTwo.querySelector('.sni-scan-attributes');
+  assert(attributesTwo, 'the second candidate keeps its PQ/certificate evidence');
+  assert.strictEqual(attributesTwo.getAttribute('dir'), null);
+  assert.strictEqual(attributesTwo.textContent,
+    tr('sni_scan_pq_not_capable') + ' · ' + tr('sni_scan_cert_chain', { bytes: 2345 }));
+  const attributesTwoValues = Array.from(attributesTwo.querySelectorAll('span[dir="ltr"]')).map(function(el) { return el.textContent; });
+  assert.deepStrictEqual(attributesTwoValues, ['2345'],
+    'only the certificate byte count is isolated in the localized PQ/certificate line');
+
+  // Per-IP address/status/timing lines remain pure technical LTR evidence.
   const addresses = panel.querySelectorAll('#vlessScanResults .sni-scan-address');
   assert.strictEqual(addresses.length, 2, 'every per-IP observation keeps its own line');
   addresses.forEach(function(el) {
@@ -185,14 +268,6 @@ func TestSNICompactResultPanelRtlTechnicalEvidenceUsesLtrWhileProseStaysRtl(t *t
     '2001:db8::2 (ipv6) · ok · connect 10 ' + tr('vpn_unit_ms') + ' · tls 11 ' + tr('vpn_unit_ms') + ' · v6 edge');
   assert.strictEqual(addresses[1].dataset.address, '2001:db8::2');
   assert.strictEqual(addresses[1].dataset.status, 'ok');
-  const certLines = Array.from(panel.querySelectorAll('.sni-scan-attributes'));
-  assert(certLines.length > 0, 'certificate/PQ evidence lines are retained');
-  certLines.forEach(function(el) {
-    assert.strictEqual(el.getAttribute('dir'), 'ltr', 'certificate/PQ evidence line is explicitly LTR');
-  });
-  assert(certLines.some(function(el) {
-    return el.textContent.indexOf(tr('sni_scan_cert_chain', { bytes: 2345 })) !== -1;
-  }), 'the certificate-chain evidence value is retained');
 
   const panelStatus = $('vlessSniPanelStatus');
   assert.strictEqual(panelStatus.getAttribute('dir'), null, 'localized prose does not get an LTR override');
@@ -231,9 +306,10 @@ func TestSNICompactResultPanelPageLocalScopeGuards(t *testing.T) {
 		"#vlessSniPanel .sni-workflow-catalog-link { overflow-wrap: anywhere; color: var(--text-secondary); }",
 		"#vlessSniPanel .sni-workflow-catalog-link:hover,",
 		"#vlessSniPanel .sni-workflow-catalog-link:focus-visible { color: var(--text-primary); text-decoration: underline; }",
+		`#vlessSniPanel .sni-scan-item-meta span[dir="ltr"] { white-space: nowrap; }`,
 	} {
 		if !strings.Contains(head, want) {
-			t.Errorf("server page local style missing catalog-link contrast/focus rule %q", want)
+			t.Errorf("server page local style missing rule %q", want)
 		}
 	}
 	if strings.Contains(head, "\n    a {") || strings.Contains(head, "\n    a:hover {") {
