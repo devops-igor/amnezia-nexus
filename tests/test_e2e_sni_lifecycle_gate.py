@@ -31,7 +31,8 @@ SNI_SUITES = [
     "tests/e2e/test_sni_country_workflow.py",
     "tests/e2e/test_sni_controlled_verification.py",
 ]
-DEFAULT_STAGE3 = [
+AWG_PEER_LIFECYCLE_SUITE = "tests/e2e/test_awg_peer_lifecycle.py"
+DEFAULT_STAGE3_PREFIX = [
     "tests/e2e/test_users.py",
     "tests/e2e/test_connections.py",
     "tests/e2e/test_my_connections.py",
@@ -43,6 +44,8 @@ DEFAULT_STAGE3 = [
     "tests/e2e/test_traffic.py",
     "tests/e2e/test_multiprotocol_server.py",
 ]
+# The AWG peer lifecycle suite is unconditional and runs after any opt-in SNI suites.
+DEFAULT_STAGE3 = DEFAULT_STAGE3_PREFIX + [AWG_PEER_LIFECYCLE_SUITE]
 _F04_HELPER = textwrap.dedent("""\
     import sys
 
@@ -182,13 +185,12 @@ def test_opted_in_lifecycle_validates_first_then_includes_the_sni_suite(
     assert order[1].startswith("curl "), "fixture validation must precede the readiness probe"
     assert "test_setup.py" in order[2] and order[2].startswith("pytest ")
     stage3 = _stage3_args(calls)
-    assert stage3 == [f"{REPO_ROOT}/{path}" for path in DEFAULT_STAGE3] + [
-        f"{REPO_ROOT}/{SNI_SUITE}" for SNI_SUITE in SNI_SUITES
-    ] + [
-        "-v",
-        "-m",
-        "e2e",
-    ]
+    assert stage3 == (
+        [f"{REPO_ROOT}/{path}" for path in DEFAULT_STAGE3_PREFIX]
+        + [f"{REPO_ROOT}/{SNI_SUITE}" for SNI_SUITE in SNI_SUITES]
+        + [f"{REPO_ROOT}/{AWG_PEER_LIFECYCLE_SUITE}"]
+        + ["-v", "-m", "e2e"]
+    )
 
 
 def test_opted_in_lifecycle_fails_closed_before_any_stage_on_validation_error(
