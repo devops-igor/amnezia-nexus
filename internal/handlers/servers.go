@@ -180,6 +180,7 @@ func (h *Handlers) DeleteServerHandler(w http.ResponseWriter, r *http.Request) {
 	if h.sshPool != nil {
 		h.sshPool.Remove(serverID)
 	}
+	h.invalidateServerStats(serverID)
 
 	if _, err := h.db.DeleteConnectionsByServer(ctx, serverID); err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to delete server connections")
@@ -193,6 +194,7 @@ func (h *Handlers) DeleteServerHandler(w http.ResponseWriter, r *http.Request) {
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to delete server")
 		return
 	}
+	h.invalidateServerStats(serverID)
 
 	h.audit(r, "server.delete", map[string]any{"server_id": serverID, "name": server.Name})
 	h.JSONOK(w)
@@ -270,6 +272,11 @@ func (h *Handlers) UpdateServerHostHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if server.Host != req.Host {
+		// Retire the predecessor host's stats scope before the new host commits;
+		// its in-flight refresh must not publish into the updated row.
+		h.invalidateServerStats(serverID)
+	}
 	if err := h.db.UpdateServer(ctx, serverID, map[string]any{"host": req.Host}); err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to update server host")
 		return
@@ -449,6 +456,9 @@ func (h *Handlers) ClearServerHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // ServerStatsHandler collects telemetry and resource utilization from the remote host.
+// Passive polls share one per-host sample for the configured refresh window; an
+// explicit ?refresh=true (or ?force=true) request measures live without reading or
+// updating that cache. Provider absence, host-key and error responses are unchanged.
 func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 	serverID, err := parseServerID(r)
 	if err != nil {
@@ -465,57 +475,33 @@ func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 
 	// A server the provider's inventory no longer lists is not measured: no SSH
 	// session is opened, and the answer says so instead of reporting zeros that
-	// would read as a real sample of a healthy or a dead host. The page renders
-	// this as "not checked", and the row's stored status is untouched.
+	// would read as a real sample of a healthy or a dead host. Retire any sample
+	// retained before that observation so it cannot reappear when the mark clears.
 	if server.ProviderAbsent() {
+		h.invalidateServerStats(serverID)
 		h.serverNotMeasured(w)
 		return
 	}
 
-	client, err := h.GetSSHClient(ctx, server)
-	if errors.Is(err, ssh.ErrProviderAbsent) {
-		h.serverNotMeasured(w)
+	identity := serverStatsHostIdentity{host: server.Host, port: server.SSHPort, user: server.SSHUser}
+	fetch := func(ctx context.Context) (models.ServerStatsResponse, error) {
+		return h.fetchServerStats(ctx, server)
+	}
+	if serverStatsExplicitRefresh(r) {
+		live, err := h.statsCache().live(ctx, fetch)
+		if err != nil {
+			h.writeServerStatsError(w, serverID, err)
+			return
+		}
+		h.writeServerStatsLive(w, live)
 		return
 	}
+	read, err := h.statsCache().read(ctx, serverID, identity, fetch)
 	if err != nil {
-		h.JSONError(w, http.StatusBadRequest, "connection_failed", "SSH connection failed")
+		h.writeServerStatsError(w, serverID, err)
 		return
 	}
-
-	combinedCmd := "echo '===CPU==='; " +
-		"top -bn1 | grep 'Cpu(s)' | awk '{print $2}' | cut -d'%' -f1 2>/dev/null || " +
-		"awk '{u=$2+$4; t=$2+$4+$5; if(NR==1){pu=u;pt=t} else printf \"%.1f\", (u-pu)/(t-pt)*100}' <(grep 'cpu ' /proc/stat) <(sleep 0.5 && grep 'cpu ' /proc/stat) 2>/dev/null; " +
-		"echo ''; " +
-		"echo '===RAM==='; " +
-		"free -b | awk 'NR==2{printf \"%d %d\", $3, $2}'; " +
-		"echo ''; " +
-		"echo '===DISK==='; " +
-		"df -B1 / | awk 'NR==2{printf \"%d %d\", $3, $2}'; " +
-		"echo ''; " +
-		"echo '===NET==='; " +
-		"DEV=$(ip route | awk '/default/ {print $5}' | head -1); " +
-		"cat /proc/net/dev | awk -v dev=\"$DEV:\" '$1==dev{printf \"%d %d\", $2, $10}'; " +
-		"echo ''; " +
-		"echo '===UPTIME==='; " +
-		"uptime -p 2>/dev/null || uptime"
-
-	out, _, code, err := client.RunCommand(ctx, combinedCmd)
-	if errors.Is(err, ssh.ErrProviderAbsent) {
-		h.serverNotMeasured(w)
-		return
-	}
-	if err != nil || code != 0 {
-		h.JSONError(w, http.StatusBadGateway, "stats_failed", "Failed to collect server statistics")
-		return
-	}
-
-	stats, err := parseCombinedStats(out)
-	if err != nil {
-		h.JSONError(w, http.StatusBadGateway, "stats_failed", "Malformed server statistics output")
-		return
-	}
-
-	h.JSON(w, http.StatusOK, stats)
+	h.writeServerStatsRead(w, read)
 }
 
 // ServerCheckHandler checks connectivity and Docker protocol status on the server.

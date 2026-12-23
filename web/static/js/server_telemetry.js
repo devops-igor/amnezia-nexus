@@ -42,9 +42,16 @@ async function loadServerStats() {
         if (!stats || typeof stats !== 'object' || stats.error || Object.keys(stats).length === 0 || (stats.ram_total === 0 && stats.disk_total === 0)) {
             throw new Error(stats && stats.error ? stats.error : 'Empty or invalid server stats');
         }
+        // A stale answer carries a retained sample because its refresh failed.
+        // Keep the sample visible but label it, so an old measurement is never
+        // presented as a fresh one.
+        const stalePill = stats.stale === true
+            ? `<span class="stat-pill" title="${UI.escapeHtml(stats.measured_at || '')}">${_('sni_catalog_freshness_stale')}</span>`
+            : '';
         if (el) {
             el.style.display = '';
             el.innerHTML = `
+            ${stalePill}
             <span class="stat-pill" title="CPU"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-activity"></use></svg> CPU: ${stats.cpu || 0}%</span>
             <span class="stat-pill" title="RAM: ${UI.formatBytes(stats.ram_used)} / ${UI.formatBytes(stats.ram_total)}"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-server"></use></svg> RAM: ${stats.ram_percent || 0}%</span>
             <span class="stat-pill" title="Disk: ${UI.formatBytes(stats.disk_used)} / ${UI.formatBytes(stats.disk_total)}"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-server"></use></svg> Disk: ${stats.disk_percent || 0}%</span>

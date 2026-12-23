@@ -462,6 +462,10 @@ func (h *Handlers) writeProviderAbsence(ctx context.Context, row providerBackedS
 	if err := h.db.SetServerProviderAbsence(ctx, row.serverID, absentAt, accountID); err != nil {
 		return fmt.Errorf("server %d: %w", row.serverID, err)
 	}
+	// Provider presence and absence both change what a stats answer may claim;
+	// retire this host's retained sample so neither an old fresh measurement nor
+	// an in-flight refresh survives the observation.
+	h.invalidateServerStats(row.serverID)
 	slog.Info("Provider inventory changed a server's existence state",
 		"server_id", row.serverID,
 		"provider_server_id", row.providerServerID,

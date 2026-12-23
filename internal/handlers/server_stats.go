@@ -1,0 +1,152 @@
+package handlers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
+	"github.com/devops-igor/amnezia-nexus/internal/models"
+)
+
+// serverStatsCommand is the remote shell pipeline that collects one telemetry
+// sample. It is the same command the endpoint used before passive coalescing;
+// only the number of times it runs per host during the refresh window changes.
+const serverStatsCommand = "echo '===CPU==='; " +
+	"top -bn1 | grep 'Cpu(s)' | awk '{print $2}' | cut -d'%' -f1 2>/dev/null || " +
+	"awk '{u=$2+$4; t=$2+$4+$5; if(NR==1){pu=u;pt=t} else printf \"%.1f\", (u-pu)/(t-pt)*100}' <(grep 'cpu ' /proc/stat) <(sleep 0.5 && grep 'cpu ' /proc/stat) 2>/dev/null; " +
+	"echo ''; " +
+	"echo '===RAM==='; " +
+	"free -b | awk 'NR==2{printf \"%d %d\", $3, $2}'; " +
+	"echo ''; " +
+	"echo '===DISK==='; " +
+	"df -B1 / | awk 'NR==2{printf \"%d %d\", $3, $2}'; " +
+	"echo ''; " +
+	"echo '===NET==='; " +
+	"DEV=$(ip route | awk '/default/ {print $5}' | head -1); " +
+	"cat /proc/net/dev | awk -v dev=\"$DEV:\" '$1==dev{printf \"%d %d\", $2, $10}'; " +
+	"echo ''; " +
+	"echo '===UPTIME==='; " +
+	"uptime -p 2>/dev/null || uptime"
+
+// serverStatsExplicitRefresh reports whether this request asked for a live
+// measurement. Explicit refresh mirrors the upstream endpoint's query contract
+// and is separate from passive coalescing.
+func serverStatsExplicitRefresh(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	q := r.URL.Query()
+	for _, key := range []string{"refresh", "force"} {
+		switch strings.ToLower(strings.TrimSpace(q.Get(key))) {
+		case "true", "1":
+			return true
+		}
+	}
+	return false
+}
+
+// fetchServerStats performs one live remote measurement, preserving the
+// provider-absence, host-key and failure distinctions the handler exposes.
+func (h *Handlers) fetchServerStats(ctx context.Context, server *models.Server) (models.ServerStatsResponse, error) {
+	client, err := h.GetSSHClient(ctx, server)
+	if err != nil {
+		if errors.Is(err, ssh.ErrProviderAbsent) {
+			return models.ServerStatsResponse{}, &serverStatsFetchError{kind: serverStatsFailureProviderAbsent, err: err}
+		}
+		var mismatch *ssh.ErrHostKeyMismatch
+		if errors.As(err, &mismatch) {
+			return models.ServerStatsResponse{}, &serverStatsFetchError{kind: serverStatsFailureHostKey, err: err}
+		}
+		return models.ServerStatsResponse{}, &serverStatsFetchError{kind: serverStatsFailureConnect, err: err}
+	}
+
+	out, _, code, err := client.RunCommand(ctx, serverStatsCommand)
+	if errors.Is(err, ssh.ErrProviderAbsent) {
+		return models.ServerStatsResponse{}, &serverStatsFetchError{kind: serverStatsFailureProviderAbsent, err: err}
+	}
+	if err != nil || code != 0 {
+		if err == nil {
+			err = fmt.Errorf("stats command exited with code %d", code)
+		}
+		return models.ServerStatsResponse{}, &serverStatsFetchError{kind: serverStatsFailureCollect, err: err}
+	}
+
+	stats, err := parseCombinedStats(out)
+	if err != nil {
+		return models.ServerStatsResponse{}, &serverStatsFetchError{kind: serverStatsFailureMalformed, err: err}
+	}
+	return stats, nil
+}
+
+func (h *Handlers) writeServerStatsRead(w http.ResponseWriter, read serverStatsRead) {
+	resp := read.sample
+	resp.Status = models.ServerStatsStatusFresh
+	if read.stale {
+		resp.Status = models.ServerStatsStatusStale
+	}
+	resp.Stale = read.stale
+	resp.MeasuredAt = read.capturedAt.UTC().Format(time.RFC3339)
+	resp.AgeSeconds = int64(read.age / time.Second)
+	resp.TTLSeconds = int64(read.ttl / time.Second)
+	h.JSON(w, http.StatusOK, resp)
+}
+
+func (h *Handlers) writeServerStatsLive(w http.ResponseWriter, live serverStatsLive) {
+	resp := live.sample
+	resp.Status = models.ServerStatsStatusFresh
+	resp.Stale = false
+	resp.MeasuredAt = live.capturedAt.UTC().Format(time.RFC3339)
+	resp.AgeSeconds = 0
+	// An explicit live refresh is not retained, so it has no cache window.
+	resp.TTLSeconds = 0
+	h.JSON(w, http.StatusOK, resp)
+}
+
+func (h *Handlers) writeServerStatsError(w http.ResponseWriter, serverID int64, err error) {
+	var fetchErr *serverStatsFetchError
+	if errors.As(err, &fetchErr) {
+		switch fetchErr.kind {
+		case serverStatsFailureProviderAbsent:
+			h.invalidateServerStats(serverID)
+			h.serverNotMeasured(w)
+			return
+		case serverStatsFailureHostKey:
+			// A host identity mismatch retires any predecessor sample so the old
+			// host's telemetry cannot be served as stale for the new identity.
+			h.invalidateServerStats(serverID)
+			h.writeServerStatsUnavailable(w, http.StatusBadRequest, "connection_failed", "SSH connection failed")
+			return
+		case serverStatsFailureConnect:
+			h.writeServerStatsUnavailable(w, http.StatusBadRequest, "connection_failed", "SSH connection failed")
+			return
+		case serverStatsFailureMalformed:
+			h.writeServerStatsUnavailable(w, http.StatusBadGateway, "stats_failed", "Malformed server statistics output")
+			return
+		case serverStatsFailureCollect:
+			h.writeServerStatsUnavailable(w, http.StatusBadGateway, "stats_failed", "Failed to collect server statistics")
+			return
+		}
+	}
+	if errors.Is(err, ssh.ErrProviderAbsent) {
+		h.invalidateServerStats(serverID)
+		h.serverNotMeasured(w)
+		return
+	}
+	h.writeServerStatsUnavailable(w, http.StatusBadGateway, "stats_failed", "Failed to collect server statistics")
+}
+
+// writeServerStatsUnavailable keeps the endpoint's existing error envelope and
+// HTTP status while naming the unavailable state explicitly, so a client can
+// distinguish it from a stale sample or a provider-absent not-measured answer.
+func (h *Handlers) writeServerStatsUnavailable(w http.ResponseWriter, statusCode int, errCode, detail string) {
+	h.JSON(w, statusCode, map[string]any{
+		"error":      errCode,
+		"detail":     detail,
+		"status":     models.ServerStatsStatusUnavailable,
+		"checked_at": h.statsCache().now().UTC().Format(time.RFC3339),
+	})
+}
