@@ -1,10 +1,9 @@
 """Host-side fixtures for the panel-management process suites.
 
-Every helper acts on the disposable lifecycle runner (also the managed host)
-through passwordless sudo, planting faults on the host so the panel's own
-SSH/Docker path produces the behaviour under test. Every mutation records its
-before-state before an effective change and restores even when setup fails; a
-restore that cannot prove the original state raises instead of returning.
+Helpers act on the disposable lifecycle runner (also the managed host) through
+passwordless sudo, planting host faults the panel's own SSH/Docker path turns
+into behaviour under test. Mutations record their before-state and restore even
+on setup failure; an unprovable restore raises instead of returning.
 """
 
 from __future__ import annotations
@@ -23,8 +22,7 @@ TELEMT_CLI_PATH = "/usr/local/bin/mtproxyl"
 TELEMT_SETTINGS_PATH = "/opt/mtproxyl/settings.conf"
 TELEMT_INSTALL_PORT = "443"
 
-# The AWG container names the panel accepts; the live name is resolved from the
-# host instead of assuming which of them an installation created.
+# The AWG container names the panel accepts; the live one is resolved from the host.
 AWG_CONTAINER_NAMES = ("amnezia-awg2", "amnezia-awg", "amnezia-awg-legacy")
 AWG_BINARIES = ("awg-quick", "awg")
 HIDDEN_SUFFIX = ".e2e-hidden"
@@ -162,10 +160,9 @@ def telemt_version_evidence(cli_path: str = TELEMT_CLI_PATH) -> Dict[str, Any]:
 
 
 def disable_telemt_cli(cli_path: str = TELEMT_CLI_PATH) -> int:
-    """Make the CLI target non-executable without changing a symlink.
+    """Make the CLI referent non-executable without changing a symlink.
 
-    The resolved referent is recorded before chmod; a failed verification or
-    lost command ack restores the original mode, which is returned.
+    A failed verification or lost command ack restores the original mode.
     """
     path = _require_absolute_path(cli_path, "cli_path")
     if path in _DISABLED_CLI_MODES:
@@ -234,9 +231,7 @@ def _post_check(page: Any, base_url: str, csrf_token: str, server_id: int) -> Di
     result = api_post(page, url, {}, csrf_token)
     body = result.get("body")
     if result.get("status") != 200 or not isinstance(body, dict):
-        raise FixtureError(
-            f"POST /api/servers/{server_id}/check answered {result.get('status')}: {body!r}"
-        )
+        raise FixtureError(f"POST /api/servers/{server_id}/check answered {result.get('status')}: {body!r}")
     return body
 
 
@@ -248,9 +243,8 @@ def ensure_telemt_present(
 ) -> Dict[str, Any]:
     """Reuse a running MTProxyL or install an absent one through the panel.
 
-    An absent telemt is installed through ``POST /api/servers/{id}/install``
-    and ``/check`` is polled until running; stopped or unmeasured states fail
-    closed. Returns measured states, install status and CLI version evidence.
+    ``/check`` polls until running; stopped or unmeasured states fail closed.
+    Returns measured states, install status and CLI version evidence.
     """
     before = _post_check(page, base_url, csrf_token, server_id)
     require(
@@ -357,25 +351,33 @@ def _container_binary_path(container: str, binary: str) -> str:
     lines = proc.stdout.decode("utf-8", "replace").strip().splitlines()
     resolved = lines[0].strip() if lines else ""
     if proc.returncode != 0 or not resolved.startswith("/") or not _ABSOLUTE_PATH.match(resolved):
-        raise FixtureError(
-            f"cannot resolve {binary} inside container {container} (exit {proc.returncode})"
-        )
+        raise FixtureError(f"cannot resolve {binary} inside container {container} (exit {proc.returncode})")
     return resolved
 
 
+_PROBE_TAG = "e2e-container-probe"
+_PROBE_SCRIPT = (
+    'test {flag} "$1"; rc=$?; if [ "$rc" -gt 1 ]; then exit "$rc"; fi; '
+    'if [ "$rc" -eq 0 ]; then echo {tag}:present; else echo {tag}:absent; fi'
+)
+_PROBE_RESULTS = {f"{_PROBE_TAG}:present\n": True, f"{_PROBE_TAG}:absent\n": False}
+
+
 def _container_test(container: str, flag: str, path: str) -> bool:
-    proc = _sudo(
-        ["docker", "exec", container, "sh", "-c", f'test {flag} "$1"', "sh", path],
-        check=False,
-    )
-    return proc.returncode == 0
+    """Return an explicit probe verdict; a failed observation raises, never absence."""
+    script = _PROBE_SCRIPT.format(flag=flag, tag=_PROBE_TAG)
+    proc = _sudo(["docker", "exec", container, "sh", "-c", script, "sh", path], check=False)
+    out, err = (proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace"))
+    if proc.returncode or err or out not in _PROBE_RESULTS:
+        raise FixtureError(f"probe {flag} {path} in {container}: exit {proc.returncode} {out!r} {err!r}")
+    return _PROBE_RESULTS[out]
 
 
 def hide_awg_binary(container: str, binary: str) -> str:
     """Move one AWG binary aside inside the disposable container.
 
-    Ownership of both paths is recorded before the move and stays pending until
-    the rename is proven settled; a path snapshot alone never releases it.
+    Ownership is recorded before the move and stays pending until the rename is
+    proven settled; a path snapshot alone never releases it.
     """
     if binary not in AWG_BINARIES:
         raise ValueError(f"binary must be one of {AWG_BINARIES}: {binary!r}")
@@ -413,9 +415,7 @@ def _reconcile_hidden_awg(container: str, binary: str) -> None:
     visible_ok = _container_test(container, "-x", visible)
     hidden_ok = _container_test(container, "-f", hidden)
     if visible_ok == hidden_ok:
-        raise FixtureError(
-            f"cannot reconcile {binary} in {container}: visible={visible_ok}, hidden={hidden_ok}"
-        )
+        raise FixtureError(f"cannot reconcile {binary} in {container}: visible={visible_ok}, hidden={hidden_ok}")
     if not hidden_ok:
         if pending or not _awg_restored(container, binary, visible, hidden):
             raise FixtureError(

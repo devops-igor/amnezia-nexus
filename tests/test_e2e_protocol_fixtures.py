@@ -129,14 +129,18 @@ class FakeHost:
                     return self._result(argv)
             return self._result(argv, rc=1)
         if script.startswith("test "):
+            if f"{protocol_fixtures._PROBE_TAG}:" not in script:
+                return self._result(argv, rc=127)
             flag, target = script.split()[1], argv[7]
             extra = self.extra_paths.get(argv[2], set())
             if flag == "-x":
-                executable = target in binaries.values() and not target.endswith(".e2e-hidden")
-                return self._result(argv, rc=0 if executable else 1)
-            present = target in binaries.values() or target in extra
-            if flag in ("-e", "-f"):
-                return self._result(argv, rc=0 if present else 1)
+                passed = target in binaries.values() and not target.endswith(".e2e-hidden")
+            elif flag in ("-e", "-f"):
+                passed = target in binaries.values() or target in extra
+            else:
+                return self._result(argv, rc=2)
+            verdict = "present" if passed else "absent"
+            return self._result(argv, stdout=f"{protocol_fixtures._PROBE_TAG}:{verdict}\n".encode())
         return self._result(argv, rc=1)
 
 
@@ -369,7 +373,7 @@ def test_awg_hide_verification_failure_restores_binary(host: FakeHost, monkeypat
     failed = {"done": False}
 
     def hook(argv: List[str], original: Callable, kwargs: Dict[str, Any]) -> subprocess.CompletedProcess:
-        if argv[:2] == ["docker", "exec"] and argv[5] == 'test -f "$1"' and not failed["done"]:
+        if argv[:2] == ["docker", "exec"] and argv[5].startswith('test -f "$1"') and not failed["done"]:
             failed["done"] = True
             raise protocol_fixtures.HostCommandError("post-rename read-back unavailable")
         return original(argv, **kwargs)
