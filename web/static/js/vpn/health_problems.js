@@ -446,7 +446,10 @@ function vpnRenderActiveProblemsCards(status, context) {
         action.setAttribute('data-action', 'vpn-issue-inspect');
         action.setAttribute('data-issue-key', row.key);
         // The handler is also stored on the node so a test harness without a real
-        // event dispatcher can invoke exactly the code a click runs.
+        // event dispatcher can invoke exactly the code a click runs. Enter and
+        // Space are handled here so keyboard activation reaches the same action in
+        // every host, including JSDOM where native button keys do not synthesize
+        // a click.
         const inspectHandler = (function(captured) {
             return function(event) {
                 if (event && typeof event.preventDefault === 'function') event.preventDefault();
@@ -455,6 +458,10 @@ function vpnRenderActiveProblemsCards(status, context) {
         })(row);
         action._vpnIssueAction = inspectHandler;
         action.addEventListener('click', inspectHandler);
+        action.addEventListener('keydown', function(event) {
+            if (!event || (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar')) return;
+            inspectHandler(event);
+        });
         li.appendChild(action);
 
         problemListElem.appendChild(li);
