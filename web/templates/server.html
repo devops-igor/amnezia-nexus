@@ -87,6 +87,19 @@
         .nav-tab.active { text-decoration: underline; }
     }
 
+    /* Phone widths: the translated server action row (stats pill + check
+       button) and the five-item mobile bottom bar can exceed this page's
+       column. Let them wrap/shrink inside this page's own shell row instead
+       of widening the document, without changing other pages' controls. */
+    @media (max-width: 767px) {
+        #serverInfoCard #serverInfoActions { flex-wrap: wrap; min-inline-size: 0; max-inline-size: 100%; }
+        #serverInfoCard #serverStats { flex-wrap: wrap; min-inline-size: 0; max-inline-size: 100%; }
+        #serverInfoCard #serverStats .stat-pill { white-space: normal; overflow-wrap: anywhere; max-inline-size: 100%; }
+        #serverInfoCard #checkBtn { white-space: normal; max-inline-size: 100%; }
+        .mobile-bottom-bar .bottom-bar-link { min-inline-size: 0; padding-inline: 4px; }
+        .mobile-bottom-bar .bottom-bar-link span { overflow-wrap: anywhere; text-align: center; }
+    }
+
     /* A reader who has asked for less motion gets the state change at once: the
        fill, the shadow, the colour and the underline all arrive without a
        transition. The ordinary transition above stays for everyone else, and
@@ -137,7 +150,9 @@
     #vlessSniPanel { margin-block-end: var(--space-sm); padding: var(--space-sm); border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-input); font-size: 0.85rem; min-inline-size: 0; }
     #vlessSniPanel .sni-workflow-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-xs); margin-block-end: var(--space-xs); }
     #vlessSniPanel .sni-workflow-title { margin: 0; font-size: 0.95rem; color: var(--text-primary); overflow-wrap: anywhere; }
-    #vlessSniPanel .sni-workflow-catalog-link { overflow-wrap: anywhere; }
+    #vlessSniPanel .sni-workflow-catalog-link { overflow-wrap: anywhere; color: var(--text-secondary); }
+    #vlessSniPanel .sni-workflow-catalog-link:hover,
+    #vlessSniPanel .sni-workflow-catalog-link:focus-visible { color: var(--text-primary); text-decoration: underline; }
     #vlessSniPanel .sni-workflow-section { margin-block-start: var(--space-sm); min-inline-size: 0; }
     #vlessSniPanel .sni-workflow-subtitle { margin: 0 0 var(--space-xs); font-size: 0.85rem; color: var(--text-secondary); overflow-wrap: anywhere; }
     #vlessSniPanel .sni-workflow-meta { display: flex; flex-direction: column; gap: 2px; margin-block-end: var(--space-xs); }
@@ -172,7 +187,7 @@
 <a href="/" class="back-link">{{ _ "back_to_servers" }}</a>
 
 <!-- Server Info Header -->
-<div class="card" style="margin-bottom: var(--space-xl);">
+<div class="card" id="serverInfoCard" style="margin-bottom: var(--space-xl);">
     <div class="flex items-center justify-between" style="flex-wrap: wrap; gap: var(--space-md);">
         <div class="flex items-center gap-md">
             <div class="server-icon" style="width:56px; height:56px;"><svg class="icon" style="width:28px;height:28px;color:#fff;"><use href="#icon-server"></use></svg></div>
@@ -187,7 +202,7 @@
                 </div>
             </div>
         </div>
-        <div class="flex gap-sm items-center">
+        <div class="flex gap-sm items-center" id="serverInfoActions">
             <div class="flex gap-sm items-center" id="serverStats" style="display:none;"></div>
             <button class="btn btn-secondary btn-sm" onclick="checkServer()" id="checkBtn"><svg class="icon" id="checkIcon"><use href="#icon-refresh"></use></svg><span id="checkBtnText">{{ _ "server_check" }}</span><div class="spinner hidden" id="checkSpinner"></div></button>
         </div>

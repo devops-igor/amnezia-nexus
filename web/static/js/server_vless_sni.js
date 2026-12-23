@@ -221,6 +221,13 @@ function vlessSniClassify(report, nowMs) {
     return 'partial';
 }
 
+// One state table decides both the row selection gate and whether the
+// automatic workflow may show its positive outcome line for a derived report.
+function vlessSniStateSelectable(state) {
+    const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
+    return def.selectable === true;
+}
+
 function vlessSniMessage(state, report, detail) {
     const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
     if (!def.messageKey) return '';
@@ -279,10 +286,36 @@ function vlessSniEvidenceAttributes(result) {
     return parts.join(' · ');
 }
 
-function vlessSniAppendText(parent, className, text) {
+function vlessSniAppendText(parent, className, text, dir) {
     const el = document.createElement('div');
     el.className = className;
+    if (dir) el.setAttribute('dir', dir);
     el.textContent = text;
+    parent.appendChild(el);
+    return el;
+}
+
+// Localized prose stays in the document direction while the technical value
+// embedded in it is isolated left-to-right, so addresses, timestamps and
+// identifiers cannot reorder punctuation or neighbours in an RTL page.
+function vlessSniAppendIsolatedLiteral(parent, className, text, literal) {
+    const el = document.createElement('div');
+    el.className = className;
+    const source = String(text);
+    const value = String(literal || '');
+    const index = value === '' ? -1 : source.indexOf(value);
+    if (index === -1) {
+        el.textContent = source;
+    } else {
+        if (index > 0) el.appendChild(document.createTextNode(source.slice(0, index)));
+        const valueEl = document.createElement('span');
+        valueEl.setAttribute('dir', 'ltr');
+        valueEl.textContent = value;
+        el.appendChild(valueEl);
+        if (index + value.length < source.length) {
+            el.appendChild(document.createTextNode(source.slice(index + value.length)));
+        }
+    }
     parent.appendChild(el);
     return el;
 }
@@ -386,25 +419,25 @@ function vlessSniResultRow(result, selectable) {
     if (result.country || result.asn) {
         metaParts.push([result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · '));
     }
-    vlessSniAppendText(evidence, 'sni-scan-item-meta', metaParts.join(' · '));
+    vlessSniAppendText(evidence, 'sni-scan-item-meta', metaParts.join(' · '), 'ltr');
 
     const compat = vlessSniCompatDetails(result);
     if (compat) {
-        vlessSniAppendText(evidence, 'sni-scan-item-meta', compat);
+        vlessSniAppendText(evidence, 'sni-scan-item-meta', compat, 'ltr');
     }
     const classText = vlessSniCompatibilityText(result);
     if (classText) {
-        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-class', classText);
+        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-class', classText, 'ltr');
     }
     const attributes = vlessSniEvidenceAttributes(result);
     if (attributes) {
-        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-attributes', attributes);
+        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-attributes', attributes, 'ltr');
     }
     const observations = (result && Array.isArray(result.addresses)) ? result.addresses : [];
     observations.forEach(function(observation) {
         const line = vlessSniAddressLine(observation);
         if (!line) return;
-        const el = vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-address', line);
+        const el = vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-address', line, 'ltr');
         el.dataset.address = String((observation && observation.address) || '');
         el.dataset.status = String((observation && observation.status) || '');
     });
@@ -413,7 +446,7 @@ function vlessSniResultRow(result, selectable) {
     // an accepted one.
     const reason = (typeof result.reason === 'string') ? result.reason : '';
     if (reason) {
-        vlessSniAppendText(evidence, 'sni-scan-item-reason', reason);
+        vlessSniAppendText(evidence, 'sni-scan-item-reason', reason, 'ltr');
     }
     // Technical evidence stays available on demand: the compact row keeps the
     // hostname, compatibility badge and explicit action only.
@@ -455,6 +488,7 @@ function vlessSniRenderMeta(metaEl, report) {
         timeItem.className = 'sni-scan-meta-item';
         timeItem.appendChild(document.createTextNode(vlessSniLabel('policy_client_field_evaluated') + ': '));
         const timeEl = document.createElement('time');
+        timeEl.setAttribute('dir', 'ltr');
         timeEl.textContent = vlessSniLabel('container_status_unknown');
         if (hasScannedAt) {
             timeEl.setAttribute('datetime', report.scanned_at);
@@ -468,13 +502,15 @@ function vlessSniRenderMeta(metaEl, report) {
     }
 
     if (report.server_ip) {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('gigahost_status_address') + ': ' + report.server_ip);
+        vlessSniAppendIsolatedLiteral(metaEl, 'sni-scan-meta-item',
+            vlessSniLabel('gigahost_status_address') + ': ' + report.server_ip, report.server_ip);
     }
     if (report.server_country || report.server_asn) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_geo_note'));
     }
     if (typeof report.engine_profile === 'string' && report.engine_profile !== '') {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_profile_label', { value: report.engine_profile }));
+        vlessSniAppendIsolatedLiteral(metaEl, 'sni-scan-meta-item',
+            vlessSniLabel('sni_scan_profile_label', { value: report.engine_profile }), report.engine_profile);
     }
     if (report.warning) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('vpn_fwd_warning') + ': ' + report.warning);

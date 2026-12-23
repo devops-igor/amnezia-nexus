@@ -44,27 +44,31 @@ func sniWorkflowTemplateFuncs(admin bool, english map[string]string) template.Fu
 	})
 }
 
-func sniWorkflowEnglish(t *testing.T) map[string]string {
+func sniWorkflowDictionary(t *testing.T, locale string) map[string]string {
 	t.Helper()
 	transFS, err := GetTranslationsSubFS()
 	if err != nil {
 		t.Fatalf("GetTranslationsSubFS: %v", err)
 	}
-	raw, err := fs.ReadFile(transFS, "en.json")
+	raw, err := fs.ReadFile(transFS, locale+".json")
 	if err != nil {
-		t.Fatalf("read en.json: %v", err)
+		t.Fatalf("read %s.json: %v", locale, err)
 	}
 	var dict map[string]string
 	if err := json.Unmarshal(raw, &dict); err != nil {
-		t.Fatalf("parse en.json: %v", err)
+		t.Fatalf("parse %s.json: %v", locale, err)
 	}
 	return dict
 }
 
-func renderServerSniBlock(t *testing.T, admin bool, block string) string {
+func sniWorkflowEnglish(t *testing.T) map[string]string {
 	t.Helper()
-	english := sniWorkflowEnglish(t)
-	tmpl, err := template.New("server.html").Funcs(sniWorkflowTemplateFuncs(admin, english)).ParseFS(TemplatesFS, "templates/server.html")
+	return sniWorkflowDictionary(t, "en")
+}
+
+func renderServerSniBlockForDictionary(t *testing.T, admin bool, block string, dict map[string]string) string {
+	t.Helper()
+	tmpl, err := template.New("server.html").Funcs(sniWorkflowTemplateFuncs(admin, dict)).ParseFS(TemplatesFS, "templates/server.html")
 	if err != nil {
 		t.Fatalf("parse server.html: %v", err)
 	}
@@ -81,6 +85,11 @@ func renderServerSniBlock(t *testing.T, admin bool, block string) string {
 		t.Fatalf("execute server.html block %q: %v", block, err)
 	}
 	return buf.String()
+}
+
+func renderServerSniBlock(t *testing.T, admin bool, block string) string {
+	t.Helper()
+	return renderServerSniBlockForDictionary(t, admin, block, sniWorkflowEnglish(t))
 }
 
 func readStaticForSNIWorkflow(t *testing.T, name string) string {
@@ -475,9 +484,15 @@ func TestSNIAutoLocaleKeysCoverAllLocales(t *testing.T) {
 
 func runSNIWorkflowScript(t *testing.T, body, marker string) {
 	t.Helper()
+	runSNIWorkflowScriptForLocale(t, "en", body, marker)
+}
+
+func runSNIWorkflowScriptForLocale(t *testing.T, locale, body, marker string) {
+	t.Helper()
 	nodePath := requireJSDOMForEditorRoundTrip(t)
-	adminMarkup := renderServerSniBlock(t, true, "content")
-	adminScripts := renderServerSniBlock(t, true, "scripts")
+	dict := sniWorkflowDictionary(t, locale)
+	adminMarkup := renderServerSniBlockForDictionary(t, true, "content", dict)
+	adminScripts := renderServerSniBlockForDictionary(t, true, "scripts", dict)
 	bootstrapMatch := serverSniBootstrapScriptRe.FindStringSubmatch(adminScripts)
 	if len(bootstrapMatch) != 2 {
 		t.Fatalf("rendered server scripts block has no telemetry/SERVER_ID bootstrap: %s", adminScripts)
@@ -492,18 +507,6 @@ func runSNIWorkflowScript(t *testing.T, body, marker string) {
 	vlessJS := readStaticForSNIWorkflow(t, "static/js/server_vless_sni.js")
 	actionsJS := readStaticForSNIWorkflow(t, "static/js/server_actions.js")
 	workflowJS := readStaticForSNIWorkflow(t, "static/js/server_sni_workflow.js")
-	transFS, err := GetTranslationsSubFS()
-	if err != nil {
-		t.Fatalf("GetTranslationsSubFS: %v", err)
-	}
-	enRaw, err := fs.ReadFile(transFS, "en.json")
-	if err != nil {
-		t.Fatalf("read en.json: %v", err)
-	}
-	var enDict map[string]string
-	if err := json.Unmarshal(enRaw, &enDict); err != nil {
-		t.Fatalf("parse en.json: %v", err)
-	}
 	encode := func(value string) string {
 		encoded, marshalErr := json.Marshal(value)
 		if marshalErr != nil {
@@ -511,15 +514,21 @@ func runSNIWorkflowScript(t *testing.T, body, marker string) {
 		}
 		return string(encoded)
 	}
-	enJSON, err := json.Marshal(enDict)
+	dictJSON, err := json.Marshal(dict)
 	if err != nil {
-		t.Fatalf("marshal en dictionary: %v", err)
+		t.Fatalf("marshal %s dictionary: %v", locale, err)
+	}
+	dir := ""
+	if locale == "fa" {
+		dir = "rtl"
 	}
 
 	var sb strings.Builder
 	sb.WriteString(jsdomBootstrapSnippet)
-	sb.WriteString("\nconst markupRaw = " + encode(adminMarkup) + ";\n")
-	sb.WriteString("const enDictRaw = " + string(enJSON) + ";\n")
+	sb.WriteString("\nconst docLangRaw = " + encode(locale) + ";\n")
+	sb.WriteString("const docDirRaw = " + encode(dir) + ";\n")
+	sb.WriteString("const markupRaw = " + encode(adminMarkup) + ";\n")
+	sb.WriteString("const enDictRaw = " + string(dictJSON) + ";\n")
 	sb.WriteString("const apiJs = " + encode(apiJS) + ";\n")
 	sb.WriteString("const vlessJs = " + encode(vlessJS) + ";\n")
 	sb.WriteString("const actionsJs = " + encode(actionsJS) + ";\n")

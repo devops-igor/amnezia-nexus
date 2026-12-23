@@ -553,8 +553,21 @@
         setError('');
         setRetryVisible(false);
         setHidden(byId('vlessSniScanBlock'), false);
-        if (typeof root.presentVlessSniReport === 'function') root.presentVlessSniReport(composed);
-        setStatus(translate('sni_auto_found', { count: res.recommended.length, checked: runState.checked }));
+        // The renderer derives the dialog state from the composed report.
+        // Only a selectable state keeps the positive outcome line; for a
+        // non-selectable report (stale, unavailable, inconclusive, ...) the
+        // derived state message in #vlessScanStatus is the single status.
+        var derivedState = typeof root.presentVlessSniReport === 'function'
+            ? root.presentVlessSniReport(composed)
+            : 'unavailable';
+        var selectable = typeof root.vlessSniStateSelectable === 'function'
+            ? root.vlessSniStateSelectable(derivedState)
+            : false;
+        if (selectable) {
+            setStatus(translate('sni_auto_found', { count: res.recommended.length, checked: runState.checked }));
+        } else {
+            setStatus('');
+        }
         settle('ready');
     }
 
