@@ -38,7 +38,7 @@ VERSION_PROBE_TIMEOUT_SECONDS = 15
 _ABSOLUTE_PATH = re.compile(r"^/[A-Za-z0-9_./+-]+$")
 
 _DISABLED_CLI_MODES: Dict[str, Tuple[str, int]] = {}
-_HIDDEN_AWG_BINARIES: Dict[Tuple[str, str], Tuple[str, str]] = {}
+_HIDDEN_AWG_BINARIES: Dict[Tuple[str, str], Tuple[str, str, bool]] = {}
 
 
 class FixtureError(RuntimeError):
@@ -374,10 +374,8 @@ def _container_test(container: str, flag: str, path: str) -> bool:
 def hide_awg_binary(container: str, binary: str) -> str:
     """Move one AWG binary aside inside the disposable container.
 
-    The binary is renamed in the same directory, so only the command
-    disappears. Ownership of both paths is recorded before the move and a
-    failed or lost command is reconciled against both names.
-    Returns the hidden path, which :func:`restore_awg_binary` restores.
+    Ownership of both paths is recorded before the move and stays pending until
+    the rename is proven settled; a path snapshot alone never releases it.
     """
     if binary not in AWG_BINARIES:
         raise ValueError(f"binary must be one of {AWG_BINARIES}: {binary!r}")
@@ -389,13 +387,14 @@ def hide_awg_binary(container: str, binary: str) -> str:
     hidden = visible + HIDDEN_SUFFIX
     if _container_test(container, "-e", hidden):
         raise FixtureError(f"refusing to overwrite existing path {hidden} in {container}")
-    _HIDDEN_AWG_BINARIES[key] = (visible, hidden)
+    _HIDDEN_AWG_BINARIES[key] = (visible, hidden, True)
     try:
         _sudo(["docker", "exec", container, "sh", "-c", 'mv "$1" "$2"', "sh", visible, hidden])
         if _container_test(container, "-x", visible):
             raise FixtureError(f"{visible} is still executable after hiding")
         if not _container_test(container, "-f", hidden):
             raise FixtureError(f"hidden binary {hidden} is missing inside container {container}")
+        _HIDDEN_AWG_BINARIES[key] = (visible, hidden, False)
     except BaseException as exc:
         cleanup = _cleanup_failure(lambda: _reconcile_hidden_awg(container, binary))
         if cleanup is not None:
@@ -405,28 +404,27 @@ def hide_awg_binary(container: str, binary: str) -> str:
 
 
 def _reconcile_hidden_awg(container: str, binary: str) -> None:
-    """Restore or release a pre-registered hide after checking both paths."""
+    """Settle a dispatched hide against both paths; never clear on a snapshot."""
     key = (container, binary)
     owned = _HIDDEN_AWG_BINARIES.get(key)
     if owned is None:
         return
-    visible, hidden = owned
+    visible, hidden, pending = owned
     visible_ok = _container_test(container, "-x", visible)
     hidden_ok = _container_test(container, "-f", hidden)
-    if visible_ok and not hidden_ok:
-        del _HIDDEN_AWG_BINARIES[key]
-        return
-    if visible_ok or not hidden_ok:
+    if visible_ok == hidden_ok:
         raise FixtureError(
             f"cannot reconcile {binary} in {container}: visible={visible_ok}, hidden={hidden_ok}"
         )
-    _sudo(["docker", "exec", container, "sh", "-c", 'mv "$1" "$2"', "sh", hidden, visible])
-    if not _container_test(container, "-x", visible) or _container_test(container, "-f", hidden):
-        raise FixtureError(f"{binary} in {container} is not restored at {visible}")
-    resolved = _container_binary_path(container, binary)
-    if resolved != visible:
-        raise FixtureError(f"{binary} in {container} resolves to {resolved} after restore, expected {visible}")
-    del _HIDDEN_AWG_BINARIES[key]
+    if not hidden_ok:
+        if pending or not _awg_restored(container, binary, visible, hidden):
+            raise FixtureError(
+                f"cannot reconcile {binary} in {container}: hide effect unsettled; ownership retained"
+            )
+        del _HIDDEN_AWG_BINARIES[key]
+        return
+    _HIDDEN_AWG_BINARIES[key] = (visible, hidden, False)
+    restore_awg_binary(container, binary)
 
 
 def _awg_restored(container: str, binary: str, visible: str, hidden: str) -> bool:
@@ -448,7 +446,9 @@ def restore_awg_binary(container: str, binary: str) -> None:
     owned = _HIDDEN_AWG_BINARIES.get(key)
     if owned is None:
         raise FixtureError(f"{binary} in {container} is not hidden by this fixture")
-    visible, hidden = owned
+    visible, hidden, pending = owned
+    if pending:
+        return _reconcile_hidden_awg(container, binary)
     try:
         _sudo(["docker", "exec", container, "sh", "-c", 'mv "$1" "$2"', "sh", hidden, visible])
     except HostCommandError as exc:
