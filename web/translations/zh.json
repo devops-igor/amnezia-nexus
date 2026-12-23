@@ -1292,5 +1292,6 @@
   "sni_auto_reason_partial": "证据不完整",
   "sni_auto_reason_unknown": "证据不确定",
   "sni_auto_reason_disallowed": "目标地址不允许",
-  "sni_auto_reason_canceled": "已取消"
+  "sni_auto_reason_canceled": "已取消",
+  "sni_details_toggle": "详情"
 }

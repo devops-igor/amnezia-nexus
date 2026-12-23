@@ -449,8 +449,7 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'complete', 'the zero-duration candidate is compatible');
-    assert(statusEl.textContent.indexOf('1 compatible, 0 rejected, 0 inconclusive') !== -1,
-        'the zero-duration compatible candidate must be counted as compatible');
+    assert.strictEqual(statusEl.textContent, '', 'the complete result carries no duplicate counts sentence');
     const row = rowFor('zero.example.net');
     assert(row, 'the zero-duration candidate must be listed');
     assert.strictEqual(row.dataset.resultClass, 'compatible', 'the zero-duration candidate is compatible');

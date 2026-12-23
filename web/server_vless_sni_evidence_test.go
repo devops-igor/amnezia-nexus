@@ -456,8 +456,8 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
     assert.strictEqual(input.value, 'manual.example.com', 'a new scan must not replace a manually typed target');
     assert.strictEqual(rowFor('ok-two.example.net').dataset.selected, 'false', 'a previously chosen target must not be re-applied silently');
     assert.strictEqual(region.dataset.state, 'complete', 'both compatible candidates is the complete state');
-    assert(statusEl.textContent.indexOf('2 compatible, 0 rejected, 0 inconclusive') !== -1, 'complete must say every candidate is compatible');
-    assert(statusEl.textContent.indexOf('MISSING:') === -1, 'every complete message key must resolve');
+    assert.strictEqual(statusEl.textContent, '', 'the complete result carries its single outcome line, not the counts sentence');
+    assert.strictEqual(statusEl.textContent.indexOf('MISSING:'), -1);
 
     // Selecting another candidate from the new scan is still explicit.
     rowFor('ok-three.example.net').querySelector('button[data-sni-select]').click();
@@ -750,6 +750,7 @@ var vlessSniLocaleKeys = []string{
 	"sni_catalog_attribution_label",
 	"sni_auto_failures_heading",
 	"sni_auto_recommended_heading",
+	"sni_details_toggle",
 }
 
 // vlessSniReusedKeys names the existing labels the dialog reuses instead of

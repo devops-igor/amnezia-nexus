@@ -23,7 +23,7 @@ func TestVlessSniScanDialogUsesExplicitOutcomes(t *testing.T) {
         ['no-compatible-target', 'all_rejected', [rejected], 0, '0 compatible, 1 rejected, 0 inconclusive'],
         ['unavailable', 'unavailable', [], 0, 'No measurement'],
         ['partial', 'partial', [good, rejected, inconclusive], 1, '1 compatible, 1 rejected, 1 inconclusive'],
-        ['measured', 'complete', [good], 1, '1 compatible, 0 rejected, 0 inconclusive'],
+        ['measured', 'complete', [good], 1, ''],
     ];
     for (const [outcome, state, results, offers, text] of cases) {
         resetScan();
@@ -31,7 +31,11 @@ func TestVlessSniScanDialogUsesExplicitOutcomes(t *testing.T) {
         pendingImpl = () => Promise.resolve(jsonResponse(200, { ...sshReport(results), outcome }));
         await w.scanRealitySNI();
         assert.strictEqual(region.dataset.state, state, 'wrong state for ' + outcome);
-        assert(statusEl.textContent.includes(text), 'wrong label for ' + outcome + ': ' + statusEl.textContent);
+        if (text) {
+            assert(statusEl.textContent.includes(text), 'wrong label for ' + outcome + ': ' + statusEl.textContent);
+        } else {
+            assert.strictEqual(statusEl.textContent, '', 'the complete result carries no duplicate counts sentence');
+        }
         assert.strictEqual(useButtons().length, offers, 'wrong selection ability for ' + outcome);
         assert.strictEqual(input.value, 'typed.example.com', 'the scan must not replace the target');
     }

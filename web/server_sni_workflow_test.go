@@ -124,6 +124,7 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 		"vlessSniBatchSection", "vlessSniBatchesHeading", "vlessSniFailureSummary", "vlessSniBatchLog",
 		"vlessSniScanBlock", "vlessSniRecommendedHeading",
 		"vlessScanRegion", "vlessScanStatus", "vlessScanMeta", "vlessScanActions", "vlessScanResults",
+		"vlessSniSnapshotCompact", "vlessSniDetails", "vlessSniDetailsSummary", "vlessSniDetailsBody",
 	}
 	for _, id := range requiredAdminIDs {
 		if !strings.Contains(adminContent, `id="`+id+`"`) {
@@ -312,6 +313,7 @@ var sniAutoLocaleKeys = []string{
 	"sni_auto_reason_unknown",
 	"sni_auto_reason_disallowed",
 	"sni_auto_reason_canceled",
+	"sni_details_toggle",
 }
 
 var sniAutoEnglishCopy = map[string]string{
@@ -339,6 +341,7 @@ var sniAutoEnglishCopy = map[string]string{
 	"sni_auto_reason_canceled":           "Canceled",
 	"sni_catalog_reference_notice":       "Reference data only. Find Best SNIs automatically probes random candidates from the retained CrUX list for this server's country; searching or viewing catalog entries never contacts an origin or starts a probe.",
 	"sni_server_panel_load_failed":       "Could not load the server's country and CrUX snapshot.",
+	"sni_details_toggle":                 "Details",
 }
 
 var sniAutoReasonKeys = []string{

@@ -122,6 +122,7 @@ const VLESS_SNI_STATES = {
 // States whose message states the compatible, rejected and inconclusive counts.
 const VLESS_SNI_COUNT_STATES = ['partial', 'complete', 'all_rejected', 'inconclusive'];
 
+let vlessSniDomainIdSeq = 0;
 let vlessSniState = 'idle';
 let vlessSniReport = null;
 let vlessSniSelected = '';
@@ -223,6 +224,9 @@ function vlessSniClassify(report, nowMs) {
 function vlessSniMessage(state, report, detail) {
     const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
     if (!def.messageKey) return '';
+    // The complete result's single outcome line carries the explicit-choice
+    // rule; repeating the counts sentence here would duplicate it.
+    if (state === 'complete') return '';
     if (VLESS_SNI_COUNT_STATES.indexOf(state) !== -1) {
         const counts = vlessSniResultCounts(report);
         const summary = vlessSniLabel(def.messageKey, {
@@ -342,21 +346,14 @@ function vlessSniResultRow(result, selectable) {
     head.className = 'sni-scan-item-head';
     const name = document.createElement('strong');
     name.textContent = domain;
+    vlessSniDomainIdSeq += 1;
+    name.id = 'vlessSniCandidateDomain' + vlessSniDomainIdSeq;
     head.appendChild(name);
 
     const badge = document.createElement('span');
     badge.className = 'badge ' + badgeClass;
     badge.textContent = vlessSniLabel(classMeta.labelKey);
     head.appendChild(badge);
-
-    // The scanner's own recommendation marker, shown as an explicit badge
-    // without changing ranking or selection.
-    if (result && result.recommended === true) {
-        const recommendedBadge = document.createElement('span');
-        recommendedBadge.className = 'badge badge-info sni-scan-recommended';
-        recommendedBadge.textContent = vlessSniLabel('recommended');
-        head.appendChild(recommendedBadge);
-    }
 
     const usable = vlessSniResultUsable(result);
     if (selectable && usable) {
@@ -371,10 +368,8 @@ function vlessSniResultRow(result, selectable) {
     }
     li.appendChild(head);
 
-    // Observed duration, or "Not measured" when no handshake completed. The
-    // bounded observation median is preferred when present; older single-sample
-    // reports still show rtt_ms. A completed handshake that rounded to 0 ms is
-    // still an observed 0 ms.
+    const evidence = document.createElement('div');
+    evidence.className = 'sni-candidate-details-body';
     const observedDuration = (typeof result.median_ms === 'number' && Number.isFinite(result.median_ms))
         ? result.median_ms
         : ((typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms)) ? result.rtt_ms : null);
@@ -391,25 +386,25 @@ function vlessSniResultRow(result, selectable) {
     if (result.country || result.asn) {
         metaParts.push([result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · '));
     }
-    vlessSniAppendText(li, 'sni-scan-item-meta', metaParts.join(' · '));
+    vlessSniAppendText(evidence, 'sni-scan-item-meta', metaParts.join(' · '));
 
     const compat = vlessSniCompatDetails(result);
     if (compat) {
-        vlessSniAppendText(li, 'sni-scan-item-meta', compat);
+        vlessSniAppendText(evidence, 'sni-scan-item-meta', compat);
     }
     const classText = vlessSniCompatibilityText(result);
     if (classText) {
-        vlessSniAppendText(li, 'sni-scan-item-meta sni-scan-class', classText);
+        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-class', classText);
     }
     const attributes = vlessSniEvidenceAttributes(result);
     if (attributes) {
-        vlessSniAppendText(li, 'sni-scan-item-meta sni-scan-attributes', attributes);
+        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-attributes', attributes);
     }
     const observations = (result && Array.isArray(result.addresses)) ? result.addresses : [];
     observations.forEach(function(observation) {
         const line = vlessSniAddressLine(observation);
         if (!line) return;
-        const el = vlessSniAppendText(li, 'sni-scan-item-meta sni-scan-address', line);
+        const el = vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-address', line);
         el.dataset.address = String((observation && observation.address) || '');
         el.dataset.status = String((observation && observation.status) || '');
     });
@@ -418,7 +413,20 @@ function vlessSniResultRow(result, selectable) {
     // an accepted one.
     const reason = (typeof result.reason === 'string') ? result.reason : '';
     if (reason) {
-        vlessSniAppendText(li, 'sni-scan-item-reason', reason);
+        vlessSniAppendText(evidence, 'sni-scan-item-reason', reason);
+    }
+    // Technical evidence stays available on demand: the compact row keeps the
+    // hostname, compatibility badge and explicit action only.
+    if (evidence.childNodes.length > 0) {
+        const detailsEl = document.createElement('details');
+        detailsEl.className = 'sni-candidate-details';
+        const summaryEl = document.createElement('summary');
+        summaryEl.className = 'sni-candidate-details-summary';
+        summaryEl.textContent = vlessSniLabel('sni_details_toggle');
+        summaryEl.setAttribute('aria-describedby', name.id);
+        detailsEl.appendChild(summaryEl);
+        detailsEl.appendChild(evidence);
+        li.appendChild(detailsEl);
     }
     return li;
 }
@@ -534,11 +542,7 @@ function vlessSniRender(state, options) {
     region.dataset.state = state;
 
     const report = opts.report || null;
-    if (statusEl) {
-        let message = vlessSniMessage(state, report, opts.detail);
-        if (opts.announcement) message = message ? message + ' ' + opts.announcement : opts.announcement;
-        statusEl.textContent = message;
-    }
+    if (statusEl) statusEl.textContent = vlessSniStatusMessage(state, report, opts.detail, opts.announcement);
     if (metaEl) vlessSniRenderMeta(metaEl, report);
     if (actionsEl) vlessSniRenderActions(actionsEl, state);
     if (resultsEl) {
@@ -547,6 +551,50 @@ function vlessSniRender(state, options) {
             resultsEl.appendChild(vlessSniResultRow(result, def.selectable));
         });
     }
+    // A selection that could not be applied in place (for example because the
+    // evidence aged out and the state changed) keeps focus on the chosen
+    // control when present, otherwise on the panel title rather than nowhere.
+    if (opts.focusSelected) {
+        const selectedBtn = resultsEl
+            ? resultsEl.querySelector('button[data-sni-select][aria-pressed="true"]')
+            : null;
+        if (selectedBtn) {
+            selectedBtn.focus();
+        } else {
+            const title = vlessSniEl('vlessSniPanelTitle');
+            if (title && typeof title.focus === 'function') title.focus();
+        }
+    }
+}
+
+// The result status message plus an optional selection announcement, so the
+// rendered status and an in-place selection announcement come from one source.
+function vlessSniStatusMessage(state, report, detail, announcement) {
+    let message = vlessSniMessage(state, report, detail);
+    if (announcement) message = message ? message + ' ' + announcement : announcement;
+    return message;
+}
+
+// Update the existing rows and buttons without replacing them: selection must
+// not close an expanded Details control or move focus away from the clicked
+// target. Returns false when no result row is mounted to update.
+function vlessSniUpdateRowSelection() {
+    const resultsEl = vlessSniEl('vlessScanResults');
+    if (!resultsEl) return false;
+    const rowEls = resultsEl.querySelectorAll('li.sni-scan-item');
+    if (!rowEls.length) return false;
+    Array.prototype.forEach.call(rowEls, function(li) {
+        const selected = vlessSniSelected !== '' && li.dataset.domain === vlessSniSelected;
+        li.dataset.selected = selected ? 'true' : 'false';
+        const btn = li.querySelector('button[data-sni-select]');
+        if (btn) btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+    });
+    return true;
+}
+
+function vlessSniSetStatus(state, report, detail, announcement) {
+    const statusEl = vlessSniEl('vlessScanStatus');
+    if (statusEl) statusEl.textContent = vlessSniStatusMessage(state, report, detail, announcement);
 }
 
 /**
@@ -559,7 +607,7 @@ function selectVlessSniCandidate(domain) {
     const freshState = vlessSniClassify(vlessSniReport, Date.now());
     const def = VLESS_SNI_STATES[freshState];
     if (!def || !def.selectable) {
-        vlessSniRender(freshState, { report: vlessSniReport });
+        vlessSniRender(freshState, { report: vlessSniReport, focusSelected: true });
         return false;
     }
     const target = vlessSniResults(vlessSniReport).find(function(r) {
@@ -570,9 +618,17 @@ function selectVlessSniCandidate(domain) {
     if (input) input.value = domain;
     vlessSniSelected = domain;
     vlessSniTargetChosen = domain;
+    const announcement = vlessSniLabel('sni_scan_selected_announcement', { domain: domain });
+    // Prefer updating the rendered rows in place so an open candidate/panel
+    // Details control stays open and the clicked button keeps focus.
+    if (freshState === vlessSniState && vlessSniUpdateRowSelection()) {
+        vlessSniSetStatus(freshState, vlessSniReport, '', announcement);
+        return true;
+    }
     vlessSniRender(freshState, {
         report: vlessSniReport,
-        announcement: vlessSniLabel('sni_scan_selected_announcement', { domain: domain }),
+        announcement: announcement,
+        focusSelected: true,
     });
     return true;
 }
@@ -585,7 +641,13 @@ function onVlessSniInputChanged() {
     vlessSniTargetChosen = value;
     if (vlessSniSelected && value !== vlessSniSelected) {
         vlessSniSelected = '';
-        if (vlessSniReport) vlessSniRender(vlessSniState, { report: vlessSniReport });
+        if (vlessSniReport) {
+            if (vlessSniUpdateRowSelection()) {
+                vlessSniSetStatus(vlessSniState, vlessSniReport, '', '');
+            } else {
+                vlessSniRender(vlessSniState, { report: vlessSniReport });
+            }
+        }
     }
 }
 
