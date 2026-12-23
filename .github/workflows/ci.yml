@@ -485,6 +485,8 @@ jobs:
             tests/test_e2e_add_client_failure.py \
             tests/test_e2e_probe_visibility.py \
             tests/test_e2e_protocol_state.py \
+            tests/test_e2e_protocol_fixtures.py \
+            tests/test_e2e_protocol_telemt_ensure.py \
             tests/test_e2e_install_failure.py \
             tests/test_e2e_install_failure_finalizer.py \
             tests/test_e2e_log_privacy.py \

@@ -1,17 +1,10 @@
 """Host-side fixtures for the panel-management process suites.
 
-Every helper here acts on the disposable lifecycle runner, which is also the
-managed host (``E2E_SERVER_HOST=172.17.0.1``: the job's own machine). The panel
-runs in a container and reaches that host over real SSH; these helpers reach the
-same host through passwordless sudo so a test can read the host's bytes, plant a
-fault in a real binary and restore it. Nothing here imports product code or
-replaces the panel's SSH/Docker path: the fault is planted on the host and the
-panel's own request path produces the behaviour under test.
-
-Every mutation records what it changed and is restored from a ``finally``. A
-restore that cannot prove the original state is back raises instead of
-returning, so a half-restored runner fails the run loudly rather than leaving
-the next suite to discover it.
+Every helper acts on the disposable lifecycle runner (also the managed host)
+through passwordless sudo, planting faults on the host so the panel's own
+SSH/Docker path produces the behaviour under test. Every mutation records its
+before-state before an effective change and restores even when setup fails; a
+restore that cannot prove the original state raises instead of returning.
 """
 
 from __future__ import annotations
@@ -20,7 +13,7 @@ import re
 import subprocess
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from tests.e2e.api import api_post
 from tests.e2e.prerequisites import require
@@ -44,8 +37,8 @@ VERSION_PROBE_TIMEOUT_SECONDS = 15
 
 _ABSOLUTE_PATH = re.compile(r"^/[A-Za-z0-9_./+-]+$")
 
-_DISABLED_CLI_MODES: Dict[str, int] = {}
-_HIDDEN_AWG_BINARIES: Dict[Tuple[str, str], str] = {}
+_DISABLED_CLI_MODES: Dict[str, Tuple[str, int]] = {}
+_HIDDEN_AWG_BINARIES: Dict[Tuple[str, str], Tuple[str, str]] = {}
 
 
 class FixtureError(RuntimeError):
@@ -118,6 +111,14 @@ def host_write(remote_path: str, data: bytes, mode: int = 0o644) -> None:
     _sudo(["chmod", f"{mode:04o}", "--", path])
 
 
+def _resolve_referent(path: str) -> str:
+    """Resolve the one target object a host path names, keeping symlinks links."""
+    out = _sudo(["readlink", "-f", "--", path]).stdout.decode("utf-8", "replace").strip()
+    if not out.startswith("/") or not _ABSOLUTE_PATH.match(out) or ".." in out.split("/"):
+        raise FixtureError(f"cannot resolve host referent of {path}: {out!r}")
+    return out
+
+
 def _file_mode(path: str) -> int:
     out = _sudo(["stat", "-c", "%a", "--", path]).stdout.decode("ascii", "replace").strip()
     try:
@@ -126,19 +127,24 @@ def _file_mode(path: str) -> int:
         raise FixtureError(f"unexpected stat mode {out!r} for {path}") from exc
 
 
+def _cleanup_failure(cleanup: Callable[[], None]) -> Optional[str]:
+    """Run one compensation step, returning its error message instead of hiding it."""
+    try:
+        cleanup()
+    except FixtureError as exc:
+        return str(exc)
+    return None
+
+
 # ── MTProxyL (telemt) ────────────────────────────────────────────────
 
 
 def telemt_version_evidence(cli_path: str = TELEMT_CLI_PATH) -> Dict[str, Any]:
-    """Record non-secret evidence of the installed MTProxyL CLI.
-
-    The binary digest is the version-independent identity of what the panel
-    installed; the version text is recorded when the CLI answers a version
-    probe and left empty (never invented) when it does not.
-    """
+    """Record referent digest/size and the optional CLI version text (never invented)."""
     path = _require_absolute_path(cli_path, "cli_path")
-    digest = _sudo(["sha256sum", "--", path]).stdout.decode("ascii", "replace").split()[0]
-    size_text = _sudo(["stat", "-c", "%s", "--", path]).stdout.decode("ascii", "replace").strip()
+    referent = _resolve_referent(path)
+    digest = _sudo(["sha256sum", "--", referent]).stdout.decode("ascii", "replace").split()[0]
+    size_text = _sudo(["stat", "-c", "%s", "--", referent]).stdout.decode("ascii", "replace").strip()
     version = ""
     for args in (["--version"], ["version"]):
         proc = _sudo([path, *args], timeout=VERSION_PROBE_TIMEOUT_SECONDS, check=False)
@@ -148,6 +154,7 @@ def telemt_version_evidence(cli_path: str = TELEMT_CLI_PATH) -> Dict[str, Any]:
             break
     return {
         "cli_path": path,
+        "cli_referent": referent,
         "cli_sha256": digest,
         "cli_size": int(size_text),
         "cli_version": version,
@@ -155,52 +162,71 @@ def telemt_version_evidence(cli_path: str = TELEMT_CLI_PATH) -> Dict[str, Any]:
 
 
 def disable_telemt_cli(cli_path: str = TELEMT_CLI_PATH) -> int:
-    """Make the installed CLI non-executable so its status probe fails.
+    """Make the CLI target non-executable without changing a symlink.
 
-    The file stays in place, so the panel's existence probe still answers and
-    only the ``mtproxyl status --json`` probe fails. That is the per-protocol
-    probe failure the unknown state is measured from: SSH and Docker stay
-    healthy and the sibling protocols keep answering.
-
-    Returns the original file mode, which :func:`restore_telemt_cli` restores.
+    The resolved referent is recorded before chmod; a failed verification or
+    lost command ack restores the original mode, which is returned.
     """
     path = _require_absolute_path(cli_path, "cli_path")
     if path in _DISABLED_CLI_MODES:
         raise FixtureError(f"telemt CLI at {path} is already disabled; restore it first")
-    original = _file_mode(path)
+    referent = _resolve_referent(path)
+    if any(owned == referent for owned, _ in _DISABLED_CLI_MODES.values()):
+        raise FixtureError(f"telemt CLI target {referent} is already disabled through another path")
+    original = _file_mode(referent)
     if original & 0o111 == 0:
-        raise FixtureError(f"telemt CLI at {path} is not executable before disable (mode {original:04o})")
+        raise FixtureError(f"telemt CLI at {referent} is not executable before disable (mode {original:04o})")
     disabled = original & ~0o111
-    _DISABLED_CLI_MODES[path] = original
-    _sudo(["chmod", f"{disabled:04o}", "--", path])
-    actual = _file_mode(path)
-    if actual != disabled:
-        raise FixtureError(f"telemt CLI mode at {path} is {actual:04o}, expected {disabled:04o}")
+    _DISABLED_CLI_MODES[path] = (referent, original)
+    try:
+        _sudo(["chmod", f"{disabled:04o}", "--", referent])
+        actual = _file_mode(referent)
+        if actual != disabled:
+            raise FixtureError(f"telemt CLI mode at {referent} is {actual:04o}, expected {disabled:04o}")
+    except BaseException as exc:
+        cleanup = _cleanup_failure(lambda: restore_telemt_cli(path))
+        if cleanup is not None:
+            raise FixtureError(f"{exc}; restoring {referent} failed: {cleanup}") from exc
+        raise
     return original
 
 
 def restore_telemt_cli(cli_path: str = TELEMT_CLI_PATH) -> int:
-    """Restore the CLI mode recorded by :func:`disable_telemt_cli` and prove it."""
+    """Restore the recorded CLI target mode and prove referent and mode."""
     path = _require_absolute_path(cli_path, "cli_path")
-    original = _DISABLED_CLI_MODES.get(path)
-    if original is None:
+    owned = _DISABLED_CLI_MODES.get(path)
+    if owned is None:
         raise FixtureError(f"telemt CLI at {path} was not disabled by this fixture")
-    _sudo(["chmod", f"{original:04o}", "--", path])
-    actual = _file_mode(path)
+    referent, original = owned
+    if _resolve_referent(path) != referent:
+        raise FixtureError(f"telemt CLI at {path} no longer resolves to {referent}")
+    _sudo(["chmod", f"{original:04o}", "--", referent])
+    actual = _file_mode(referent)
     if actual != original:
-        raise FixtureError(f"telemt CLI mode at {path} is {actual:04o} after restore, expected {original:04o}")
+        raise FixtureError(f"telemt CLI mode at {referent} is {actual:04o} after restore, expected {original:04o}")
     del _DISABLED_CLI_MODES[path]
     return original
 
 
+def _restore_telemt_if_owned(path: str) -> None:
+    if path in _DISABLED_CLI_MODES:
+        restore_telemt_cli(path)
+
+
 @contextmanager
 def telemt_cli_disabled(cli_path: str = TELEMT_CLI_PATH) -> Iterator[None]:
-    """Disable the MTProxyL CLI for the block and restore it in ``finally``."""
-    disable_telemt_cli(cli_path)
+    """Disable the CLI for the block and restore it even if setup fails after mutation."""
+    path = _require_absolute_path(cli_path, "cli_path")
     try:
+        disable_telemt_cli(path)
         yield
-    finally:
-        restore_telemt_cli(cli_path)
+    except BaseException as exc:
+        cleanup = _cleanup_failure(lambda: _restore_telemt_if_owned(path))
+        if cleanup is not None:
+            raise FixtureError(f"{exc}; restoring {path} failed: {cleanup}") from exc
+        raise
+    else:
+        restore_telemt_cli(path)
 
 
 def _post_check(page: Any, base_url: str, csrf_token: str, server_id: int) -> Dict[str, Any]:
@@ -220,16 +246,11 @@ def ensure_telemt_present(
     csrf_token: str,
     server_id: int = 1,
 ) -> Dict[str, Any]:
-    """Reuse an installed MTProxyL or install it through the panel endpoint.
+    """Reuse a running MTProxyL or install an absent one through the panel.
 
-    A telemt that is already running or stopped is reused. An explicitly
-    absent telemt is installed through ``POST /api/servers/{id}/install`` and
-    ``/check`` is polled a bounded number of times until the protocol reports
-    running. An unmeasured state is never installed over and a protocol that
-    does not reach running fails closed through :func:`require`.
-
-    Returns an evidence record naming the measured states, the install HTTP
-    status (``None`` when reused) and the installed CLI version evidence.
+    An absent telemt is installed through ``POST /api/servers/{id}/install``
+    and ``/check`` is polled until running; stopped or unmeasured states fail
+    closed. Returns measured states, install status and CLI version evidence.
     """
     before = _post_check(page, base_url, csrf_token, server_id)
     require(
@@ -353,29 +374,70 @@ def _container_test(container: str, flag: str, path: str) -> bool:
 def hide_awg_binary(container: str, binary: str) -> str:
     """Move one AWG binary aside inside the disposable container.
 
-    The binary is renamed in the same directory, so the container and its
-    interface stay up and only the hidden command disappears. Hiding
-    ``awg-quick`` makes the apply step fail after the config copy; hiding
-    ``awg`` makes the running-interface observation unreadable.
-
+    The binary is renamed in the same directory, so only the command
+    disappears. Ownership of both paths is recorded before the move and a
+    failed or lost command is reconciled against both names.
     Returns the hidden path, which :func:`restore_awg_binary` restores.
     """
     if binary not in AWG_BINARIES:
         raise ValueError(f"binary must be one of {AWG_BINARIES}: {binary!r}")
     key = (container, binary)
     if key in _HIDDEN_AWG_BINARIES:
-        raise FixtureError(f"{binary} in {container} is already hidden at {_HIDDEN_AWG_BINARIES[key]}")
+        owned_hidden = _HIDDEN_AWG_BINARIES[key][1]
+        raise FixtureError(f"{binary} in {container} is already hidden at {owned_hidden}")
     visible = _container_binary_path(container, binary)
     hidden = visible + HIDDEN_SUFFIX
-    _sudo(["docker", "exec", container, "sh", "-c", 'mv "$1" "$2"', "sh", visible, hidden])
-    # Record the hidden path before proving it, so a failed proof still leaves a
-    # restore the caller's ``finally`` can run.
-    _HIDDEN_AWG_BINARIES[key] = hidden
-    if _container_test(container, "-x", visible):
-        raise FixtureError(f"{visible} is still executable after hiding")
-    if not _container_test(container, "-f", hidden):
-        raise FixtureError(f"hidden binary {hidden} is missing inside container {container}")
+    if _container_test(container, "-e", hidden):
+        raise FixtureError(f"refusing to overwrite existing path {hidden} in {container}")
+    _HIDDEN_AWG_BINARIES[key] = (visible, hidden)
+    try:
+        _sudo(["docker", "exec", container, "sh", "-c", 'mv "$1" "$2"', "sh", visible, hidden])
+        if _container_test(container, "-x", visible):
+            raise FixtureError(f"{visible} is still executable after hiding")
+        if not _container_test(container, "-f", hidden):
+            raise FixtureError(f"hidden binary {hidden} is missing inside container {container}")
+    except BaseException as exc:
+        cleanup = _cleanup_failure(lambda: _reconcile_hidden_awg(container, binary))
+        if cleanup is not None:
+            raise FixtureError(f"{exc}; restoring {binary} in {container} failed: {cleanup}") from exc
+        raise
     return hidden
+
+
+def _reconcile_hidden_awg(container: str, binary: str) -> None:
+    """Restore or release a pre-registered hide after checking both paths."""
+    key = (container, binary)
+    owned = _HIDDEN_AWG_BINARIES.get(key)
+    if owned is None:
+        return
+    visible, hidden = owned
+    visible_ok = _container_test(container, "-x", visible)
+    hidden_ok = _container_test(container, "-f", hidden)
+    if visible_ok and not hidden_ok:
+        del _HIDDEN_AWG_BINARIES[key]
+        return
+    if visible_ok or not hidden_ok:
+        raise FixtureError(
+            f"cannot reconcile {binary} in {container}: visible={visible_ok}, hidden={hidden_ok}"
+        )
+    _sudo(["docker", "exec", container, "sh", "-c", 'mv "$1" "$2"', "sh", hidden, visible])
+    if not _container_test(container, "-x", visible) or _container_test(container, "-f", hidden):
+        raise FixtureError(f"{binary} in {container} is not restored at {visible}")
+    resolved = _container_binary_path(container, binary)
+    if resolved != visible:
+        raise FixtureError(f"{binary} in {container} resolves to {resolved} after restore, expected {visible}")
+    del _HIDDEN_AWG_BINARIES[key]
+
+
+def _awg_restored(container: str, binary: str, visible: str, hidden: str) -> bool:
+    try:
+        return (
+            _container_test(container, "-x", visible)
+            and not _container_test(container, "-f", hidden)
+            and _container_binary_path(container, binary) == visible
+        )
+    except FixtureError:
+        return False
 
 
 def restore_awg_binary(container: str, binary: str) -> None:
@@ -383,13 +445,21 @@ def restore_awg_binary(container: str, binary: str) -> None:
     if binary not in AWG_BINARIES:
         raise ValueError(f"binary must be one of {AWG_BINARIES}: {binary!r}")
     key = (container, binary)
-    hidden = _HIDDEN_AWG_BINARIES.get(key)
-    if hidden is None:
+    owned = _HIDDEN_AWG_BINARIES.get(key)
+    if owned is None:
         raise FixtureError(f"{binary} in {container} is not hidden by this fixture")
-    visible = hidden[: -len(HIDDEN_SUFFIX)]
-    _sudo(["docker", "exec", container, "sh", "-c", 'mv "$1" "$2"', "sh", hidden, visible])
+    visible, hidden = owned
+    try:
+        _sudo(["docker", "exec", container, "sh", "-c", 'mv "$1" "$2"', "sh", hidden, visible])
+    except HostCommandError as exc:
+        if _awg_restored(container, binary, visible, hidden):
+            del _HIDDEN_AWG_BINARIES[key]
+            return
+        raise FixtureError(f"restoring {binary} in {container} left it hidden: {exc}") from exc
     if not _container_test(container, "-x", visible):
         raise FixtureError(f"{visible} is not executable after restore")
+    if _container_test(container, "-f", hidden):
+        raise FixtureError(f"hidden path {hidden} still exists after restore")
     resolved = _container_binary_path(container, binary)
     if resolved != visible:
         raise FixtureError(f"{binary} in {container} resolves to {resolved} after restore, expected {visible}")
@@ -409,11 +479,21 @@ def restore_awg_binaries(container: str) -> None:
         raise FixtureError("; ".join(errors))
 
 
+def _restore_awg_if_hidden(container: str, binary: str) -> None:
+    if (container, binary) in _HIDDEN_AWG_BINARIES:
+        restore_awg_binary(container, binary)
+
+
 @contextmanager
 def awg_binary_hidden(container: str, binary: str) -> Iterator[None]:
-    """Hide one AWG binary for the block and restore it in ``finally``."""
-    hide_awg_binary(container, binary)
+    """Hide one AWG binary for the block and restore it even if setup fails."""
     try:
+        hide_awg_binary(container, binary)
         yield
-    finally:
+    except BaseException as exc:
+        cleanup = _cleanup_failure(lambda: _restore_awg_if_hidden(container, binary))
+        if cleanup is not None:
+            raise FixtureError(f"{exc}; restoring {binary} in {container} failed: {cleanup}") from exc
+        raise
+    else:
         restore_awg_binary(container, binary)

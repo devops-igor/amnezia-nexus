@@ -22,6 +22,7 @@ suite exercise exactly the code the live suites assert with.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Mapping, Optional
 
 PROTOCOLS = ("awg", "telemt", "vless", "naive")
@@ -40,6 +41,10 @@ _MEASURED_CONTAINER_STATES = (RUNNING, STOPPED, ABSENT)
 # these ASCII bytes). '#' starts a comment; ';' is part of the line.
 _STRIPPED_WHITESPACE = " \t\r\n\v\f"
 _PUBLIC_KEY_PREFIX = "PublicKey="
+# Pinned ``key_from_base64`` grammar: 32-byte WireGuard key in canonical
+# base64, i.e. 44 characters ending in ``=``, only base64 alphabet
+# characters, and the last data character carries two zero padding bits.
+_VALID_PEER_KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")
 
 
 def _entry(protocols: Any, proto: str) -> Optional[Mapping[str, Any]]:
@@ -166,7 +171,12 @@ def _peer_block_lines(config_text: str) -> List[List[str]]:
 
 
 def _effective_key(block_lines: List[str]) -> Optional[str]:
-    """Return the last non-empty PublicKey assignment in one peer block."""
+    """Return the last valid PublicKey assignment in one peer block.
+
+    The pinned parser rejects a PublicKey line whose cleaned value is empty
+    (including a comment-only or whitespace-only assignment) or is not a valid
+    key, and aborts the whole file before any earlier key can take effect.
+    """
     key: Optional[str] = None
     for line in block_lines:
         identity = _line_identity(line)
@@ -175,8 +185,15 @@ def _effective_key(block_lines: List[str]) -> Optional[str]:
         if identity[: len(_PUBLIC_KEY_PREFIX)].lower() != _PUBLIC_KEY_PREFIX.lower():
             continue
         value = identity[len(_PUBLIC_KEY_PREFIX) :]
-        if value:
-            key = value
+        if value == "":
+            raise ValueError(
+                f"refusing to read configuration with an empty PublicKey assignment: {line.strip()!r}"
+            )
+        if not _VALID_PEER_KEY.match(value):
+            raise ValueError(
+                f"refusing to read configuration with an invalid PublicKey value {value!r}"
+            )
+        key = value
     return key
 
 
@@ -185,12 +202,14 @@ def effective_peer_keys(config_text: str) -> List[str]:
 
     This restates the pinned ``amneziawg-tools`` rule independently of the
     product code: a ``#`` starts a comment, all whitespace is dropped, the
-    directive name is matched case-insensitively, and each non-empty assignment
-    overwrites the previous one, so the LAST assignment in a block is the peer
-    the tools act on.
+    directive name is matched case-insensitively, and each valid assignment
+    overwrites the previous one, so the LAST valid assignment in a block is the
+    peer the tools act on. An empty or malformed ``PublicKey`` assignment is a
+    rejection the tools refuse, so reading it raises instead of counting.
 
     Raises:
-        ValueError: a ``[Peer]`` section has no ``PublicKey`` assignment, or a
+        ValueError: a ``[Peer]`` section has no ``PublicKey`` assignment, a
+            ``PublicKey`` assignment is empty or not a valid key, or a
             bracketed line names a section the parser does not support.
     """
     keys: List[str] = []
@@ -207,6 +226,8 @@ def _require_representable_key(key: str) -> str:
         raise ValueError("peer public key is empty")
     if _line_identity(key) != key:
         raise ValueError(f"peer public key {key!r} is not representable in the configuration grammar")
+    if not _VALID_PEER_KEY.match(key):
+        raise ValueError(f"peer public key {key!r} is not a valid peer public key")
     return key
 
 
