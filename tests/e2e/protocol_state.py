@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from tests.e2e.awg_redaction import SensitiveStr, describe_sensitive
+from tests.e2e.awg_redaction import SensitiveStr, describe_sensitive, mask_text
 
 PROTOCOLS = ("awg", "telemt", "vless", "naive")
 RUNNING = "running"
@@ -132,7 +132,7 @@ def _lines(config_text: str) -> List[str]:
 
 def _mask_text(value: str) -> str:
     """Return ``value`` as a redacting str subclass so frame args never echo it."""
-    return value if isinstance(value, SensitiveStr) else SensitiveStr(value)
+    return mask_text(value)
 
 
 def _line_identity(line: str) -> str:
@@ -140,7 +140,7 @@ def _line_identity(line: str) -> str:
     line = _mask_text(line) if isinstance(line, str) else line
     hash_at = line.find("#")
     if hash_at >= 0:
-        line = line[:hash_at]
+        line = SensitiveStr(line[:hash_at])
     return SensitiveStr("".join(ch for ch in line if ch not in _STRIPPED_WHITESPACE))
 
 
@@ -150,7 +150,7 @@ def _section_name(line: str) -> tuple[Optional[str], bool]:
     identity = _line_identity(line)
     if not identity.startswith("["):
         return None, False
-    lowered = identity.lower()
+    lowered = SensitiveStr(identity.lower())
     if lowered == "[interface]":
         return "interface", True
     if lowered == "[peer]":
@@ -200,24 +200,29 @@ def _effective_key(block_lines: List[str]) -> Optional[str]:
     """
     key: Optional[str] = None
     block_lines = [_mask_text(line) if isinstance(line, str) else line for line in block_lines]
+    prefix_length = len(_PUBLIC_KEY_PREFIX)
+    lowered_prefix = _PUBLIC_KEY_PREFIX.lower()
     for line in block_lines:
         identity = _line_identity(line)
-        if len(identity) < len(_PUBLIC_KEY_PREFIX):
+        if len(identity) < prefix_length:
             continue
-        if identity[: len(_PUBLIC_KEY_PREFIX)].lower() != _PUBLIC_KEY_PREFIX.lower():
+        if SensitiveStr(identity[:prefix_length]).lower() != lowered_prefix:
             continue
-        value = identity[len(_PUBLIC_KEY_PREFIX) :]
+        value = SensitiveStr(identity[prefix_length:])
         if value == "":
+            detail = describe_sensitive(SensitiveStr(line.strip()))
+            del value
             raise ValueError(
                 "refusing to read configuration with an empty PublicKey assignment: "
-                f"{describe_sensitive(line.strip())}"
+                f"{detail}"
             )
         if not _VALID_PEER_KEY.match(value):
+            detail = describe_sensitive(value)
+            del value
             raise ValueError(
-                "refusing to read configuration with an invalid PublicKey value "
-                f"{describe_sensitive(value)}"
+                "refusing to read configuration with an invalid PublicKey value " f"{detail}"
             )
-        key = SensitiveStr(value)
+        key = value
     return key
 
 
@@ -329,8 +334,9 @@ def count_effective_declarations(config_text: str, key: str) -> int:
     Duplicate sections for the same key are counted separately, so a
     configuration that appended a second section reports 2 rather than 1.
     """
-    wanted = _require_representable_key(key)
+    key = _mask_text(key) if isinstance(key, str) else key
     config_text = _mask_text(config_text) if isinstance(config_text, str) else config_text
+    wanted = _require_representable_key(key)
     return sum(1 for declared in effective_peer_keys(config_text) if declared == wanted)
 
 

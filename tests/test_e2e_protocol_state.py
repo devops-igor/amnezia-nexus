@@ -20,12 +20,15 @@ import pytest
 from tests.e2e import protocol_state
 from tests.e2e.awg_redaction import (
     Redacted,
+    SafeCommandResult,
+    SensitiveBytes,
     SensitiveDict,
     SensitiveList,
     SensitiveResponse,
     SensitiveStr,
     assert_sensitive_contains,
     assert_sensitive_equal,
+    decode_sensitive_text,
     describe_sensitive,
     wrap_payload,
 )
@@ -756,3 +759,77 @@ def test_wrap_payload_and_response_redact_nested_containers() -> None:
     for payload in (response.request_json(), response.json()):
         assert isinstance(payload, SensitiveDict)
         _assert_no_awg_material(repr(payload))
+
+
+def _traceback_local_reprs(exc: BaseException) -> str:
+    """Render every traceback frame's locals plus chained exception text."""
+    parts: List[str] = []
+    seen = set()
+    pending: List[BaseException] = [exc]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        parts.append(f"{type(current).__name__}: {current}")
+        tb = current.__traceback__
+        while tb is not None:
+            for name, value in tb.tb_frame.f_locals.items():
+                parts.append(f"{name}={value!r}")
+            tb = tb.tb_next
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return "\n".join(parts)
+
+
+def test_readback_and_parser_failure_frames_hold_no_awg_material() -> None:
+    """No object or chained exception a readback failure leaves behind renders secrets."""
+    malformed = SensitiveStr(
+        SENSITIVE_CONFIG.replace(SENSITIVE_PUBLIC, SENSITIVE_PUBLIC + "=")
+    )
+    broken = SensitiveBytes(SENSITIVE_CONFIG.encode("utf-8") + b"# legacy comment: \xe9\n")
+    failures: List[Callable[[], Any]] = [
+        lambda: protocol_state.effective_peer_keys(malformed),
+        lambda: protocol_state.canonical_live_config(malformed),
+        lambda: protocol_state.count_effective_declarations(malformed, SENSITIVE_PUBLIC),
+        lambda: decode_sensitive_text(broken, "synthetic AWG readback"),
+    ]
+    for failure in failures:
+        with pytest.raises(ValueError) as excinfo:
+            failure()
+        _assert_no_awg_material(_traceback_local_reprs(excinfo.value))
+
+    safe = SafeCommandResult.from_result(
+        subprocess.CompletedProcess(
+            ["docker", "exec", "synthetic", "cat", "awg0.conf"],
+            0,
+            SENSITIVE_CONFIG.encode("utf-8"),
+            b"stderr-bytes",
+        )
+    )
+    assert safe.returncode == 0
+    assert safe.text("synthetic AWG readback") == SENSITIVE_CONFIG
+    rendered = "\n".join(
+        (
+            repr(safe),
+            str(safe),
+            f"{safe}",
+            repr(safe.stdout),
+            repr(safe.stderr),
+            repr(SensitiveBytes(SENSITIVE_CONFIG.encode("utf-8"))),
+        )
+    )
+    assert "<redacted" in rendered and "sha256:" in rendered
+    _assert_no_awg_material(rendered)
+    broken_result = SafeCommandResult.from_result(
+        subprocess.CompletedProcess(
+            ["docker", "exec", "synthetic", "cat", "awg0.conf"], 0, broken, b"stderr-bytes"
+        )
+    )
+    with pytest.raises(ValueError) as excinfo:
+        broken_result.text("synthetic AWG readback")
+    message = str(excinfo.value)
+    assert "not valid UTF-8" in message and "<redacted bytes" in message
+    _assert_no_awg_material(message)

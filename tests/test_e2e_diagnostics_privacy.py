@@ -714,6 +714,54 @@ def test_post_add_later_failure(monkeypatch):
 def test_compound_primary_and_cleanup_failure(monkeypatch):
     _install_host_stubs(monkeypatch, cleanup_fails=True)
     suite.test_awg_peer_lifecycle(object(), "http://example.invalid/", "not-a-token")
+
+
+def _readback_bytes(defect, is_live):
+    if is_live:
+        if defect == "live_encoding":
+            return CONFIG.encode("utf-8") + b"# live comment: \xe9\n"
+        return CONFIG.encode("utf-8")
+    if defect == "key":
+        return CONFIG.replace(
+            "PublicKey = " + PUBLIC, "PublicKey = " + PUBLIC + "="
+        ).encode("utf-8")
+    if defect == "encoding":
+        return CONFIG.encode("utf-8") + b"# legacy comment: \xe9\n"
+    return CONFIG.encode("utf-8")
+
+
+def _patch_run(monkeypatch, defect):
+    import subprocess
+
+    def fake_run(argv, **kwargs):
+        tail = argv[5:]
+        live = tail[:2] == ["awg", "showconf"]
+        assert live or tail[0] == "cat", argv
+        return subprocess.CompletedProcess(argv, 0, _readback_bytes(defect, live), b"")
+
+    monkeypatch.setattr(suite.subprocess, "run", fake_run)
+
+
+def test_readback_invalid_encoding(monkeypatch):
+    _patch_run(monkeypatch, "encoding")
+    suite._oracle("synthetic", SensitiveStr(PUBLIC))
+
+
+def test_readback_invalid_live_encoding(monkeypatch):
+    _patch_run(monkeypatch, "live_encoding")
+    suite._oracle("synthetic", SensitiveStr(PUBLIC))
+
+
+def test_readback_invalid_key(monkeypatch):
+    _patch_run(monkeypatch, "key")
+    suite._oracle("synthetic", SensitiveStr(PUBLIC))
+
+
+def test_readback_valid_control(monkeypatch):
+    _patch_run(monkeypatch, "none")
+    reading = suite._oracle("synthetic", SensitiveStr(PUBLIC))
+    assert reading["file_key"] == reading["live_key"] == 1
+    assert reading["config"] == CONFIG
 '''
 
 
@@ -845,3 +893,76 @@ def test_real_pytest_awg_report_controls_pass(tmp_path: Path) -> None:
     assert "test_control_matching_toggle_passes" in xml
     _assert_no_awg_material(console)
     _assert_no_awg_material(xml)
+
+
+_AWG_REPORT_MODES = (
+    ("default", ()),
+    ("locals", ("--showlocals",)),
+    (
+        "verbose",
+        (
+            "--showlocals",
+            "-vvv",
+            "-o",
+            "verbosity_assertions=2",
+            "-o",
+            "verbosity_test_cases=2",
+        ),
+    ),
+)
+
+
+def _awg_reports(
+    child: Path, tmp_path: Path, node: str
+) -> list[tuple[str, subprocess.CompletedProcess, str]]:
+    runs = []
+    for label, extra in _AWG_REPORT_MODES:
+        report = tmp_path / f"{node}_{label}.xml"
+        result = _run_awg_report_child(child, tmp_path, [node], f"--junitxml={report}", *extra)
+        runs.append((label, result, report.read_text(encoding="utf-8")))
+    return runs
+
+
+def test_real_pytest_awg_readback_decode_failure_redacts_material(tmp_path: Path) -> None:
+    child = _prepare_awg_report_child(tmp_path)
+    for node, label in (
+        ("test_readback_invalid_encoding", "AWG saved configuration readback"),
+        ("test_readback_invalid_live_encoding", "AWG live interface readback"),
+    ):
+        for mode, result, xml in _awg_reports(child, tmp_path, node):
+            console = result.stdout + result.stderr
+            assert result.returncode == 1, (node, mode, console)
+            for sink, text in (("console", console), ("junit", xml)):
+                _assert_no_awg_material(text)
+                for reason in (label, "not valid UTF-8", "invalid continuation byte"):
+                    escaped = reason.replace("<", "&lt;")
+                    assert reason in text or escaped in text, (node, mode, sink, reason)
+                assert "<redacted bytes" in text or "&lt;redacted bytes" in text, (
+                    node,
+                    mode,
+                    sink,
+                )
+
+
+def test_real_pytest_awg_readback_parser_failure_redacts_material(tmp_path: Path) -> None:
+    child = _prepare_awg_report_child(tmp_path)
+    node = "test_readback_invalid_key"
+    for mode, result, xml in _awg_reports(child, tmp_path, node):
+        console = result.stdout + result.stderr
+        assert result.returncode == 1, (node, mode, console)
+        for sink, text in (("console", console), ("junit", xml)):
+            _assert_no_awg_material(text)
+            for reason in ("invalid PublicKey value", "<redacted str"):
+                escaped = reason.replace("<", "&lt;")
+                assert reason in text or escaped in text, (node, mode, sink, reason)
+
+
+def test_real_pytest_awg_readback_valid_control_passes(tmp_path: Path) -> None:
+    child = _prepare_awg_report_child(tmp_path)
+    for mode, result, xml in _awg_reports(child, tmp_path, "test_readback_valid_control"):
+        console = result.stdout + result.stderr
+        assert result.returncode == 0, (mode, console)
+        assert "1 passed" in console
+        assert "test_readback_valid_control" in xml
+        _assert_no_awg_material(console)
+        _assert_no_awg_material(xml)

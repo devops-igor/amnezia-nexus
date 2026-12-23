@@ -26,6 +26,12 @@ Three layers keep raw values out of every pytest report sink:
   recursively so a response body or a nested container reached through
   ``.get()`` keeps redacting, and ``SensitiveResponse`` exposes a Playwright
   response's status/JSON body with a redacted ``repr``.
+* ``SensitiveBytes``, ``decode_sensitive_text()`` and ``SafeCommandResult``
+  form the command/readback boundary: captured stdout/stderr bytes never
+  expose their content through ``repr``/``str``/format, strict UTF-8 decode
+  raises a redacted ``ValueError`` instead of a ``UnicodeDecodeError`` holding
+  the raw bytes, and a failing traceback frame can therefore hold the command
+  result safely.
 
 Keeping this module free of Playwright imports lets the offline suite exercise
 the exact helpers the live suite uses.
@@ -122,6 +128,17 @@ def describe_sensitive(value: Any, label: str = "") -> str:
     return f"{prefix}<redacted {_display_type(value)} {_size(value)} sha256:{digest}>"
 
 
+def mask_text(value: Any) -> Any:
+    """Return a string value as :class:`SensitiveStr` so frames render redacted.
+
+    Non-string values (for example ``None``) pass through unchanged, which
+    keeps optional-argument call sites simple.
+    """
+    if isinstance(value, str) and not isinstance(value, SensitiveStr):
+        return SensitiveStr(value)
+    return value
+
+
 class Redacted:
     """A sensitive value whose equality is exact and whose printout is safe.
 
@@ -166,6 +183,107 @@ class SensitiveStr(str):
 
     def __format__(self, format_spec: str) -> str:
         return describe_sensitive(self)
+
+
+class SensitiveBytes(bytes):
+    """Bytes that keep full ``bytes`` behaviour but render redacted."""
+
+    __slots__ = ()
+
+    def __new__(cls, value: Any = b"") -> "SensitiveBytes":
+        if value is None:
+            value = b""
+        if isinstance(value, str):
+            value = value.encode("utf-8", "surrogateescape")
+        return bytes.__new__(cls, bytes(value))
+
+    def __repr__(self) -> str:
+        return describe_sensitive(bytes(self))
+
+    __str__ = __repr__
+
+    def __format__(self, format_spec: str) -> str:
+        return describe_sensitive(bytes(self))
+
+    def decode(self, encoding: str = "utf-8", errors: str = "strict") -> str:
+        """Decode with redacted views; strict failures go through the safe boundary."""
+        if errors == "strict":
+            return decode_sensitive_text(self, f"command output ({encoding})")
+        return SensitiveStr(bytes.decode(self, encoding, errors))
+
+
+def decode_sensitive_text(raw: Any, what: str) -> SensitiveStr:
+    """Strictly decode command output bytes without exposing their content.
+
+    Args:
+        raw: Raw command output (``SensitiveBytes`` or plain bytes).
+        what: Safe label naming the readback, e.g. the container and path.
+
+    Returns:
+        The decoded text as a redacting :class:`SensitiveStr`.
+
+    Raises:
+        ValueError: The bytes are not valid UTF-8. The message names the
+            failure kind, byte offset and the input's type, size and sha256
+            digest. The raw bytes and decoded text are dropped from the frame
+            before raising, and the failed decode is not chained.
+    """
+    detail = None
+    text = None
+    try:
+        text = bytes(raw).decode("utf-8", "strict")
+    except UnicodeDecodeError as exc:
+        detail = f"{exc.reason} at byte {exc.start}"
+    if detail is not None:
+        description = describe_sensitive(raw)
+        del raw, text
+        raise ValueError(f"{what}: not valid UTF-8 ({detail}); {description}")
+    result = SensitiveStr(text)
+    del raw, text
+    return result
+
+
+class SafeCommandResult:
+    """A completed command whose captured bytes never render in diagnostics.
+
+    Replaces ``subprocess.CompletedProcess`` at the helper boundary:
+    ``stdout``/``stderr`` are :class:`SensitiveBytes` and ``repr`` prints only
+    the exit code and output digests, so a failing traceback frame can hold the
+    result without echoing credentials. Use :meth:`text` for strict UTF-8
+    readback conversion.
+    """
+
+    __slots__ = ("args", "returncode", "stdout", "stderr")
+
+    def __init__(self, args: Any, returncode: Any, stdout: Any, stderr: Any) -> None:
+        self.args = tuple(args) if isinstance(args, (list, tuple)) else (args,)
+        self.returncode = int(returncode) if returncode is not None else -1
+        self.stdout = stdout if isinstance(stdout, SensitiveBytes) else SensitiveBytes(stdout)
+        self.stderr = stderr if isinstance(stderr, SensitiveBytes) else SensitiveBytes(stderr)
+
+    @classmethod
+    def from_result(cls, result: Any) -> "SafeCommandResult":
+        """Wrap a raw ``CompletedProcess`` (or return an already safe result)."""
+        if isinstance(result, cls):
+            return result
+        return cls(
+            getattr(result, "args", ()),
+            getattr(result, "returncode", -1),
+            getattr(result, "stdout", b"") or b"",
+            getattr(result, "stderr", b"") or b"",
+        )
+
+    def text(self, what: str) -> str:
+        """Return stdout decoded strictly as a redacting string."""
+        return decode_sensitive_text(self.stdout, what)
+
+    def __repr__(self) -> str:
+        return (
+            f"<command exit={self.returncode} args={list(self.args)!r} "
+            f"stdout={self.stdout!r} stderr={self.stderr!r}>"
+        )
+
+    __str__ = __repr__
 
 
 class SensitiveList(list):

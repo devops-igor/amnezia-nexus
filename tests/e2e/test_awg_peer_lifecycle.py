@@ -22,6 +22,7 @@ from tests.e2e import protocol_fixtures
 from tests.e2e.api import api_get, api_post
 from tests.e2e.awg_redaction import (
     Redacted,
+    SafeCommandResult,
     SensitiveDict,
     SensitiveList,
     SensitiveResponse,
@@ -29,6 +30,7 @@ from tests.e2e.awg_redaction import (
     assert_sensitive_contains,
     assert_sensitive_equal,
     describe_payload,
+    mask_text,
     wrap_payload,
 )
 from tests.e2e.connections_payload import awg_clients_from_payload
@@ -58,42 +60,57 @@ def _labels(locale: str) -> Dict[str, str]:
 
 def _sudo(
     argv: List[str], *, timeout: int = 60, check: bool = True
-) -> subprocess.CompletedProcess:
-    """Run one host command through passwordless sudo."""
-    proc = subprocess.run(["sudo", "-n", *argv], capture_output=True, timeout=timeout)
-    if check and proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", "replace").strip()
-        raise AssertionError(f"{' '.join(argv)} exited {proc.returncode}: {stderr}")
-    return proc
+) -> SafeCommandResult:
+    """Run one host command through passwordless sudo, redacting its output."""
+    timed_out = False
+    try:
+        completed = subprocess.run(["sudo", "-n", *argv], capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # TimeoutExpired renders any partial output; drop it and fail cleanly.
+        timed_out = True
+    if timed_out:
+        raise AssertionError(f"{' '.join(argv)} timed out after {timeout}s")
+    result = SafeCommandResult.from_result(completed)
+    del completed
+    if check and result.returncode != 0:
+        raise AssertionError(
+            f"{' '.join(argv)} exited {result.returncode}: {result.stderr!r}"
+        )
+    return result
 
 
 def _config_text(container: str) -> str:
     """Read the same AWG configuration file the panel edits, without trimming."""
     errors = []
     for path in CONFIG_PATHS:
-        proc = _sudo(["docker", "exec", container, "cat", path], check=False)
-        if proc.returncode == 0:
-            return SensitiveStr(proc.stdout.decode("utf-8"))
-        errors.append(f"{path}: {proc.stderr.decode('utf-8', 'replace').strip()}")
+        result = SafeCommandResult.from_result(
+            _sudo(["docker", "exec", container, "cat", path], check=False)
+        )
+        if result.returncode == 0:
+            return result.text(f"AWG saved configuration readback for {container} ({path})")
+        errors.append(f"{path}: exit {result.returncode} stderr={result.stderr!r}")
     raise AssertionError(f"cannot read AWG configuration in {container}: {'; '.join(errors)}")
 
 
 def _live_text(container: str) -> str:
     """Return the running interface's own configuration readback."""
-    return SensitiveStr(
-        _sudo(["docker", "exec", container, "awg", "showconf", "awg0"]).stdout.decode("utf-8")
+    result = SafeCommandResult.from_result(
+        _sudo(["docker", "exec", container, "awg", "showconf", "awg0"])
     )
+    return result.text(f"AWG live interface readback for {container} (awg showconf awg0)")
 
 
 def _command_v(container: str, binary: str) -> str:
     """Assert one AWG binary resolves inside the container and return its path."""
-    proc = _sudo(
-        ["docker", "exec", container, "sh", "-c", 'command -v "$1"', "sh", binary],
-        check=False,
+    result = SafeCommandResult.from_result(
+        _sudo(
+            ["docker", "exec", container, "sh", "-c", 'command -v "$1"', "sh", binary],
+            check=False,
+        )
     )
-    out = proc.stdout.decode("utf-8", "replace").strip()
-    assert proc.returncode == 0 and out.startswith("/"), (
-        f"{binary} is unavailable in {container}: exit {proc.returncode}, output {out!r}"
+    out = SensitiveStr(result.stdout.decode("utf-8", "replace").strip())
+    assert result.returncode == 0 and out.startswith("/"), (
+        f"{binary} is unavailable in {container}: exit {result.returncode}, output {out!r}"
     )
     return out
 
@@ -116,6 +133,7 @@ def _clients(page: Page, server_id: int) -> List[Dict[str, Any]]:
 
 def _find_client(clients: List[Dict[str, Any]], key: str) -> Dict[str, Any]:
     """Require exactly one panel client carrying the test peer key."""
+    key = mask_text(key)
     found = [c for c in clients if (c.get("clientId") or c.get("client_id")) == key]
     assert len(found) == 1, f"expected one panel client for the peer key, found {len(found)}"
     return found[0]
@@ -146,9 +164,11 @@ def _membership(clients: List[Dict[str, Any]]) -> List[Tuple[str, bool]]:
 
 def _sections(config: str) -> List[str]:
     """Split a configuration into raw section chunks for block comparison."""
+    config = mask_text(config)
     chunks: List[str] = []
     current: List[str] = []
     for line in config.split("\n"):
+        line = SensitiveStr(line)
         if _SECTION_LINE.match(line):
             if current:
                 chunks.append(SensitiveStr("\n".join(current)))
@@ -162,6 +182,8 @@ def _sections(config: str) -> List[str]:
 
 def _peer_block(config: str, key: str) -> str:
     """Return the one raw [Peer] block the oracle assigns to ``key``."""
+    config = mask_text(config)
+    key = mask_text(key)
     matched = []
     for section in _sections(config):
         try:
@@ -181,6 +203,7 @@ def _oracle(container: str, key: str) -> Dict[str, Any]:
     as exact bytes while the running interface is also exposed as
     ``live_canonical``: the same peer set with its ``[Peer]`` blocks sorted.
     """
+    key = mask_text(key)
     config = _config_text(container)
     live = _live_text(container)
     return {
@@ -198,6 +221,7 @@ def _assert_converged(
     page: Page, server_id: int, container: str, key: str, enabled: bool
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Assert file, live interface and panel flag agree for the peer."""
+    key = mask_text(key)
     clients = _clients(page, server_id)
     oracle = _oracle(container, key)
     want = 1 if enabled else 0
@@ -304,6 +328,7 @@ def _clear_toasts(page: Page) -> None:
 
 def _click_toggle(page: Page, row, server_id: int, key: str, enable: bool):
     """Click the row toggle and return the response with its request payload."""
+    key = mask_text(key)
     _clear_toasts(page)
     with page.expect_response(
         lambda r: r.request.method == "POST"
@@ -352,6 +377,7 @@ def _ui_toggle(
     labels: Dict[str, str],
 ) -> Dict[str, Any]:
     """Drive one successful UI toggle and assert toast, row and oracle."""
+    key = mask_text(key)
     response = _click_toggle(page, row, server_id, key, enable)
     assert response.status == 200, f"toggle answered {response.status}"
     body = response.json()
@@ -382,14 +408,17 @@ def _connection_key(page: Page, user_id: str, conn_name: str) -> str:
     connections = body.get("connections", []) if isinstance(body, dict) else []
     found = [c for c in connections if c.get("name") == conn_name]
     assert len(found) == 1, f"expected one connection named {conn_name!r}, found {len(found)}"
-    key = found[0].get("client_id") or ""
-    if not isinstance(key, str) or not key:
+    raw_key = found[0].get("client_id") or ""
+    if not isinstance(raw_key, str) or not raw_key:
         raise AssertionError(f"connection has no client public key: {describe_payload(found[0])}")
-    return SensitiveStr(key)
+    key = SensitiveStr(raw_key)
+    del raw_key
+    return key
 
 
 def _api_toggle(page: Page, server_id: int, key: str, csrf_token: str, enable: bool):
     """Call the existing toggle endpoint directly (repeat-enable control)."""
+    key = mask_text(key)
     body = {"protocol": "awg", "client_id": key, "enable": enable, "enabled": enable}
     return wrap_payload(
         api_post(
@@ -412,6 +441,7 @@ def _teardown(
 ) -> List[str]:
     """Restore binaries and peer state, delete the user and re-assert the oracle."""
 
+    key = mask_text(key)
     errors: List[str] = []
 
     def step(label: str, action: Callable[[], Any]) -> None:
