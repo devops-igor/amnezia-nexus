@@ -18,13 +18,20 @@ const (
 	maxDNSAnswers  = 64
 )
 
+// CandidateTooManyAddressesReason is the scan result reason recorded when DNS
+// resolution returned more addresses than one candidate may admit. The
+// deployment helper reports it explicitly, so a batch report can name the
+// refusal instead of folding it into a generic DNS failure.
+const CandidateTooManyAddressesReason = "DNS resolution returned too many addresses"
+
 var (
-	ErrInvalidConfiguration = errors.New("invalid authorized scan inventory")
-	ErrInvalidInventory     = errors.New("invalid scan inventory")
-	ErrUnauthorizedTarget   = errors.New("scan target is not authorized")
-	errUnsafeDestination    = errors.New("destination address is not permitted")
-	errCandidateDNS         = errors.New("DNS resolution failed or returned too many addresses")
-	dnsNamePattern          = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	ErrInvalidConfiguration      = errors.New("invalid authorized scan inventory")
+	ErrInvalidInventory          = errors.New("invalid scan inventory")
+	ErrUnauthorizedTarget        = errors.New("scan target is not authorized")
+	errUnsafeDestination         = errors.New("destination address is not permitted")
+	errCandidateDNS              = errors.New("DNS resolution failed")
+	errCandidateTooManyAddresses = errors.New(CandidateTooManyAddressesReason)
+	dnsNamePattern               = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 	// IANA IPv6 Global Unicast Address Space allocations inside the
 	// assignable 2000::/3 envelope (registry last updated 2025-10-10).
 	// Any block in 2000::/3 not listed as allocated is reserved for future
@@ -183,11 +190,27 @@ func matchesPrefix(ip netip.Addr, prefixes []netip.Prefix) bool {
 	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
+// candidateLookupFailure classifies a resolver answer by its size: an empty
+// answer is a generic DNS failure and an answer over the bound keeps its own
+// too-many-addresses refusal token. A usable answer returns nil.
+func candidateLookupFailure(count int) error {
+	if count == 0 {
+		return errCandidateDNS
+	}
+	if count > maxDNSAnswers {
+		return errCandidateTooManyAddresses
+	}
+	return nil
+}
+
 func resolveCandidate(ctx context.Context, lookup lookupIPFunc, domain string, excluded []netip.Prefix) ([]netip.Addr, error) {
 	// An absolute DNS name prevents resolver search suffixes from changing the admitted name.
 	ips, err := lookup(ctx, "ip", domain+".")
-	if err != nil || len(ips) == 0 || len(ips) > maxDNSAnswers {
+	if err != nil {
 		return nil, errCandidateDNS
+	}
+	if reason := candidateLookupFailure(len(ips)); reason != nil {
+		return nil, reason
 	}
 	for _, ip := range ips {
 		if !DestinationAllowed(ip, excluded) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/config"
 	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/middleware"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -27,6 +28,33 @@ const (
 	sniCatalogMaxQueryLen    = 128
 )
 
+// sniCatalogRefreshDisabledDetail is the exact gate message for a disabled
+// refresh source, shared by the admin refresh endpoint and the automatic
+// finder so both name the same switch and licensing reason.
+const sniCatalogRefreshDisabledDetail = "The CrUX catalog refresh source is disabled; the upstream cache declares no license, so the owner must set SNI_CATALOG_REFRESH_ENABLED before this source is used"
+
+// sniCatalogStoreError marks a snapshot storage failure so callers keep the
+// distinct status mapping for it while a fetch or validation refusal stays a
+// catalog refresh error.
+type sniCatalogStoreError struct{ err error }
+
+// newSNICatalogImporter builds the catalog importer for one configuration. An
+// explicit SNI_CATALOG_UPSTREAM_BASE_URL replaces both pinned public upstream
+// bases (raw files and the directory listing) with that one base, which the
+// hosted Lifecycle E2E points at its local fixture server; empty keeps the
+// pinned public upstream.
+func newSNICatalogImporter(cfg *config.Config) *snicatalog.Importer {
+	imp := snicatalog.NewImporter()
+	if cfg != nil && cfg.SNICatalogUpstreamBaseURL != "" {
+		imp.RawBaseURL = cfg.SNICatalogUpstreamBaseURL
+		imp.ContentsBaseURL = cfg.SNICatalogUpstreamBaseURL
+	}
+	return imp
+}
+
+func (e sniCatalogStoreError) Error() string { return e.err.Error() }
+func (e sniCatalogStoreError) Unwrap() error { return e.err }
+
 type sniCatalogRefreshRequest struct {
 	Country  string `json:"country"`
 	Snapshot string `json:"snapshot,omitempty"`
@@ -40,43 +68,25 @@ type sniCatalogSnapshotResponse struct {
 // SNICatalogRefreshHandler handles POST /api/admin/sni-catalog/refresh.
 //
 // It downloads, validates and stores one country snapshot on demand. The
-// source is disabled unless the owner enables SNI_CATALOG_REFRESH_ENABLED:
-// the upstream cache declares no license, so a default-disabled server
-// refuses even an Admin refresh before any fetch or write. A failed refresh
-// writes nothing, so the previous snapshot and entries stay intact; there is
-// no background refresher for this source.
+// source is enabled by default and an explicit false disables it via
+// SNI_CATALOG_REFRESH_ENABLED: when disabled, a refresh is refused before any
+// fetch or write. A failed refresh writes nothing, so the previous snapshot and
+// entries stay intact; there is no background refresher for this source.
 func (h *Handlers) SNICatalogRefreshHandler(w http.ResponseWriter, r *http.Request) {
 	if !h.requireSNICatalogAdmin(w, r) {
 		return
 	}
 	if !h.sniCatalogRefreshEnabled() {
-		h.JSONError(w, http.StatusForbidden, "sni_catalog_disabled", "The CrUX catalog refresh source is disabled; the upstream cache declares no license, so the owner must set SNI_CATALOG_REFRESH_ENABLED before this source is used")
+		h.JSONError(w, http.StatusForbidden, "sni_catalog_disabled", sniCatalogRefreshDisabledDetail)
 		return
 	}
 	country, snapshot, ok := h.decodeSNICatalogRefreshRequest(w, r)
 	if !ok {
 		return
 	}
-	importer := h.sniCatalogImporter
-	if importer == nil {
-		importer = snicatalog.NewImporter()
-	}
-	fetchCtx, cancelFetch := context.WithTimeout(r.Context(), sniCatalogRefreshTimeout)
-	defer cancelFetch()
-	result, err := importer.Refresh(fetchCtx, country, snapshot)
+	result, err := h.refreshSNICountryCatalog(r.Context(), country, snapshot)
 	if err != nil {
 		h.writeSNICatalogRefreshError(w, err)
-		return
-	}
-
-	writeCtx, cancelWrite := context.WithTimeout(r.Context(), sniCatalogWriteTimeout)
-	defer cancelWrite()
-	if err := h.db.ReplaceSNICatalogSnapshot(writeCtx, result.Snapshot, result.Entries); err != nil {
-		if errors.Is(err, database.ErrSNICatalogSnapshotRegression) {
-			h.JSONError(w, http.StatusConflict, "stale_snapshot", err.Error())
-			return
-		}
-		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to store SNI catalog snapshot")
 		return
 	}
 
@@ -100,10 +110,10 @@ func (h *Handlers) SNICatalogRefreshHandler(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// sniCatalogRefreshEnabled reports whether the owner has enabled the manual
-// CrUX refresh source. It is off by default because the upstream cache
-// declares no license; a disabled source refuses even an Admin refresh before
-// any request or write, while search over retained rows stays available.
+// sniCatalogRefreshEnabled reports whether the owner has allowed the CrUX
+// refresh source. It is enabled by default and an explicit false disables it;
+// a disabled source refuses even an Admin refresh before any request or write,
+// while search over retained rows stays available.
 func (h *Handlers) sniCatalogRefreshEnabled() bool {
 	return h != nil && h.cfg != nil && h.cfg.SNICatalogRefreshEnabled
 }
@@ -127,8 +137,39 @@ func (h *Handlers) decodeSNICatalogRefreshRequest(w http.ResponseWriter, r *http
 	return country, snapshot, true
 }
 
+// refreshSNICountryCatalog runs the licensed catalog refresh path shared by
+// the admin refresh endpoint and the automatic finder: the caller has already
+// checked the SNI_CATALOG_REFRESH_ENABLED gate, the importer downloads and
+// validates one country snapshot, and the database atomically replaces it. A
+// failed download or write leaves the stored snapshot and entries intact.
+func (h *Handlers) refreshSNICountryCatalog(ctx context.Context, country, snapshot string) (*snicatalog.Result, error) {
+	importer := h.sniCatalogImporter
+	if importer == nil {
+		importer = newSNICatalogImporter(h.cfg)
+	}
+	fetchCtx, cancelFetch := context.WithTimeout(ctx, sniCatalogRefreshTimeout)
+	defer cancelFetch()
+	result, err := importer.Refresh(fetchCtx, country, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	writeCtx, cancelWrite := context.WithTimeout(ctx, sniCatalogWriteTimeout)
+	defer cancelWrite()
+	if err := h.db.ReplaceSNICatalogSnapshot(writeCtx, result.Snapshot, result.Entries); err != nil {
+		return nil, sniCatalogStoreError{err: err}
+	}
+	return result, nil
+}
+
 func (h *Handlers) writeSNICatalogRefreshError(w http.ResponseWriter, err error) {
+	var storeErr sniCatalogStoreError
 	switch {
+	case errors.As(err, &storeErr):
+		if errors.Is(storeErr.err, database.ErrSNICatalogSnapshotRegression) {
+			h.JSONError(w, http.StatusConflict, "stale_snapshot", storeErr.err.Error())
+			return
+		}
+		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to store SNI catalog snapshot")
 	case errors.Is(err, snicatalog.ErrInvalidCountry), errors.Is(err, snicatalog.ErrInvalidSnapshot):
 		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", err.Error())
 	case errors.Is(err, snicatalog.ErrStaleSnapshot):

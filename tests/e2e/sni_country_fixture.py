@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from tests.e2e import sni_catalog_refresh_fixture as catalog_refresh
 from tests.e2e import sni_country_db as dbseed
 from tests.e2e import sni_fixture as fixture
 
@@ -289,14 +290,48 @@ def seed_is_fresh(seed: Dict[str, Any]) -> bool:
     )
 
 
+def _refresh_configured() -> bool:
+    """Whether the hosted catalog refresh fixture base is configured."""
+    return bool(os.environ.get(catalog_refresh.BASE_URL_ENV, "").strip())
+
+
 def remove_fixture(db_path: str) -> Dict[str, Any]:
-    """Remove every fixture-owned database row and return its cleanup summary."""
-    return _db_json(["remove", db_path, COUNTRY, dbseed.SERVER_NAME_PREFIX])
+    """Remove every fixture-owned database row and return its cleanup summary.
+
+    A hosted panel refresh stores the fixture-served country snapshot under the
+    fixture HTTP base rather than the seeded marker, so that country is removed
+    with its own owned source prefix in the same pass.
+    """
+    removed = _db_json(["remove", db_path, COUNTRY, dbseed.SERVER_NAME_PREFIX])
+    if _refresh_configured():
+        removed["refresh"] = _db_json(
+            [
+                "remove",
+                db_path,
+                catalog_refresh.COUNTRY,
+                dbseed.SERVER_NAME_PREFIX,
+                catalog_refresh.source_prefix(),
+            ]
+        )
+    return removed
 
 
 def fixture_status(db_path: str) -> Dict[str, Any]:
     """Report the fixture-owned database rows currently present."""
-    return _db_json(["status", db_path, COUNTRY, dbseed.SERVER_NAME_PREFIX])
+    status = _db_json(["status", db_path, COUNTRY, dbseed.SERVER_NAME_PREFIX])
+    if _refresh_configured():
+        refresh = _db_json(
+            [
+                "status",
+                db_path,
+                catalog_refresh.COUNTRY,
+                dbseed.SERVER_NAME_PREFIX,
+                catalog_refresh.source_prefix(),
+            ]
+        )
+        status["refresh_snapshots"] = int(refresh.get("fixture_snapshots") or 0)
+        status["refresh_entries"] = int(refresh.get("entries") or 0)
+    return status
 
 
 def get_fingerprint(db_path: str, server_id: int) -> Optional[str]:
@@ -316,6 +351,10 @@ def cleanup_failures(status: Dict[str, Any]) -> List[str]:
         failures.append("catalog_snapshot")
     if int(status.get("entries") or 0) != 0:
         failures.append("catalog_entries")
+    if int(status.get("refresh_snapshots") or 0) != 0:
+        failures.append("refresh_catalog_snapshot")
+    if int(status.get("refresh_entries") or 0) != 0:
+        failures.append("refresh_catalog_entries")
     if status.get("fixture_servers"):
         failures.append("servers")
     related = status.get("related") or {}

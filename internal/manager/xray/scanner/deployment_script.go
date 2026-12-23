@@ -151,7 +151,7 @@ def resolve(host):
             answers.append({"address": address, "family": "ipv4" if ip.version == 4 else "ipv6"})
             parsed += 1
             if len(answers) > MAX_ANSWERS:
-                emit({"status": "dns_failed"})
+                emit({"status": "dns_failed", "reason": "too_many_addresses"})
                 return 0
         families[label] = "answers" if parsed > 0 else "unknown"
     emit({"status": "ok", "answers": answers, "families": families})

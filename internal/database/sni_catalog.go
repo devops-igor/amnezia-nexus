@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -173,6 +174,68 @@ func (d *DB) ReadSNICountryCatalog(ctx context.Context, country string, limit in
 	snapshot.ImportedAt = parseTime(importedAt)
 	entries, total, err := searchSNICatalog(ctx, tx, "", country, limit)
 	return &snapshot, entries, total, err
+}
+
+// SampleSNICountryCatalogCandidates returns up to limit distinct hostnames
+// chosen at random from one country's retained catalog, skipping every
+// hostname named in exclude. available is the number of catalog hostnames of
+// that country not named in exclude before this sample, so a caller can report
+// how many candidates remain after the returned batch. It is a reference-only
+// read: nothing here probes an origin or authorizes a target.
+func (d *DB) SampleSNICountryCatalogCandidates(ctx context.Context, country string, exclude []string, limit int) ([]string, int, error) {
+	if limit < 0 {
+		limit = 0
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	if exclude == nil {
+		// An empty JSON array keeps the NOT IN subquery empty; a JSON null
+		// would contribute a NULL value whose comparison filters every row.
+		exclude = []string{}
+	}
+	excludedJSON, err := json.Marshal(exclude)
+	if err != nil {
+		return nil, 0, fmt.Errorf("sni catalog: encode sample exclusions: %w", err)
+	}
+	var available int
+	if err := d.sqlDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sni_catalog_entries
+		 WHERE country = ? AND hostname NOT IN (SELECT value FROM json_each(?))`,
+		country, string(excludedJSON)).Scan(&available); err != nil {
+		return nil, 0, fmt.Errorf("sni catalog: count sample candidates for %s: %w", country, err)
+	}
+	// limit 0 is a count-only read: LIMIT 0 draws no hostname.
+	rows, err := d.sqlDB.QueryContext(ctx,
+		`SELECT hostname FROM sni_catalog_entries
+		 WHERE country = ? AND hostname NOT IN (SELECT value FROM json_each(?))
+		 ORDER BY RANDOM() LIMIT ?`,
+		country, string(excludedJSON), limit)
+	if err != nil {
+		return nil, 0, fmt.Errorf("sni catalog: sample candidates for %s: %w", country, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	hostnames, err := scanSNICandidateHostnames(rows, min(limit, available))
+	if err != nil {
+		return nil, 0, fmt.Errorf("sni catalog: read sampled candidates for %s: %w", country, err)
+	}
+	return hostnames, available, nil
+}
+
+func scanSNICandidateHostnames(rows *sql.Rows, capacity int) ([]string, error) {
+	hostnames := make([]string, 0, capacity)
+	for rows.Next() {
+		var hostname string
+		if err := rows.Scan(&hostname); err != nil {
+			return nil, err
+		}
+		hostnames = append(hostnames, hostname)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return hostnames, nil
 }
 
 // SearchSNICatalog returns imported origins matching a hostname substring and

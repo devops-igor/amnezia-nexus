@@ -82,6 +82,9 @@ func (d *DB) runMigrationsLocked(ctx context.Context) error {
 	if err := d.migrateSNIServerAuthorizations(ctx); err != nil {
 		return err
 	}
+	if err := d.migrateSNIAutoScanRuns(ctx); err != nil {
+		return err
+	}
 	return d.migratePeerLifecycle(ctx)
 }
 

@@ -17,12 +17,15 @@ import socket
 import sqlite3
 import struct
 import tomllib
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
 
+from tests.e2e import sni_catalog_refresh_fixture as catalog_refresh
 from tests.e2e import sni_country_db as dbseed
 from tests.e2e import sni_country_fixture as country_fixture
 from tests.e2e import sni_fixture as fixture
@@ -542,6 +545,12 @@ def test_workflow_and_lifecycle_wire_the_country_suite_hosted_only() -> None:
     assert f"REALITY_SCAN_DOMAINS=${{SCAN_DOMAINS}}" in workflow
     assert f'SCAN_DOMAINS="{scan_domains}"' in workflow
     assert country_fixture.REFERENCE_HOST not in scan_domains
+    # The hosted panel downloads its catalog snapshot from the local fixture
+    # base only, and the shipped default-on refresh switch stays unset.
+    assert 'SNI_CATALOG_BASE="http://172.17.0.1:18080"' in workflow
+    assert "SNI_CATALOG_UPSTREAM_BASE_URL=${SNI_CATALOG_BASE}" in workflow
+    assert 'echo "E2E_SNI_CATALOG_BASE_URL=${SNI_CATALOG_BASE}" >> "$GITHUB_ENV"' in workflow
+    assert "- SNI_CATALOG_REFRESH_ENABLED" not in workflow
     assert "test-artifacts/sni-country-verification/" in workflow
     assert "e2e-sni-country-verification-${{ github.run_id }}" in workflow
 
@@ -594,7 +603,8 @@ def test_country_suite_establishes_xray_free_baseline_before_scanning() -> None:
         if name.startswith("test_")
         and (
             "_scan(" in (ast.get_source_segment(source, node) or "")
-            or "#vlessScanRunBtn" in (ast.get_source_segment(source, node) or "")
+            or "#vlessScanBtn" in (ast.get_source_segment(source, node) or "")
+            or "/reality/auto-scan" in (ast.get_source_segment(source, node) or "")
         )
     }
     assert scanning, "no scanning country tests found"
@@ -617,6 +627,149 @@ def test_country_suite_evidence_cache_expectations_match_evidence_eligibility() 
     assert '["sni_evidence_cache"] >= 1' not in failure
     assert '"tls_failed", "transport_failure"' in failure
     assert '"no_cached_evidence"' in failure
-    positive = functions["test_country_catalog_context_scan_admission_and_license_gate"]
+    positive = functions["test_country_catalog_context_scan_admission_and_default_refresh"]
     assert 'persisted.get("cached") is True' in positive
     assert '["sni_evidence_cache"] >= 1' in positive
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_catalog_refresh_fixture_serves_listing_snapshot_and_refuses_unknown(
+    monkeypatch: Any,
+) -> None:
+    """The local catalog upstream answers the importer's two paths and nothing else."""
+    port = _free_port()
+    monkeypatch.setenv(catalog_refresh.BASE_URL_ENV, f"http://127.0.0.1:{port}")
+    server = catalog_refresh.CatalogFixtureServer(snapshot="202612").start()
+    try:
+        base = catalog_refresh.base_url()
+        directory = f"{base}/data/country/{catalog_refresh.COUNTRY}"
+        with urllib.request.urlopen(f"{directory}?ref=main", timeout=5) as response:
+            listing = json.loads(response.read().decode("utf-8"))
+        assert listing == [{"name": "202612.csv.gz", "size": 128}]
+
+        with urllib.request.urlopen(
+            f"{base}/data/country/{catalog_refresh.COUNTRY}/202612.csv.gz", timeout=5
+        ) as response:
+            compressed = response.read()
+        rows = gzip.decompress(compressed).decode("utf-8").splitlines()
+        assert rows == [
+            "origin,rank",
+            f"{catalog_refresh.ORIGIN},{catalog_refresh.BUCKET}",
+            f"{catalog_refresh.SKIPPED_ORIGIN},1000",
+        ]
+        assert catalog_refresh.ORIGIN.startswith("https://")
+        assert catalog_refresh.SKIPPED_ORIGIN.startswith("http://")
+        assert catalog_refresh.snapshot_url("202612") == (
+            f"{base}/data/country/{catalog_refresh.COUNTRY}/202612.csv.gz"
+        )
+
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            urllib.request.urlopen(f"{base}/data/country/at", timeout=5)
+        assert missing.value.code == 404
+        assert server.requests() == [
+            f"/data/country/{catalog_refresh.COUNTRY}",
+            f"/data/country/{catalog_refresh.COUNTRY}/202612.csv.gz",
+            "/data/country/at",
+        ]
+    finally:
+        server.stop()
+
+
+def test_catalog_refresh_fixture_refuses_missing_or_unusable_base(
+    monkeypatch: Any,
+) -> None:
+    """The fixture base comes from the workflow; a missing or non-http value fails closed."""
+    monkeypatch.delenv(catalog_refresh.BASE_URL_ENV, raising=False)
+    with pytest.raises(catalog_refresh.CatalogFixtureUnavailable):
+        catalog_refresh.base_url()
+    for raw in ("fixture.example", "ftp://fixture.example:21", "http://fixture.example"):
+        monkeypatch.setenv(catalog_refresh.BASE_URL_ENV, raw)
+        with pytest.raises(catalog_refresh.CatalogFixtureUnavailable):
+            catalog_refresh.base_url()
+
+
+def test_refresh_country_cleanup_removes_only_its_owned_source_prefix(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Cleanup deletes the refreshed fixture country and keeps other catalogs."""
+    db_path = _schema_db(tmp_path)
+    monkeypatch.setenv(catalog_refresh.BASE_URL_ENV, "http://127.0.0.1:18080")
+    base = catalog_refresh.base_url()
+    source = f"{base}/data/country/{catalog_refresh.COUNTRY}/202612.csv.gz"
+    conn = _connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO sni_catalog_snapshots "
+                "(country, snapshot, source_url, imported_at, entry_count) "
+                "VALUES ('de', '202612', "
+                "'https://sni-fixture.invalid/crux-country/de/202612.csv.gz', "
+                "'2026-12-01T00:00:00Z', 1)"
+            )
+            conn.execute(
+                "INSERT INTO sni_catalog_entries (country, hostname, popularity_bucket) "
+                "VALUES ('de', 'sni-ok.sni-fixture.test', 1000)"
+            )
+            conn.execute(
+                "INSERT INTO sni_catalog_snapshots "
+                "(country, snapshot, source_url, imported_at, entry_count) "
+                "VALUES (?, '202612', ?, '2026-12-01T00:00:00Z', 1)",
+                (catalog_refresh.COUNTRY, source),
+            )
+            conn.execute(
+                "INSERT INTO sni_catalog_entries (country, hostname, popularity_bucket) "
+                "VALUES (?, ?, ?)",
+                (catalog_refresh.COUNTRY, catalog_refresh.HOSTNAME, catalog_refresh.BUCKET),
+            )
+    finally:
+        conn.close()
+
+    # A foreign source prefix does not own the row: nothing is removed.
+    status = dbseed.status(
+        str(db_path),
+        catalog_refresh.COUNTRY,
+        dbseed.SERVER_NAME_PREFIX,
+        "https://upstream.example/",
+    )
+    assert status["fixture_snapshots"] == 0 and status["entries"] == 1
+    untouched = dbseed.remove(
+        str(db_path),
+        catalog_refresh.COUNTRY,
+        dbseed.SERVER_NAME_PREFIX,
+        "https://upstream.example/",
+    )
+    assert untouched["removed_snapshots"] == 0 and untouched["removed_entries"] == 0
+
+    owned = dbseed.status(
+        str(db_path),
+        catalog_refresh.COUNTRY,
+        dbseed.SERVER_NAME_PREFIX,
+        catalog_refresh.source_prefix(),
+    )
+    assert owned["fixture_snapshots"] == 1 and owned["entries"] == 1
+    removed = dbseed.remove(
+        str(db_path),
+        catalog_refresh.COUNTRY,
+        dbseed.SERVER_NAME_PREFIX,
+        catalog_refresh.source_prefix(),
+    )
+    assert removed["removed_snapshots"] == 1 and removed["removed_entries"] == 1
+    after = dbseed.status(
+        str(db_path),
+        catalog_refresh.COUNTRY,
+        dbseed.SERVER_NAME_PREFIX,
+        catalog_refresh.source_prefix(),
+    )
+    assert after["fixture_snapshots"] == 0 and after["entries"] == 0
+
+    # The other country's snapshot and entries are untouched.
+    other = dbseed.status(str(db_path), "de")
+    assert other["fixture_snapshots"] == 1 and other["entries"] == 1
+
+    with pytest.raises(dbseed.FixtureSeedError):
+        dbseed.remove(str(db_path), catalog_refresh.COUNTRY, dbseed.SERVER_NAME_PREFIX, "not-a-url")

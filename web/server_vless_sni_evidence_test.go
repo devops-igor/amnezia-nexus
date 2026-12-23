@@ -96,7 +96,9 @@ const statusEl = d.getElementById('vlessScanStatus');
 const metaEl = d.getElementById('vlessScanMeta');
 const actionsEl = d.getElementById('vlessScanActions');
 const resultsEl = d.getElementById('vlessScanResults');
-const scanBtn = d.getElementById('vlessScanRunBtn');
+// The automatic Find Best SNIs panel no longer ships a separate scan button;
+// the evidence region owns its own actions and this suite drives the scan
+// controller directly.
 
 // Records the order of the unhide and the first content write, so a fixture
 // that populated the live regions while the region was hidden would fail.
@@ -297,7 +299,6 @@ func TestVlessSniScanDialogLoadingCancelAndRetry(t *testing.T) {
         'the live region must be revealed before its content is written, got ' + JSON.stringify(mutationLog));
     assert.strictEqual(statusEl.textContent, 'Loading…', 'loading must say the scan is in progress');
     assert(statusEl.textContent.indexOf('MISSING:') === -1, 'every loading message key must resolve');
-    assert.strictEqual(scanBtn.disabled, true, 'the scan button is disabled while loading');
     assert(d.getElementById('vlessScanCancelBtn'), 'loading must offer a cancel control');
     assert(!d.getElementById('vlessScanRetryBtn'), 'loading must not offer a retry control');
     assert(d.getElementById('vlessScanCancelBtn').textContent === 'Cancel', 'the cancel control must be labelled');
@@ -308,7 +309,6 @@ func TestVlessSniScanDialogLoadingCancelAndRetry(t *testing.T) {
     release();
     await first;
     assert.strictEqual(region.dataset.state, 'complete', 'a fresh compatible candidate is the complete state');
-    assert.strictEqual(scanBtn.disabled, false, 'the scan button is usable again after completion');
     assert.strictEqual(input.value, 'typed.example.com', 'completing a scan must not write the SNI input');
 
     // Cancel: aborting leaves the target unchanged and offers a retry.
@@ -336,7 +336,7 @@ func TestVlessSniScanDialogLoadingCancelAndRetry(t *testing.T) {
     assert(!d.getElementById('vlessScanCancelBtn'), 'cancelled must not offer a second cancel');
     assert.strictEqual(input.value, 'typed.example.com', 'cancelling must preserve the SNI input');
     assert.strictEqual(resultsEl.querySelectorAll('li.sni-scan-item').length, 0, 'cancelled must not show a previous scan result');
-    assert.strictEqual(scanBtn.disabled, false, 'the scan button is usable after cancellation');
+    assert(d.getElementById('vlessScanRetryBtn'), 'cancelled must still offer its retry after settling');
 
     // Retry: the offered retry runs a fresh scan.
     pendingImpl = function() { return Promise.resolve(jsonResponse(200, sshReport([okResult('retry-ok.example.net')]))); };
@@ -671,7 +671,6 @@ func TestVlessSniScanDialogRequestFailureOffersRetry(t *testing.T) {
     assert.strictEqual(rows().length, 0, 'a failed request renders no candidate');
     assert.strictEqual(useButtons().length, 0, 'a failed request offers no candidate');
     assert(d.getElementById('vlessScanRetryBtn'), 'error must offer a retry');
-    assert.strictEqual(scanBtn.disabled, false, 'the scan button is usable again after an error');
     assert.strictEqual(input.value, 'typed.example.com', 'a failed request must preserve the SNI input');
 
     // Retry after the failure succeeds and still does not write the input.
@@ -737,25 +736,20 @@ var vlessSniLocaleKeys = []string{
 	"sni_scan_pq_not_capable",
 	"sni_scan_cert_chain",
 	"recommended",
-	// Country-aware Find Best SNIs workflow panel (#1141) template and reused
-	// catalog keys rendered inside the panel.
+	// Automatic Find Best SNIs workflow panel template keys. The panel's own
+	// page script is covered by the workflow suite, whose locale check scans
+	// the module and the template together.
 	"sni_find_btn",
 	"sni_server_country_label",
 	"sni_server_country_unknown",
-	"sni_server_no_candidates",
-	"sni_server_refresh_btn",
-	"sni_server_refresh_disabled",
-	"sni_auth_section_heading",
-	"sni_scan_authorized_btn",
-	"sni_scan_scope_hint",
 	"sni_scan_state_authorization_changed",
 	"sni_catalog_reference_notice",
 	"sni_catalog_stale_notice",
 	"sni_catalog_col_snapshot",
 	"sni_catalog_col_provenance",
 	"sni_catalog_attribution_label",
-	"sni_catalog_table_label",
-	"sni_catalog_empty_no_snapshot_title",
+	"sni_auto_failures_heading",
+	"sni_auto_recommended_heading",
 }
 
 // vlessSniReusedKeys names the existing labels the dialog reuses instead of

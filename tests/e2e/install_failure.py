@@ -170,7 +170,37 @@ _REASON_MARKERS: Tuple[Tuple[str, str], ...] = (
     ("context canceled", "caller_cancel"),
     ("context deadline exceeded", "caller_cancel"),
 )
-REASONS = frozenset({reason for _, reason in _REASON_MARKERS}) | {"other"}
+# The readiness state check appends the container's own log after the observed
+# state: "xray container readiness check failed (attempt 1, state: false false,
+# logs: ...)". Unlike a probe failure there is no producer error ahead of the
+# log, so the container's output is the only cause evidence. It is classified
+# against this closed table, then the observed state, and only a label leaves.
+_CONTAINER_STATE_RE = re.compile(r"state: (true|false) (true|false)")
+_CONTAINER_STATE_REASONS = {
+    ("false", "false"): "container_exited",
+    ("true", "true"): "container_restarting",
+}
+_CONTAINER_EXIT_MARKERS: Tuple[Tuple[str, str], ...] = (
+    ("address already in use", "bind_conflict"),
+    ("failed to resolve", "dns_failure"),
+    ("no such host", "dns_failure"),
+    ("i/o timeout", "network_timeout"),
+    ("connection timed out", "network_timeout"),
+    ("permission denied", "permission_denied"),
+    ("no space left on device", "disk_full"),
+    ("failed to load config", "config_invalid"),
+    ("failed to parse config", "config_invalid"),
+    ("invalid config", "config_invalid"),
+    ("unmarshal", "config_invalid"),
+    ("exec format error", "image_incompatible"),
+    ("no such file or directory", "path_missing"),
+)
+REASONS = (
+    frozenset({reason for _, reason in _REASON_MARKERS})
+    | frozenset({reason for _, reason in _CONTAINER_EXIT_MARKERS})
+    | frozenset(_CONTAINER_STATE_REASONS.values())
+    | {"other"}
+)
 # Closed set of protocol names accepted by GetProtocolManager (models.ValidProtocols
 # plus models.ProtocolAliases). An install can never reach this log line otherwise.
 # Exported because the client-creation collector classifies the same protocol
@@ -230,13 +260,46 @@ def classify_reason(err: str) -> str:
     that marker is classified: a cause-shaped string inside the container logs
     is not the cause the producer reported, and letting it win would label a
     timeout as a verification defect.
+
+    The readiness STATE failure (``container_not_running``) is the one step with
+    no producer error ahead of the log: the container exited before its probe
+    could run, so its own output plus the observed state are the only cause
+    evidence and are classified by ``_container_exit_reason``.
     """
-    if classify_step(err) not in _REASON_STEPS:
+    step = classify_step(err)
+    if step == "container_not_running":
+        return _container_exit_reason(err)
+    if step not in _REASON_STEPS:
         return "other"
     haystack = _strip_known_wrappers(err).split(" (logs: ", 1)[0].lower()
     for marker, reason in _REASON_MARKERS:
         if marker in haystack:
             return reason
+    return "other"
+
+
+def _container_exit_reason(err: str) -> str:
+    """Classify a readiness state failure from the container's log and state.
+
+    The container log is the only cause evidence for a container that exited
+    before its probe; a matched startup cause outranks the observed state so
+    "exited because the port was already bound" reports the bind conflict
+    rather than the generic exit. The log text itself is never published.
+    """
+    tail = err
+    marker = "logs: "
+    index = err.find(marker)
+    if index >= 0:
+        tail = err[index + len(marker) :]
+    haystack = tail.lower()
+    for needle, reason in _CONTAINER_EXIT_MARKERS:
+        if needle in haystack:
+            return reason
+    match = _CONTAINER_STATE_RE.search(err)
+    if match:
+        state_reason = _CONTAINER_STATE_REASONS.get((match.group(1), match.group(2)))
+        if state_reason:
+            return state_reason
     return "other"
 
 

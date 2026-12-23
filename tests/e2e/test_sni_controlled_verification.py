@@ -416,8 +416,11 @@ def test_catalog_is_reference_only_and_cannot_authorize(
     page.wait_for_load_state("networkidle")
     card = page.locator("#sniCatalogCard")
     expect(card).to_have_attribute("data-reference-only", "true")
-    expect(card).to_have_attribute("data-refresh-enabled", "false")
-    expect(page.locator("#sniCatalogRefreshBtn")).to_be_disabled()
+    # The shipped default enables the refresh source, so the page offers the
+    # operator's refresh control; browsing it still downloads and probes nothing.
+    expect(card).to_have_attribute("data-refresh-enabled", "true")
+    expect(page.locator("#sniCatalogRefreshBtn")).to_be_enabled()
+    expect(page.locator("#sniCatalogRefreshDisabledHint")).to_be_hidden()
     expect(card).not_to_contain_text("Use this target")
     page.fill("#sniCatalogQuery", fixture.OK_HOST)
     page.click("#sniCatalogSearchBtn")
@@ -431,92 +434,106 @@ def test_catalog_is_reference_only_and_cannot_authorize(
         assert "/api/admin/sni-catalog/search" in url, f"unexpected catalog API call: {url}"
     for url in requests:
         assert "scan-sni" not in url and "install" not in url, f"catalog page probed: {url}"
+        assert "sni-catalog/refresh" not in url, f"catalog page downloaded a snapshot: {url}"
     search = api_get(page, f"/api/admin/sni-catalog/search?q={fixture.OK_HOST}")
     assert (search.get("reference_only"), search.get("entries")) == (True, []), search
-    refresh = api_post(page, "/api/admin/sni-catalog/refresh", {"country": "ru"}, csrf_token)
-    assert refresh["status"] == 403 and _code(refresh["body"]) == "sni_catalog_disabled", refresh
     status, body = _scan(page, csrf_token, sid, ["not-authorized.sni-fixture.test"])
     _evidence_add("unauthorized_target", http_status=status, error=_code(body))
     assert status == 403 and _code(body) == "unauthorized_scan_target", body
 
 
 @pytest.mark.e2e
+@pytest.mark.e2e
+@pytest.mark.e2e
 def test_ui_selection_and_manual_value_preservation_live(
     authenticated_page: Page, base_url: str, live_fixture: Any
 ) -> None:
-    """The modal never adopts a scan result and keeps a manually typed target."""
+    """The automatic panel offers recommended rows explicitly and keeps a manual target."""
     live_fixture.phase_guard()
     page, sid = authenticated_page, _server_id(authenticated_page)
-    scans: List[Any] = []
+    auto_posts: List[Any] = []
     installs: List[str] = []
 
     def record(request: Any) -> None:
         if request.method != "POST":
             return
-        if request.url.endswith("/reality/scan-sni"):
-            try:
-                scans.append(request.post_data_json)
-            except Exception:
-                scans.append(None)
+        if request.url.endswith("/reality/auto-scan"):
+            auto_posts.append(request.post_data_json)
         elif request.url.split("/")[-1] == "install":
             installs.append(request.url)
 
     page.on("request", record)
+    scanned_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    snapshot = {
+        "month": "202611", "stale": False, "freshness_known": True,
+        "source_url": "https://example.invalid/data/country/us/202611.csv.gz",
+        "imported_at": "2026-11-05T00:00:00Z", "attribution": "Chrome UX Report",
+    }
+    ok_hosts = (fixture.OK_HOST, fixture.MOVED_HOST)
+    results: List[Dict[str, Any]] = [
+        {
+            "domain": host, "resolved_ips": [fixture.OK_ADDRESS], "status": "ok", "rtt_ms": 12,
+            "country": "US", "asn": 714, "negotiation_measured": True, "tls13": True,
+            "x25519": True, "alpn": "h2", "alpn_h2": True, "compatibility": "compatible",
+            "engine_profile": "legacy", "cert_chain_bytes": 1200, "sample_count": 1, "recommended": True,
+        }
+        for host in ok_hosts
+    ] + [
+        {
+            "domain": fixture.DEAD_HOST, "status": "tls_failed", "compatibility": "transport_failure",
+            "recommended": False, "sample_count": 1, "reason": "tcp dial failed",
+        }
+    ]
     workflow_body = {
-        "server_name": "e2e-sni-verification",
-        "server_host": "172.17.0.1",
-        "host_fingerprint": "SHA256:e2e-sni-fixture",
-        "country": "",
-        "snapshot": None,
-        "refresh_enabled": False,
-        "candidates": [],
-        "count": 0,
-        "total": 0,
-        "limit": 50,
-        "authorized": [],
-        "global_authorized_count": 0,
-        "scan_eligible": True,
+        "server_name": "e2e-sni-verification", "server_host": "172.17.0.1",
+        "host_fingerprint": "SHA256:e2e-sni-fixture", "country": "us", "snapshot": snapshot,
+        "refresh_enabled": True, "candidates": [], "count": 0, "total": 0, "limit": 50,
+        "authorized": [], "global_authorized_count": 0, "scan_eligible": False,
+    }
+    hosts = [row["domain"] for row in results]
+    batch_body = {
+        "server_name": "e2e-sni-verification", "run_id": "e2e-auto-run-1", "country": "us", "snapshot": snapshot,
+        "snapshot_refreshed": False, "blocked": False,
+        "batch": hosts, "attempted": sorted(hosts),
+        "batch_size": 10, "max_batches": 10, "max_candidates": 100,
+        "remaining": 0, "exhausted": True, "recommended": list(ok_hosts),
+        "failures": [{"hostname": fixture.DEAD_HOST, "reason": "unreachable", "detail": "tcp dial failed"}],
+        "report": {
+            "outcome": "partial", "scope": "deployment_host_native", "engine_profile": "legacy",
+            "scanned_at": scanned_at, "server_ip": "172.17.0.1", "server_country": "US",
+            "server_asn": 714, "results": results,
+        },
     }
 
     def handle_workflow_request(route: Route) -> None:
-        route.fulfill(
-            status=200,
-            content_type="application/json",
-            body=json.dumps(workflow_body),
-        )
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(workflow_body))
+
+    def handle_auto_scan_request(route: Route) -> None:
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(batch_body))
 
     page.route(f"**/api/servers/{sid}/reality/sni-workflow", handle_workflow_request)
+    page.route(f"**/api/servers/{sid}/reality/auto-scan", handle_auto_scan_request)
     page.goto(f"{base_url}/server/{sid}")
     page.wait_for_load_state("networkidle")
     page.evaluate("openInstallModal('vless')")
     modal = page.locator("#installModal")
     expect(modal).to_be_visible()
-    region = modal.locator("#vlessScanRegion")
-    scan_opener = modal.locator("#vlessScanBtn")
-    scan_btn = modal.locator("#vlessScanRunBtn")
+    panel = modal.locator("#vlessSniPanel")
     sni_input = modal.locator("#installVlessSni")
     ok_row = modal.locator(f'#vlessScanResults li[data-domain="{fixture.OK_HOST}"]')
-
-    def live_scan() -> None:
-        with page.expect_response(
-            lambda r: r.request.method == "POST" and r.url.endswith("/reality/scan-sni")
-        ) as answered:
-            scan_btn.click()
-        assert answered.value.status == 200, f"UI scan status {answered.value.status}"
-        expect(scan_btn).to_be_enabled(timeout=30_000)
-        expect(region).to_have_attribute("data-state", "partial", timeout=30_000)
-
     expect(sni_input).to_have_value("gateway.icloud.com")
     try:
-        scan_opener.click()
-        expect(modal.locator("#vlessSniPanel")).to_be_visible()
-        expect(scan_btn).to_be_enabled()
-        live_scan()
+        modal.locator("#vlessScanBtn").click()
+        expect(panel).to_have_attribute("data-state", "ready", timeout=30_000)
+        expect(modal.locator("#vlessScanRegion")).to_have_attribute("data-state", "complete")
+        assert auto_posts == [{"new_run": True}], auto_posts
+        expect(modal.locator("#vlessScanRunBtn")).to_have_count(0)
         expect(sni_input).to_have_value("gateway.icloud.com")
-        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(
-            len(fixture.FIXTURE_HOSTS)
-        )
+        expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(2)
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(2)
+        expect(
+            modal.locator(f'#vlessSniBatchLog li[data-domain="{fixture.DEAD_HOST}"]')
+        ).to_have_attribute("data-reason", "unreachable")
         modal.locator("#installBtn").click()
         expect(modal.locator("#installForm")).to_be_visible()
         assert installs == [], "an untouched prefill dispatched an install request"
@@ -525,12 +542,12 @@ def test_ui_selection_and_manual_value_preservation_live(
         expect(ok_row).to_have_attribute("data-selected", "true")
         sni_input.fill("manual.sni-fixture.test")
         expect(ok_row).to_have_attribute("data-selected", "false")
-        live_scan()
         expect(sni_input).to_have_value("manual.sni-fixture.test")
-        assert len(scans) == 2 and all(not (body or {}) for body in scans), scans
-        _evidence_add("ui_selection", live_scans=len(scans), manual_value_kept=True)
+        assert installs == [], "selection dispatched an install request"
+        _evidence_add("ui_selection", auto_batches=len(auto_posts), manual_value_kept=True)
     finally:
         page.unroute(f"**/api/servers/{sid}/reality/sni-workflow")
+        page.unroute(f"**/api/servers/{sid}/reality/auto-scan")
         modal.locator(".modal-close").click()
         expect(modal).not_to_be_visible()
 

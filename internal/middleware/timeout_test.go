@@ -64,6 +64,30 @@ func TestRequestTimeout(t *testing.T) {
 			expected:       5 * time.Minute,
 		},
 		{
+			name:           "automatic sni scan route covers its work budget",
+			path:           "/api/servers/1/reality/auto-scan",
+			defaultTimeout: 60 * time.Second,
+			expected:       SNIAutoScanRequestTimeout,
+		},
+		{
+			name:           "automatic sni scan trailing slash",
+			path:           "/api/servers/1/reality/auto-scan/",
+			defaultTimeout: 60 * time.Second,
+			expected:       SNIAutoScanRequestTimeout,
+		},
+		{
+			name:           "automatic sni scan suffix with extra segment does not match",
+			path:           "/api/servers/1/reality/auto-scan/progress",
+			defaultTimeout: 60 * time.Second,
+			expected:       60 * time.Second,
+		},
+		{
+			name:           "reality suffix without the auto scan segment does not match",
+			path:           "/api/servers/1/fakereality/auto-scan",
+			defaultTimeout: 60 * time.Second,
+			expected:       60 * time.Second,
+		},
+		{
 			name:           "standard health route",
 			path:           "/api/health",
 			defaultTimeout: 60 * time.Second,
@@ -155,6 +179,12 @@ func TestOperationTimeout_Deadlines(t *testing.T) {
 			path:     "/api/servers/1/reboot",
 			minBound: 55 * time.Second,
 			maxBound: 65 * time.Second,
+		},
+		{
+			name:     "automatic sni scan gets its work budget plus margin",
+			path:     "/api/servers/1/reality/auto-scan",
+			minBound: SNIAutoScanRequestTimeout - time.Second,
+			maxBound: SNIAutoScanRequestTimeout + time.Second,
 		},
 	}
 

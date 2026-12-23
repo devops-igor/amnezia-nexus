@@ -199,7 +199,7 @@ func NewHandlers(deps Dependencies) *Handlers {
 	}
 
 	if h.sniCatalogImporter == nil {
-		h.sniCatalogImporter = snicatalog.NewImporter()
+		h.sniCatalogImporter = newSNICatalogImporter(h.cfg)
 	}
 
 	if h.notificationSvc == nil && h.db != nil {
