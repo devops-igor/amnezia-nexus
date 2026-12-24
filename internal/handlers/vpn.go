@@ -10,6 +10,7 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,10 +25,11 @@ import (
 func (h *Handlers) VPNStatusHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var status *vpn.Status
+	var meta vpn.ViewerSampleMeta
 	var err error
 
 	if h.vpnSvc != nil {
-		status, err = h.vpnSvc.GetStatus(ctx)
+		status, meta, err = h.vpnSvc.SharedStatus(ctx)
 	}
 
 	if err != nil || status == nil {
@@ -42,9 +44,25 @@ func (h *Handlers) VPNStatusHandler(w http.ResponseWriter, r *http.Request) {
 			ConnectedSessions:  0,
 			ForwarderAvailable: false,
 		}
+	} else {
+		setViewerSampleHeaders(w, meta)
+		// The overview may opt into the cheap summary; the default response
+		// keeps every existing field for detail consumers.
+		if r.URL != nil && r.URL.Query().Get("view") == "summary" {
+			status = vpn.OverviewStatusSummary(status)
+		}
 	}
 
 	h.JSON(w, http.StatusOK, status)
+}
+
+// setViewerSampleHeaders exposes sample freshness/version without changing the
+// JSON response contract.
+func setViewerSampleHeaders(w http.ResponseWriter, meta vpn.ViewerSampleMeta) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-VPN-Sample-Version", strconv.FormatUint(meta.Version, 10))
+	w.Header().Set("X-VPN-Sample-Generation", strconv.FormatUint(meta.Generation, 10))
+	w.Header().Set("X-VPN-Sample-Age-Ms", strconv.FormatInt(meta.Age.Milliseconds(), 10))
 }
 
 // VPNSessionsHandler returns active VPN sessions enriched with user and
@@ -58,13 +76,14 @@ func (h *Handlers) VPNStatusHandler(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) VPNSessionsHandler(w http.ResponseWriter, r *http.Request) {
 	var sessions []models.EnrichedVPNSession
 	if h.vpnSvc != nil {
-		got, err := h.vpnSvc.SessionsLive(r.Context())
+		got, meta, err := h.vpnSvc.SharedSessions(r.Context())
 		if err != nil {
 			// #nosec G706 -- Internal server audit log for failed session listing
 			log.Printf("[vpn/handlers] failed to list enriched sessions: %v", err)
 			h.JSONError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
+		setViewerSampleHeaders(w, meta)
 		sessions = got
 	}
 	if sessions == nil {

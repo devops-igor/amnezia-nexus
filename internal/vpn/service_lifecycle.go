@@ -10,6 +10,10 @@ import (
 
 // Start launches the complete VPN subsystem.
 func (s *Service) Start(ctx context.Context) error {
+	// A new lifetime invalidates every shared viewer sample; the deferred call
+	// also drops anything captured while Start was still wiring the dataplane.
+	s.invalidateViewerSamples()
+	defer s.invalidateViewerSamples()
 	// The panel only calls Start when VPN_ENABLED is true. Require live
 	// confirmation before attempting startup, not after a worker attaches:
 	// failed startup or a later Stop must not look like deliberate opt-out.
@@ -436,6 +440,11 @@ func (s *Service) runMaintenanceLoop(ctx context.Context, ticks <-chan time.Time
 
 // Stop gracefully shuts down the VPN subsystem.
 func (s *Service) Stop() error {
+	// Every lifecycle transition invalidates shared viewer samples, including a
+	// stop of an idle service so a cached sample cannot outlive the state it
+	// described.
+	s.invalidateViewerSamples()
+	defer s.invalidateViewerSamples()
 	// Seal the pending-failover bookkeeping first, before any owner is torn
 	// down. The registry is package-level state keyed by *Service, and a
 	// health-disable callback admitted before shutdown runs its bookkeeping on

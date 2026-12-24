@@ -100,8 +100,15 @@ func (s *Service) SessionsLive(ctx context.Context) ([]models.EnrichedVPNSession
 		return nil, errors.New("session manager not initialized")
 	}
 
-	snapshot := s.sessionMgr.ListActiveSessionsSnapshot()
+	return s.enrichLiveSessions(ctx, s.sessionMgr.ListActiveSessionsSnapshot())
+}
 
+// enrichLiveSessions applies the SessionsLive enrichment contract to a caller's
+// already-captured active-session snapshot. Direct callers pass the manager's
+// snapshot; shared viewer samples pass the snapshot captured with the sample
+// seed so the status count and the sessions table row set are the same
+// population (issue #1056).
+func (s *Service) enrichLiveSessions(ctx context.Context, snapshot []Session) ([]models.EnrichedVPNSession, error) {
 	out := make([]models.EnrichedVPNSession, 0, len(snapshot))
 	for i := range snapshot {
 		sess := snapshot[i]
