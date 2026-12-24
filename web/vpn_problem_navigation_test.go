@@ -156,20 +156,23 @@ console.log('VPN955_R7_BACKEND_ABSENT_OK');
 
 // TestVPN955GlobalConditionDestinationIsCategoryAware proves the no-entity
 // fallback routes by category: a backend-scoped global condition belongs on the
-// backends document, while a non-backend global condition keeps its existing
-// connection/routing destination. Both are asserted in one run so the fix cannot
-// pass by repointing every global fallback at the backends page.
+// backends document, while a non-backend global condition opens the Advanced
+// Diagnostics section that reports its measurement and focuses that section. Both
+// are asserted in one run so the fix cannot pass by repointing every global
+// fallback at the backends page.
 func TestVPN955GlobalConditionDestinationIsCategoryAware(t *testing.T) {
 	runVPNProblemNavigationScript(t, `
 (() => {
 const assert = require('assert');
 const d = w.document;
-const sessionsTitle = d.getElementById('vpn-troubleshooting-title');
-assert(sessionsTitle, 'the sessions heading exists in the template');
+const entry = d.getElementById('vpn-advanced-entry');
+const panel = d.getElementById('vpn-diagnostics');
+const runtimeTitle = d.getElementById('vpn-runtime-details-title');
+assert(runtimeTitle, 'the runtime detail heading exists in the template');
 
 // 1. A backend-scoped global condition: no entity id, category backend. This is
 // "No healthy backends available to route traffic" from the diagnostics engine.
-d.getElementById('vpn-advanced-entry').focus();
+entry.focus();
 w.vpnRenderForwarderHealth({
     forwarder_available: true,
     health_assessment: {
@@ -184,8 +187,9 @@ list.children[0].children[1].click();
 assert.strictEqual(lastDestination(), '#backends', 'a backend-scoped global condition lands on the inventory section in this document');
 assert.strictEqual(w.vpnConsumeBackendHandoff(), null, 'with no entity id there is no one-shot handoff to replay');
 
-// 2. A non-backend global condition: still no entity id, but the condition is
-// about the dataplane/connection surface, so the existing destination stands.
+// 2. A non-backend global engine condition: no entity id, but the condition is
+// reported by the Runtime Details section, so Show details opens Advanced
+// Diagnostics and lands on that section instead of the sessions heading.
 w.vpnRenderForwarderHealth({
     forwarder_available: true,
     health_assessment: {
@@ -196,18 +200,22 @@ w.vpnRenderForwarderHealth({
 const list2 = d.getElementById('vpn-fwd-problem-list');
 assert.strictEqual(list2.children.length, 1, 'the second global condition is listed once');
 assert(list2.children[0].textContent.includes('Forwarder dataplane is not active'), 'and it carries the engine explanation');
+assert.strictEqual(panel.hidden, true, 'rendering the condition alone keeps Advanced Diagnostics closed');
 list2.children[0].children[1].click();
-assert.strictEqual(d.activeElement, sessionsTitle, 'a non-backend global condition keeps the connection destination');
-assert.strictEqual(w.__navDestinations.length, 1, 'and never navigates away from diagnostics');
+assert.strictEqual(panel.hidden, false, 'Show details opens the panel that holds the matching detail');
+assert.strictEqual(entry.getAttribute('aria-expanded'), 'true', 'the owning disclosure reports expanded');
+assert.strictEqual(d.activeElement, runtimeTitle, 'focus lands on the runtime section that reports the condition');
+assert.strictEqual(w.__navDestinations.length, 1, 'a global detail never navigates away from diagnostics');
 console.log('VPN955_R7_GLOBAL_DESTINATION_OK');
 })();
 `, "VPN955_R7_GLOBAL_DESTINATION_OK")
 }
 
 // TestVPN955GlobalDestinationMappingIsAnAllowList proves the category routing is an
-// explicit allow list rather than a default: an unlisted category must keep the
-// existing destination, so a future category cannot be silently pulled onto the
-// backends card by a fallback that only knows one branch.
+// explicit allow list rather than a default: known non-backend categories map to
+// the detail section that reports them, and an unlisted category keeps the existing
+// connection destination, so a future category cannot be silently pulled onto the
+// backends card or an unrelated section by a fallback.
 func TestVPN955GlobalDestinationMappingIsAnAllowList(t *testing.T) {
 	runVPNProblemNavigationScript(t, `
 (() => {
@@ -220,14 +228,210 @@ assert.strictEqual(typeof w.vpnIssueDestinationHeading, 'function', 'the mapping
     assert.strictEqual(w.vpnIssueDestinationHeading(c), 'backends',
         'category ' + JSON.stringify(c) + ' resolves to the backends surface');
 });
+// Listed non-backend categories: the detail section that reports their measurement.
+['routing', 'drops', 'queue_pressure', 'dataplane'].forEach(function (c) {
+    assert.strictEqual(w.vpnIssueDestinationHeading(c), 'vpn-routing-drops-title',
+        'category ' + JSON.stringify(c) + ' resolves to the routing and drops section');
+});
+['engine', 'peer_sync', 'virtual_tun', 'latency'].forEach(function (c) {
+    assert.strictEqual(w.vpnIssueDestinationHeading(c), 'vpn-runtime-details-title',
+        'category ' + JSON.stringify(c) + ' resolves to the runtime details section');
+});
 // Unlisted: everything else keeps the connection destination, including the empty
 // and missing cases that reach the fallback with no category at all.
-['engine', 'routing', 'dataplane', 'peer_sync', 'queue_pressure', 'sessions', '', undefined, null]
-    .forEach(function (c) {
-        assert.strictEqual(w.vpnIssueDestinationHeading(c), 'vpn-troubleshooting-title',
-            'category ' + JSON.stringify(c) + ' keeps the connection destination');
-    });
+['sessions', '', undefined, null].forEach(function (c) {
+    assert.strictEqual(w.vpnIssueDestinationHeading(c), 'vpn-troubleshooting-title',
+        'category ' + JSON.stringify(c) + ' keeps the connection destination');
+});
 console.log('VPN955_R7_DESTINATION_MAPPING_OK');
 })();
 `, "VPN955_R7_DESTINATION_MAPPING_OK")
+}
+
+// TestVPN1166GlobalConditionShowDetailsRevealsDetailSection proves the owner's
+// reported defect: a global drops condition with no entity id offers Show details,
+// and the action reveals the matching Advanced Diagnostics section and moves focus
+// to it, while initial render and polls never auto-expand the panel. It also keeps
+// the negative direction (an unlisted category stays on the visible connection
+// destination without opening diagnostics) and exercises Enter and Space.
+func TestVPN1166GlobalConditionShowDetailsRevealsDetailSection(t *testing.T) {
+	runVPNProblemNavigationScript(t, `
+(() => {
+const assert = require('assert');
+const d = w.document;
+const panel = d.getElementById('vpn-diagnostics');
+const entry = d.getElementById('vpn-advanced-entry');
+const routingTitle = d.getElementById('vpn-routing-drops-title');
+const runtimeTitle = d.getElementById('vpn-runtime-details-title');
+const sessionsTitle = d.getElementById('vpn-troubleshooting-title');
+assert(routingTitle, 'the routing and drops heading exists in the template');
+assert(runtimeTitle, 'the runtime details heading exists in the template');
+
+entry.focus();
+assert.strictEqual(d.activeElement, entry, 'focus starts on the diagnostics entry');
+
+function renderDrops() {
+    w.vpnRenderForwarderHealth({
+        forwarder_available: true,
+        health_assessment: {
+            status: 'CRITICAL',
+            conditions: [{
+                severity: 'CRITICAL',
+                category: 'drops',
+                message: 'Return-path injection failures: 3.0 errors/sec; decrypted replies are being refused at the client ingress hop'
+            }]
+        }
+    });
+}
+
+// 1. Initial render and a poll must not open the technical layout.
+renderDrops();
+assert.strictEqual(panel.hidden, true, 'initial critical condition must not auto-expand diagnostics');
+assert.strictEqual(entry.getAttribute('aria-expanded'), 'false', 'the disclosure stays collapsed');
+assert.strictEqual(d.activeElement, entry, 'rendering alone must not move focus');
+renderDrops();
+assert.strictEqual(panel.hidden, true, 'a poll must not auto-expand diagnostics');
+assert.strictEqual(entry.getAttribute('aria-expanded'), 'false', 'the disclosure stays collapsed on poll');
+
+const list = d.getElementById('vpn-fwd-problem-list');
+assert.strictEqual(list.children.length, 1, 'the global drops condition is listed once');
+assert(list.children[0].textContent.includes('Return-path injection failures'), 'the row names the condition');
+const action = list.children[0].children[1];
+assert.strictEqual(action.tagName, 'BUTTON', 'the action is a real button');
+assert.strictEqual(action.type, 'button', 'the action does not submit a form');
+assert.strictEqual(action.textContent, w._('vpn_issue_inspect'), 'the label is the existing Show details label');
+
+// 2. Keyboard activation opens the matching section and focuses what opened.
+action.focus();
+assert.strictEqual(d.activeElement, action, 'the action is focusable');
+action.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'a', bubbles: true, cancelable: true}));
+assert.strictEqual(panel.hidden, true, 'a non-activation key leaves diagnostics closed');
+assert.strictEqual(d.activeElement, action, 'a non-activation key leaves focus on the action');
+const enter = new w.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true});
+action.dispatchEvent(enter);
+assert.strictEqual(enter.defaultPrevented, true, 'Enter activation is consumed once');
+assert.strictEqual(panel.hidden, false, 'Show details opens Advanced Diagnostics');
+assert.strictEqual(entry.getAttribute('aria-expanded'), 'true', 'the owning disclosure reports expanded');
+assert.strictEqual(list.hidden, false, 'the Active problems list stays visible');
+assert.strictEqual(list.children.length, 1, 'the Active problems row stays in place');
+assert.strictEqual(d.getElementById('vpn-active-problems-card').hidden, false, 'the Active problems card stays visible');
+assert.strictEqual(d.activeElement, routingTitle, 'focus lands on the routing and drops section heading');
+assert.strictEqual(routingTitle.getAttribute('tabindex'), '-1', 'the landing heading is programmatically focusable');
+assert(routingTitle.closest('#vpn-diagnostics') === panel, 'the focused detail lives inside the opened panel');
+
+// 3. A second Show details on the already-open detail keeps it open and refocuses.
+entry.focus();
+list.children[0].children[1].click();
+assert.strictEqual(panel.hidden, false, 'a second Show details keeps the panel open');
+assert.strictEqual(entry.getAttribute('aria-expanded'), 'true');
+assert.strictEqual(d.activeElement, routingTitle, 'a second Show details refocuses the same detail');
+
+// 4. An engine condition opens the runtime section, through Space activation.
+w.vpnSetDiagnosticsOpen(false);
+w.vpnRenderForwarderHealth({
+    forwarder_available: true,
+    health_assessment: {
+        status: 'CRITICAL',
+        conditions: [{severity: 'CRITICAL', category: 'engine', message: 'Forwarder dataplane is not active'}]
+    }
+});
+const engineAction = d.getElementById('vpn-fwd-problem-list').children[0].children[1];
+engineAction.focus();
+const space = new w.KeyboardEvent('keydown', {key: ' ', bubbles: true, cancelable: true});
+engineAction.dispatchEvent(space);
+assert.strictEqual(space.defaultPrevented, true, 'Space activation is consumed once');
+assert.strictEqual(panel.hidden, false, 'Space opens the runtime detail section');
+assert.strictEqual(entry.getAttribute('aria-expanded'), 'true');
+assert.strictEqual(d.activeElement, runtimeTitle, 'focus lands on the runtime details heading');
+
+// 5. An unlisted category with no matching detail section keeps the connection
+// destination and does not open Advanced Diagnostics.
+w.vpnSetDiagnosticsOpen(false);
+w.vpnRenderForwarderHealth({
+    forwarder_available: true,
+    health_assessment: {
+        status: 'WARNING',
+        conditions: [{severity: 'WARNING', category: 'sessions', message: 'Stale upstream handshake'}]
+    }
+});
+d.getElementById('vpn-fwd-problem-list').children[0].children[1].click();
+assert.strictEqual(panel.hidden, true, 'an unmapped category does not open an unrelated technical panel');
+assert.strictEqual(entry.getAttribute('aria-expanded'), 'false');
+assert.strictEqual(d.activeElement, sessionsTitle, 'an unmapped category keeps the visible connection destination');
+console.log('VPN1166_GLOBAL_DETAILS_OK');
+})();
+`, "VPN1166_GLOBAL_DETAILS_OK")
+}
+
+// TestVPN1166MixedProblemControlsRemainIntact proves the global-condition fix did
+// not take over the other Active problems controls: in one mixed list a session row
+// still reveals its own drill-down and focuses its action cell, and a backend row
+// still hands its tunnel id to the backends destination, with neither opening
+// Advanced Diagnostics. The global drops row in the same list opens only the
+// matching detail section.
+func TestVPN1166MixedProblemControlsRemainIntact(t *testing.T) {
+	runVPNProblemNavigationScript(t, `
+(() => {
+const assert = require('assert');
+const d = w.document;
+const panel = d.getElementById('vpn-diagnostics');
+const entry = d.getElementById('vpn-advanced-entry');
+const routingTitle = d.getElementById('vpn-routing-drops-title');
+
+w.vpnLastSessions = { sessions: [{ session_id: 'S-1166', username: 'alice', status: 'active' }] };
+w.renderSessions(w.vpnLastSessions.sessions);
+
+entry.focus();
+w.vpnRenderForwarderHealth({
+    forwarder_available: true,
+    health_assessment: {
+        status: 'CRITICAL',
+        conditions: [
+            {severity: 'CRITICAL', category: 'drops', message: 'Return-path injection failures: 3.0 errors/sec'},
+            {severity: 'CRITICAL', category: 'routing', message: 'Active session has no forwarder route', session_id: 'S-1166'},
+            {severity: 'CRITICAL', category: 'backend', message: 'Backend unhealthy', backend_id: 43}
+        ]
+    }
+});
+assert.strictEqual(panel.hidden, true, 'the mixed problem set does not auto-expand diagnostics');
+const list = d.getElementById('vpn-fwd-problem-list');
+assert.strictEqual(list.children.length, 3, 'all three conditions are listed');
+function rowContaining(text) {
+    const rows = Array.from(list.children);
+    const row = rows.find(function (candidate) { return candidate.textContent.includes(text); });
+    assert(row, 'expected a row containing ' + text);
+    return row;
+}
+
+// 1. Inspect session still reveals its own drill-down and never opens diagnostics.
+const sessionAction = rowContaining('Active session has no forwarder route').children[1];
+assert.strictEqual(sessionAction.textContent, w._('vpn_issue_inspect_session'), 'session label stays Inspect session');
+sessionAction.click();
+const tr = w.vpnFindSessionRow('S-1166');
+assert(tr, 'the session row exists after Inspect');
+assert(tr.classList.contains('row-expanded'), 'Inspect session reveals the matching drill-down');
+const cell = tr.querySelector('[data-action="vpn-toggle-session"]');
+assert.strictEqual(d.activeElement, cell, 'Inspect session focuses the affected session action cell');
+assert.strictEqual(panel.hidden, true, 'Inspect session must not open Advanced Diagnostics');
+assert.strictEqual(entry.getAttribute('aria-expanded'), 'false');
+
+// 2. Backend Inspect still hands off its tunnel id once and never opens diagnostics.
+const backendAction = rowContaining('Backend unhealthy').children[1];
+assert.strictEqual(backendAction.textContent, w._('vpn_issue_inspect'), 'backend keeps the existing label');
+backendAction.click();
+assert.strictEqual(w.vpnConsumeBackendHandoff(), '43', 'the backend handoff still carries tunnel 43');
+assert.strictEqual(w.__navDestinations.length, 1, 'the backend control navigates once');
+assert.strictEqual(panel.hidden, true, 'backend Inspect must not open Advanced Diagnostics');
+
+// 3. The global drops row opens the matching detail section.
+const dropsAction = rowContaining('Return-path injection failures').children[1];
+dropsAction.focus();
+dropsAction.click();
+assert.strictEqual(panel.hidden, false, 'the global drops row opens the detail section');
+assert.strictEqual(entry.getAttribute('aria-expanded'), 'true');
+assert.strictEqual(d.activeElement, routingTitle, 'focus lands on the routing and drops heading');
+assert.strictEqual(w.__navDestinations.length, 1, 'the global detail does not add a navigation');
+console.log('VPN1166_MIXED_CONTROLS_OK');
+})();
+`, "VPN1166_MIXED_CONTROLS_OK")
 }

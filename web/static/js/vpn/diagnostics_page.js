@@ -188,14 +188,29 @@ function vpnFocusSessionIssue(row) {
     }
 }
 
-// vpnIssueDestinationHeading names the card that owns a problem carrying no
+// vpnIssueDestinationHeading names the surface that owns a problem carrying no
 // entity id: a backend-scoped surface belongs to the backends document, and a
-// connection/routing/dataplane condition keeps the sessions heading here.
+// global health condition belongs to the Advanced Diagnostics section that reports
+// its measurements. A backend condition keeps its existing backends destination;
+// a category with no matching detail section keeps the connection destination.
 const VPN_BACKEND_CATEGORIES = ['backend'];
+const VPN_GLOBAL_DIAGNOSTIC_SECTIONS = {
+    routing: 'vpn-routing-drops-title',
+    drops: 'vpn-routing-drops-title',
+    queue_pressure: 'vpn-routing-drops-title',
+    dataplane: 'vpn-routing-drops-title',
+    engine: 'vpn-runtime-details-title',
+    peer_sync: 'vpn-runtime-details-title',
+    virtual_tun: 'vpn-runtime-details-title',
+    latency: 'vpn-runtime-details-title'
+};
 
 function vpnIssueDestinationHeading(category) {
     const c = String(category || '').toLowerCase();
     if (VPN_BACKEND_CATEGORIES.indexOf(c) !== -1) return 'backends';
+    if (Object.prototype.hasOwnProperty.call(VPN_GLOBAL_DIAGNOSTIC_SECTIONS, c)) {
+        return VPN_GLOBAL_DIAGNOSTIC_SECTIONS[c];
+    }
     return 'vpn-troubleshooting-title';
 }
 
@@ -225,16 +240,33 @@ function vpnFocusBackendIssue(row) {
     vpnNavigateToBackends(nonce ? 'vpn-inspect-' + nonce : 'backends');
 }
 
-// vpnFocusIssueTarget moves focus to the existing detail for a problem WITHOUT
-// opening Advanced Diagnostics. The session reveal is idempotent: a second
-// Inspect on an already-open detail keeps it open instead of toggling it shut.
+// vpnFocusGlobalIssue reveals the existing Advanced Diagnostics section that
+// reports a global condition, then focuses the section heading that opened. The
+// disclosure is opened through its one owner so aria-expanded and panel visibility
+// stay in agreement, and opening is ensure-open rather than a toggle. A category
+// with no matching detail section stays on the visible connection destination.
+function vpnFocusGlobalIssue(row) {
+    const headingId = vpnIssueDestinationHeading(row.category);
+    const heading = document.getElementById(headingId);
+    const panel = document.getElementById('vpn-diagnostics');
+    if (heading && panel && typeof panel.contains === 'function' && panel.contains(heading) &&
+        typeof vpnSetDiagnosticsOpen === 'function') {
+        vpnSetDiagnosticsOpen(true, null);
+    }
+    vpnFocusHeading(headingId, null);
+}
+
+// vpnFocusIssueTarget moves focus to the existing detail for a problem. Session
+// Inspect reveals its drilldown without opening Advanced Diagnostics; a global
+// condition opens the detail section that reports it. Both are idempotent: a
+// second Inspect keeps the detail open instead of toggling it shut.
 function vpnFocusIssueTarget(row) {
     if (row.sessionId || row.connectionId) {
         vpnFocusSessionIssue(row);
     } else if (row.backendId || vpnIssueDestinationHeading(row.category) === 'backends') {
         vpnFocusBackendIssue(row);
     } else {
-        vpnFocusHeading(vpnIssueDestinationHeading(row.category), null);
+        vpnFocusGlobalIssue(row);
     }
 }
 
