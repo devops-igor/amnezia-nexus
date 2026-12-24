@@ -260,6 +260,9 @@ echo "=================================================================="
 # fixture, so a manual invocation never requires the fixture. The integrated
 # country workflow suite runs first: its teardown restores only what it added so
 # the shared fixture remains prepared and served for the component suite.
+# The AWG peer lifecycle suite runs after the SNI suites: it hides AWG binaries
+# inside the disposable container to plant apply/observation faults and restores
+# them, plus the test peer, in teardown.
 if pytest "$REPO_ROOT/tests/e2e/test_users.py" \
           "$REPO_ROOT/tests/e2e/test_connections.py" \
           "$REPO_ROOT/tests/e2e/test_my_connections.py" \
@@ -271,6 +274,7 @@ if pytest "$REPO_ROOT/tests/e2e/test_users.py" \
           "$REPO_ROOT/tests/e2e/test_traffic.py" \
           "$REPO_ROOT/tests/e2e/test_multiprotocol_server.py" \
           ${SNI_OPT_IN:+"$REPO_ROOT/tests/e2e/test_sni_country_workflow.py" "$REPO_ROOT/tests/e2e/test_sni_controlled_verification.py"} \
+          "$REPO_ROOT/tests/e2e/test_awg_peer_lifecycle.py" \
           -v -m e2e "$@"; then
     STAGE3_STATUS="PASSED"
     echo "==> Stage 3 PASSED: All functional E2E tests succeeded."

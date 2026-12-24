@@ -12,6 +12,7 @@ selection and validation order without a host, container or network.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import stat
@@ -23,6 +24,10 @@ from typing import Dict, List, Optional
 
 import pytest
 
+from tests.e2e.awg_redaction import describe_payload
+from tests.e2e.connections_payload import awg_clients_from_payload
+from tests.e2e.status_labels import normalize_status_label
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "run_e2e_lifecycle.sh"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "e2e-dev.yml"
@@ -31,7 +36,8 @@ SNI_SUITES = [
     "tests/e2e/test_sni_country_workflow.py",
     "tests/e2e/test_sni_controlled_verification.py",
 ]
-DEFAULT_STAGE3 = [
+AWG_PEER_LIFECYCLE_SUITE = "tests/e2e/test_awg_peer_lifecycle.py"
+DEFAULT_STAGE3_PREFIX = [
     "tests/e2e/test_users.py",
     "tests/e2e/test_connections.py",
     "tests/e2e/test_my_connections.py",
@@ -43,6 +49,8 @@ DEFAULT_STAGE3 = [
     "tests/e2e/test_traffic.py",
     "tests/e2e/test_multiprotocol_server.py",
 ]
+# The AWG peer lifecycle suite is unconditional and runs after any opt-in SNI suites.
+DEFAULT_STAGE3 = DEFAULT_STAGE3_PREFIX + [AWG_PEER_LIFECYCLE_SUITE]
 _F04_HELPER = textwrap.dedent("""\
     import sys
 
@@ -182,13 +190,12 @@ def test_opted_in_lifecycle_validates_first_then_includes_the_sni_suite(
     assert order[1].startswith("curl "), "fixture validation must precede the readiness probe"
     assert "test_setup.py" in order[2] and order[2].startswith("pytest ")
     stage3 = _stage3_args(calls)
-    assert stage3 == [f"{REPO_ROOT}/{path}" for path in DEFAULT_STAGE3] + [
-        f"{REPO_ROOT}/{SNI_SUITE}" for SNI_SUITE in SNI_SUITES
-    ] + [
-        "-v",
-        "-m",
-        "e2e",
-    ]
+    assert stage3 == (
+        [f"{REPO_ROOT}/{path}" for path in DEFAULT_STAGE3_PREFIX]
+        + [f"{REPO_ROOT}/{SNI_SUITE}" for SNI_SUITE in SNI_SUITES]
+        + [f"{REPO_ROOT}/{AWG_PEER_LIFECYCLE_SUITE}"]
+        + ["-v", "-m", "e2e"]
+    )
 
 
 def test_opted_in_lifecycle_fails_closed_before_any_stage_on_validation_error(
@@ -325,3 +332,148 @@ def test_script_documents_the_opt_in_and_help_lists_it() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "E2E_SNI_CONTROLLED" in result.stdout
+
+
+# ── AWG peer lifecycle badge label contract (#1072) ──────────────────
+
+
+def test_status_label_normalization_ignores_css_uppercase_and_whitespace() -> None:
+    assert normalize_status_label("ACTIVE") == normalize_status_label("Active")
+    assert normalize_status_label("  Active\n") == normalize_status_label("Active")
+    assert normalize_status_label("ACTIVE") != normalize_status_label("Stopped")
+
+
+def test_status_label_normalization_matches_every_shipped_locale_label() -> None:
+    translations = REPO_ROOT / "web" / "translations"
+    for locale in ("en", "ru", "fr", "zh", "fa"):
+        labels = json.loads((translations / f"{locale}.json").read_text(encoding="utf-8"))
+        for key in ("active", "stop"):
+            authored = labels[key]
+            assert normalize_status_label(authored) == normalize_status_label(
+                authored.upper()
+            ), f"{locale}/{key}: CSS uppercase changed the label comparison"
+
+
+def test_awg_lifecycle_badge_assertions_use_the_normalized_helper() -> None:
+    source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
+    assert "normalize_status_label" in source
+    assert "_assert_badge_label(" in source
+    for line in source.splitlines():
+        if "_badge_text(row) ==" in line:
+            raise AssertionError(f"raw CSS-cased badge comparison remains: {line!r}")
+
+
+# ── AWG connections payload oracle (#1072) ───────────────────────────
+
+
+def test_awg_connections_payload_accepts_null_clients_as_empty() -> None:
+    assert awg_clients_from_payload({"status": "ok", "clients": None}) == []
+    assert awg_clients_from_payload(
+        {"status": "ok", "clients": None, "connections": None}
+    ) == []
+    assert awg_clients_from_payload(
+        {"status": "ok", "clients": None, "connections": []}
+    ) == []
+    clients = [{"clientId": "peer-key", "enabled": True}]
+    assert awg_clients_from_payload({"status": "ok", "clients": clients}) == clients
+    assert (
+        awg_clients_from_payload(
+            {"status": "ok", "clients": clients, "connections": clients}
+        )
+        == clients
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        ["not", "an", "object"],
+        {},
+        {"status": "ok"},
+        {"clients": []},
+        {"status": "error", "clients": []},
+        {"status": "ok", "clients": "not-a-list"},
+        {"status": "ok", "clients": {"clientId": "x"}},
+        {"status": "ok", "clients": [1]},
+        {"status": "ok", "clients": None, "connections": [{"clientId": "x"}]},
+        {"status": "ok", "clients": None, "connections": "not-a-list"},
+        {"status": "ok", "clients": [], "connections": "not-a-list"},
+        {"status": "ok", "clients": [], "connections": [1]},
+    ],
+)
+def test_awg_connections_payload_rejects_malformed_payloads(body: object) -> None:
+    with pytest.raises(ValueError):
+        awg_clients_from_payload(body)
+
+
+def test_awg_lifecycle_clients_oracle_uses_the_payload_parser() -> None:
+    source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
+    assert "awg_clients_from_payload" in source
+    assert 'isinstance(body.get("clients"), list)' not in source
+
+
+def test_awg_connections_payload_rejections_echo_no_key_material() -> None:
+    secret_key = "SYNTH_PUBLIC_KEY_MARKER_4C1D9E7A_00000000000000="
+    secret_psk = "SYNTH_PRESHARED_KEY_MARKER_8B2F1C3D_0000000000="
+    bad_payload = {
+        "status": "ok",
+        "clients": [{"clientId": secret_key, "userData": {"psk": secret_psk}}],
+        "connections": "not-a-list",
+    }
+    with pytest.raises(ValueError) as excinfo:
+        awg_clients_from_payload(bad_payload)
+    message = str(excinfo.value)
+    assert secret_key not in message
+    assert secret_psk not in message
+
+
+def test_awg_lifecycle_payload_summary_hides_values() -> None:
+    body = {
+        "status": "ok",
+        "clients": [
+            {
+                "clientId": "SYNTH_PUBLIC_KEY_MARKER_4C1D9E7A=",
+                "userData": {"clientPrivateKey": "SYNTH_PRIVATE_KEY_MARKER_5E6F=", "psk": "P"},
+            }
+        ],
+    }
+    described = describe_payload(body)
+    assert described == (
+        "{'clients': [{'clientId': str(len=33), "
+        "'userData': {'clientPrivateKey': str(len=30), 'psk': str(len=1)}}], "
+        "'status': str(len=2)}"
+    )
+    assert "SYNTH" not in described
+
+
+# ── AWG live peer comparison oracle (#1072) ──────────────────────────
+
+
+def test_awg_lifecycle_live_comparisons_use_the_canonical_oracle() -> None:
+    source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
+    assert "canonical_live_config" in source
+    assert '"live_canonical": canonical_live_config(live)' in source
+    assert '"refusal changed the running interface"' in source
+    for line in source.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("assert ") and '["live"]' in stripped:
+            raise AssertionError(f"raw live byte comparison remains: {line!r}")
+
+
+def test_awg_lifecycle_sensitive_comparisons_use_the_redaction_helpers() -> None:
+    source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
+    assert "assert_sensitive_equal(" in source and "assert_sensitive_contains(" in source
+    assert "describe_payload(" in source
+    assert "SensitiveStr(" in source and "SensitiveList(" in source and "SensitiveDict(" in source
+    for leaked in ("{body!r}", "{added_conn}", "{added_user}", "{client!r}", "{result}"):
+        assert leaked not in source, f"raw payload interpolation remains: {leaked}"
+    for line in source.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("assert "):
+            continue
+        if "Redacted(" in stripped:
+            raise AssertionError(f"inline Redacted call leaks args in a rewritten assert: {line!r}")
+        for token in ('["config"]', '["live_canonical"]', "_peer_block(", "_membership("):
+            if token in stripped:
+                raise AssertionError(f"sensitive comparison bypasses redaction: {line!r}")
