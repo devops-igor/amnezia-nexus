@@ -28,6 +28,16 @@ type ServerItemResponse struct {
 	ProviderAbsentSince string `json:"provider_absent_since,omitempty"`
 }
 
+// Server stats measurement statuses. A measured answer reports fresh or stale
+// with the sample's original timestamp; an SSH attempt that could not produce a
+// sample reports unavailable; a provider-absent host reports the existing
+// not-measured response instead of a fabricated sample.
+const (
+	ServerStatsStatusFresh       = "fresh"
+	ServerStatsStatusStale       = "stale"
+	ServerStatsStatusUnavailable = "unavailable"
+)
+
 // ServerStatsResponse represents server resource telemetry.
 type ServerStatsResponse struct {
 	CPU         float64 `json:"cpu"`
@@ -40,6 +50,14 @@ type ServerStatsResponse struct {
 	NetRx       int64   `json:"net_rx"`
 	NetTx       int64   `json:"net_tx"`
 	Uptime      string  `json:"uptime"`
+	// Status distinguishes a fresh sample from a retained stale one. A sample
+	// carried by the passive cache always reports the measurement time it was
+	// actually captured at, even when served later.
+	Status     string `json:"status,omitempty"`
+	Stale      bool   `json:"stale"`
+	MeasuredAt string `json:"measured_at,omitempty"`
+	AgeSeconds int64  `json:"age_seconds"`
+	TTLSeconds int64  `json:"ttl_seconds"`
 }
 
 // ServerCheckResponse represents server connectivity check result.
