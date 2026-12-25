@@ -599,15 +599,15 @@ def test_reality_sni_scanner_ui_flow(
         expect(modal.locator("#installForm")).to_be_visible()
         assert install_requests == [], "automatic run plus untouched prefill dispatched an install"
 
-        # Evidence metadata of the recommended rows is rendered by the existing
-        # scanner evidence renderer.
-        expect(region).to_contain_text("Measured natively on the deployment host")
-        expect(region).to_contain_text("connect and TLS durations are observed there")
-        expect(region).not_to_contain_text("Measured from the panel host")
+        # Metadata lives in panel Details; the complete counts sentence is gone.
+        meta = modal.locator("#vlessScanMeta")
+        expect(meta).to_contain_text("Measured natively on the deployment host")
+        expect(meta).to_contain_text("connect and TLS durations are observed there")
+        expect(meta).not_to_contain_text("Measured from the panel host")
+        expect(meta).to_contain_text("Address: 198.51.100.1")
+        expect(meta.locator("time")).to_have_attribute("datetime", scanned_at)
+        expect(region).not_to_contain_text("2 compatible, 0 rejected, 0 inconclusive")
         expect(region).to_contain_text("Probe attempts: 1")
-        expect(region).to_contain_text("Address: 198.51.100.1")
-        expect(region).to_contain_text("2 compatible, 0 rejected, 0 inconclusive")
-        expect(region.locator("time")).to_have_attribute("datetime", scanned_at)
         expect(region).to_contain_text("candidate country=DE (AS15169)")
 
         expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(2)

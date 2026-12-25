@@ -28,7 +28,7 @@ let responder = function(entry) {
 };
 const confirmCalls = [];
 const toasts = [];
-const docHtml = '<!DOCTYPE html><html lang="en"><head><meta name="csrf-token" content="csrf-test"></head><body>' + markup +
+const docHtml = '<!DOCTYPE html><html lang="' + docLangRaw + '"' + (docDirRaw ? ' dir="' + docDirRaw + '"' : '') + '><head><meta name="csrf-token" content="csrf-test"></head><body>' + markup +
   '<script>' + apiJs + '</script>' +
   '<script>' + vlessJs + '</script>' +
   '<script>' + actionsJs + '</script>' +

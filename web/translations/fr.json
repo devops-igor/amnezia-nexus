@@ -1292,5 +1292,6 @@
   "sni_auto_reason_partial": "Preuves partielles",
   "sni_auto_reason_unknown": "Preuves non concluantes",
   "sni_auto_reason_disallowed": "Destination non autorisée",
-  "sni_auto_reason_canceled": "Annulé"
+  "sni_auto_reason_canceled": "Annulé",
+  "sni_details_toggle": "Détails"
 }

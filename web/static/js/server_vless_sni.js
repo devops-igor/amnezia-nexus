@@ -122,6 +122,7 @@ const VLESS_SNI_STATES = {
 // States whose message states the compatible, rejected and inconclusive counts.
 const VLESS_SNI_COUNT_STATES = ['partial', 'complete', 'all_rejected', 'inconclusive'];
 
+let vlessSniDomainIdSeq = 0;
 let vlessSniState = 'idle';
 let vlessSniReport = null;
 let vlessSniSelected = '';
@@ -220,9 +221,19 @@ function vlessSniClassify(report, nowMs) {
     return 'partial';
 }
 
+// One state table decides both the row selection gate and whether the
+// automatic workflow may show its positive outcome line for a derived report.
+function vlessSniStateSelectable(state) {
+    const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
+    return def.selectable === true;
+}
+
 function vlessSniMessage(state, report, detail) {
     const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
     if (!def.messageKey) return '';
+    // The complete result's single outcome line carries the explicit-choice
+    // rule; repeating the counts sentence here would duplicate it.
+    if (state === 'complete') return '';
     if (VLESS_SNI_COUNT_STATES.indexOf(state) !== -1) {
         const counts = vlessSniResultCounts(report);
         const summary = vlessSniLabel(def.messageKey, {
@@ -258,27 +269,94 @@ function vlessSniCompatDetails(result) {
     return parts.join(' · ');
 }
 
-// Descriptive measurements the scan recorded for a candidate: the negotiated
-// post-quantum group and the certificate chain length. Absent evidence is not
-// rendered as a negative claim.
-function vlessSniEvidenceAttributes(result) {
-    if (!result) return '';
-    const parts = [];
-    if (result.pq_capable === true) {
-        parts.push(vlessSniLabel('sni_scan_pq_capable'));
-    } else if (result.pq_capable === false) {
-        parts.push(vlessSniLabel('sni_scan_pq_not_capable'));
-    }
-    if (typeof result.cert_chain_bytes === 'number' && Number.isFinite(result.cert_chain_bytes) && result.cert_chain_bytes > 0) {
-        parts.push(vlessSniLabel('sni_scan_cert_chain', { bytes: result.cert_chain_bytes }));
-    }
-    return parts.join(' · ');
+// Splits a localized template around one value placeholder. A measured
+// technical value is returned as an isolated left-to-right segment so its
+// digits and unit stay in reading order; a localized word stays plain prose
+// in the page direction.
+function vlessSniTemplateSegments(template, placeholder, value, isolate) {
+    const parts = String(template).split('{' + placeholder + '}');
+    if (parts.length < 2) return [String(template)];
+    const tail = parts.slice(1).join('{' + placeholder + '}');
+    const rendered = isolate ? { ltr: String(value) } : String(value);
+    return [parts[0], rendered, tail];
 }
 
-function vlessSniAppendText(parent, className, text) {
+// Descriptive measurements the scan recorded for a candidate: the negotiated
+// post-quantum group and the certificate chain length. Absent evidence is not
+// rendered as a negative claim. The labels are localized prose, so only the
+// byte count is isolated left-to-right.
+function vlessSniEvidenceAttributeSegments(result) {
+    if (!result) return [];
+    const segments = [];
+    const appendSeparator = function() {
+        if (segments.length > 0) segments.push(' · ');
+    };
+    if (result.pq_capable === true) {
+        appendSeparator();
+        segments.push(vlessSniLabel('sni_scan_pq_capable'));
+    } else if (result.pq_capable === false) {
+        appendSeparator();
+        segments.push(vlessSniLabel('sni_scan_pq_not_capable'));
+    }
+    if (typeof result.cert_chain_bytes === 'number' && Number.isFinite(result.cert_chain_bytes) && result.cert_chain_bytes > 0) {
+        appendSeparator();
+        vlessSniTemplateSegments(vlessSniLabel('sni_scan_cert_chain'), 'bytes', result.cert_chain_bytes, true)
+            .forEach(function(segment) { segments.push(segment); });
+    }
+    return segments;
+}
+
+function vlessSniAppendText(parent, className, text, dir) {
     const el = document.createElement('div');
     el.className = className;
+    if (dir) el.setAttribute('dir', dir);
     el.textContent = text;
+    parent.appendChild(el);
+    return el;
+}
+
+// Renders localized prose in the document direction, with each technical
+// value segment ({ ltr: '...' }) isolated left-to-right so numbers, units and
+// identifiers keep their reading order inside an RTL sentence.
+function vlessSniAppendProse(parent, className, segments) {
+    const el = document.createElement('div');
+    el.className = className;
+    segments.forEach(function(segment) {
+        if (segment === null || segment === undefined || segment === '') return;
+        if (typeof segment === 'object') {
+            const valueEl = document.createElement('span');
+            valueEl.setAttribute('dir', 'ltr');
+            valueEl.textContent = String(segment.ltr);
+            el.appendChild(valueEl);
+            return;
+        }
+        el.appendChild(document.createTextNode(String(segment)));
+    });
+    parent.appendChild(el);
+    return el;
+}
+
+// Localized prose stays in the document direction while the technical value
+// embedded in it is isolated left-to-right, so addresses, timestamps and
+// identifiers cannot reorder punctuation or neighbours in an RTL page.
+function vlessSniAppendIsolatedLiteral(parent, className, text, literal) {
+    const el = document.createElement('div');
+    el.className = className;
+    const source = String(text);
+    const value = String(literal || '');
+    const index = value === '' ? -1 : source.indexOf(value);
+    if (index === -1) {
+        el.textContent = source;
+    } else {
+        if (index > 0) el.appendChild(document.createTextNode(source.slice(0, index)));
+        const valueEl = document.createElement('span');
+        valueEl.setAttribute('dir', 'ltr');
+        valueEl.textContent = value;
+        el.appendChild(valueEl);
+        if (index + value.length < source.length) {
+            el.appendChild(document.createTextNode(source.slice(index + value.length)));
+        }
+    }
     parent.appendChild(el);
     return el;
 }
@@ -342,21 +420,14 @@ function vlessSniResultRow(result, selectable) {
     head.className = 'sni-scan-item-head';
     const name = document.createElement('strong');
     name.textContent = domain;
+    vlessSniDomainIdSeq += 1;
+    name.id = 'vlessSniCandidateDomain' + vlessSniDomainIdSeq;
     head.appendChild(name);
 
     const badge = document.createElement('span');
     badge.className = 'badge ' + badgeClass;
     badge.textContent = vlessSniLabel(classMeta.labelKey);
     head.appendChild(badge);
-
-    // The scanner's own recommendation marker, shown as an explicit badge
-    // without changing ranking or selection.
-    if (result && result.recommended === true) {
-        const recommendedBadge = document.createElement('span');
-        recommendedBadge.className = 'badge badge-info sni-scan-recommended';
-        recommendedBadge.textContent = vlessSniLabel('recommended');
-        head.appendChild(recommendedBadge);
-    }
 
     const usable = vlessSniResultUsable(result);
     if (selectable && usable) {
@@ -371,45 +442,55 @@ function vlessSniResultRow(result, selectable) {
     }
     li.appendChild(head);
 
-    // Observed duration, or "Not measured" when no handshake completed. The
-    // bounded observation median is preferred when present; older single-sample
-    // reports still show rtt_ms. A completed handshake that rounded to 0 ms is
-    // still an observed 0 ms.
+    const evidence = document.createElement('div');
+    evidence.className = 'sni-candidate-details-body';
     const observedDuration = (typeof result.median_ms === 'number' && Number.isFinite(result.median_ms))
         ? result.median_ms
         : ((typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms)) ? result.rtt_ms : null);
-    const duration = observedDuration !== null
+    const durationMeasured = observedDuration !== null;
+    const duration = durationMeasured
         ? observedDuration + ' ' + vlessSniLabel('vpn_unit_ms')
         : vlessSniLabel('vpn_diag_not_measured');
-    const metaParts = [vlessSniLabel('vpn_diag_duration') + ': ' + duration];
+    // The duration/probe labels are localized prose: the line keeps the page
+    // direction and only the measured numbers, the unit and the country/ASN
+    // group are isolated left-to-right, so `value + unit` cannot split around
+    // its label.
+    const metaSegments = [
+        vlessSniLabel('vpn_diag_duration') + ': ',
+        durationMeasured ? { ltr: duration } : duration,
+        ' · ',
+    ];
     // This row's own probe-attempt count; a row that was never probed says so
     // rather than inheriting the report's maximum.
-    const probes = (typeof result.sample_count === 'number' && Number.isFinite(result.sample_count))
-        ? String(result.sample_count)
-        : vlessSniLabel('vpn_diag_not_measured');
-    metaParts.push(vlessSniLabel('sni_scan_probes_row', { count: probes }));
+    const probesMeasured = typeof result.sample_count === 'number' && Number.isFinite(result.sample_count);
+    const probes = probesMeasured ? String(result.sample_count) : vlessSniLabel('vpn_diag_not_measured');
+    vlessSniTemplateSegments(vlessSniLabel('sni_scan_probes_row'), 'count', probes, probesMeasured)
+        .forEach(function(segment) { metaSegments.push(segment); });
     if (result.country || result.asn) {
-        metaParts.push([result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · '));
+        metaSegments.push(' · ');
+        metaSegments.push({ ltr: [result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · ') });
     }
-    vlessSniAppendText(li, 'sni-scan-item-meta', metaParts.join(' · '));
+    vlessSniAppendProse(evidence, 'sni-scan-item-meta', metaSegments);
 
+    // The negotiation line is pure technical evidence and keeps an LTR base.
     const compat = vlessSniCompatDetails(result);
     if (compat) {
-        vlessSniAppendText(li, 'sni-scan-item-meta', compat);
+        vlessSniAppendText(evidence, 'sni-scan-item-meta', compat, 'ltr');
     }
+    // The compatibility class is localized prose in the page direction.
     const classText = vlessSniCompatibilityText(result);
     if (classText) {
-        vlessSniAppendText(li, 'sni-scan-item-meta sni-scan-class', classText);
+        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-class', classText);
     }
-    const attributes = vlessSniEvidenceAttributes(result);
-    if (attributes) {
-        vlessSniAppendText(li, 'sni-scan-item-meta sni-scan-attributes', attributes);
+    const attributeSegments = vlessSniEvidenceAttributeSegments(result);
+    if (attributeSegments.length > 0) {
+        vlessSniAppendProse(evidence, 'sni-scan-item-meta sni-scan-attributes', attributeSegments);
     }
     const observations = (result && Array.isArray(result.addresses)) ? result.addresses : [];
     observations.forEach(function(observation) {
         const line = vlessSniAddressLine(observation);
         if (!line) return;
-        const el = vlessSniAppendText(li, 'sni-scan-item-meta sni-scan-address', line);
+        const el = vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-address', line, 'ltr');
         el.dataset.address = String((observation && observation.address) || '');
         el.dataset.status = String((observation && observation.status) || '');
     });
@@ -418,7 +499,20 @@ function vlessSniResultRow(result, selectable) {
     // an accepted one.
     const reason = (typeof result.reason === 'string') ? result.reason : '';
     if (reason) {
-        vlessSniAppendText(li, 'sni-scan-item-reason', reason);
+        vlessSniAppendText(evidence, 'sni-scan-item-reason', reason, 'ltr');
+    }
+    // Technical evidence stays available on demand: the compact row keeps the
+    // hostname, compatibility badge and explicit action only.
+    if (evidence.childNodes.length > 0) {
+        const detailsEl = document.createElement('details');
+        detailsEl.className = 'sni-candidate-details';
+        const summaryEl = document.createElement('summary');
+        summaryEl.className = 'sni-candidate-details-summary';
+        summaryEl.textContent = vlessSniLabel('sni_details_toggle');
+        summaryEl.setAttribute('aria-describedby', name.id);
+        detailsEl.appendChild(summaryEl);
+        detailsEl.appendChild(evidence);
+        li.appendChild(detailsEl);
     }
     return li;
 }
@@ -447,6 +541,7 @@ function vlessSniRenderMeta(metaEl, report) {
         timeItem.className = 'sni-scan-meta-item';
         timeItem.appendChild(document.createTextNode(vlessSniLabel('policy_client_field_evaluated') + ': '));
         const timeEl = document.createElement('time');
+        timeEl.setAttribute('dir', 'ltr');
         timeEl.textContent = vlessSniLabel('container_status_unknown');
         if (hasScannedAt) {
             timeEl.setAttribute('datetime', report.scanned_at);
@@ -460,13 +555,15 @@ function vlessSniRenderMeta(metaEl, report) {
     }
 
     if (report.server_ip) {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('gigahost_status_address') + ': ' + report.server_ip);
+        vlessSniAppendIsolatedLiteral(metaEl, 'sni-scan-meta-item',
+            vlessSniLabel('gigahost_status_address') + ': ' + report.server_ip, report.server_ip);
     }
     if (report.server_country || report.server_asn) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_geo_note'));
     }
     if (typeof report.engine_profile === 'string' && report.engine_profile !== '') {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_profile_label', { value: report.engine_profile }));
+        vlessSniAppendIsolatedLiteral(metaEl, 'sni-scan-meta-item',
+            vlessSniLabel('sni_scan_profile_label', { value: report.engine_profile }), report.engine_profile);
     }
     if (report.warning) {
         vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('vpn_fwd_warning') + ': ' + report.warning);
@@ -505,6 +602,9 @@ function vlessSniRender(state, options) {
     const opts = options || {};
     const def = VLESS_SNI_STATES[state] ? VLESS_SNI_STATES[state] : VLESS_SNI_STATES.idle;
     vlessSniState = state;
+    // A report reclassified into a state that cannot offer selection must not
+    // leave the automatic controller's positive outcome line inviting a choice.
+    if (opts.report && def.selectable !== true) vlessSniRetireAutoOutcome();
 
     const region = vlessSniEl('vlessScanRegion');
     if (!region) return;
@@ -534,11 +634,7 @@ function vlessSniRender(state, options) {
     region.dataset.state = state;
 
     const report = opts.report || null;
-    if (statusEl) {
-        let message = vlessSniMessage(state, report, opts.detail);
-        if (opts.announcement) message = message ? message + ' ' + opts.announcement : opts.announcement;
-        statusEl.textContent = message;
-    }
+    if (statusEl) statusEl.textContent = vlessSniStatusMessage(state, report, opts.detail, opts.announcement);
     if (metaEl) vlessSniRenderMeta(metaEl, report);
     if (actionsEl) vlessSniRenderActions(actionsEl, state);
     if (resultsEl) {
@@ -547,6 +643,50 @@ function vlessSniRender(state, options) {
             resultsEl.appendChild(vlessSniResultRow(result, def.selectable));
         });
     }
+    // A selection that could not be applied in place (for example because the
+    // evidence aged out and the state changed) keeps focus on the chosen
+    // control when present, otherwise on the panel title rather than nowhere.
+    if (opts.focusSelected) {
+        const selectedBtn = resultsEl
+            ? resultsEl.querySelector('button[data-sni-select][aria-pressed="true"]')
+            : null;
+        if (selectedBtn) {
+            selectedBtn.focus();
+        } else {
+            const title = vlessSniEl('vlessSniPanelTitle');
+            if (title && typeof title.focus === 'function') title.focus();
+        }
+    }
+}
+
+// The result status message plus an optional selection announcement, so the
+// rendered status and an in-place selection announcement come from one source.
+function vlessSniStatusMessage(state, report, detail, announcement) {
+    let message = vlessSniMessage(state, report, detail);
+    if (announcement) message = message ? message + ' ' + announcement : announcement;
+    return message;
+}
+
+// Update the existing rows and buttons without replacing them: selection must
+// not close an expanded Details control or move focus away from the clicked
+// target. Returns false when no result row is mounted to update.
+function vlessSniUpdateRowSelection() {
+    const resultsEl = vlessSniEl('vlessScanResults');
+    if (!resultsEl) return false;
+    const rowEls = resultsEl.querySelectorAll('li.sni-scan-item');
+    if (!rowEls.length) return false;
+    Array.prototype.forEach.call(rowEls, function(li) {
+        const selected = vlessSniSelected !== '' && li.dataset.domain === vlessSniSelected;
+        li.dataset.selected = selected ? 'true' : 'false';
+        const btn = li.querySelector('button[data-sni-select]');
+        if (btn) btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+    });
+    return true;
+}
+
+function vlessSniSetStatus(state, report, detail, announcement) {
+    const statusEl = vlessSniEl('vlessScanStatus');
+    if (statusEl) statusEl.textContent = vlessSniStatusMessage(state, report, detail, announcement);
 }
 
 /**
@@ -559,7 +699,7 @@ function selectVlessSniCandidate(domain) {
     const freshState = vlessSniClassify(vlessSniReport, Date.now());
     const def = VLESS_SNI_STATES[freshState];
     if (!def || !def.selectable) {
-        vlessSniRender(freshState, { report: vlessSniReport });
+        vlessSniRender(freshState, { report: vlessSniReport, focusSelected: true });
         return false;
     }
     const target = vlessSniResults(vlessSniReport).find(function(r) {
@@ -570,9 +710,17 @@ function selectVlessSniCandidate(domain) {
     if (input) input.value = domain;
     vlessSniSelected = domain;
     vlessSniTargetChosen = domain;
+    const announcement = vlessSniLabel('sni_scan_selected_announcement', { domain: domain });
+    // Prefer updating the rendered rows in place so an open candidate/panel
+    // Details control stays open and the clicked button keeps focus.
+    if (freshState === vlessSniState && vlessSniUpdateRowSelection()) {
+        vlessSniSetStatus(freshState, vlessSniReport, '', announcement);
+        return true;
+    }
     vlessSniRender(freshState, {
         report: vlessSniReport,
-        announcement: vlessSniLabel('sni_scan_selected_announcement', { domain: domain }),
+        announcement: announcement,
+        focusSelected: true,
     });
     return true;
 }
@@ -585,7 +733,13 @@ function onVlessSniInputChanged() {
     vlessSniTargetChosen = value;
     if (vlessSniSelected && value !== vlessSniSelected) {
         vlessSniSelected = '';
-        if (vlessSniReport) vlessSniRender(vlessSniState, { report: vlessSniReport });
+        if (vlessSniReport) {
+            if (vlessSniUpdateRowSelection()) {
+                vlessSniSetStatus(vlessSniState, vlessSniReport, '', '');
+            } else {
+                vlessSniRender(vlessSniState, { report: vlessSniReport });
+            }
+        }
     }
 }
 
@@ -700,6 +854,15 @@ function vlessSniRetireRequest() {
     }
 }
 
+// Retire the automatic controller's positive outcome line, if it is shown, when
+// the report it describes is dropped or becomes non-selectable. The controller
+// owns that line, so it decides whether there is an outcome to clear.
+function vlessSniRetireAutoOutcome() {
+    if (typeof window !== 'undefined' && typeof window.retireVlessSniAutoOutcome === 'function') {
+        window.retireVlessSniAutoOutcome();
+    }
+}
+
 // Discard the scan report together with any choice made from it. A target
 // picked from a scan stops counting as chosen once that evidence is gone, so
 // Install cannot turn a lost observation into an implied manual entry; a
@@ -710,6 +873,7 @@ function vlessSniDiscardReport() {
     }
     vlessSniSelected = '';
     vlessSniReport = null;
+    vlessSniRetireAutoOutcome();
 }
 
 // Authorization changes invalidate the probe scope a report was measured under.

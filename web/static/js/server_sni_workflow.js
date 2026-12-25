@@ -42,6 +42,10 @@
     var runAbort = null;
     var running = false;
     var runState = null;
+    // True only while the panel status carries the automatic positive outcome
+    // line, so a later report reclassification can retire exactly that line
+    // without touching loading/progress/error statuses.
+    var autoOutcomeVisible = false;
 
     function doc() { return root.document; }
     function byId(id) { return doc().getElementById(id); }
@@ -72,6 +76,56 @@
 
     function clearChildren(node) {
         while (node && node.firstChild) node.removeChild(node.firstChild);
+    }
+
+    // The panel-level Details stays hidden while loading and is shown closed on
+    // settle only when it holds real content, so no dead disclosure exists.
+    function resetPanelDetails() {
+        var details = byId('vlessSniDetails');
+        if (!details) return;
+        details.open = false;
+        setHidden(details, true);
+    }
+
+    function panelDetailsHasContent() {
+        var batch = byId('vlessSniBatchSection');
+        if (batch && !batch.hidden) return true;
+        var snapshot = byId('vlessSniSnapshotSection');
+        if (snapshot && !snapshot.hidden) return true;
+        var notice = byId('vlessSniReferenceNotice');
+        if (notice && !notice.hidden) return true;
+        var meta = byId('vlessScanMeta');
+        return !!(meta && meta.childNodes.length > 0);
+    }
+
+    function syncPanelDetails(state) {
+        var details = byId('vlessSniDetails');
+        if (!details) return;
+        if (state === 'loading' || state === 'closed') {
+            details.open = false;
+            setHidden(details, true);
+            return;
+        }
+        if (panelDetailsHasContent()) {
+            setHidden(details, false);
+        } else {
+            details.open = false;
+            setHidden(details, true);
+        }
+    }
+
+    function focusPanelTitle() {
+        var title = byId('vlessSniPanelTitle');
+        if (title && typeof title.focus === 'function') title.focus();
+    }
+
+    function isHiddenOrDetached(node) {
+        if (!node || node === doc().body) return false;
+        if (typeof doc().contains === 'function' && !doc().contains(node)) return true;
+        for (var el = node; el && el.nodeType === 1; el = el.parentNode) {
+            if (el.hasAttribute && el.hasAttribute('hidden')) return true;
+        }
+        return false;
     }
 
     function detailOf(err) {
@@ -245,6 +299,7 @@
         if (!panel || !validSnapshot(snapshot)) return;
         panel.dataset.snapshotState = 'present';
         setHidden(byId('vlessSniSnapshotSection'), false);
+        setHidden(byId('vlessSniSnapshotCompact'), false);
         setText(byId('vlessSniSnapshotMonth'), snapshot.month);
         var freshness = freshnessOf(snapshot);
         var badge = byId('vlessSniSnapshotFreshness');
@@ -263,7 +318,19 @@
         setHidden(byId('vlessSniStaleNotice'), snapshot.stale !== true);
     }
 
-    function setStatus(text) { setText(byId('vlessSniPanelStatus'), text); }
+    function setStatus(text) {
+        autoOutcomeVisible = false;
+        setText(byId('vlessSniPanelStatus'), text);
+    }
+
+    // Once the automatic result is no longer selectable, its positive outcome
+    // line must stop inviting a choice. The renderer calls this when it
+    // reclassifies or drops the report, leaving the state warning as the
+    // single status.
+    function retireAutoOutcome() {
+        if (!autoOutcomeVisible) return;
+        setStatus('');
+    }
 
     function setError(text) {
         var node = byId('vlessSniError');
@@ -314,6 +381,7 @@
         if (!panel) return;
         panel.dataset.state = state;
         panel.setAttribute('aria-busy', 'false');
+        syncPanelDetails(state);
     }
 
     function hideResultSections() {
@@ -326,6 +394,8 @@
     function hideAllSections() {
         setHidden(byId('vlessSniContext'), true);
         setHidden(byId('vlessSniSnapshotSection'), true);
+        setHidden(byId('vlessSniSnapshotCompact'), true);
+        setHidden(byId('vlessSniReferenceNotice'), true);
         hideResultSections();
         setText(byId('vlessSniSnapshotMonth'), '');
         setText(byId('vlessSniSnapshotSource'), '');
@@ -495,11 +565,26 @@
         if (typeof report.server_ip === 'string') composed.server_ip = report.server_ip;
         if (typeof report.server_country === 'string') composed.server_country = report.server_country;
         if (typeof report.server_asn === 'number') composed.server_asn = report.server_asn;
+        if (typeof report.warning === 'string' && report.warning !== '') composed.warning = report.warning;
         setError('');
         setRetryVisible(false);
         setHidden(byId('vlessSniScanBlock'), false);
-        if (typeof root.presentVlessSniReport === 'function') root.presentVlessSniReport(composed);
-        setStatus(translate('sni_auto_found', { count: res.recommended.length, checked: runState.checked }));
+        // The renderer derives the dialog state from the composed report.
+        // Only a selectable state keeps the positive outcome line; for a
+        // non-selectable report (stale, unavailable, inconclusive, ...) the
+        // derived state message in #vlessScanStatus is the single status.
+        var derivedState = typeof root.presentVlessSniReport === 'function'
+            ? root.presentVlessSniReport(composed)
+            : 'unavailable';
+        var selectable = typeof root.vlessSniStateSelectable === 'function'
+            ? root.vlessSniStateSelectable(derivedState)
+            : false;
+        if (selectable) {
+            setStatus(translate('sni_auto_found', { count: res.recommended.length, checked: runState.checked }));
+            autoOutcomeVisible = true;
+        } else {
+            setStatus('');
+        }
         settle('ready');
     }
 
@@ -602,6 +687,7 @@
         var panel = byId('vlessSniPanel');
         var opener = byId('vlessScanBtn');
         if (!panel || running) return;
+        var activeBefore = doc().activeElement;
         runSeq += 1;
         var seq = runSeq;
         if (runAbort) {
@@ -619,9 +705,13 @@
         setRetryVisible(false);
         setError('');
         hideAllSections();
+        resetPanelDetails();
         setStatus(translate('policy_panel_loading'));
         runState = { runId: '', attempted: [], batchMax: DEFAULT_MAX_BATCHES, maxCandidates: 0, checked: 0, batches: 0, counts: {}, country: '' };
         if (typeof root.resetVlessSniRunEvidence === 'function') root.resetVlessSniRunEvidence();
+        // A Retry trigger hidden by the reset must not drop focus to the body:
+        // move it to the panel title while the live status announces progress.
+        if (isHiddenOrDetached(activeBefore)) focusPanelTitle();
         var signal = controller ? controller.signal : null;
         try {
             await runAutomatic(seq, signal);
@@ -656,6 +746,7 @@
         panel.dataset.snapshotState = 'none';
         panel.setAttribute('aria-busy', 'false');
         hideAllSections();
+        resetPanelDetails();
         setStatus('');
         setError('');
         setRetryVisible(false);
@@ -712,6 +803,7 @@
     // The evidence region's own Retry control restarts the automatic run, so
     // both retry controls mean the same thing.
     root.vlessSniRetryAction = startAutomaticRun;
+    root.retireVlessSniAutoOutcome = retireAutoOutcome;
     root.initSniWorkflow = initSniWorkflow;
     if (root.document) {
         if (root.document.readyState === 'loading') {
