@@ -279,6 +279,13 @@ jobs:
           handler_groups="$(python3 scripts/ci_go_shards.py --shard ${{ matrix.shard }} --shards 3 --handler-groups)"
           echo "shard ${{ matrix.shard }} package count: $(echo "$packages" | wc -w)"
           echo "shard ${{ matrix.shard }} internal/handlers groups: ${handler_groups:-none}"
+          # Validate the emitted handler selectors against Go's own race-built
+          # registration before running anything. Every test Go registers for
+          # internal/handlers under -race must be selected by exactly one group;
+          # a test behind a build tag or an aliased testing signature that never
+          # entered the inventory would otherwise make this shard pass without
+          # running it. Fail here instead of reporting a partial green run.
+          python3 scripts/ci_go_shards.py --validate-handler-selection
           # internal/handlers carries the JSDOM page harnesses and runs its 1208
           # tests serially. One invocation measured 1147.301s in run 51384226684
           # and hit the 20m per-package timeout at 1200.195s on the failing
