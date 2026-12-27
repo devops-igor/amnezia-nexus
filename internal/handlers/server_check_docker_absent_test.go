@@ -19,6 +19,7 @@ import (
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 )
 
@@ -186,5 +187,113 @@ func TestServerCheckHandler_DockerAbsentHostKeepsAnObservedContainer(t *testing.
 	awg := protocolStatus(t, body, "awg")
 	if running, _ := awg["container_running"].(bool); !running {
 		t.Errorf("awg observed running through the privileged path = %v, want container_running true", awg)
+	}
+}
+
+// TestServerCheckHandler_InstalledHostSSHSessionLossStaysUnknown is the paired
+// negative for a failed Docker probe: the same installed host answers healthy
+// before and after, but the SSH connection refuses command sessions during the
+// check. A probe that could not run is not absence, so every protocol must stay
+// unknown and the page must withhold Install and claim only a partial check.
+func TestServerCheckHandler_InstalledHostSSHSessionLossStaysUnknown(t *testing.T) {
+	lost := false
+	var failedCommands []string
+	h, serverID := allProtocolManagers(t, func(_ context.Context, cmd string) (string, string, int, error) {
+		if lost {
+			failedCommands = append(failedCommands, cmd)
+			return "", "", -1, ssh.ErrSessionUnavailable
+		}
+		switch {
+		case cmd == "docker --version":
+			return "Docker version 25.0.3, build 1", "", 0, nil
+		case strings.Contains(cmd, "docker ps") && strings.Contains(cmd, "amnezia-xray"):
+			return "amnezia-xray", "", 0, nil
+		case strings.Contains(cmd, "test -f") && strings.Contains(cmd, mtproxyl.DefaultCLIPath):
+			return "not_found", "", 0, nil
+		default:
+			return "", "", 0, nil
+		}
+	})
+
+	before := postServerCheck(t, h, serverID)
+	lost = true
+	during := postServerCheck(t, h, serverID)
+	lost = false
+	after := postServerCheck(t, h, serverID)
+
+	if len(failedCommands) < 5 || failedCommands[0] != "docker --version" {
+		t.Fatalf("did not force the version operation and all four manager failures: %v", failedCommands)
+	}
+	for _, body := range []map[string]any{before, after} {
+		if body["docker_installed"] != true {
+			t.Fatalf("healthy same-host probe docker_installed = %v, want true", body["docker_installed"])
+		}
+		if running, _ := protocolStatus(t, body, "vless")["container_running"].(bool); !running {
+			t.Fatalf("healthy same-host vless status = %v, want container_running true", protocolStatus(t, body, "vless"))
+		}
+	}
+	for _, proto := range []string{"awg", "telemt", "vless", "naive"} {
+		if got := protocolStatus(t, during, proto); len(got) != 1 || got["status_unknown"] != true {
+			t.Errorf("%s during SSH session refusal = %v, want only the unknown marker, not observed absence", proto, got)
+		}
+	}
+
+	views := renderServerCheckSequence(t, []pageCheckState{
+		{State: "healthy", Body: before},
+		{State: "session_loss", Body: during},
+		{State: "recovered", Body: after},
+	})
+	dict := englishTranslations(t)
+	for _, state := range []string{"healthy", "recovered"} {
+		if !views[state].card("vless").Healthy {
+			t.Fatalf("shipped page did not render the healthy vless card for %q: %+v", state, views[state])
+		}
+	}
+	failed := views["session_loss"]
+	card := failed.card("vless")
+	if card.Title != dict["container_status_unknown"] || card.Install || card.Start || card.Stop || card.Uninstall {
+		t.Errorf("unreadable existing VLESS installation rendered %+v, want Unknown with no action", card)
+	}
+	if len(failed.Toasts) != 1 || len(failed.Toasts[0]) != 2 ||
+		failed.Toasts[0][0] != dict["check_partial_unknown"] || failed.Toasts[0][1] != "error" {
+		t.Errorf("session refusal toasts = %v, want one partial-check error", failed.Toasts)
+	}
+}
+
+// TestServerCheckHandler_PrivilegedAWGExistenceThenFailedStateStaysUnknown
+// covers the sudo-only CLI case: the unprivileged probe reports the CLI absent
+// (exit 127), the privileged AWG inventory then finds the container, and the
+// follow-up running-state read fails. An existence already observed must not
+// become an absent installation merely because its state could not be read.
+func TestServerCheckHandler_PrivilegedAWGExistenceThenFailedStateStaysUnknown(t *testing.T) {
+	failState := false
+	h, serverID := allProtocolManagers(t, func(_ context.Context, cmd string) (string, string, int, error) {
+		switch {
+		case cmd == "docker --version":
+			return "", "sh: docker: not found", 127, nil
+		case strings.Contains(cmd, "docker ps -a") && strings.Contains(cmd, "amnezia-awg2"):
+			return "amnezia-awg2", "", 0, nil
+		case strings.Contains(cmd, "docker ps") && strings.Contains(cmd, "amnezia-awg2"):
+			if failState {
+				return "", "", -1, errors.New("synthetic state-query SSH failure")
+			}
+			return "", "", 0, nil
+		default:
+			return "", "", 0, nil
+		}
+	})
+
+	before := postServerCheck(t, h, serverID)
+	if before["docker_installed"] != false {
+		t.Fatalf("unprivileged probe docker_installed = %v, want false", before["docker_installed"])
+	}
+	if exists, _ := protocolStatus(t, before, "awg")["container_exists"].(bool); !exists {
+		t.Fatalf("sudo-only stopped-container control = %v, want container_exists true", protocolStatus(t, before, "awg"))
+	}
+
+	failState = true
+	status := protocolStatus(t, postServerCheck(t, h, serverID), "awg")
+	if len(status) != 1 || status["status_unknown"] != true {
+		t.Errorf("sudo Docker inventory confirmed AWG exists but running query failed: got %v, want unknown, not absence", status)
 	}
 }

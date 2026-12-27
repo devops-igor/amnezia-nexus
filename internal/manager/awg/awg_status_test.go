@@ -64,6 +64,38 @@ func TestAWGManager_GetServerStatus_LegacyContainersAndErrors(t *testing.T) {
 	}
 }
 
+// TestGetServerStatus_ObservedExistenceSurvivesFailedStateRead pins the
+// manager half of the absence rule: once the all-container inventory observed
+// the container, a failed running-state query returns that existence beside
+// the error instead of discarding it as nil. A caller classifying a failed read
+// can then tell an unreadable existing installation from an absent one.
+func TestGetServerStatus_ObservedExistenceSurvivesFailedStateRead(t *testing.T) {
+	client := newMockAWGSSHClient()
+	client.sudoCmdHandler = func(cmd string) (string, string, int, error) {
+		if strings.Contains(cmd, "docker ps -a --filter name=^'amnezia-awg2'$") {
+			return "amnezia-awg2\n", "", 0, nil
+		}
+		if strings.Contains(cmd, "docker ps -a --filter") {
+			return "", "", 0, nil
+		}
+		if strings.Contains(cmd, "docker ps --filter name=^'amnezia-awg2'$") {
+			return "", "", -1, errors.New("ssh: channel open failed")
+		}
+		return "", "", 0, nil
+	}
+	mgr := NewAWGManager(&mockAWGSSHProvider{client: client})
+	status, err := mgr.GetServerStatus(context.Background(), &models.Server{ID: 1, Host: "1.2.3.4"})
+	if err == nil {
+		t.Fatal("expected the failed running-state query to be returned as an error")
+	}
+	if exists, _ := status["container_exists"].(bool); !exists {
+		t.Errorf("status = %v, want the observed container_exists true preserved beside the error", status)
+	}
+	if _, running := status["container_running"]; running {
+		t.Errorf("status = %v must not claim a running state it could not read", status)
+	}
+}
+
 func TestGetServerStatus_ProtocolGenerationEnrichment(t *testing.T) {
 	tests := []struct {
 		name              string

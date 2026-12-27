@@ -70,6 +70,19 @@ func probeDockerPresence(ctx context.Context, client ssh.SSHClient) dockerPresen
 	}
 }
 
+// ProvesAbsence reports whether the probe itself settled the question of a
+// Docker CLI on the managed host: the command ran to completion (no transport
+// error), the shell reported it missing (exit 127), and nothing was printed on
+// stdout. A probe that could not run — refused SSH session, timeout,
+// cancellation — or any other non-zero exit leaves absence unproven, so a
+// caller must not treat its false Installed verdict as an observed absence.
+func (p dockerPresenceProbe) ProvesAbsence() bool {
+	return !p.Installed &&
+		p.TransportError == probeErrNone &&
+		p.ExitCode == 127 &&
+		p.StdoutState == probeOutEmpty
+}
+
 // classifyProbeError maps a probe transport error onto a bounded category.
 // Unknown errors collapse to probeErrOther so no arbitrary error text escapes.
 func classifyProbeError(err error) string {
