@@ -1292,5 +1292,6 @@
   "sni_auto_reason_partial": "Partial evidence",
   "sni_auto_reason_unknown": "Inconclusive evidence",
   "sni_auto_reason_disallowed": "Destination not permitted",
-  "sni_auto_reason_canceled": "Canceled"
+  "sni_auto_reason_canceled": "Canceled",
+  "sni_details_toggle": "Details"
 }

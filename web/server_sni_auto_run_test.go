@@ -75,7 +75,12 @@ func TestSNIAutoRunOneClickFindsRecommendationAndSelectsExplicitly(t *testing.T)
   const row = rows[0];
   assert.strictEqual(row.dataset.domain, 'ok.example');
   assert.strictEqual(row.dataset.recommended, 'true');
-  assert.strictEqual(row.querySelector('.sni-scan-recommended').textContent, tr('recommended'));
+  assert.strictEqual(row.querySelector('.sni-scan-recommended'), null, 'the compact row suppresses the redundant recommended badge');
+  const rowDetails = row.querySelector('details.sni-candidate-details');
+  assert(rowDetails, 'candidate evidence is mounted in a Details disclosure');
+  assert.strictEqual(rowDetails.hasAttribute('open'), false, 'candidate Details starts closed');
+  assert.strictEqual(row.querySelector('.sni-candidate-details-summary').textContent, tr('sni_details_toggle'));
+  assert(rowDetails.textContent.indexOf(tr('vpn_diag_duration')) !== -1, 'candidate evidence stays inside the closed Details');
   const useBtn = row.querySelector('button[data-sni-select]');
   assert(useBtn && useBtn.textContent === tr('sni_scan_use_button'), 'the recommended row offers Use this target');
 
