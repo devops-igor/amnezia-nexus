@@ -35,6 +35,7 @@ func TestProveDockerRuntimeMissing_AdmissionBoundary(t *testing.T) {
 		{"marker_prefixed", "prefix " + dockerRuntimeProofMarker + "\n", "", 0, nil, dockerRuntimeUnproven},
 		{"non_whitespace_stderr", dockerRuntimeProofMarker + "\n", "warning: something\n", 0, nil, dockerRuntimeUnproven},
 		{"nonzero_exit_with_marker", dockerRuntimeProofMarker + "\n", "", 1, nil, dockerRuntimeUnproven},
+		{"bare_remote_exit_127", "", "", 127, nil, dockerRuntimeUnproven},
 		{"exit_127_with_marker", dockerRuntimeProofMarker + "\n", "", 127, nil, dockerRuntimeUnproven},
 		{"transport_error_with_marker", dockerRuntimeProofMarker + "\n", "", 0, errors.New("ssh: connection reset"), dockerRuntimeUnproven},
 		{"session_unavailable", "", "", -1, ssh.ErrSessionUnavailable, dockerRuntimeUnproven},

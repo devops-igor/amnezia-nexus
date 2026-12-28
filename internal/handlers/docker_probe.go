@@ -83,7 +83,9 @@ func probeDockerPresence(ctx context.Context, client ssh.SSHClient) dockerPresen
 //   - a docker or dockerd command resolvable in the management context.
 //
 // An empty PATH or a lookup/inspection that reports an error exits non-zero
-// without the marker. The command never queries or starts a daemon.
+// without the marker. A silent command -v miss is 1 in Bash and 127 in ash/dash;
+// those are internal lookup statuses, not accepted remote witness exits.
+// The command never queries or starts a daemon.
 const dockerRuntimeProofCmd = `if [ -z "${PATH:-}" ]; then exit 2; fi; ` +
 	`if [ -n "${DOCKER_HOST:-}" ] || [ -n "${DOCKER_CONTEXT:-}" ]; then exit 0; fi; ` +
 	`for p in /usr/bin/docker /usr/local/bin/docker /usr/bin/dockerd /usr/sbin/dockerd /usr/local/bin/dockerd /usr/local/sbin/dockerd; do ` +
@@ -91,7 +93,8 @@ const dockerRuntimeProofCmd = `if [ -z "${PATH:-}" ]; then exit 2; fi; ` +
 	`[ -L "$p" ]; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; fi; if [ "$rc" -ne 1 ]; then exit 2; fi; done; ` +
 	`[ -e /var/run/docker.sock ]; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; fi; if [ "$rc" -ne 1 ]; then exit 2; fi; ` +
 	`[ -L /var/run/docker.sock ]; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; fi; if [ "$rc" -ne 1 ]; then exit 2; fi; ` +
-	`for c in docker dockerd; do command -v "$c" >/dev/null 2>&1; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; fi; if [ "$rc" -ne 1 ]; then exit 2; fi; done; ` +
+	`for c in docker dockerd; do lookup=$(command -v "$c" 2>&1); ` +
+	`case $? in 0) exit 0 ;; 1|127) [ -z "$lookup" ] || exit 2 ;; *) exit 2 ;; esac; done; ` +
 	`printf '%s\n' "nexus-docker-runtime-missing-v1"`
 
 // dockerRuntimeProofMarker is the entire trimmed stdout admitted as the
