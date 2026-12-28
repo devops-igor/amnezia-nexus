@@ -106,18 +106,18 @@ func (h *Handlers) writeServerStatsLive(w http.ResponseWriter, live serverStatsL
 	h.JSON(w, http.StatusOK, resp)
 }
 
-func (h *Handlers) writeServerStatsError(w http.ResponseWriter, serverID int64, err error) {
+func (h *Handlers) writeServerStatsError(w http.ResponseWriter, serverID int64, observed serverStatsObservation, err error) {
 	var fetchErr *serverStatsFetchError
 	if errors.As(err, &fetchErr) {
 		switch fetchErr.kind {
 		case serverStatsFailureProviderAbsent:
-			h.invalidateServerStats(serverID)
+			h.retireServerStatsIfGeneration(serverID, observed)
 			h.serverNotMeasured(w)
 			return
 		case serverStatsFailureHostKey:
 			// A host identity mismatch retires any predecessor sample so the old
 			// host's telemetry cannot be served as stale for the new identity.
-			h.invalidateServerStats(serverID)
+			h.retireServerStatsIfGeneration(serverID, observed)
 			h.writeServerStatsUnavailable(w, http.StatusBadRequest, "connection_failed", "SSH connection failed")
 			return
 		case serverStatsFailureConnect:
@@ -132,7 +132,7 @@ func (h *Handlers) writeServerStatsError(w http.ResponseWriter, serverID int64, 
 		}
 	}
 	if errors.Is(err, ssh.ErrProviderAbsent) {
-		h.invalidateServerStats(serverID)
+		h.retireServerStatsIfGeneration(serverID, observed)
 		h.serverNotMeasured(w)
 		return
 	}

@@ -16,6 +16,7 @@ package handlers
 //	concurrent hosts  8     bounds remote SSH stats work across hosts so a
 //	                        fleet of viewers cannot create unbounded goroutines
 //	retained entries  256   per server row; least recently used is evicted
+//	retired scopes    512   oldest retired scope metadata is reclaimed first
 //
 // A failed or timed-out refresh never publishes a sample. If an earlier complete
 // sample is retained it is served explicitly as stale with its original
@@ -25,12 +26,26 @@ package handlers
 // nor overwrites one.
 //
 // IDENTITY AND INVALIDATION: the cache is keyed by server row, and its scope
-// records the host/port/user identity that produced the answer plus an epoch.
-// Host identity changes and explicit invalidations advance the epoch in the
-// same critical section that retires the entry, so a refresh already in flight
-// from the predecessor identity cannot publish into the new scope. Invalidating
-// a scope that has never held an entry still advances its epoch; retirement is a
-// property of the store, not inferred from an entry being present.
+// records the host/port/user identity that produced the answer plus two
+// generations allocated from one global monotonic counter:
+//
+//	epoch       ownership generation, advanced on scope creation, host
+//	            identity change and retirement. A refresh records the epoch
+//	            it started in and may only publish or retire while the scope
+//	            still carries that epoch.
+//	generation  content generation, advanced on every publish as well as on
+//	            creation, identity change and retirement. A request records the
+//	            pair it observed before reading the server row; adopting a new
+//	            identity and retiring the scope require the pair to still match.
+//	            A delayed result or failure response from an older observation
+//	            therefore cannot replace or invalidate a newer host measurement.
+//
+// Because generations come from one global counter, reclaiming a retired scope
+// cannot make its stale epoch collide with a later scope: in-flight refreshes
+// and older observations are refused rather than matched. Invalidating a scope
+// that has never held an entry still creates a retired scope with a fresh
+// generation; retirement is a property of the store, not inferred from an entry
+// being present.
 
 import (
 	"context"
@@ -50,6 +65,9 @@ const (
 	serverStatsRefreshTimeout = 10 * time.Second
 	serverStatsMaxConcurrent  = 8
 	serverStatsMaxEntries     = 256
+	// Twice the retained-entry bound leaves room for retired scopes that carry
+	// no entry while the oldest of them are reclaimed.
+	serverStatsMaxScopes = serverStatsMaxEntries * 2
 )
 
 // serverStatsHostIdentity is the target identity of one server row: a cached
@@ -74,12 +92,22 @@ type serverStatsEntry struct {
 	lastUsed time.Time
 }
 
-// serverStatsScope is the store-level identity epoch of one server row. It
+// serverStatsScope is the store-level identity state of one server row. It
 // exists even when no entry is retained, so retirement is remembered after the
 // entry table is empty and an older in-flight refresh is refused on publish.
 type serverStatsScope struct {
-	identity serverStatsHostIdentity
-	epoch    uint64
+	identity   serverStatsHostIdentity
+	epoch      uint64
+	generation uint64
+	lastUsed   time.Time
+}
+
+// serverStatsObservation is the scope state a request saw before it read the
+// server row. A zero value means no scope existed. Mutations based on that row
+// are refused once the scope has moved to another state.
+type serverStatsObservation struct {
+	epoch      uint64
+	generation uint64
 }
 
 // serverStatsRead is the handler-facing answer: the sample, whether it is being
@@ -154,6 +182,7 @@ type serverStatsCacheConfig struct {
 	refreshTimeout time.Duration
 	maxConcurrent  int
 	maxEntries     int
+	maxScopes      int
 	now            func() time.Time
 }
 
@@ -162,15 +191,17 @@ type serverStatsCacheConfig struct {
 // concurrency slot; group coalesces concurrent refreshes of one scope, and sem
 // bounds concurrent remote samples across different hosts.
 type serverStatsCache struct {
-	mu         sync.Mutex
-	scopes     map[int64]*serverStatsScope
-	entries    map[int64]*serverStatsEntry
-	group      singleflight.Group
-	sem        chan struct{}
-	ttl        time.Duration
-	timeout    time.Duration
-	maxEntries int
-	now        func() time.Time
+	mu             sync.Mutex
+	scopes         map[int64]*serverStatsScope
+	entries        map[int64]*serverStatsEntry
+	group          singleflight.Group
+	sem            chan struct{}
+	ttl            time.Duration
+	timeout        time.Duration
+	maxEntries     int
+	maxScopes      int
+	nextGeneration uint64
+	now            func() time.Time
 }
 
 func newServerStatsCache(cfg serverStatsCacheConfig) *serverStatsCache {
@@ -186,6 +217,12 @@ func newServerStatsCache(cfg serverStatsCacheConfig) *serverStatsCache {
 	if cfg.maxEntries <= 0 {
 		cfg.maxEntries = serverStatsMaxEntries
 	}
+	if cfg.maxScopes <= 0 {
+		cfg.maxScopes = serverStatsMaxScopes
+	}
+	if cfg.maxScopes < cfg.maxEntries {
+		cfg.maxScopes = cfg.maxEntries
+	}
 	if cfg.now == nil {
 		cfg.now = time.Now
 	}
@@ -196,6 +233,7 @@ func newServerStatsCache(cfg serverStatsCacheConfig) *serverStatsCache {
 		ttl:        cfg.ttl,
 		timeout:    cfg.refreshTimeout,
 		maxEntries: cfg.maxEntries,
+		maxScopes:  cfg.maxScopes,
 		now:        cfg.now,
 	}
 }
@@ -213,40 +251,120 @@ func (h *Handlers) statsCache() *serverStatsCache {
 }
 
 // invalidateServerStats retires one server row's retained sample and advances
-// its identity epoch, fencing any refresh already in flight from publishing
-// into the retired scope. It performs no remote I/O and holds no global lock
-// across hosts beyond the short map update.
+// its ownership and content generations, fencing any refresh already in flight
+// from publishing into the retired scope. It performs no remote I/O and holds
+// no global lock across hosts beyond the short map update.
 func (h *Handlers) invalidateServerStats(serverID int64) {
 	if h == nil || serverID <= 0 {
 		return
 	}
 	c := h.statsCache()
 	c.mu.Lock()
-	c.retireLocked(serverID)
+	c.retireLocked(serverID, c.now())
 	c.mu.Unlock()
 }
 
-// retireLocked advances the scope epoch and removes the retained entry. The
-// caller holds c.mu.
-func (c *serverStatsCache) retireLocked(serverID int64) {
+// retireServerStatsIfGeneration retires a server row's scope only while it is
+// still in the state the caller observed before reading the server row. A
+// delayed failure response from an older observation is therefore refused
+// instead of invalidating a newer host measurement.
+func (h *Handlers) retireServerStatsIfGeneration(serverID int64, observed serverStatsObservation) {
+	if h == nil || serverID <= 0 {
+		return
+	}
+	c := h.statsCache()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	scope := c.scopes[serverID]
+	if scope == nil || observed.epoch == 0 {
+		return
+	}
+	if scope.epoch != observed.epoch || scope.generation != observed.generation {
+		return
+	}
+	c.retireLocked(serverID, c.now())
+}
+
+// observe records the scope state a request sees before it reads the server
+// row. A zero observation means no scope exists yet.
+func (c *serverStatsCache) observe(serverID int64) serverStatsObservation {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	scope := c.scopes[serverID]
 	if scope == nil {
-		c.scopes[serverID] = &serverStatsScope{epoch: 1}
-	} else {
-		scope.epoch++
+		return serverStatsObservation{}
 	}
+	return serverStatsObservation{epoch: scope.epoch, generation: scope.generation}
+}
+
+// nextGenerationLocked allocates the next globally unique generation. The
+// caller holds c.mu.
+func (c *serverStatsCache) nextGenerationLocked() uint64 {
+	c.nextGeneration++
+	return c.nextGeneration
+}
+
+// advanceLocked starts a new ownership epoch and content generation for scope.
+// The caller holds c.mu.
+func (c *serverStatsCache) advanceLocked(scope *serverStatsScope) {
+	next := c.nextGenerationLocked()
+	scope.epoch = next
+	scope.generation = next
+}
+
+// retireLocked advances the scope generations and removes the retained entry.
+// The caller holds c.mu.
+func (c *serverStatsCache) retireLocked(serverID int64, now time.Time) {
+	scope := c.scopes[serverID]
+	if scope == nil {
+		scope = &serverStatsScope{}
+		c.scopes[serverID] = scope
+	}
+	c.advanceLocked(scope)
+	scope.lastUsed = now
 	delete(c.entries, serverID)
+	c.evictScopesLocked(serverID)
+}
+
+// evictScopesLocked bounds retired scope metadata by discarding the oldest
+// scopes that hold no retained entry. A discarded scope's generations are
+// already unique, so its in-flight refreshes and older observations are
+// refused rather than matched by a later scope. The caller holds c.mu.
+func (c *serverStatsCache) evictScopesLocked(keepID int64) {
+	for len(c.scopes) > c.maxScopes {
+		var oldestID int64
+		var oldest time.Time
+		found := false
+		for id, scope := range c.scopes {
+			if id == keepID {
+				continue
+			}
+			if _, hasEntry := c.entries[id]; hasEntry {
+				continue
+			}
+			if !found || scope.lastUsed.Before(oldest) {
+				oldestID, oldest, found = id, scope.lastUsed, true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(c.scopes, oldestID)
+	}
 }
 
 // read returns a fresh retained sample, joins or starts one coalesced refresh,
 // and falls back to an explicitly stale retained sample or an error if that
 // refresh cannot produce a new one.
-func (c *serverStatsCache) read(ctx context.Context, serverID int64, identity serverStatsHostIdentity, fetch serverStatsFetcher) (serverStatsRead, error) {
+func (c *serverStatsCache) read(ctx context.Context, serverID int64, identity serverStatsHostIdentity, observed serverStatsObservation, fetch serverStatsFetcher) (serverStatsRead, error) {
 	if err := ctx.Err(); err != nil {
 		return serverStatsRead{}, err
 	}
 	now := c.now()
-	read, fresh, epoch := c.lookup(serverID, identity, now)
+	read, fresh, epoch, err := c.lookup(serverID, identity, observed, now)
+	if err != nil {
+		return serverStatsRead{}, err
+	}
 	if fresh {
 		return read, nil
 	}
@@ -255,30 +373,43 @@ func (c *serverStatsCache) read(ctx context.Context, serverID int64, identity se
 
 // lookup records the current host identity and returns a fresh retained sample
 // when one exists. Every retained read is preceded by the identity check in the
-// same critical section that reads the entry.
-func (c *serverStatsCache) lookup(serverID int64, identity serverStatsHostIdentity, now time.Time) (serverStatsRead, bool, uint64) {
+// same critical section that reads the entry. An observation from before the
+// scope moved may still serve a fresh retained sample, but it cannot adopt a
+// changed identity or reset the scope to a predecessor identity.
+func (c *serverStatsCache) lookup(serverID int64, identity serverStatsHostIdentity, observed serverStatsObservation, now time.Time) (serverStatsRead, bool, uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	scope := c.scopes[serverID]
 	if scope == nil {
+		if observed.epoch != 0 {
+			// The scope this request observed was reclaimed; do not let the
+			// outdated request recreate it from a stale server row.
+			return serverStatsRead{}, false, 0, errServerStatsInvalidated
+		}
 		scope = &serverStatsScope{identity: identity}
+		c.advanceLocked(scope)
 		c.scopes[serverID] = scope
+		c.evictScopesLocked(serverID)
 	} else if scope.identity != identity {
-		// A host edit that did not call invalidate is still a different owner:
-		// retire the predecessor in the same critical section that records the new
-		// identity, so no retained answer or in-flight predecessor can be served.
+		if observed.epoch != scope.epoch || observed.generation != scope.generation {
+			// This request read a server row older than the current scope: it
+			// must not reset the scope to a predecessor identity or replace a
+			// newer host measurement.
+			return serverStatsRead{}, false, 0, errServerStatsInvalidated
+		}
 		scope.identity = identity
-		scope.epoch++
+		c.advanceLocked(scope)
 		delete(c.entries, serverID)
 	}
+	scope.lastUsed = now
 	entry := c.entries[serverID]
 	if entry != nil {
 		entry.lastUsed = now
 	}
 	if snapshot := c.freshSnapshotLocked(serverID, now); snapshot != nil {
-		return c.readFromSnapshot(snapshot, false, now), true, scope.epoch
+		return c.readFromSnapshot(snapshot, false, now), true, scope.epoch, nil
 	}
-	return serverStatsRead{}, false, scope.epoch
+	return serverStatsRead{}, false, scope.epoch, nil
 }
 
 func (c *serverStatsCache) joinRefresh(ctx context.Context, serverID int64, identity serverStatsHostIdentity, epoch uint64, fetch serverStatsFetcher) (serverStatsRead, error) {
@@ -328,6 +459,8 @@ func (c *serverStatsCache) refresh(ctx context.Context, serverID int64, identity
 
 // reuseFresh re-checks the scope after entering the singleflight slot: another
 // refresh may have completed between the caller's fast-path read and this slot.
+// A published sample advances only the content generation, so the ownership
+// epoch still matches and a coalesced late caller reuses the fresh sample.
 func (c *serverStatsCache) reuseFresh(serverID int64, identity serverStatsHostIdentity, epoch uint64, now time.Time) (serverStatsRefreshOutcome, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -350,6 +483,9 @@ func (c *serverStatsCache) publish(serverID int64, identity serverStatsHostIdent
 		// replaced scope.
 		return serverStatsRefreshOutcome{err: errServerStatsInvalidated}
 	}
+	scope := c.scopes[serverID]
+	scope.generation = c.nextGenerationLocked()
+	scope.lastUsed = capturedAt
 	entry := c.entries[serverID]
 	if entry == nil {
 		entry = &serverStatsEntry{}
@@ -368,7 +504,7 @@ func (c *serverStatsCache) recordFailure(serverID int64, identity serverStatsHos
 		return serverStatsRefreshOutcome{err: errServerStatsInvalidated}
 	}
 	if fetchErr.clearsRetained() {
-		c.retireLocked(serverID)
+		c.retireLocked(serverID, c.now())
 		c.mu.Unlock()
 		return serverStatsRefreshOutcome{err: fetchErr}
 	}
@@ -377,6 +513,7 @@ func (c *serverStatsCache) recordFailure(serverID int64, identity serverStatsHos
 		snap = entry.snapshot
 	}
 	now := c.now()
+	c.scopes[serverID].lastUsed = now
 	c.mu.Unlock()
 	if snap != nil {
 		return serverStatsRefreshOutcome{read: c.readFromSnapshot(snap, true, now)}

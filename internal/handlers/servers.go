@@ -467,6 +467,12 @@ func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	cache := h.statsCache()
+	// Record the cache generation before reading the server row. Identity
+	// adoption and retirement based on this row are only honored while the
+	// scope is still in this generation; a delayed request cannot invalidate or
+	// replace a newer host measurement.
+	observed := cache.observe(serverID)
 	server, err := h.db.GetServer(ctx, serverID)
 	if err != nil || server == nil {
 		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
@@ -478,7 +484,7 @@ func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 	// would read as a real sample of a healthy or a dead host. Retire any sample
 	// retained before that observation so it cannot reappear when the mark clears.
 	if server.ProviderAbsent() {
-		h.invalidateServerStats(serverID)
+		h.retireServerStatsIfGeneration(serverID, observed)
 		h.serverNotMeasured(w)
 		return
 	}
@@ -488,17 +494,17 @@ func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 		return h.fetchServerStats(ctx, server)
 	}
 	if serverStatsExplicitRefresh(r) {
-		live, err := h.statsCache().live(ctx, fetch)
+		live, err := cache.live(ctx, fetch)
 		if err != nil {
-			h.writeServerStatsError(w, serverID, err)
+			h.writeServerStatsError(w, serverID, observed, err)
 			return
 		}
 		h.writeServerStatsLive(w, live)
 		return
 	}
-	read, err := h.statsCache().read(ctx, serverID, identity, fetch)
+	read, err := cache.read(ctx, serverID, identity, observed, fetch)
 	if err != nil {
-		h.writeServerStatsError(w, serverID, err)
+		h.writeServerStatsError(w, serverID, observed, err)
 		return
 	}
 	h.writeServerStatsRead(w, read)

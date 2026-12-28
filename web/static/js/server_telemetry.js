@@ -39,8 +39,8 @@ async function loadServerStats() {
             }
             return stats;
         }
-        if (!stats || typeof stats !== 'object' || stats.error || Object.keys(stats).length === 0 || (stats.ram_total === 0 && stats.disk_total === 0)) {
-            throw new Error(stats && stats.error ? stats.error : 'Empty or invalid server stats');
+        if (!stats || typeof stats !== 'object' || stats.error || stats.status === 'unavailable' || Object.keys(stats).length === 0 || (stats.ram_total === 0 && stats.disk_total === 0)) {
+            throw new Error(stats && (stats.error || stats.detail) ? (stats.error || stats.detail) : 'Empty or invalid server stats');
         }
         // A stale answer carries a retained sample because its refresh failed.
         // Keep the sample visible but label it, so an old measurement is never
@@ -61,6 +61,14 @@ async function loadServerStats() {
         return stats;
     } catch (err) {
         console.warn('Stats load failed:', err);
+        // A failed refresh must not leave the last measurement on screen as if
+        // it were current. Replace it with an explicit unavailable state; the
+        // existing translated word is reused so no locale bundle grows.
+        const el = document.getElementById('serverStats');
+        if (el) {
+            el.style.display = '';
+            el.innerHTML = `<span class="stat-pill" title="${_('vpn_diag_peer_sync_unavailable')}"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-alert-triangle"></use></svg> ${_('vpn_diag_peer_sync_unavailable')}</span>`;
+        }
         throw err;
     }
 }
