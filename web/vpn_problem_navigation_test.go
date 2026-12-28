@@ -215,11 +215,15 @@ console.log('VPN955_R7_GLOBAL_DESTINATION_OK');
 // explicit allow list rather than a default: known non-backend categories map to
 // the detail section that reports them, and an unlisted category keeps the existing
 // connection destination, so a future category cannot be silently pulled onto the
-// backends card or an unrelated section by a fallback.
+// backends card or an unrelated section by a fallback. The `latency` category is
+// not decided by its name: it carries both the recent-window percentile and the
+// write-stall counters, and each lands on the template section that owns the
+// readout it reports.
 func TestVPN955GlobalDestinationMappingIsAnAllowList(t *testing.T) {
 	runVPNProblemNavigationScript(t, `
 (() => {
 const assert = require('assert');
+const d = w.document;
 assert.strictEqual(typeof w.vpnIssueDestinationHeading, 'function', 'the mapping is reachable from the page');
 // Listed: the backend surface. The payload's category is compared case-insensitively
 // because it arrives as a JSON string, but no trimming is claimed: nothing in the
@@ -233,9 +237,36 @@ assert.strictEqual(typeof w.vpnIssueDestinationHeading, 'function', 'the mapping
     assert.strictEqual(w.vpnIssueDestinationHeading(c), 'vpn-routing-drops-title',
         'category ' + JSON.stringify(c) + ' resolves to the routing and drops section');
 });
-['engine', 'peer_sync', 'virtual_tun', 'latency'].forEach(function (c) {
+['engine', 'peer_sync', 'virtual_tun'].forEach(function (c) {
     assert.strictEqual(w.vpnIssueDestinationHeading(c), 'vpn-runtime-details-title',
         'category ' + JSON.stringify(c) + ' resolves to the runtime details section');
+});
+// latency is one category over two distinct measurements rendered in two
+// different sections, so its destination comes from the measurement the condition
+// names rather than from the category alone. The expected heading is derived from
+// the shipped template: the diagnostic section holding a readout names itself.
+function ownerOfReadout(id) {
+    const el = d.getElementById(id);
+    assert(el, 'the template carries the readout ' + id);
+    const section = el.closest('section.vpn-diag-section');
+    assert(section, id + ' sits inside a diagnostic section');
+    return section.getAttribute('aria-labelledby');
+}
+const p95Owner = ownerOfReadout('vpn-diag-lat-percentiles');
+const stallOwner = ownerOfReadout('vpn-diag-write-stalls-recent');
+assert.notStrictEqual(p95Owner, stallOwner, 'the two latency readouts are owned by different sections');
+assert.strictEqual(p95Owner, 'vpn-traffic-performance-title');
+assert.strictEqual(stallOwner, 'vpn-runtime-details-title');
+[
+    ['High forward write latency: p95 is 220.0ms over the last 60s', p95Owner],
+    ['Elevated forward write latency: p95 is 60.0ms over the last 60s', p95Owner],
+    ['Device write stall: in-flight write blocked for 1200ms', stallOwner],
+    ['Slow in-flight write: in progress for 250ms', stallOwner],
+    ['Active device write errors: 3.0 errors/sec detected', stallOwner],
+    ['', stallOwner]
+].forEach(function (c) {
+    assert.strictEqual(w.vpnIssueDestinationHeading('latency', c[0]), c[1],
+        'latency condition ' + JSON.stringify(c[0]) + ' lands on the section owning the readout it reports');
 });
 // Unlisted: everything else keeps the connection destination, including the empty
 // and missing cases that reach the fallback with no category at all.

@@ -201,13 +201,37 @@ const VPN_GLOBAL_DIAGNOSTIC_SECTIONS = {
     dataplane: 'vpn-routing-drops-title',
     engine: 'vpn-runtime-details-title',
     peer_sync: 'vpn-runtime-details-title',
-    virtual_tun: 'vpn-runtime-details-title',
-    latency: 'vpn-runtime-details-title'
+    virtual_tun: 'vpn-runtime-details-title'
 };
 
-function vpnIssueDestinationHeading(category) {
+// The `latency` category is NOT one measurement: the evaluator reports the
+// recent-window forward-write percentile and the in-flight / recent write stalls
+// under the same category, and the two readouts are in different sections of the
+// same panel. The percentile (#vpn-diag-lat-percentiles) is rendered under
+// Traffic & Performance; the stall counters (#vpn-diag-write-stalls-recent) are
+// under Runtime Details. So the category name alone cannot name the section that
+// owns the reported number — landing on Runtime Details for a percentile sends
+// the operator to a section showing zero stalls for a condition about latency.
+//
+// vpnLatencyDestinationHeading decides from the measurement the condition names
+// (a latency condition carries no message key, so the row title IS the producer's
+// message). A condition that names the percentile lands on the section owning
+// that readout; stall and write-error conditions keep the section that reports
+// the write state.
+const VPN_LATENCY_P95_SIGNAL = /\bp95\b/i;
+const VPN_LATENCY_PERCENTILE_HEADING = 'vpn-traffic-performance-title';
+const VPN_LATENCY_WRITE_STATE_HEADING = 'vpn-runtime-details-title';
+
+function vpnLatencyDestinationHeading(message) {
+    return VPN_LATENCY_P95_SIGNAL.test(String(message || ''))
+        ? VPN_LATENCY_PERCENTILE_HEADING
+        : VPN_LATENCY_WRITE_STATE_HEADING;
+}
+
+function vpnIssueDestinationHeading(category, message) {
     const c = String(category || '').toLowerCase();
     if (VPN_BACKEND_CATEGORIES.indexOf(c) !== -1) return 'backends';
+    if (c === 'latency') return vpnLatencyDestinationHeading(message);
     if (Object.prototype.hasOwnProperty.call(VPN_GLOBAL_DIAGNOSTIC_SECTIONS, c)) {
         return VPN_GLOBAL_DIAGNOSTIC_SECTIONS[c];
     }
@@ -246,7 +270,10 @@ function vpnFocusBackendIssue(row) {
 // stay in agreement, and opening is ensure-open rather than a toggle. A category
 // with no matching detail section stays on the visible connection destination.
 function vpnFocusGlobalIssue(row) {
-    const headingId = vpnIssueDestinationHeading(row.category);
+    // The row title is the producer's condition message when the condition has no
+    // message key (the latency conditions do not), so it is what decides which
+    // readout section owns this condition.
+    const headingId = vpnIssueDestinationHeading(row.category, row.title);
     const heading = document.getElementById(headingId);
     const panel = document.getElementById('vpn-diagnostics');
     if (heading && panel && typeof panel.contains === 'function' && panel.contains(heading) &&
@@ -263,7 +290,7 @@ function vpnFocusGlobalIssue(row) {
 function vpnFocusIssueTarget(row) {
     if (row.sessionId || row.connectionId) {
         vpnFocusSessionIssue(row);
-    } else if (row.backendId || vpnIssueDestinationHeading(row.category) === 'backends') {
+    } else if (row.backendId || vpnIssueDestinationHeading(row.category, row.title) === 'backends') {
         vpnFocusBackendIssue(row);
     } else {
         vpnFocusGlobalIssue(row);
