@@ -64,12 +64,13 @@ func TestAWGManager_GetServerStatus_LegacyContainersAndErrors(t *testing.T) {
 	}
 }
 
-// TestGetServerStatus_ObservedExistenceSurvivesFailedStateRead pins the
-// manager half of the absence rule: once the all-container inventory observed
-// the container, a failed running-state query returns that existence beside
-// the error instead of discarding it as nil. A caller classifying a failed read
-// can then tell an unreadable existing installation from an absent one.
-func TestGetServerStatus_ObservedExistenceSurvivesFailedStateRead(t *testing.T) {
+// TestGetServerStatus_ExistenceThenFailedStateReadReturnsError pins the
+// manager contract for the absence rule: existence observed by the inventory
+// does not turn a failed running-state read into a status answer. The call
+// returns no status beside the error, so a caller classifies the protocol as
+// unknown rather than absent; a settled stopped read still answers explicitly.
+func TestGetServerStatus_ExistenceThenFailedStateReadReturnsError(t *testing.T) {
+	failState := false
 	client := newMockAWGSSHClient()
 	client.sudoCmdHandler = func(cmd string) (string, string, int, error) {
 		if strings.Contains(cmd, "docker ps -a --filter name=^'amnezia-awg2'$") {
@@ -79,20 +80,34 @@ func TestGetServerStatus_ObservedExistenceSurvivesFailedStateRead(t *testing.T) 
 			return "", "", 0, nil
 		}
 		if strings.Contains(cmd, "docker ps --filter name=^'amnezia-awg2'$") {
-			return "", "", -1, errors.New("ssh: channel open failed")
+			if failState {
+				return "", "", -1, errors.New("ssh: channel open failed")
+			}
+			return "", "", 0, nil
 		}
 		return "", "", 0, nil
 	}
 	mgr := NewAWGManager(&mockAWGSSHProvider{client: client})
-	status, err := mgr.GetServerStatus(context.Background(), &models.Server{ID: 1, Host: "1.2.3.4"})
+	server := &models.Server{ID: 1, Host: "1.2.3.4"}
+
+	stopped, err := mgr.GetServerStatus(context.Background(), server)
+	if err != nil {
+		t.Fatalf("settled stopped read: %v", err)
+	}
+	if exists, _ := stopped["container_exists"].(bool); !exists {
+		t.Errorf("settled stopped status = %v, want container_exists true", stopped)
+	}
+	if running, _ := stopped["container_running"].(bool); running {
+		t.Errorf("settled stopped status = %v, want container_running false", stopped)
+	}
+
+	failState = true
+	status, err := mgr.GetServerStatus(context.Background(), server)
 	if err == nil {
 		t.Fatal("expected the failed running-state query to be returned as an error")
 	}
-	if exists, _ := status["container_exists"].(bool); !exists {
-		t.Errorf("status = %v, want the observed container_exists true preserved beside the error", status)
-	}
-	if _, running := status["container_running"]; running {
-		t.Errorf("status = %v must not claim a running state it could not read", status)
+	if status != nil {
+		t.Errorf("status = %v, want nil beside the error (no partial existence map)", status)
 	}
 }
 

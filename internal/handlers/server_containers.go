@@ -264,11 +264,12 @@ func (h *Handlers) ToggleContainerHandler(w http.ResponseWriter, r *http.Request
 // previous card on screen as if it were current.
 const protocolStatusUnknownKey = "status_unknown"
 
-// dockerAbsentProtocolStatus is the protocol state reported on a host whose
-// unprivileged Docker CLI probe found no container runtime. Without Docker no
-// managed container can exist there, so this is the observed absence the page
-// renders as Not installed with its Install action, not the unreadable-probe
-// marker that withdraws every action from a server about to be provisioned.
+// dockerAbsentProtocolStatus is the protocol state reported on the explicit
+// runtime-missing route: a settled privileged witness proved this host has no
+// Docker runtime, so no managed Docker container can exist there. Only
+// AWG/VLESS/Naive take this route; Telemt always answers from its own CLI. The
+// map deliberately carries no container_exists field — this is a presentation
+// fact for the current check, not an existence verdict for reconciliation.
 func dockerAbsentProtocolStatus() map[string]any {
 	return map[string]any{
 		"container_running": false,
@@ -276,82 +277,115 @@ func dockerAbsentProtocolStatus() map[string]any {
 	}
 }
 
-// protocolContainerObserved reports whether a manager's answer describes a
-// container that exists on the host. It is consulted when the Docker CLI probe
-// proved the CLI absent: the privileged path can reach a Docker that probe
-// cannot see, so a container it did observe — including an existence whose
-// running state could not be read — is never reported as the absence the probe
-// implied.
-func protocolContainerObserved(status map[string]any) bool {
-	if status == nil {
-		return false
-	}
-	if running, _ := status["container_running"].(bool); running {
-		return true
-	}
-	if exists, _ := status["container_exists"].(bool); exists {
-		return true
-	}
-	state, _ := status["container_state"].(string)
-	return state == models.ContainerStateRunning || state == models.ContainerStateStopped
-}
-
-// recordProtocolStatus stores one protocol's probe result.
+// recordProtocolStatus stores one protocol's ordinary manager measurement.
 //
-// dockerAbsent says the check's Docker CLI probe affirmatively found no CLI on
-// the host (dockerPresenceProbe.ProvesAbsence). Only then may a failed manager
-// read be reported as observed absence, because without a CLI no managed
-// container can exist there. That fallback never overrides a container a
-// manager did observe — an existence found before its running state could not
-// be read stays unknown — and any probe that could not run leaves every failed
-// manager read unknown. The error text is never forwarded because it can carry
-// remote command output to the browser.
-func recordProtocolStatus(statuses map[string]any, proto string, dockerAbsent bool, read func() (map[string]any, error)) {
+// Only the manager's own error-free, explicit answer is accepted. An error, an
+// empty or partial map, or a running-list-only miss becomes the protocol-scoped
+// unknown marker: the page then shows Unknown and withholds every action rather
+// than claiming absence from data nobody measured. The manager error text is
+// never forwarded because it can carry remote command output to the browser.
+func recordProtocolStatus(statuses map[string]any, proto string, read func() (map[string]any, error)) {
 	status, err := read()
-	answered := err == nil && status != nil
-	if dockerAbsent && !protocolContainerObserved(status) {
-		statuses[proto] = dockerAbsentProtocolStatus()
-		return
-	}
-	if !answered {
+	if err != nil || !protocolStatusAnswered(proto, status) {
 		statuses[proto] = map[string]any{protocolStatusUnknownKey: true}
 		return
 	}
 	statuses[proto] = status
 }
 
+// protocolStatusAnswered reports whether a manager's error-free status carries
+// the explicit state facts the check requires for that protocol. Valid status
+// payloads keep their accompanying metadata.
+func protocolStatusAnswered(proto string, status map[string]any) bool {
+	if len(status) == 0 {
+		return false
+	}
+	switch models.NormalizeProtocol(proto) {
+	case models.ProtocolAWG, "telemt":
+		return booleanStatusAnswered(status)
+	case models.ProtocolVLESS, models.ProtocolNaive:
+		return stateStatusAnswered(status)
+	default:
+		return false
+	}
+}
+
+func booleanStatusAnswered(status map[string]any) bool {
+	exists, ok := status["container_exists"].(bool)
+	if !ok {
+		return false
+	}
+	running, ok := status["container_running"].(bool)
+	if !ok {
+		return false
+	}
+	return !running || exists
+}
+
+func stateStatusAnswered(status map[string]any) bool {
+	state, ok := status["container_state"].(string)
+	if !ok {
+		return false
+	}
+	running, ok := status["container_running"].(bool)
+	if !ok {
+		return false
+	}
+	switch state {
+	case models.ContainerStateRunning:
+		return running
+	case models.ContainerStateStopped, models.ContainerStateAbsent:
+		return !running
+	default:
+		return false
+	}
+}
+
 // queryProtocolsStatus queries remote managers for protocol container status.
 //
-// dockerAbsent carries the check's affirmative Docker-absence verdict, which
-// decides how a failed container probe is classified: proven Docker absence
-// explains it as an observed absence, while an unproven probe or a Docker CLI
-// that answered leaves it unknown.
+// runtimeMissing is the settled privileged fresh-host witness for this check.
+// On that route the three Docker managers report the explicit absent state
+// without running their inventory; Telemt always answers from its own managed
+// CLI lookup, and every other manager read is accepted only as its explicit
+// error-free answer or the protocol-scoped unknown marker.
 //
 // A protocol whose measurement failed is reported as unknown rather than
 // omitted. Omitting it made the server page skip that card, so a failed
 // recheck left the last green Running badge and its controls on screen; the
 // unknown marker is the protocol-scoped outcome the page renders instead.
-func (h *Handlers) queryProtocolsStatus(ctx context.Context, server *models.Server, dockerAbsent bool) map[string]any {
+func (h *Handlers) queryProtocolsStatus(ctx context.Context, server *models.Server, runtimeMissing bool) map[string]any {
 	protocolsStatus := make(map[string]any)
 	if h.awgMgr != nil {
-		recordProtocolStatus(protocolsStatus, "awg", dockerAbsent, func() (map[string]any, error) {
-			return h.awgMgr.GetServerStatus(ctx, server)
-		})
+		if runtimeMissing {
+			protocolsStatus["awg"] = dockerAbsentProtocolStatus()
+		} else {
+			recordProtocolStatus(protocolsStatus, "awg", func() (map[string]any, error) {
+				return h.awgMgr.GetServerStatus(ctx, server)
+			})
+		}
 	}
 	if h.mtproxylMgr != nil {
-		recordProtocolStatus(protocolsStatus, "telemt", dockerAbsent, func() (map[string]any, error) {
+		recordProtocolStatus(protocolsStatus, "telemt", func() (map[string]any, error) {
 			return h.mtproxylMgr.GetServerStatus(ctx, server)
 		})
 	}
 	if h.xrayMgr != nil {
-		recordProtocolStatus(protocolsStatus, "vless", dockerAbsent, func() (map[string]any, error) {
-			return h.xrayMgr.GetFreshServerStatus(ctx, server)
-		})
+		if runtimeMissing {
+			protocolsStatus["vless"] = dockerAbsentProtocolStatus()
+		} else {
+			recordProtocolStatus(protocolsStatus, "vless", func() (map[string]any, error) {
+				return h.xrayMgr.GetFreshServerStatus(ctx, server)
+			})
+		}
 	}
 	if h.naiveMgr != nil {
-		recordProtocolStatus(protocolsStatus, "naive", dockerAbsent, func() (map[string]any, error) {
-			return h.naiveMgr.GetServerStatus(ctx, server)
-		})
+		if runtimeMissing {
+			protocolsStatus["naive"] = dockerAbsentProtocolStatus()
+		} else {
+			recordProtocolStatus(protocolsStatus, "naive", func() (map[string]any, error) {
+				return h.naiveMgr.GetServerStatus(ctx, server)
+			})
+		}
 	}
 	return protocolsStatus
 }

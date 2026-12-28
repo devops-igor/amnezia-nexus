@@ -1722,8 +1722,7 @@ func (m *AWGManager) GetServerStatus(ctx context.Context, server *models.Server)
 
 		outRun, errOutRun, codeRun, errRun := client.RunSudoCommand(ctx, fmt.Sprintf("docker ps --filter name=^%s$ --format '{{.Status}}'", ssh.EscapeShellArg(foundName)))
 		if errRun != nil || codeRun != 0 {
-			// Keep the existence observed above beside the failed state read.
-			return map[string]any{"protocol": "awg", "container_exists": true}, fmt.Errorf("docker ps failed checking %s (code %d): %s, %w", foundName, codeRun, errOutRun, errRun)
+			return nil, fmt.Errorf("docker ps failed checking %s (code %d): %s, %w", foundName, codeRun, errOutRun, errRun)
 		}
 		running = strings.Contains(outRun, "Up")
 	}
