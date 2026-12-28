@@ -26,9 +26,11 @@ package handlers
 // nor overwrites one.
 //
 // IDENTITY AND INVALIDATION: the cache is keyed by server row, and its scope
-// records the host/port/user identity that produced the answer plus two
-// generations allocated from one global monotonic counter:
+// records the host/port/user identity that produced the answer plus three
+// tokens allocated from one global monotonic counter:
 //
+//	incarnation authority token, advanced with epoch; only an observation of
+//	            the current incarnation may bind the tuple or act on the cache.
 //	epoch       ownership generation, advanced on scope creation, host
 //	            identity change and retirement. A refresh records the epoch
 //	            it started in and may only publish or retire while the scope
@@ -96,18 +98,24 @@ type serverStatsEntry struct {
 // exists even when no entry is retained, so retirement is remembered after the
 // entry table is empty and an older in-flight refresh is refused on publish.
 type serverStatsScope struct {
-	identity   serverStatsHostIdentity
-	epoch      uint64
-	generation uint64
-	lastUsed   time.Time
+	identity    serverStatsHostIdentity
+	bound       bool
+	incarnation uint64
+	epoch       uint64
+	generation  uint64
+	pending     int
+	lastUsed    time.Time
 }
 
 // serverStatsObservation is the scope state a request saw before it read the
 // server row. A zero value means no scope existed. Mutations based on that row
 // are refused once the scope has moved to another state.
 type serverStatsObservation struct {
-	epoch      uint64
-	generation uint64
+	epoch       uint64
+	generation  uint64
+	incarnation uint64
+	serial      uint64
+	pending     bool
 }
 
 // serverStatsRead is the handler-facing answer: the sample, whether it is being
@@ -201,8 +209,11 @@ type serverStatsCache struct {
 	maxEntries     int
 	maxScopes      int
 	nextGeneration uint64
+	writerSerial   uint64
 	now            func() time.Time
 }
+
+var serverStatsTestHook func(kind string, serverID int64)
 
 func newServerStatsCache(cfg serverStatsCacheConfig) *serverStatsCache {
 	if cfg.ttl <= 0 {
@@ -264,6 +275,33 @@ func (h *Handlers) invalidateServerStats(serverID int64) {
 	c.mu.Unlock()
 }
 
+// beginServerStatsAuthorityChange opens a paired writer fence.
+func (h *Handlers) beginServerStatsAuthorityChange(serverID int64) func() {
+	c := h.statsCache()
+	c.mu.Lock()
+	scope := c.scopes[serverID]
+	if scope == nil {
+		scope = &serverStatsScope{}
+		c.scopes[serverID] = scope
+	}
+	scope.pending++
+	c.fenceLocked(scope)
+	delete(c.entries, serverID)
+	c.evictScopesLocked(serverID)
+	c.mu.Unlock()
+	if serverStatsTestHook != nil {
+		serverStatsTestHook("authority", serverID)
+	}
+	return func() {
+		c.mu.Lock()
+		if scope := c.scopes[serverID]; scope != nil {
+			scope.pending--
+			c.evictScopesLocked(0)
+		}
+		c.mu.Unlock()
+	}
+}
+
 // retireServerStatsIfGeneration retires a server row's scope only while it is
 // still in the state the caller observed before reading the server row. A
 // delayed failure response from an older observation is therefore refused
@@ -276,29 +314,39 @@ func (h *Handlers) retireServerStatsIfGeneration(serverID int64, observed server
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	scope := c.scopes[serverID]
-	if scope == nil || observed.epoch == 0 {
-		return
-	}
-	if scope.epoch != observed.epoch || scope.generation != observed.generation {
+	if scope == nil || observed.incarnation == 0 || observed.pending || scope.pending > 0 ||
+		scope.incarnation != observed.incarnation || scope.epoch != observed.epoch || scope.generation != observed.generation {
 		return
 	}
 	c.retireLocked(serverID, c.now())
 }
 
-// observe records the scope state a request sees before it reads the server
-// row. A zero observation means no scope exists yet.
+// observe records the authority state a request sees before reading the row.
 func (c *serverStatsCache) observe(serverID int64) serverStatsObservation {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	scope := c.scopes[serverID]
-	if scope == nil {
-		return serverStatsObservation{}
+	observed := serverStatsObservation{serial: c.writerSerial}
+	if scope := c.scopes[serverID]; scope != nil {
+		observed.epoch = scope.epoch
+		observed.generation = scope.generation
+		observed.incarnation = scope.incarnation
+		observed.pending = scope.pending > 0
 	}
-	return serverStatsObservation{epoch: scope.epoch, generation: scope.generation}
+	return observed
 }
 
-// nextGenerationLocked allocates the next globally unique generation. The
-// caller holds c.mu.
+// observationCurrent reports whether an observation names the current authority.
+func (c *serverStatsCache) observationCurrent(serverID int64, observed serverStatsObservation) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if observed.incarnation == 0 {
+		return !observed.pending && observed.serial == c.writerSerial
+	}
+	scope := c.scopes[serverID]
+	return !observed.pending && scope != nil && scope.pending == 0 &&
+		scope.incarnation == observed.incarnation && scope.epoch == observed.epoch
+}
+
 func (c *serverStatsCache) nextGenerationLocked() uint64 {
 	c.nextGeneration++
 	return c.nextGeneration
@@ -307,9 +355,17 @@ func (c *serverStatsCache) nextGenerationLocked() uint64 {
 // advanceLocked starts a new ownership epoch and content generation for scope.
 // The caller holds c.mu.
 func (c *serverStatsCache) advanceLocked(scope *serverStatsScope) {
+	scope.incarnation = c.nextGenerationLocked()
 	next := c.nextGenerationLocked()
 	scope.epoch = next
 	scope.generation = next
+}
+
+func (c *serverStatsCache) fenceLocked(scope *serverStatsScope) {
+	c.advanceLocked(scope)
+	c.writerSerial = scope.incarnation
+	scope.bound = false
+	scope.identity = serverStatsHostIdentity{}
 }
 
 // retireLocked advances the scope generations and removes the retained entry.
@@ -320,7 +376,7 @@ func (c *serverStatsCache) retireLocked(serverID int64, now time.Time) {
 		scope = &serverStatsScope{}
 		c.scopes[serverID] = scope
 	}
-	c.advanceLocked(scope)
+	c.fenceLocked(scope)
 	scope.lastUsed = now
 	delete(c.entries, serverID)
 	c.evictScopesLocked(serverID)
@@ -336,7 +392,7 @@ func (c *serverStatsCache) evictScopesLocked(keepID int64) {
 		var oldest time.Time
 		found := false
 		for id, scope := range c.scopes {
-			if id == keepID {
+			if id == keepID || scope.pending > 0 {
 				continue
 			}
 			if _, hasEntry := c.entries[id]; hasEntry {
@@ -371,35 +427,26 @@ func (c *serverStatsCache) read(ctx context.Context, serverID int64, identity se
 	return c.joinRefresh(ctx, serverID, identity, epoch, fetch)
 }
 
-// lookup records the current host identity and returns a fresh retained sample
-// when one exists. Every retained read is preceded by the identity check in the
-// same critical section that reads the entry. An observation from before the
-// scope moved may still serve a fresh retained sample, but it cannot adopt a
-// changed identity or reset the scope to a predecessor identity.
+// lookup returns a fresh retained sample when one exists; admission and the
+// entry read share one critical section.
 func (c *serverStatsCache) lookup(serverID int64, identity serverStatsHostIdentity, observed serverStatsObservation, now time.Time) (serverStatsRead, bool, uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	scope := c.scopes[serverID]
+	if observed.pending || (scope != nil && scope.pending > 0) ||
+		(observed.incarnation == 0 && observed.serial != c.writerSerial) ||
+		(observed.incarnation != 0 && (scope == nil || scope.incarnation != observed.incarnation || scope.epoch != observed.epoch)) {
+		return serverStatsRead{}, false, 0, errServerStatsInvalidated
+	}
 	if scope == nil {
-		if observed.epoch != 0 {
-			// The scope this request observed was reclaimed; do not let the
-			// outdated request recreate it from a stale server row.
-			return serverStatsRead{}, false, 0, errServerStatsInvalidated
-		}
-		scope = &serverStatsScope{identity: identity}
+		scope = &serverStatsScope{identity: identity, bound: true}
 		c.advanceLocked(scope)
 		c.scopes[serverID] = scope
 		c.evictScopesLocked(serverID)
-	} else if scope.identity != identity {
-		if observed.epoch != scope.epoch || observed.generation != scope.generation {
-			// This request read a server row older than the current scope: it
-			// must not reset the scope to a predecessor identity or replace a
-			// newer host measurement.
-			return serverStatsRead{}, false, 0, errServerStatsInvalidated
-		}
-		scope.identity = identity
-		c.advanceLocked(scope)
-		delete(c.entries, serverID)
+	} else if scope.bound && scope.identity != identity {
+		return serverStatsRead{}, false, 0, errServerStatsInvalidated
+	} else {
+		scope.identity, scope.bound = identity, true
 	}
 	scope.lastUsed = now
 	entry := c.entries[serverID]
@@ -449,6 +496,9 @@ func (c *serverStatsCache) refresh(ctx context.Context, serverID int64, identity
 		})
 	}
 	defer c.release()
+	if !c.authorityCurrent(serverID, identity, epoch) {
+		return serverStatsRefreshOutcome{err: errServerStatsInvalidated}
+	}
 
 	sample, err := fetch(fetchCtx)
 	if err != nil {
@@ -504,7 +554,6 @@ func (c *serverStatsCache) recordFailure(serverID int64, identity serverStatsHos
 		return serverStatsRefreshOutcome{err: errServerStatsInvalidated}
 	}
 	if fetchErr.clearsRetained() {
-		c.retireLocked(serverID, c.now())
 		c.mu.Unlock()
 		return serverStatsRefreshOutcome{err: fetchErr}
 	}
@@ -521,9 +570,16 @@ func (c *serverStatsCache) recordFailure(serverID int64, identity serverStatsHos
 	return serverStatsRefreshOutcome{err: fetchErr}
 }
 
+func (c *serverStatsCache) authorityCurrent(serverID int64, identity serverStatsHostIdentity, epoch uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.scopeMatchesLocked(serverID, identity, epoch)
+}
+
 func (c *serverStatsCache) scopeMatchesLocked(serverID int64, identity serverStatsHostIdentity, epoch uint64) bool {
 	scope := c.scopes[serverID]
-	return scope != nil && scope.identity == identity && scope.epoch == epoch
+	return scope != nil && scope.pending == 0 && scope.bound &&
+		scope.identity == identity && scope.epoch == epoch
 }
 
 func (c *serverStatsCache) freshSnapshotLocked(serverID int64, now time.Time) *serverStatsSnapshot {
@@ -548,7 +604,7 @@ func asServerStatsFetchError(err error) *serverStatsFetchError {
 // live performs one explicit refresh without reading or writing the passive
 // cache. It still shares the bounded remote-concurrency gate so explicit
 // refreshes cannot exceed the same fleet-wide bound.
-func (c *serverStatsCache) live(ctx context.Context, fetch serverStatsFetcher) (serverStatsLive, error) {
+func (c *serverStatsCache) live(ctx context.Context, serverID int64, identity serverStatsHostIdentity, epoch uint64, fetch serverStatsFetcher) (serverStatsLive, error) {
 	if err := ctx.Err(); err != nil {
 		return serverStatsLive{}, err
 	}
@@ -564,6 +620,9 @@ func (c *serverStatsCache) live(ctx context.Context, fetch serverStatsFetcher) (
 		return serverStatsLive{}, &serverStatsFetchError{kind: serverStatsFailureCollect, err: err}
 	}
 	defer c.release()
+	if !c.authorityCurrent(serverID, identity, epoch) {
+		return serverStatsLive{}, errServerStatsInvalidated
+	}
 	sample, err := fetch(fetchCtx)
 	if err != nil {
 		return serverStatsLive{}, asServerStatsFetchError(err)

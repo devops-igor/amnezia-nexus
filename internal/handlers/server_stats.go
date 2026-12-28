@@ -111,6 +111,10 @@ func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 	// would read as a real sample of a healthy or a dead host. Retire any sample
 	// retained before that observation so it cannot reappear when the mark clears.
 	if server.ProviderAbsent() {
+		if !cache.observationCurrent(serverID, observed) {
+			h.writeServerStatsError(w, serverID, observed, errServerStatsInvalidated)
+			return
+		}
 		h.retireServerStatsIfGeneration(serverID, observed)
 		h.serverNotMeasured(w)
 		return
@@ -121,17 +125,31 @@ func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 		return h.fetchServerStats(ctx, server)
 	}
 	if serverStatsExplicitRefresh(r) {
-		live, err := cache.live(ctx, fetch)
-		if err != nil {
-			h.writeServerStatsError(w, serverID, observed, err)
+		_, _, epoch, err := cache.lookup(serverID, identity, observed, cache.now())
+		var live serverStatsLive
+		if err == nil {
+			live, err = cache.live(ctx, serverID, identity, epoch, fetch)
+		}
+		if serverStatsTestHook != nil {
+			serverStatsTestHook("response", serverID)
+		}
+		if err == nil && cache.observationCurrent(serverID, observed) {
+			h.writeServerStatsLive(w, live)
 			return
 		}
-		h.writeServerStatsLive(w, live)
+		h.writeServerStatsError(w, serverID, observed, err)
 		return
 	}
 	read, err := cache.read(ctx, serverID, identity, observed, fetch)
+	if serverStatsTestHook != nil {
+		serverStatsTestHook("response", serverID)
+	}
 	if err != nil {
 		h.writeServerStatsError(w, serverID, observed, err)
+		return
+	}
+	if !cache.observationCurrent(serverID, observed) {
+		h.writeServerStatsUnavailable(w, http.StatusBadGateway, "stats_failed", "Failed to collect server statistics")
 		return
 	}
 	h.writeServerStatsRead(w, read)
@@ -162,6 +180,10 @@ func (h *Handlers) writeServerStatsLive(w http.ResponseWriter, live serverStatsL
 }
 
 func (h *Handlers) writeServerStatsError(w http.ResponseWriter, serverID int64, observed serverStatsObservation, err error) {
+	if !errors.Is(err, errServerStatsInvalidated) && !h.statsCache().observationCurrent(serverID, observed) {
+		h.writeServerStatsUnavailable(w, http.StatusBadGateway, "stats_failed", "Failed to collect server statistics")
+		return
+	}
 	var fetchErr *serverStatsFetchError
 	if errors.As(err, &fetchErr) {
 		switch fetchErr.kind {

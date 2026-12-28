@@ -866,11 +866,15 @@ async function submitEditHost() {
         UI.toast(_('validation_failed') || 'Invalid IP address or hostname', 'error');
         return;
     }
+    const hostEl = document.getElementById('serverHostDisplay');
+    const previousHost = hostEl ? hostEl.textContent.trim() : '';
     try {
         await API.post('/api/servers/' + serverId + '/host', { host: newHost });
         UI.toast(_('server_host_updated') || 'Server IP updated', 'success');
         closeEditHostModal();
-        const hostEl = document.getElementById('serverHostDisplay');
+        if (hostEl && previousHost !== newHost && typeof resetServerStatsView === 'function') {
+            resetServerStatsView();
+        }
         if (hostEl) {
             hostEl.textContent = newHost;
         }

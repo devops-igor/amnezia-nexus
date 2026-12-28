@@ -177,10 +177,12 @@ func (h *Handlers) DeleteServerHandler(w http.ResponseWriter, r *http.Request) {
 		defer h.vpnSvc.ClearServerDeletedTombstone(serverID)
 	}
 
+	finishAuthority := h.beginServerStatsAuthorityChange(serverID)
+	defer finishAuthority()
+
 	if h.sshPool != nil {
 		h.sshPool.Remove(serverID)
 	}
-	h.invalidateServerStats(serverID)
 
 	if _, err := h.db.DeleteConnectionsByServer(ctx, serverID); err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to delete server connections")
@@ -194,7 +196,6 @@ func (h *Handlers) DeleteServerHandler(w http.ResponseWriter, r *http.Request) {
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to delete server")
 		return
 	}
-	h.invalidateServerStats(serverID)
 
 	h.audit(r, "server.delete", map[string]any{"server_id": serverID, "name": server.Name})
 	h.JSONOK(w)
@@ -272,19 +273,21 @@ func (h *Handlers) UpdateServerHostHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if server.Host != req.Host {
-		// Retire the predecessor host's stats scope before the new host commits;
-		// its in-flight refresh must not publish into the updated row.
-		h.invalidateServerStats(serverID)
+	hostChanged := server.Host != req.Host
+	finish := func() {}
+	if hostChanged {
+		finish = h.beginServerStatsAuthorityChange(serverID)
 	}
 	if err := h.db.UpdateServer(ctx, serverID, map[string]any{"host": req.Host}); err != nil {
+		finish()
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to update server host")
 		return
 	}
 
-	if h.sshPool != nil && server.Host != req.Host {
+	if hostChanged && h.sshPool != nil {
 		h.sshPool.Remove(serverID)
 	}
+	finish()
 
 	if h.vpnSvc != nil {
 		if err := h.vpnSvc.UpdateBackendServerHost(ctx, serverID, req.Host); err != nil {
@@ -317,12 +320,15 @@ func (h *Handlers) UpdateServerHostHandler(w http.ResponseWriter, r *http.Reques
 			}
 
 			if tunnelRestored {
-				if rbErr := h.db.UpdateServer(rollbackCtx, serverID, map[string]any{"host": server.Host}); rbErr != nil {
+				finishRollback := h.beginServerStatsAuthorityChange(serverID)
+				rbErr := h.db.UpdateServer(rollbackCtx, serverID, map[string]any{"host": server.Host})
+				if rbErr != nil {
 					slog.Error("failed to rollback server host after VPN failure", "server_id", serverID, "err", rbErr)
 				}
 				if h.sshPool != nil && server.Host != req.Host {
 					h.sshPool.Remove(serverID)
 				}
+				finishRollback()
 			} else {
 				slog.Error("CRITICAL: VPN backend rollback failed; refusing to restore server host in database to prevent split-brain state",
 					"server_id", serverID,

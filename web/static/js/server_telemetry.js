@@ -13,6 +13,24 @@ let connectionsTableInstance = null;
 // cannot be narrowed to the protocols the selector happens to offer.
 const SELECTOR_PROTOCOLS = ['awg', 'telemt', 'vless', 'naive'];
 
+let serverStatsViewGen = 0;
+
+function serverStatsUnavailableHtml() {
+    return `<span class="stat-pill" title="${_('vpn_diag_peer_sync_unavailable')}"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-alert-triangle"></use></svg> ${_('vpn_diag_peer_sync_unavailable')}</span>`;
+}
+
+// After a committed host change this page clears the previous host's pills to
+// the explicit unavailable state and advances the view counter, so a late
+// success or failure from the superseded poll cannot paint the old host.
+function resetServerStatsView() {
+    serverStatsViewGen++;
+    const el = document.getElementById('serverStats');
+    if (el) {
+        el.style.display = '';
+        el.innerHTML = serverStatsUnavailableHtml();
+    }
+}
+
 // protocolsMeasuredUnknown returns every protocol in a check response whose
 // measurement did not answer, in response order. It reads the whole response,
 // so one aggregate can be derived from every measurement the operator asked for
@@ -24,8 +42,10 @@ function protocolsMeasuredUnknown(protocols) {
 
 // ========== Server Stats ==========
 async function loadServerStats() {
+    const viewGen = serverStatsViewGen;
     try {
         const stats = await API.post(`/api/servers/${SERVER_ID}/stats`, null, { silent: true });
+        if (viewGen !== serverStatsViewGen) return;
         const el = document.getElementById('serverStats');
         // A server the provider's inventory no longer lists is not measured. The
         // panel refuses the SSH session and says so, so nothing here may render a
@@ -60,6 +80,7 @@ async function loadServerStats() {
         }
         return stats;
     } catch (err) {
+        if (viewGen !== serverStatsViewGen) return;
         console.warn('Stats load failed:', err);
         // A failed refresh must not leave the last measurement on screen as if
         // it were current. Replace it with an explicit unavailable state; the
@@ -67,7 +88,7 @@ async function loadServerStats() {
         const el = document.getElementById('serverStats');
         if (el) {
             el.style.display = '';
-            el.innerHTML = `<span class="stat-pill" title="${_('vpn_diag_peer_sync_unavailable')}"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-alert-triangle"></use></svg> ${_('vpn_diag_peer_sync_unavailable')}</span>`;
+            el.innerHTML = serverStatsUnavailableHtml();
         }
         throw err;
     }
