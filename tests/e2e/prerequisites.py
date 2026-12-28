@@ -29,11 +29,11 @@ def is_qualification_mode() -> bool:
     return any(os.environ.get(name, "").strip().lower() in _TRUTHY for name in _QUALIFICATION_ENV)
 
 
-def require(condition: bool, message: str) -> None:
+def require(condition: object, message: str) -> None:
     """Require a deterministic prerequisite, failing closed in qualification mode.
 
     Args:
-        condition: True when the prerequisite holds.
+        condition: Truthy when the prerequisite holds.
         message: What is missing, phrased so a failure is actionable.
     """
     if condition:

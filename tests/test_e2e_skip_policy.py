@@ -30,9 +30,7 @@ def _load():
 
 def _case(name: str, skipped: bool = False, failed: bool = False):
     checker = _load()
-    return checker.Case(
-        name=name, classname="tests.e2e.test_auth", skipped=skipped, failed=failed
-    )
+    return checker.Case(name=name, classname="tests.e2e.test_auth", skipped=skipped, failed=failed)
 
 
 def _problems(cases, allowed: str = "", required: str = "") -> list[str]:
@@ -43,7 +41,10 @@ def _problems(cases, allowed: str = "", required: str = "") -> list[str]:
 
 
 def test_a_declared_skip_is_accepted() -> None:
-    cases = [_case("test_login_page_loads[chromium]"), _case("test_login_rate_limiting[chromium]", skipped=True)]
+    cases = [
+        _case("test_login_page_loads[chromium]"),
+        _case("test_login_rate_limiting[chromium]", skipped=True),
+    ]
     assert _problems(cases, allowed="test_login_rate_limiting") == []
 
 
@@ -65,7 +66,12 @@ def test_a_run_that_collects_nothing_is_rejected() -> None:
 
 
 def test_a_required_test_that_passed_is_accepted() -> None:
-    assert _problems([_case("test_login_rate_limiting[chromium]")], required="test_login_rate_limiting") == []
+    assert (
+        _problems(
+            [_case("test_login_rate_limiting[chromium]")], required="test_login_rate_limiting"
+        )
+        == []
+    )
 
 
 def test_a_required_test_that_skipped_is_rejected() -> None:
@@ -77,7 +83,9 @@ def test_a_required_test_that_skipped_is_rejected() -> None:
 
 
 def test_a_required_test_that_did_not_run_is_rejected() -> None:
-    problems = _problems([_case("test_login_page_loads[chromium]")], required="test_login_rate_limiting")
+    problems = _problems(
+        [_case("test_login_page_loads[chromium]")], required="test_login_rate_limiting"
+    )
     assert problems and "not in the report" in problems[0]
 
 
@@ -109,18 +117,18 @@ def _hosted_job() -> str:
 
 def test_hosted_job_declares_the_only_skip_it_expects() -> None:
     job = _hosted_job()
-    assert "E2E_ALLOWED_SKIPS: test_login_rate_limiting" in job, (
-        "the hosted job must name the one test allowed to skip, not a count"
-    )
+    assert (
+        "E2E_ALLOWED_SKIPS: test_login_rate_limiting" in job
+    ), "the hosted job must name the one test allowed to skip, not a count"
     assert "MAX_EXPECTED_SKIPS" not in job, "a count budget accepts any skip of any identity"
 
 
 def test_hosted_job_requires_the_rate_limit_rerun_to_pass() -> None:
     script = (REPO_ROOT / "scripts" / "run_e2e.sh").read_text(encoding="utf-8")
     rerun = script.split("Verifying login rate-limiting test", 1)[1]
-    assert "--require-passed test_login_rate_limiting" in rerun, (
-        "the rerun exists to prove the test runs; without this it may skip and still pass"
-    )
+    assert (
+        "--require-passed test_login_rate_limiting" in rerun
+    ), "the rerun exists to prove the test runs; without this it may skip and still pass"
     assert "--junitxml" in rerun, "the rerun must produce evidence the checker can read"
 
 

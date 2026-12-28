@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -215,7 +216,7 @@ class _FakeReport:
 
     def __init__(self, longrepr) -> None:
         self.longrepr = longrepr
-        self.sections = []
+        self.sections: list[Any] = []
         self.outcome = "failed"
 
     @property
@@ -245,7 +246,7 @@ class _FakeChainRepr:
         self.reprcrash = crash
         self.reprtraceback = traceback
         self.sections = sections or []
-        self.chain = []
+        self.chain: list[Any] = []
 
 
 def test_scrub_report_redacts_every_rendered_field() -> None:
@@ -846,7 +847,7 @@ def test_longrepr_assignment_that_does_not_take_escalates() -> None:
 
         def __init__(self) -> None:
             self._lr = f"cookie: sessionid={SESSION}"
-            self.sections = []
+            self.sections: list[Any] = []
 
         @property
         def longrepr(self):

@@ -104,6 +104,7 @@ def test_edit_user(authenticated_page: Page, base_url: str, csrf_token: str) -> 
             break
 
     require(test_user, "Test user not found for edit test")
+    assert test_user is not None
 
     user_id = test_user["id"]
 
@@ -150,6 +151,7 @@ def test_toggle_user(authenticated_page: Page, base_url: str, csrf_token: str) -
             break
 
     require(test_user, "Test user not found for toggle test")
+    assert test_user is not None
 
     user_id = test_user["id"]
 
@@ -198,6 +200,7 @@ def test_add_user_connection(authenticated_page: Page, base_url: str, csrf_token
             break
 
     require(test_user, "Test user not found")
+    assert test_user is not None
 
     user_id = test_user["id"]
     server_id = servers[0]["id"]
@@ -248,6 +251,7 @@ def test_delete_user(authenticated_page: Page, base_url: str, csrf_token: str) -
             break
 
     require(test_user, "Test user not found for delete test")
+    assert test_user is not None
 
     user_id = test_user["id"]
 

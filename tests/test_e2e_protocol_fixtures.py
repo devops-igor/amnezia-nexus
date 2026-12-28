@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, cast
 
 import pytest
 
@@ -56,17 +56,28 @@ class FakeHost:
             path = self.symlinks[path]
         return path if path in self.files else None
 
-    def _result(self, argv: List[str], stdout: bytes = b"", rc: int = 0) -> subprocess.CompletedProcess:
+    def _result(
+        self, argv: List[str], stdout: bytes = b"", rc: int = 0
+    ) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(argv, rc, stdout, b"")
 
-    def run(self, argv: List[str], *, input_bytes: Optional[bytes] = None, timeout: float = 60, check: bool = True) -> subprocess.CompletedProcess:
+    def run(
+        self,
+        argv: List[str],
+        *,
+        input_bytes: Optional[bytes] = None,
+        timeout: float = 60,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess:
         self.commands.append(list(argv))
         proc = self._dispatch(argv, input_bytes)
         if check and proc.returncode != 0:
             raise protocol_fixtures.HostCommandError(f"{' '.join(argv)} exited {proc.returncode}")
         return proc
 
-    def _dispatch(self, argv: List[str], input_bytes: Optional[bytes]) -> subprocess.CompletedProcess:
+    def _dispatch(
+        self, argv: List[str], input_bytes: Optional[bytes]
+    ) -> subprocess.CompletedProcess:
         verb, path = argv[0], argv[-1]
         if verb == "readlink":
             resolved, seen = path, set()
@@ -97,7 +108,9 @@ class FakeHost:
             if path not in self.files:
                 return self._result(argv, rc=1)
             data, mode = self.files[path]
-            return self._result(argv, stdout=(f"{mode:o}" if argv[2] == "%a" else str(len(data))).encode())
+            return self._result(
+                argv, stdout=(f"{mode:o}" if argv[2] == "%a" else str(len(data))).encode()
+            )
         if verb == "sha256sum":
             target = self._target(path)
             if target is None:
@@ -119,7 +132,7 @@ class FakeHost:
             return self._result(argv, rc=1)
         script = argv[5]
         if script == 'command -v "$1"':
-            found = binaries.get(argv[7])
+            found = cast(str, binaries.get(argv[7]))
             return self._result(argv, stdout=(found + "\n").encode(), rc=0 if found else 1)
         if script == 'mv "$1" "$2"':
             src, dst = argv[7], argv[8]
@@ -145,7 +158,7 @@ class FakeHost:
 
 
 @pytest.fixture
-def host(monkeypatch: pytest.MonkeyPatch) -> FakeHost:
+def host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeHost]:
     fake = FakeHost()
     monkeypatch.setattr(protocol_fixtures, "_sudo", fake.run)
     protocol_fixtures._DISABLED_CLI_MODES.clear()
@@ -244,11 +257,15 @@ def test_telemt_symlink_layout_uses_referent_for_evidence_and_modes(host: FakeHo
     assert any(cmd[0] == "readlink" and cmd[-1] == cli for cmd in host.commands)
 
 
-def test_telemt_symlink_setup_failure_restores_target_mode(host: FakeHost, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_telemt_symlink_setup_failure_restores_target_mode(
+    host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cli = _symlink_host(host)
     reads = {"n": 0}
 
-    def hook(argv: List[str], original: Callable, kwargs: Dict[str, Any]) -> subprocess.CompletedProcess:
+    def hook(
+        argv: List[str], original: Callable, kwargs: Dict[str, Any]
+    ) -> subprocess.CompletedProcess:
         if argv[0] == "stat" and argv[2] == "%a":
             reads["n"] += 1
             if reads["n"] == 2:
@@ -277,12 +294,16 @@ def test_telemt_symlink_restore_failure_is_loud_and_keeps_link(host: FakeHost) -
     assert cli in protocol_fixtures._DISABLED_CLI_MODES
 
 
-def test_telemt_verification_failure_restores_regular_file(host: FakeHost, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_telemt_verification_failure_restores_regular_file(
+    host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cli = protocol_fixtures.TELEMT_CLI_PATH
     host.put_file(cli, b"binary", 0o755)
     reads = {"n": 0}
 
-    def hook(argv: List[str], original: Callable, kwargs: Dict[str, Any]) -> subprocess.CompletedProcess:
+    def hook(
+        argv: List[str], original: Callable, kwargs: Dict[str, Any]
+    ) -> subprocess.CompletedProcess:
         if argv[0] == "stat" and argv[2] == "%a":
             reads["n"] += 1
             if reads["n"] == 2:
@@ -299,12 +320,16 @@ def test_telemt_verification_failure_restores_regular_file(host: FakeHost, monke
     assert protocol_fixtures._DISABLED_CLI_MODES == {}
 
 
-def test_telemt_cleanup_failure_is_loud_and_keeps_ownership(host: FakeHost, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_telemt_cleanup_failure_is_loud_and_keeps_ownership(
+    host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cli = protocol_fixtures.TELEMT_CLI_PATH
     host.put_file(cli, b"binary", 0o755)
     reads = {"n": 0}
 
-    def hook(argv: List[str], original: Callable, kwargs: Dict[str, Any]) -> subprocess.CompletedProcess:
+    def hook(
+        argv: List[str], original: Callable, kwargs: Dict[str, Any]
+    ) -> subprocess.CompletedProcess:
         if argv[0] == "chmod":
             result = original(argv, **kwargs)
             if argv[-1] == cli and argv[1] == "0644":
@@ -324,7 +349,9 @@ def test_telemt_cleanup_failure_is_loud_and_keeps_ownership(host: FakeHost, monk
 
 
 def test_select_awg_container_requires_exactly_one() -> None:
-    assert protocol_fixtures.select_awg_container(["amnezia-awg2", "amnezia-xray"]) == "amnezia-awg2"
+    assert (
+        protocol_fixtures.select_awg_container(["amnezia-awg2", "amnezia-xray"]) == "amnezia-awg2"
+    )
     with pytest.raises(protocol_fixtures.FixtureError, match="found \\[\\]"):
         protocol_fixtures.select_awg_container(["amnezia-xray"])
     with pytest.raises(protocol_fixtures.FixtureError, match="exactly one"):
@@ -368,12 +395,20 @@ def test_awg_hide_refuses_to_overwrite_existing_hidden_path(host: FakeHost) -> N
     assert protocol_fixtures._HIDDEN_AWG_BINARIES == {}
 
 
-def test_awg_hide_verification_failure_restores_binary(host: FakeHost, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_awg_hide_verification_failure_restores_binary(
+    host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
     container = _awg_host(host)
     failed = {"done": False}
 
-    def hook(argv: List[str], original: Callable, kwargs: Dict[str, Any]) -> subprocess.CompletedProcess:
-        if argv[:2] == ["docker", "exec"] and argv[5].startswith('test -f "$1"') and not failed["done"]:
+    def hook(
+        argv: List[str], original: Callable, kwargs: Dict[str, Any]
+    ) -> subprocess.CompletedProcess:
+        if (
+            argv[:2] == ["docker", "exec"]
+            and argv[5].startswith('test -f "$1"')
+            and not failed["done"]
+        ):
             failed["done"] = True
             raise protocol_fixtures.HostCommandError("post-rename read-back unavailable")
         return original(argv, **kwargs)
@@ -388,10 +423,14 @@ def test_awg_hide_verification_failure_restores_binary(host: FakeHost, monkeypat
     assert protocol_fixtures._HIDDEN_AWG_BINARIES == {}
 
 
-def test_awg_hide_lost_ack_timeout_reconciles_both_paths(host: FakeHost, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_awg_hide_lost_ack_timeout_reconciles_both_paths(
+    host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
     container = _awg_host(host)
 
-    def hook(argv: List[str], original: Callable, kwargs: Dict[str, Any]) -> subprocess.CompletedProcess:
+    def hook(
+        argv: List[str], original: Callable, kwargs: Dict[str, Any]
+    ) -> subprocess.CompletedProcess:
         result = original(argv, **kwargs)
         if (
             argv[:2] == ["docker", "exec"]
@@ -411,11 +450,15 @@ def test_awg_hide_lost_ack_timeout_reconciles_both_paths(host: FakeHost, monkeyp
     assert protocol_fixtures._HIDDEN_AWG_BINARIES == {}
 
 
-def test_awg_restore_lost_ack_timeout_is_verified(host: FakeHost, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_awg_restore_lost_ack_timeout_is_verified(
+    host: FakeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
     container = _awg_host(host)
     hidden = protocol_fixtures.hide_awg_binary(container, "awg-quick")
 
-    def hook(argv: List[str], original: Callable, kwargs: Dict[str, Any]) -> subprocess.CompletedProcess:
+    def hook(
+        argv: List[str], original: Callable, kwargs: Dict[str, Any]
+    ) -> subprocess.CompletedProcess:
         result = original(argv, **kwargs)
         if argv[:2] == ["docker", "exec"] and argv[5] == 'mv "$1" "$2"' and argv[7] == hidden:
             raise protocol_fixtures.HostCommandError("restore applied before timeout")

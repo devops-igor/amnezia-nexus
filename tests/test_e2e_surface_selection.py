@@ -297,13 +297,13 @@ def _repo_with(
     git("commit", "-q", "-m", "base")
     base = git("rev-parse", "HEAD")
 
-    for path, content in commit_files.items():
+    for path, update in commit_files.items():
         target = root / path
-        if content is None:
+        if update is None:
             target.unlink()
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            target.write_text(update, encoding="utf-8")
     git("add", "-A")
     git("commit", "-q", "--allow-empty", "-m", "change")
     return root, base, git("rev-parse", "HEAD")

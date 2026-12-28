@@ -76,7 +76,9 @@ def _descendants(nodes: list[dict], root_id: str) -> list[dict]:
     while stack:
         node = stack.pop()
         found.append(node)
-        stack.extend(children.get(node.get("nodeId"), []))
+        node_id = node.get("nodeId")
+        if isinstance(node_id, str):
+            stack.extend(children.get(node_id, []))
     return found
 
 
@@ -107,28 +109,24 @@ def _glyph_paint(page: Page) -> list[dict]:
     Geometry and the properties a stylesheet could key on are read from the same
     two elements the finding names.
     """
-    return page.evaluate(
-        """() => [...document.querySelectorAll(
+    return page.evaluate("""() => [...document.querySelectorAll(
         '.app-sidebar a[href="/routing"] svg, .app-main h1 svg')].map(svg => {
       const box = svg.getBoundingClientRect();
       const style = getComputedStyle(svg);
       return {x: box.x, y: box.y, width: box.width, height: box.height,
               color: style.color, display: style.display, visibility: style.visibility,
               opacity: style.opacity, transform: style.transform, fill: style.fill};
-    })"""
-    )
+    })""")
 
 
 def _reveal_globe(page: Page) -> None:
     """Control: take the hiding off the two glyphs so the query can be shown to see them."""
-    page.evaluate(
-        """() => {
+    page.evaluate("""() => {
       for (const svg of document.querySelectorAll(
           '.app-sidebar a[href="/routing"] svg, .app-main h1 svg')) {
         svg.removeAttribute('aria-hidden');
       }
-    }"""
-    )
+    }""")
 
 
 @pytest.mark.e2e
@@ -176,12 +174,10 @@ def test_routing_globes_are_decorative_in_the_accessibility_tree(
     )
 
     # The glyphs are also not reachable by keyboard: neither is in the tab order.
-    reachable = page.evaluate(
-        """() => [...document.querySelectorAll(
+    reachable = page.evaluate("""() => [...document.querySelectorAll(
         '.app-sidebar a[href="/routing"] svg, .app-main h1 svg')]
         .filter(svg => svg.getAttribute('focusable') !== 'false'
-                    || svg.tabIndex >= 0).length"""
-    )
+                    || svg.tabIndex >= 0).length""")
     assert reachable == 0, "a decorative glyph is still focusable"
 
     painted = _glyph_paint(page)
@@ -204,7 +200,11 @@ def test_routing_globes_are_decorative_in_the_accessibility_tree(
     revealed_paint = _glyph_paint(page)
     for hidden_attrs, exposed_attrs in zip(painted, revealed_paint):
         for edge in ("x", "y", "width", "height"):
-            assert abs(hidden_attrs[edge] - exposed_attrs[edge]) <= 0.5, (edge, painted, revealed_paint)
+            assert abs(hidden_attrs[edge] - exposed_attrs[edge]) <= 0.5, (
+                edge,
+                painted,
+                revealed_paint,
+            )
         for prop in ("color", "display", "visibility", "opacity", "transform", "fill"):
             assert hidden_attrs[prop] == exposed_attrs[prop], (prop, painted, revealed_paint)
 
@@ -214,9 +214,7 @@ def test_routing_globes_are_decorative_in_the_accessibility_tree(
     page.wait_for_selector(CARD, state="visible")
     page.set_viewport_size({"width": 390, "height": 844})
     page.click("#drawerToggle")
-    page.wait_for_function(
-        "() => !document.getElementById('appSidebar').hasAttribute('inert')"
-    )
+    page.wait_for_function("() => !document.getElementById('appSidebar').hasAttribute('inert')")
     drawer_nodes = _ax_nodes(page)
     drawer_entry = _ax_named(drawer_nodes, "link", label)
     assert drawer_entry is not None, "the drawer entry is missing from the accessibility tree"
@@ -259,9 +257,9 @@ def test_routing_cards_span_the_grid(
         f"want exactly one: {[g['id'] for g in probe['grids']]}"
     )
     grid = probe["grids"][0]
-    assert len(grid["tracks"]) == columns, (
-        f"the grid has {len(grid['tracks'])} track(s) at {width}px, want {columns}: {grid['tracks']}"
-    )
+    assert (
+        len(grid["tracks"]) == columns
+    ), f"the grid has {len(grid['tracks'])} track(s) at {width}px, want {columns}: {grid['tracks']}"
 
     ids = [card["id"] for card in grid["cards"]]
     assert ids == ROUTING_CARDS, f"the grid directly owns {ids} in order, want {ROUTING_CARDS}"
@@ -282,7 +280,9 @@ def test_routing_cards_span_the_grid(
     # with its neighbour, which would still be a layout change worth failing.
     first = grid["cards"][0]
     for card in grid["cards"][1:]:
-        assert abs(card["left"] - first["left"]) <= 0.5 and abs(card["right"] - first["right"]) <= 0.5, (
+        assert (
+            abs(card["left"] - first["left"]) <= 0.5 and abs(card["right"] - first["right"]) <= 0.5
+        ), (
             f"{card['id']} does not share the column of {first['id']} at {width}px: "
             f"its box is {card['left']:.1f}..{card['right']:.1f}, the first card's is "
             f"{first['left']:.1f}..{first['right']:.1f}"

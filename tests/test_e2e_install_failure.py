@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -141,7 +142,10 @@ def test_install_failure_emits_bounded_artifact(tmp_path: Path, capsys) -> None:
         ),
         ("failed to derive public key from existing reality private key: bad key", "reality_key"),
         ("failed to parse existing xray config /opt/amnezia/xray/config.json: EOF", "config_parse"),
-        ("failed to read existing xray config /opt/amnezia/xray/config.json (cat code 1", "config_read"),
+        (
+            "failed to read existing xray config /opt/amnezia/xray/config.json (cat code 1",
+            "config_read",
+        ),
         ("pool failed to dial server:1:host:22:ubuntu: ssh: handshake failed", "ssh_client"),
         ("ssh pool is not configured", "ssh_client"),
         ("something else entirely", "other"),
@@ -207,7 +211,7 @@ def test_protocol_aliases_normalise_to_the_canonical_name() -> None:
             "network_timeout",
         ),
         (
-            'failed to build caddy image (code 1): go.mod:5: replace '
+            "failed to build caddy image (code 1): go.mod:5: replace "
             'github.com/caddyserver/forwardproxy: version "caddy2" invalid: unknown revision '
             "caddy2: exit status 1",
             "module_resolution",
@@ -337,9 +341,7 @@ def test_readiness_state_failure_reason_comes_from_the_container_log() -> None:
         assert want in install_failure.REASONS
 
 
-def test_readiness_state_failure_never_publishes_container_log_text(
-    tmp_path: Path, capsys
-) -> None:
+def test_readiness_state_failure_never_publishes_container_log_text(tmp_path: Path, capsys) -> None:
     """The container log is reduced to a label; secrets and hosts never reach the artifact."""
     err = (
         _FRESH_WRAPPER
@@ -811,7 +813,7 @@ def test_unhashable_field_withholds_instead_of_raising(tmp_path: Path, field: st
     """
     directory = tmp_path / "e2e-diagnostics"
     directory.mkdir()
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": diagnostics.SCHEMA_VERSION,
         "source": "protocol-install-failure-log",
         "occurrences": 1,

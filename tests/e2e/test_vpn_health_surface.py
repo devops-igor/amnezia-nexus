@@ -16,6 +16,7 @@ from playwright.sync_api import Page, expect
 from tests.e2e.conftest import api_get
 from tests.e2e.test_vpn_diagnostics import _ensure_diagnostics_open
 
+
 @pytest.mark.e2e
 def test_vpn_dashboard_navigation_and_banner(authenticated_page: Page, base_url: str) -> None:
     """Navigate to Diagnostics -> sees headline forwarder health status banner."""
@@ -118,9 +119,11 @@ def test_vpn_diagnostic_panels(authenticated_page: Page, base_url: str) -> None:
     # One disclosure with three ordered sections.
     for section in ("#vpn-traffic-performance", "#vpn-routing-drops", "#vpn-runtime-details"):
         expect(page.locator(section)).to_be_visible()
-    boxes = [page.locator(s).bounding_box() for s in (
-        "#vpn-traffic-performance", "#vpn-routing-drops", "#vpn-runtime-details")]
-    assert all(b is not None for b in boxes)
+    boxes = [
+        page.locator(s).bounding_box()
+        for s in ("#vpn-traffic-performance", "#vpn-routing-drops", "#vpn-runtime-details")
+    ]
+    assert boxes[0] is not None and boxes[1] is not None and boxes[2] is not None
     assert boxes[0]["y"] < boxes[1]["y"] < boxes[2]["y"]
 
     # The default percentile is the recent forward-write reservoir, not the
@@ -145,9 +148,11 @@ def test_vpn_diagnostic_panels(authenticated_page: Page, base_url: str) -> None:
     queue = status.get("queue_pressure") or {}
 
     pps_text = page.locator("#vpn-diag-packet-rate").inner_text().strip()
-    pps_ok = (rates.get("available") is True
-              and isinstance(rates.get("rx_pps"), (int, float))
-              and isinstance(rates.get("tx_pps"), (int, float)))
+    pps_ok = (
+        rates.get("available") is True
+        and isinstance(rates.get("rx_pps"), (int, float))
+        and isinstance(rates.get("tx_pps"), (int, float))
+    )
     if pps_ok:
         assert re.search(r"\d", pps_text), f"aggregate packet rate missing a value: {pps_text!r}"
         assert "pps" in pps_text, f"aggregate packet rate missing its unit: {pps_text!r}"
@@ -164,7 +169,9 @@ def test_vpn_diagnostic_panels(authenticated_page: Page, base_url: str) -> None:
     if isinstance(latency.get("stalls"), (int, float)):
         assert re.search(r"\d", total_text), f"cumulative stalls missing a value: {total_text!r}"
     else:
-        assert total_text == "Not measured", f"absent cumulative stalls must read not measured: {total_text!r}"
+        assert (
+            total_text == "Not measured"
+        ), f"absent cumulative stalls must read not measured: {total_text!r}"
 
     max_text = page.locator("#vpn-diag-lat-max").inner_text().strip()
     max_ms = latency.get("max_ms")
@@ -179,15 +186,23 @@ def test_vpn_diagnostic_panels(authenticated_page: Page, base_url: str) -> None:
     # stall count with the horizon it covers. A bare label is not a value, so the
     # copy must carry a number (or the explicit not-measured text).
     stall_text = page.locator("#vpn-diag-write-stalls-recent").inner_text().strip()
-    stall_window = (api_get(page, "/api/vpn/status").get("forward_latency") or {}).get("stalls_window_sec")
+    stall_window = (api_get(page, "/api/vpn/status").get("forward_latency") or {}).get(
+        "stalls_window_sec"
+    )
     if isinstance(stall_window, (int, float)) and stall_window > 0:
-        assert re.search(r"\d", stall_text), f"aggregate stall count missing a value: {stall_text!r}"
+        assert re.search(
+            r"\d", stall_text
+        ), f"aggregate stall count missing a value: {stall_text!r}"
     else:
-        assert stall_text == "Not measured", f"stall count with no horizon must read not measured: {stall_text!r}"
+        assert (
+            stall_text == "Not measured"
+        ), f"stall count with no horizon must read not measured: {stall_text!r}"
 
     # An unsampled percentile must read as not measured, never 0.0 ms.
     lat_text = page.locator("#vpn-diag-lat-percentiles").inner_text().strip()
-    p95_samples = (api_get(page, "/api/vpn/status").get("forward_latency") or {}).get("p95_health_samples")
+    p95_samples = (api_get(page, "/api/vpn/status").get("forward_latency") or {}).get(
+        "p95_health_samples"
+    )
     if not isinstance(p95_samples, int) or p95_samples <= 0:
         assert lat_text == "Not measured"
 
@@ -284,28 +299,26 @@ def test_vpn_route_disclosure_badge_names_its_population(
 
     def assert_labelled(state: str) -> str:
         text = badge.inner_text().strip()
-        assert not re.fullmatch(r"\d+", text), (
-            f"the route badge rendered a bare numeral in the {state} state: {text!r}"
-        )
-        assert re.search(r"\d", text), (
-            f"the labelled badge lost its measured count in the {state} state: {text!r}"
-        )
+        assert not re.fullmatch(
+            r"\d+", text
+        ), f"the route badge rendered a bare numeral in the {state} state: {text!r}"
+        assert re.search(
+            r"\d", text
+        ), f"the labelled badge lost its measured count in the {state} state: {text!r}"
         return text
 
     # Default state: the problem-route population the heading names.
     problem_text = assert_labelled("problem-routes")
-    assert problem_text.endswith("0"), (
-        f"no problem route exists here, so the problem count must be 0: {problem_text!r}"
-    )
+    assert problem_text.endswith(
+        "0"
+    ), f"no problem route exists here, so the problem count must be 0: {problem_text!r}"
     expect(badge).to_have_attribute("data-count-population", "problem")
 
     # The reported state: "Show All Routes" selected on a healthy fleet.
     toggle.click()
     all_text = assert_labelled("all-routes")
     expect(badge).to_have_attribute("data-count-population", "all")
-    assert all_text.endswith("22"), (
-        f"the all-routes state must count every route: {all_text!r}"
-    )
+    assert all_text.endswith("22"), f"the all-routes state must count every route: {all_text!r}"
     assert all_text != problem_text, (
         "the two states mean different things and must not read the same: "
         f"{all_text!r} vs {problem_text!r}"
@@ -319,4 +332,3 @@ def test_vpn_route_disclosure_badge_names_its_population(
     # The heading is untouched: this names the number, it does not rename the fold.
     heading = fold.locator("summary .vpn-fold-label > span").first
     expect(heading).not_to_be_empty()
-

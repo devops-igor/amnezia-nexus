@@ -247,22 +247,22 @@ def assert_shipped_tab_row(measurement: dict, where: str) -> list[dict]:
     labels = translations(measurement.get("lang") or "en")
     expected = [(f"tab-{panel}", labels[panel]) for panel in PANELS]
     seen = [(button["id"], button["labelText"]) for button in measurement["buttons"]]
-    assert seen == expected, (
-        f"{where}: the tab row is not the shipped one; expected {expected}, saw {seen}"
-    )
+    assert (
+        seen == expected
+    ), f"{where}: the tab row is not the shipped one; expected {expected}, saw {seen}"
     return measurement["buttons"]
 
 
 def rgb(hex_colour: str) -> str:
     value = hex_colour.lstrip("#")
-    vertices = [int(value[i:i + 2], 16) for i in (0, 2, 4)]
+    vertices = [int(value[i : i + 2], 16) for i in (0, 2, 4)]
     return "rgb({}, {}, {})".format(*vertices)
 
 
 def darken(hex_colour: str, factor: float) -> str:
     """A hex colour with every channel scaled, as an 8% black layer does."""
     value = hex_colour.lstrip("#")
-    vertices = [int(int(value[i:i + 2], 16) * factor) for i in (0, 2, 4)]
+    vertices = [int(int(value[i : i + 2], 16) * factor) for i in (0, 2, 4)]
     return "#{:02x}{:02x}{:02x}".format(*vertices)
 
 
@@ -283,13 +283,9 @@ def horizontal_offsets(buttons: list[dict]) -> list[float]:
     for first, second in zip(buttons, buttons[1:]):
         same_line = abs(first["top"] - second["top"]) <= RECT_TOLERANCE
         if same_line:
-            offsets.append(
-                max(second["left"] - first["right"], first["left"] - second["right"])
-            )
+            offsets.append(max(second["left"] - first["right"], first["left"] - second["right"]))
         else:
-            offsets.append(
-                max(second["top"] - first["bottom"], first["top"] - second["bottom"])
-            )
+            offsets.append(max(second["top"] - first["bottom"], first["top"] - second["bottom"]))
     return offsets
 
 
@@ -327,7 +323,10 @@ def test_server_page_has_no_horizontal_overflow(
                 failures.append(overflow_row(measurement))
             if measurement["bodyScroll"] > measurement["docClient"] + RECT_TOLERANCE:
                 failures.append(overflow_row(measurement))
-            if measurement["row"]["scrollWidth"] > measurement["row"]["clientWidth"] + RECT_TOLERANCE:
+            if (
+                measurement["row"]["scrollWidth"]
+                > measurement["row"]["clientWidth"] + RECT_TOLERANCE
+            ):
                 failures.append(overflow_row(measurement))
             if width <= PHONE[0]:
                 # Nothing may pan: an operator who scrolls sideways finds one
@@ -356,13 +355,15 @@ def test_server_tabs_keep_every_label_visible_and_switchable(
             assert m.get("error") is None, m
             assert m["scrollX"] == 0, f"{where}: measuring must not pan the page: {m['scrollX']}"
             assert_shipped_tab_row(m, where)
-            assert m["visiblePanels"] == [f"{panel}-grid"], (
-                f"{where}: exactly the selected panel renders: {m['visiblePanels']}"
-            )
+            assert m["visiblePanels"] == [
+                f"{panel}-grid"
+            ], f"{where}: exactly the selected panel renders: {m['visiblePanels']}"
 
             # Exactly one current tab, painted and announced the same way.
             assert m["activeCount"] == 1, f"{where}: {m['activeCount']} buttons carry .active"
-            assert m["currentCount"] == 1, f"{where}: {m['currentCount']} buttons carry aria-current"
+            assert (
+                m["currentCount"] == 1
+            ), f"{where}: {m['currentCount']} buttons carry aria-current"
             active = [b for b in m["buttons"] if b["active"]]
             current = [b for b in m["buttons"] if b["ariaCurrent"] == "true"]
             assert active and current and active[0]["id"] == current[0]["id"], where
@@ -372,20 +373,28 @@ def test_server_tabs_keep_every_label_visible_and_switchable(
                 # The target floor and the space between neighbours.
                 assert button["height"] >= MIN_TARGET, f"{label}: height {button['height']}"
                 assert button["width"] >= MIN_TARGET, f"{label}: width {button['width']}"
-                assert button["right"] <= m["docClient"] + RECT_TOLERANCE, (
-                    f"{label}: the button ends at {button['right']} on a {m['docClient']} px page"
-                )
-                assert button["left"] >= -RECT_TOLERANCE, f"{label}: the button starts at {button['left']}"
+                assert (
+                    button["right"] <= m["docClient"] + RECT_TOLERANCE
+                ), f"{label}: the button ends at {button['right']} on a {m['docClient']} px page"
+                assert (
+                    button["left"] >= -RECT_TOLERANCE
+                ), f"{label}: the button starts at {button['left']}"
 
                 # Every painted part of the button is inside its own box and on
                 # screen: nothing here is clipped, ellipsised or pushed aside.
                 assert button["texts"], f"{label}: no label text is rendered"
                 assert button["icon"] and button["icon"]["width"] > 0, f"{label}: no icon"
                 for part in (*button["texts"], button["icon"]):
-                    assert part["left"] >= button["left"] - RECT_TOLERANCE, f"{label}: clipped at start"
-                    assert part["right"] <= button["right"] + RECT_TOLERANCE, f"{label}: clipped at end"
+                    assert (
+                        part["left"] >= button["left"] - RECT_TOLERANCE
+                    ), f"{label}: clipped at start"
+                    assert (
+                        part["right"] <= button["right"] + RECT_TOLERANCE
+                    ), f"{label}: clipped at end"
                     assert part["top"] >= button["top"] - RECT_TOLERANCE, f"{label}: clipped at top"
-                    assert part["bottom"] <= button["bottom"] + RECT_TOLERANCE, f"{label}: clipped at bottom"
+                    assert (
+                        part["bottom"] <= button["bottom"] + RECT_TOLERANCE
+                    ), f"{label}: clipped at bottom"
                     assert part["left"] >= -RECT_TOLERANCE, f"{label}: off screen at start"
                     assert part["right"] <= m["docClient"] + RECT_TOLERANCE, (
                         f"{label}: {part['text']!r} ends at {part['right']} on a "
@@ -396,9 +405,9 @@ def test_server_tabs_keep_every_label_visible_and_switchable(
                     assert count["text"], f"{label}: a count renders no text"
 
             for offset in horizontal_offsets(m["buttons"]):
-                assert offset >= MIN_GAP - RECT_TOLERANCE, (
-                    f"{where}: the boxes are {offset} px apart, under the {MIN_GAP} px floor"
-                )
+                assert (
+                    offset >= MIN_GAP - RECT_TOLERANCE
+                ), f"{where}: the boxes are {offset} px apart, under the {MIN_GAP} px floor"
             for hit in m["hits"]:
                 assert hit["hit"], f"{where}: {hit['id']} is not hit-testable at its centre"
 
@@ -420,11 +429,15 @@ def test_server_tabs_keep_every_label_visible_and_switchable(
         tokens, stops = accent_gradient_stops(theme)
         assert contrast.ratio("#ffffff", darken(stops[0], 0.92)) >= contrast.AA_TEXT, theme
         assert contrast.ratio("#ffffff", darken(stops[1], 0.92)) >= contrast.AA_TEXT, theme
-        assert contrast.ratio(tokens["text-secondary"], tokens["bg-primary"]) >= contrast.AA_TEXT, theme
+        assert (
+            contrast.ratio(tokens["text-secondary"], tokens["bg-primary"]) >= contrast.AA_TEXT
+        ), theme
 
 
 @pytest.mark.e2e
-def test_server_management_panel_fits_its_container(authenticated_page: Page, base_url: str) -> None:
+def test_server_management_panel_fits_its_container(
+    authenticated_page: Page, base_url: str
+) -> None:
     """The Management grid is bounded by the column it sits in, not by a 400 px floor."""
     page = authenticated_page
     page.set_viewport_size({"width": PHONE[0], "height": PHONE[1]})
@@ -437,9 +450,9 @@ def test_server_management_panel_fits_its_container(authenticated_page: Page, ba
         assert m["grid"] is not None, f"{theme}: the Management grid is not rendered"
         grid = m["grid"]
         assert grid["right"] <= m["docClient"] + RECT_TOLERANCE, f"{theme}: {grid}"
-        assert grid["card"] and grid["card"]["right"] <= m["docClient"] + RECT_TOLERANCE, (
-            f"{theme}: the card ends at {grid['card']} on a {m['docClient']} px page"
-        )
+        assert (
+            grid["card"] and grid["card"]["right"] <= m["docClient"] + RECT_TOLERANCE
+        ), f"{theme}: the card ends at {grid['card']} on a {m['docClient']} px page"
         assert grid["scrollWidth"] <= grid["clientWidth"] + RECT_TOLERANCE, f"{theme}: {grid}"
         assert grid["tracks"].strip(), f"{theme}: the grid declares no track"
 
@@ -462,8 +475,12 @@ def test_server_tabs_fit_a_phone_in_every_locale(
     for panel in PANELS:
         select_panel(page, panel)
         m = measure(page)
-        assert m["docScroll"] <= m["docClient"] + RECT_TOLERANCE, f"{locale}/{panel}: {overflow_row(m)}"
-        assert m["bodyScroll"] <= m["docClient"] + RECT_TOLERANCE, f"{locale}/{panel}: {overflow_row(m)}"
+        assert (
+            m["docScroll"] <= m["docClient"] + RECT_TOLERANCE
+        ), f"{locale}/{panel}: {overflow_row(m)}"
+        assert (
+            m["bodyScroll"] <= m["docClient"] + RECT_TOLERANCE
+        ), f"{locale}/{panel}: {overflow_row(m)}"
         for button in m["buttons"]:
             name = button["id"].replace("tab-", "")
             label = f"{locale}/{panel}/{name}"
@@ -508,9 +525,9 @@ def test_server_tab_row_keeps_the_desktop_treatment(
             assert button["paddingLeft"] == f"{WIDE_PADDING_INLINE}px", f"{where}/{button['id']}"
             assert button["paddingRight"] == f"{WIDE_PADDING_INLINE}px", f"{where}/{button['id']}"
         for offset in horizontal_offsets(buttons):
-            assert abs(offset - WIDE_GAP) <= RECT_TOLERANCE, (
-                f"{where}: the desktop gap became {offset} px"
-            )
+            assert (
+                abs(offset - WIDE_GAP) <= RECT_TOLERANCE
+            ), f"{where}: the desktop gap became {offset} px"
 
         # The desktop current state is the underline, not the phone pill.
         for button in buttons:
@@ -519,7 +536,9 @@ def test_server_tab_row_keeps_the_desktop_treatment(
             assert button["backgroundImage"] == "none", label
             if button["active"]:
                 assert button["borderBottomWidth"] == "2px", label
-                assert button["borderBottomColor"] == accent, f"{label}: {button['borderBottomColor']}"
+                assert (
+                    button["borderBottomColor"] == accent
+                ), f"{label}: {button['borderBottomColor']}"
                 assert button["fontWeight"] == "600", label
             else:
                 assert button["borderBottomWidth"] == "2px", label
@@ -547,7 +566,9 @@ def test_server_focused_tab_stays_clear_of_the_shell_bars(
         "  };"
         "}"
     )
-    assert bars["top"] > 0 and bars["bottom"] < SHORT_PHONE[1], f"the shell bars are not rendered: {bars}"
+    assert (
+        bars["top"] > 0 and bars["bottom"] < SHORT_PHONE[1]
+    ), f"the shell bars are not rendered: {bars}"
 
     for tab in PANELS:
         page.focus(f"#tab-{tab}")
@@ -562,10 +583,12 @@ def test_server_focused_tab_stays_clear_of_the_shell_bars(
             "}",
             f"tab-{tab}",
         )
-        assert box["top"] - FOCUS_ENVELOPE >= bars["top"], f"{tab}: under the top bar: {box} vs {bars}"
-        assert box["bottom"] + FOCUS_ENVELOPE <= bars["bottom"], (
-            f"{tab}: under the bottom bar: {box} vs {bars}"
-        )
+        assert (
+            box["top"] - FOCUS_ENVELOPE >= bars["top"]
+        ), f"{tab}: under the top bar: {box} vs {bars}"
+        assert (
+            box["bottom"] + FOCUS_ENVELOPE <= bars["bottom"]
+        ), f"{tab}: under the bottom bar: {box} vs {bars}"
 
     # Enter and Space select the focused tab and leave focus on the control.
     for key, expected in (("Enter", "management"), (" ", "protocols")):
@@ -579,9 +602,9 @@ def test_server_focused_tab_stays_clear_of_the_shell_bars(
             arg=expected,
         )
         assert page.evaluate("() => document.activeElement.id") == f"tab-{expected}"
-        assert page.evaluate(
-            "() => document.querySelectorAll('[aria-current=\"true\"]').length"
-        ) == 1
+        assert (
+            page.evaluate("() => document.querySelectorAll('[aria-current=\"true\"]').length") == 1
+        )
 
 
 # The two R2 findings: motion and decorative-icon semantics.
@@ -709,9 +732,9 @@ def test_server_tab_state_change_is_immediate_under_reduced_motion(
     assert allowed["panelVisible"] is True, allowed
     assert allowed["before"]["fontWeight"] != allowed["settled"]["fontWeight"], allowed
     assert allowed["running"] > 0, f"the ordinary transition is gone: {allowed}"
-    assert allowed["immediate"] != allowed["settled"], (
-        f"the probe read the settled state before the transition ran: {allowed}"
-    )
+    assert (
+        allowed["immediate"] != allowed["settled"]
+    ), f"the probe read the settled state before the transition ran: {allowed}"
 
     page.emulate_media(reduced_motion="reduce")
     for tab in PANELS:
@@ -723,18 +746,20 @@ def test_server_tab_state_change_is_immediate_under_reduced_motion(
         where = f"{width}/{tab}"
         assert probe["reducedMotion"] is True, f"{where}: reduced motion was not emulated: {probe}"
         assert probe["panelVisible"] is True, f"{where}: the tab did not select its panel: {probe}"
-        assert probe["before"]["fontWeight"] != probe["settled"]["fontWeight"], (
-            f"{where}: the tab was already current, so there was no state change: {probe}"
-        )
-        assert probe["running"] == 0, (
-            f"{where}: {probe['running']} transition(s) still started under reduced motion: {probe}"
-        )
+        assert (
+            probe["before"]["fontWeight"] != probe["settled"]["fontWeight"]
+        ), f"{where}: the tab was already current, so there was no state change: {probe}"
+        assert (
+            probe["running"] == 0
+        ), f"{where}: {probe['running']} transition(s) still started under reduced motion: {probe}"
         assert probe["immediate"] == probe["settled"], (
             f"{where}: the state change was not immediate: immediate "
             f"{probe['immediate']} vs settled {probe['settled']}"
         )
         for prop, expected in EXPECTED_STATE[width].items():
-            assert probe["settled"][prop] == expected, f"{where}: {prop} is {probe['settled'][prop]}"
+            assert (
+                probe["settled"][prop] == expected
+            ), f"{where}: {prop} is {probe['settled'][prop]}"
 
 
 @pytest.mark.e2e
@@ -759,17 +784,17 @@ def test_server_tab_icons_are_decorative_in_the_accessibility_tree(
         buttons = [node for node in live if node["role"] == "button"]
         assert len(buttons) == 1, f"{label}: expected one button in the subtree: {nodes}"
         name = buttons[0]["name"]
-        assert details["label"] and details["label"] in name, (
-            f"{label}: the accessible name {name!r} lost the visible label {details['label']!r}"
-        )
+        assert (
+            details["label"] and details["label"] in name
+        ), f"{label}: the accessible name {name!r} lost the visible label {details['label']!r}"
         if details["count"]:
-            assert details["count"] in name, (
-                f"{label}: the accessible name {name!r} lost the visible count {details['count']!r}"
-            )
+            assert (
+                details["count"] in name
+            ), f"{label}: the accessible name {name!r} lost the visible count {details['count']!r}"
         graphics = [node for node in live if node["role"] in GRAPHIC_ROLES]
-        assert not graphics, (
-            f"{label}: the decorative icon is still in the accessibility tree: {graphics}"
-        )
+        assert (
+            not graphics
+        ), f"{label}: the decorative icon is still in the accessibility tree: {graphics}"
 
 
 # ---------------------------------------------------------------------------
@@ -863,9 +888,9 @@ def open_servers_page(page: Page, base_url: str, lang: str, width: int) -> None:
     page.wait_for_function("() => document.styleSheets.length >= 8")
     # The association card is administrator-only, so its absence here would make every
     # measurement below vacuous rather than failing.
-    assert page.locator(ASSOCIATION_SECTION).count() == 1, (
-        "the association section is not on the page; this case would measure nothing"
-    )
+    assert (
+        page.locator(ASSOCIATION_SECTION).count() == 1
+    ), "the association section is not on the page; this case would measure nothing"
 
 
 @pytest.mark.e2e
@@ -918,14 +943,16 @@ def test_hosting_association_controls_fit_the_reflow_floor(
         assert got and got["box"], f"{locale}/{control_id}: the control is not on the page"
         label = f"{locale}/{control_id}"
         # Inside the card it belongs to, measured with a sub-pixel tolerance.
-        assert got["box"]["left"] >= card["left"] - RECT_TOLERANCE, f"{label}: starts left of the card"
-        assert got["box"]["right"] <= card["right"] + RECT_TOLERANCE, (
-            f"{label}: ends {got['box']['right'] - card['right']:.2f} px past the card"
-        )
+        assert (
+            got["box"]["left"] >= card["left"] - RECT_TOLERANCE
+        ), f"{label}: starts left of the card"
+        assert (
+            got["box"]["right"] <= card["right"] + RECT_TOLERANCE
+        ), f"{label}: ends {got['box']['right'] - card['right']:.2f} px past the card"
         # And on screen, which is the defect the verdict measured.
-        assert got["box"]["right"] <= m["docClient"] + RECT_TOLERANCE, (
-            f"{label}: ends {got['box']['right'] - m['docClient']:.2f} px past the viewport"
-        )
+        assert (
+            got["box"]["right"] <= m["docClient"] + RECT_TOLERANCE
+        ), f"{label}: ends {got['box']['right'] - m['docClient']:.2f} px past the viewport"
         assert got["box"]["left"] >= -RECT_TOLERANCE, f"{label}: starts off screen"
         # The wrap is allowed but nothing is shrunk to make it fit. The size is compared
         # with the size this control has at a width where it was never constrained, which
@@ -946,15 +973,15 @@ def test_hosting_association_controls_fit_the_reflow_floor(
     # A wrapped label must be painted inside its own control, not clipped by it.
     preview = m["controls"]["btnGigahostAssociationPreview"]["box"]
     for rect in m["previewLabelRects"]:
-        assert rect["right"] <= preview["right"] + RECT_TOLERANCE, (
-            f"{locale}: the preview label is clipped at its right edge: {rect} vs {preview}"
-        )
-        assert rect["top"] >= preview["top"] - RECT_TOLERANCE, (
-            f"{locale}: the preview label is clipped at the top: {rect} vs {preview}"
-        )
-        assert rect["bottom"] <= preview["bottom"] + RECT_TOLERANCE, (
-            f"{locale}: the preview label is clipped at the bottom: {rect} vs {preview}"
-        )
+        assert (
+            rect["right"] <= preview["right"] + RECT_TOLERANCE
+        ), f"{locale}: the preview label is clipped at its right edge: {rect} vs {preview}"
+        assert (
+            rect["top"] >= preview["top"] - RECT_TOLERANCE
+        ), f"{locale}: the preview label is clipped at the top: {rect} vs {preview}"
+        assert (
+            rect["bottom"] <= preview["bottom"] + RECT_TOLERANCE
+        ), f"{locale}: the preview label is clipped at the bottom: {rect} vs {preview}"
 
 
 @pytest.mark.e2e
@@ -972,13 +999,13 @@ def test_russian_hosting_fits_at_the_floor_it_used_to_need_343_for(
     open_servers_page(page, base_url, "ru", REFLOW_FLOOR)
     m = page.evaluate(ASSOCIATION_PROBE)
 
-    assert m["docScroll"] <= m["docClient"] + RECT_TOLERANCE, (
-        f"ru at {REFLOW_FLOOR} still scrolls sideways: {m['docScroll']} > {m['docClient']}"
-    )
+    assert (
+        m["docScroll"] <= m["docClient"] + RECT_TOLERANCE
+    ), f"ru at {REFLOW_FLOOR} still scrolls sideways: {m['docScroll']} > {m['docClient']}"
     preview = m["controls"]["btnGigahostAssociationPreview"]
-    assert preview["box"]["right"] <= m["card"]["right"] + RECT_TOLERANCE, (
-        f"ru: the preview ends {preview['box']['right'] - m['card']['right']:.2f} px past the card"
-    )
+    assert (
+        preview["box"]["right"] <= m["card"]["right"] + RECT_TOLERANCE
+    ), f"ru: the preview ends {preview['box']['right'] - m['card']['right']:.2f} px past the card"
     assert preview["whiteSpace"] == "normal", (
         f"ru: the preview keeps the shared nowrap rule ({preview['whiteSpace']}), "
         "so a sentence-sized label cannot wrap"

@@ -529,4 +529,3 @@ def test_status_schema_direction_neutral_unattributed_drops(
     with pytest.raises(AssertionError) as failure:
         run_peer_redaction_status(monkeypatch, status_broken)
     assert_peer_redaction_failure_safe(failure)
-

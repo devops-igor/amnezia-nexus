@@ -13,7 +13,7 @@ import logging
 import os
 import time
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Union
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -107,9 +107,7 @@ def validate_naive_uri(
     Expected format (BuildNaiveURI, adopted in #694):
     naive+https://<username>:<password>@<domain>[:<port>]#<name>
     """
-    assert uri.startswith(
-        "naive+https://"
-    ), f"URI must start with naive+https://, got: {uri[:30]}"
+    assert uri.startswith("naive+https://"), f"URI must start with naive+https://, got: {uri[:30]}"
     parsed = urlparse(uri)
     assert parsed.scheme == "naive+https", f"Expected scheme 'naive+https', got '{parsed.scheme}'"
 
@@ -213,7 +211,7 @@ def _provisioning_context(playwright, base_url: str, username: str, password: st
 @pytest.fixture(scope="module")
 def provisioned_protocols(
     playwright, base_url: str, admin_user: str, admin_pass: str
-) -> Dict[str, Any]:
+) -> Iterator[Dict[str, Any]]:
     """Install the protocols this module needs, once for the whole module.
 
     Each test used to POST /api/servers/{id}/install itself, so a single slow or

@@ -234,10 +234,9 @@ def test_every_suite_is_wired_or_explicitly_excused() -> None:
         if not any(fnmatch.fnmatch(rel, pattern) for pattern in patterns)
         and Path(rel).name not in EXCUSED
     ]
-    assert not unwired, (
-        "these suites are not run by any workflow, so they cannot fail CI: "
-        + ", ".join(unwired)
-    )
+    assert (
+        not unwired
+    ), "these suites are not run by any workflow, so they cannot fail CI: " + ", ".join(unwired)
 
 
 def test_excused_suites_are_still_unwired() -> None:
@@ -312,9 +311,7 @@ def test_same_basename_in_two_directories_is_not_aliased() -> None:
 
 
 def test_globs_are_preserved() -> None:
-    assert selections_from_text("python -m pytest tests/test_arch*.py\n") == {
-        "tests/test_arch*.py"
-    }
+    assert selections_from_text("python -m pytest tests/test_arch*.py\n") == {"tests/test_arch*.py"}
 
 
 def test_harness_env_selection_counts_only_when_the_harness_runs() -> None:

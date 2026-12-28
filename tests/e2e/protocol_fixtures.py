@@ -125,7 +125,7 @@ def _file_mode(path: str) -> int:
         raise FixtureError(f"unexpected stat mode {out!r} for {path}") from exc
 
 
-def _cleanup_failure(cleanup: Callable[[], None]) -> Optional[str]:
+def _cleanup_failure(cleanup: Callable[[], object]) -> Optional[str]:
     """Run one compensation step, returning its error message instead of hiding it."""
     try:
         cleanup()
@@ -142,7 +142,9 @@ def telemt_version_evidence(cli_path: str = TELEMT_CLI_PATH) -> Dict[str, Any]:
     path = _require_absolute_path(cli_path, "cli_path")
     referent = _resolve_referent(path)
     digest = _sudo(["sha256sum", "--", referent]).stdout.decode("ascii", "replace").split()[0]
-    size_text = _sudo(["stat", "-c", "%s", "--", referent]).stdout.decode("ascii", "replace").strip()
+    size_text = (
+        _sudo(["stat", "-c", "%s", "--", referent]).stdout.decode("ascii", "replace").strip()
+    )
     version = ""
     for args in (["--version"], ["version"]):
         proc = _sudo([path, *args], timeout=VERSION_PROBE_TIMEOUT_SECONDS, check=False)
@@ -172,14 +174,18 @@ def disable_telemt_cli(cli_path: str = TELEMT_CLI_PATH) -> int:
         raise FixtureError(f"telemt CLI target {referent} is already disabled through another path")
     original = _file_mode(referent)
     if original & 0o111 == 0:
-        raise FixtureError(f"telemt CLI at {referent} is not executable before disable (mode {original:04o})")
+        raise FixtureError(
+            f"telemt CLI at {referent} is not executable before disable (mode {original:04o})"
+        )
     disabled = original & ~0o111
     _DISABLED_CLI_MODES[path] = (referent, original)
     try:
         _sudo(["chmod", f"{disabled:04o}", "--", referent])
         actual = _file_mode(referent)
         if actual != disabled:
-            raise FixtureError(f"telemt CLI mode at {referent} is {actual:04o}, expected {disabled:04o}")
+            raise FixtureError(
+                f"telemt CLI mode at {referent} is {actual:04o}, expected {disabled:04o}"
+            )
     except BaseException as exc:
         cleanup = _cleanup_failure(lambda: restore_telemt_cli(path))
         if cleanup is not None:
@@ -200,7 +206,9 @@ def restore_telemt_cli(cli_path: str = TELEMT_CLI_PATH) -> int:
     _sudo(["chmod", f"{original:04o}", "--", referent])
     actual = _file_mode(referent)
     if actual != original:
-        raise FixtureError(f"telemt CLI mode at {referent} is {actual:04o} after restore, expected {original:04o}")
+        raise FixtureError(
+            f"telemt CLI mode at {referent} is {actual:04o} after restore, expected {original:04o}"
+        )
     del _DISABLED_CLI_MODES[path]
     return original
 
@@ -231,7 +239,9 @@ def _post_check(page: Any, base_url: str, csrf_token: str, server_id: int) -> Di
     result = api_post(page, url, {}, csrf_token)
     body = result.get("body")
     if result.get("status") != 200 or not isinstance(body, dict):
-        raise FixtureError(f"POST /api/servers/{server_id}/check answered {result.get('status')}: {body!r}")
+        raise FixtureError(
+            f"POST /api/servers/{server_id}/check answered {result.get('status')}: {body!r}"
+        )
     return body
 
 
@@ -351,7 +361,9 @@ def _container_binary_path(container: str, binary: str) -> str:
     lines = proc.stdout.decode("utf-8", "replace").strip().splitlines()
     resolved = lines[0].strip() if lines else ""
     if proc.returncode != 0 or not resolved.startswith("/") or not _ABSOLUTE_PATH.match(resolved):
-        raise FixtureError(f"cannot resolve {binary} inside container {container} (exit {proc.returncode})")
+        raise FixtureError(
+            f"cannot resolve {binary} inside container {container} (exit {proc.returncode})"
+        )
     return resolved
 
 
@@ -369,7 +381,9 @@ def _container_test(container: str, flag: str, path: str) -> bool:
     proc = _sudo(["docker", "exec", container, "sh", "-c", script, "sh", path], check=False)
     out, err = (proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace"))
     if proc.returncode or err or out not in _PROBE_RESULTS:
-        raise FixtureError(f"probe {flag} {path} in {container}: exit {proc.returncode} {out!r} {err!r}")
+        raise FixtureError(
+            f"probe {flag} {path} in {container}: exit {proc.returncode} {out!r} {err!r}"
+        )
     return _PROBE_RESULTS[out]
 
 
@@ -400,7 +414,9 @@ def hide_awg_binary(container: str, binary: str) -> str:
     except BaseException as exc:
         cleanup = _cleanup_failure(lambda: _reconcile_hidden_awg(container, binary))
         if cleanup is not None:
-            raise FixtureError(f"{exc}; restoring {binary} in {container} failed: {cleanup}") from exc
+            raise FixtureError(
+                f"{exc}; restoring {binary} in {container} failed: {cleanup}"
+            ) from exc
         raise
     return hidden
 
@@ -415,7 +431,9 @@ def _reconcile_hidden_awg(container: str, binary: str) -> None:
     visible_ok = _container_test(container, "-x", visible)
     hidden_ok = _container_test(container, "-f", hidden)
     if visible_ok == hidden_ok:
-        raise FixtureError(f"cannot reconcile {binary} in {container}: visible={visible_ok}, hidden={hidden_ok}")
+        raise FixtureError(
+            f"cannot reconcile {binary} in {container}: visible={visible_ok}, hidden={hidden_ok}"
+        )
     if not hidden_ok:
         if pending or not _awg_restored(container, binary, visible, hidden):
             raise FixtureError(
@@ -462,7 +480,9 @@ def restore_awg_binary(container: str, binary: str) -> None:
         raise FixtureError(f"hidden path {hidden} still exists after restore")
     resolved = _container_binary_path(container, binary)
     if resolved != visible:
-        raise FixtureError(f"{binary} in {container} resolves to {resolved} after restore, expected {visible}")
+        raise FixtureError(
+            f"{binary} in {container} resolves to {resolved} after restore, expected {visible}"
+        )
     del _HIDDEN_AWG_BINARIES[key]
 
 
@@ -493,7 +513,9 @@ def awg_binary_hidden(container: str, binary: str) -> Iterator[None]:
     except BaseException as exc:
         cleanup = _cleanup_failure(lambda: _restore_awg_if_hidden(container, binary))
         if cleanup is not None:
-            raise FixtureError(f"{exc}; restoring {binary} in {container} failed: {cleanup}") from exc
+            raise FixtureError(
+                f"{exc}; restoring {binary} in {container} failed: {cleanup}"
+            ) from exc
         raise
     else:
         restore_awg_binary(container, binary)

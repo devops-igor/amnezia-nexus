@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tests.e2e import sni_listeners
 
@@ -86,7 +86,7 @@ def _write_ownership(data: Dict[str, object]) -> None:
     os.replace(temp, OWNERSHIP_PATH)
 
 
-def read_ownership() -> Optional[Dict[str, object]]:
+def read_ownership() -> Optional[Dict[str, Any]]:
     """Return validated fixture ownership metadata, or None when absent/unowned."""
     try:
         data = json.loads(OWNERSHIP_PATH.read_text(encoding="utf-8"))

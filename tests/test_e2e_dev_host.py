@@ -261,8 +261,7 @@ def _go_string_const(source: str, name: str) -> str:
     """Return the string literal a Go constant is declared with."""
     match = re.search(rf'^\s*{name}\s*=\s*"([^"]+)"', source, re.MULTILINE)
     assert match, (
-        f"constant {name} must be declared as a string literal "
-        "in internal/version/version.go"
+        f"constant {name} must be declared as a string literal " "in internal/version/version.go"
     )
     return match.group(1)
 

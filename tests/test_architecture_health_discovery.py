@@ -49,7 +49,9 @@ def test_get_tracked_files_real_repo() -> None:
 
 def test_get_tracked_files_mocked() -> None:
     """Verify git ls-files output parsing handles whitespace and sorts cleanly."""
-    mock_stdout = "  internal/vpn/vpn.go \n\n web/templates/vpn.html\r\ncmd/qualification-subject/main.go\n"
+    mock_stdout = (
+        "  internal/vpn/vpn.go \n\n web/templates/vpn.html\r\ncmd/qualification-subject/main.go\n"
+    )
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(stdout=mock_stdout, returncode=0)
         files = get_tracked_files(Path("/fake/repo"))
@@ -145,7 +147,10 @@ def test_classify_component() -> None:
     assert classify_component("internal/vpn/vpn.go") == "Go Core VPN"
     assert classify_component("web/templates/vpn.html") == "Web Templates"
     assert classify_component("web/static/css/admin.css") == "CSS Styles"
-    assert classify_component("cmd/qualification-subject/main.go") == "Go Production (CLI & Entrypoints)"
+    assert (
+        classify_component("cmd/qualification-subject/main.go")
+        == "Go Production (CLI & Entrypoints)"
+    )
     assert classify_component("internal/service/auth.go") == "Go Production (Services)"
     assert classify_component("internal/manager/awg.go") == "Go Production (WireGuard Manager)"
     assert classify_component("internal/handlers/user.go") == "Go Production (Handlers & Router)"

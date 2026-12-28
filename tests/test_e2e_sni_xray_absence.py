@@ -107,6 +107,7 @@ def test_partial_or_inconsistent_vless_status_is_unknown(vless: Dict[str, Any]) 
 
 def test_non_mapping_protocols_are_unknown() -> None:
     """A malformed /check body cannot be read as absence."""
+    protocols: Dict[str, Any]
     for protocols in ({}, {"vless": None}, {"vless": []}, {"vless": "absent"}):
         assert sni_status.xray_state(protocols) == "unknown", protocols
         with pytest.raises(AssertionError):

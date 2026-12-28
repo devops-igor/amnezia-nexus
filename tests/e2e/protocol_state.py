@@ -225,7 +225,9 @@ def _require_representable_key(key: str) -> str:
     if not isinstance(key, str) or key == "":
         raise ValueError("peer public key is empty")
     if _line_identity(key) != key:
-        raise ValueError(f"peer public key {key!r} is not representable in the configuration grammar")
+        raise ValueError(
+            f"peer public key {key!r} is not representable in the configuration grammar"
+        )
     if not _VALID_PEER_KEY.match(key):
         raise ValueError(f"peer public key {key!r} is not a valid peer public key")
     return key
