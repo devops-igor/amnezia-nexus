@@ -165,9 +165,38 @@ func (s *Service) foldPendingRoutePressureLocked(gen diagGeneration, fresh []for
 	return cache.pendingSeq
 }
 
+// ViewerStatusDelivery is the delivery handle for one shared status response.
+// It names the pending route-pressure observation that response rendered, and
+// the observation stays pending until Acknowledge reports that the response
+// actually reached a viewer.
+//
+// The zero handle (a direct non-shared read, or the handler's fallback
+// response) acknowledges nothing.
+type ViewerStatusDelivery struct {
+	svc    *Service
+	sample *viewerSample
+}
+
+// Acknowledge marks the route-pressure observation this response carried as
+// delivered, so a later build does not report the same pressure twice.
+//
+// Callers must invoke it only after the response write succeeded for a request
+// whose context is still live. A canceled request or a failed write leaves
+// the observation pending, and the next viable status response folds it in
+// instead of losing the incident. The pending-observation id check keeps the
+// acknowledgment precise: an observation superseded by a newer fold is not
+// cleared here.
+func (d ViewerStatusDelivery) Acknowledge() {
+	if d.svc == nil || d.sample == nil {
+		return
+	}
+	d.svc.markViewerStatusDelivered(d.sample)
+}
+
 // markViewerStatusDelivered clears the pending route-pressure observation a
 // delivered status response carried, so a later build does not report the same
-// pressure twice.
+// pressure twice. It runs only from ViewerStatusDelivery.Acknowledge at the
+// response boundary, never during the build or before the write.
 func (s *Service) markViewerStatusDelivered(sample *viewerSample) {
 	cache := &s.viewerSamples
 	cache.routePressureMu.Lock()

@@ -22,17 +22,25 @@ import (
 )
 
 // VPNStatusHandler returns operational metrics for the VPN subsystem.
+//
+// The shared status sample carries a route-pressure observation that is
+// consuming: InspectRoutes advanced the forwarder baseline to produce it. The
+// observation is acknowledged only after the full response body reached a
+// still-viable request, so a canceled request or a failed write keeps it
+// pending for the next viewer instead of dropping an incident nobody received.
 func (h *Handlers) VPNStatusHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var status *vpn.Status
 	var meta vpn.ViewerSampleMeta
+	var delivery vpn.ViewerStatusDelivery
 	var err error
 
 	if h.vpnSvc != nil {
-		status, meta, err = h.vpnSvc.SharedStatus(ctx)
+		status, meta, delivery, err = h.vpnSvc.SharedStatus(ctx)
 	}
 
 	if err != nil || status == nil {
+		delivery = vpn.ViewerStatusDelivery{}
 		status = &vpn.Status{
 			SchemaVersion:      vpn.VPNStatusSchemaVersion,
 			ConfiguredEngine:   vpn.ClientAWGEngineUpstream,
@@ -54,7 +62,38 @@ func (h *Handlers) VPNStatusHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	h.JSON(w, http.StatusOK, status)
+	if writeErr := writeJSONResponse(w, http.StatusOK, status); writeErr != nil {
+		// The response never reached the viewer: retain the pending observation.
+		// #nosec G706 -- internal server audit log; error carries no request payload.
+		log.Printf("[vpn/handlers] failed to write status response: %v", writeErr)
+		return
+	}
+	// A request canceled after admission is not a delivered response even if
+	// the bytes reached a buffer; retain the observation for a viable reader.
+	if ctx.Err() == nil {
+		delivery.Acknowledge()
+	}
+}
+
+// writeJSONResponse encodes data before touching the response and reports
+// whether the whole encoded body reached the client. Encoding first keeps a
+// marshal failure from producing a partial success response, and the caller
+// acknowledges a shared observation only when this returns nil.
+func writeJSONResponse(w http.ResponseWriter, statusCode int, data any) error {
+	var body bytes.Buffer
+	if err := json.NewEncoder(&body).Encode(data); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(statusCode)
+	n, err := w.Write(body.Bytes())
+	if err != nil {
+		return err
+	}
+	if n != body.Len() {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 // setViewerSampleHeaders exposes sample freshness/version without changing the

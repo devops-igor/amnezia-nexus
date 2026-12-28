@@ -286,6 +286,18 @@ func (s *Service) DestinationClassifierForTest() forwarder.DestinationClassifier
 	return s.forwarder.DestinationClassifier()
 }
 
+// SetForwarderForTest installs a forwarder on the service for tests outside
+// this package that need a real route inventory and route-pressure observation.
+// Test-only.
+func (s *Service) SetForwarderForTest(f *forwarder.Forwarder) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.forwarder = f
+	s.mu.Unlock()
+}
+
 // SetPolicySyncerForTest registers a policy syncer as the service's live policy
 // runtime, so handlers exercising the sync endpoint can drive the
 // already-running branch without a real fetch. It is test-only and exists because

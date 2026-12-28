@@ -563,6 +563,13 @@ function vpnRenderForwarderHealth(status) {
         vpnRenderHealthStatus(null, 0);
         vpnRenderActiveProblemsCards(null, {});
         vpnResetTechDiagnosticCards();
+        // The listener readout is independent of the forwarder availability
+        // gate: resetting the dataplane cards must not erase a known
+        // listener_state, and a failed sample still states the localized
+        // unavailable listener in the engine row.
+        if (typeof vpnRenderEngineStatusRow === 'function') {
+            vpnRenderEngineStatusRow(status);
+        }
         vpnRenderRestoredAggregates(null);
         vpnRenderRoutePressure(null, []);
         // The cumulative totals are cleared by the same writer that fills them, so an

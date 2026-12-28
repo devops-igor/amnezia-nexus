@@ -3,6 +3,7 @@ package vpn
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -160,10 +161,11 @@ func TestSharedViewerSessionsOnlyDoesNotConsumeRoutePressure(t *testing.T) {
 	// Status arrives after the shared sample's window and the forwarder floor.
 	clock.Advance(viewerSampleWindow + time.Second)
 	time.Sleep(250 * time.Millisecond)
-	status, meta, err := svc.SharedStatus(t.Context())
+	status, meta, delivery, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("SharedStatus after sessions-only window: %v", err)
 	}
+	delivery.Acknowledge()
 	if meta.Version <= sessionMeta.Version {
 		t.Fatalf("status sampled version %d, want new version after sessions version %d",
 			meta.Version, sessionMeta.Version)
@@ -176,10 +178,11 @@ func TestSharedViewerSessionsOnlyDoesNotConsumeRoutePressure(t *testing.T) {
 	// A cached viewer inside the status sample window reuses the same pressure
 	// observation rather than resampling it.
 	time.Sleep(250 * time.Millisecond)
-	cached, cachedMeta, err := svc.SharedStatus(t.Context())
+	cached, cachedMeta, cachedDelivery, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("cached SharedStatus: %v", err)
 	}
+	cachedDelivery.Acknowledge()
 	if cachedMeta.Version != meta.Version {
 		t.Fatalf("cached status version = %d, want %d", cachedMeta.Version, meta.Version)
 	}
@@ -201,9 +204,10 @@ func TestSharedViewerSameWindowSessionsAndStatusKeepPressure(t *testing.T) {
 
 			var statusMeta, sessionMeta ViewerSampleMeta
 			var status *Status
+			var statusDelivery ViewerStatusDelivery
 			var err error
 			if statusFirst {
-				status, statusMeta, err = svc.SharedStatus(t.Context())
+				status, statusMeta, statusDelivery, err = svc.SharedStatus(t.Context())
 				if err != nil {
 					t.Fatalf("SharedStatus: %v", err)
 				}
@@ -214,11 +218,12 @@ func TestSharedViewerSameWindowSessionsAndStatusKeepPressure(t *testing.T) {
 				if _, sessionMeta, err = svc.SharedSessions(t.Context()); err != nil {
 					t.Fatalf("SharedSessions: %v", err)
 				}
-				status, statusMeta, err = svc.SharedStatus(t.Context())
+				status, statusMeta, statusDelivery, err = svc.SharedStatus(t.Context())
 				if err != nil {
 					t.Fatalf("SharedStatus: %v", err)
 				}
 			}
+			statusDelivery.Acknowledge()
 			if statusMeta.Version == 0 || statusMeta.Version != sessionMeta.Version {
 				t.Fatalf("same-window versions differ: status=%d sessions=%d", statusMeta.Version, sessionMeta.Version)
 			}
@@ -238,10 +243,11 @@ func TestSharedViewerUnsharedSessionsControlsKeepPressure(t *testing.T) {
 			t.Fatalf("SessionsLive: %v", err)
 		}
 		time.Sleep(250 * time.Millisecond)
-		status, _, err := svc.SharedStatus(t.Context())
+		status, _, delivery, err := svc.SharedStatus(t.Context())
 		if err != nil {
 			t.Fatalf("SharedStatus: %v", err)
 		}
+		delivery.Acknowledge()
 		assertRoutePressureCounts(t, status, 1, 1, 1)
 	})
 
@@ -253,10 +259,11 @@ func TestSharedViewerUnsharedSessionsControlsKeepPressure(t *testing.T) {
 			t.Fatalf("SharedSessions with sharing disabled: %v", err)
 		}
 		time.Sleep(250 * time.Millisecond)
-		status, _, err := svc.SharedStatus(t.Context())
+		status, _, delivery, err := svc.SharedStatus(t.Context())
 		if err != nil {
 			t.Fatalf("SharedStatus with sharing disabled: %v", err)
 		}
+		delivery.Acknowledge()
 		assertRoutePressureCounts(t, status, 1, 1, 1)
 	})
 
@@ -275,14 +282,14 @@ func TestSharedViewerStatusOnlyRepeatedWindowsDoNotDuplicateOrFabricate(t *testi
 	svc, clock, fwd := newViewerRoutePressureFixture(t)
 	triggerViewerRouteQueueDrop(t, fwd)
 
-	first, firstMeta, err := svc.SharedStatus(t.Context())
+	first, firstMeta, firstDelivery, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("first SharedStatus: %v", err)
 	}
 	assertRoutePressureCounts(t, first, 1, 1, 1)
 
 	// Same window: cached observation keeps 1/1/1 without a second build.
-	same, sameMeta, err := svc.SharedStatus(t.Context())
+	same, sameMeta, sameDelivery, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("same-window SharedStatus: %v", err)
 	}
@@ -293,12 +300,14 @@ func TestSharedViewerStatusOnlyRepeatedWindowsDoNotDuplicateOrFabricate(t *testi
 	if statusBuilds, _ := svc.ViewerSampleBuildCountsForTest(); statusBuilds != 1 {
 		t.Fatalf("same-window status builds = %d, want 1", statusBuilds)
 	}
+	sameDelivery.Acknowledge()
+	firstDelivery.Acknowledge()
 
 	// Next window after the floor: lifetime stays, but the single recent-drop
 	// observation is not duplicated into a fabricated stale incident.
 	clock.Advance(viewerSampleWindow + time.Second)
 	time.Sleep(250 * time.Millisecond)
-	next, nextMeta, err := svc.SharedStatus(t.Context())
+	next, nextMeta, nextDelivery, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("next-window SharedStatus: %v", err)
 	}
@@ -306,6 +315,7 @@ func TestSharedViewerStatusOnlyRepeatedWindowsDoNotDuplicateOrFabricate(t *testi
 		t.Fatalf("next-window version = %d, want > %d", nextMeta.Version, firstMeta.Version)
 	}
 	assertRoutePressureCounts(t, next, 1, 0, 0)
+	nextDelivery.Acknowledge()
 	if statusBuilds, _ := svc.ViewerSampleBuildCountsForTest(); statusBuilds != 2 {
 		t.Fatalf("next-window status builds = %d, want 2", statusBuilds)
 	}
@@ -315,8 +325,9 @@ func TestSharedViewerStatusOnlyRepeatedWindowsDoNotDuplicateOrFabricate(t *testi
 	triggerViewerRouteQueueDrop(t, fwd)
 	clock.Advance(viewerSampleWindow + time.Second)
 	if err := func() error {
-		status, _, err := svc.SharedStatus(t.Context())
+		status, _, delivery, err := svc.SharedStatus(t.Context())
 		if err == nil {
+			delivery.Acknowledge()
 			assertRoutePressureCounts(t, status, 2, 1, 1)
 		}
 		return err
@@ -354,10 +365,11 @@ func TestSharedViewerExpiredStatusBuildKeepsRoutePressure(t *testing.T) {
 		})
 		triggerViewerRouteQueueDrop(t, fwd)
 
-		status, meta, err := svc.SharedStatus(t.Context())
+		status, meta, delivery, err := svc.SharedStatus(t.Context())
 		if err != nil {
 			t.Fatalf("SharedStatus: %v", err)
 		}
+		delivery.Acknowledge()
 		assertRoutePressureCounts(t, status, 1, 1, 1)
 		if meta.Version < 2 {
 			t.Fatalf("expired first build was delivered as version %d; want a fresh version", meta.Version)
@@ -378,10 +390,11 @@ func TestSharedViewerExpiredStatusBuildKeepsRoutePressure(t *testing.T) {
 		})
 		triggerViewerRouteQueueDrop(t, fwd)
 
-		status, _, err := svc.SharedStatus(t.Context())
+		status, _, delivery, err := svc.SharedStatus(t.Context())
 		if err != nil {
 			t.Fatalf("SharedStatus: %v", err)
 		}
+		delivery.Acknowledge()
 		// The retry inspects inside the forwarder sampling floor and re-reads the
 		// same window; the carried observation is reported once, not doubled.
 		assertRoutePressureCounts(t, status, 1, 1, 1)
@@ -405,10 +418,11 @@ func TestSharedViewerSupersededStatusBuildKeepsRoutePressure(t *testing.T) {
 	})
 	triggerViewerRouteQueueDrop(t, fwd)
 
-	status, _, err := svc.SharedStatus(t.Context())
+	status, _, delivery, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("SharedStatus: %v", err)
 	}
+	delivery.Acknowledge()
 	assertRoutePressureCounts(t, status, 1, 1, 1)
 	if builds, _ := svc.ViewerSampleBuildCountsForTest(); builds != 2 {
 		t.Fatalf("status builds = %d, want 2 (superseded build + delivered rebuild)", builds)
@@ -428,7 +442,7 @@ func TestSharedViewerFailedStatusBuildKeepsRoutePressure(t *testing.T) {
 	})
 	triggerViewerRouteQueueDrop(t, fwd)
 
-	if _, _, err := svc.SharedStatus(t.Context()); err == nil {
+	if _, _, _, err := svc.SharedStatus(t.Context()); err == nil {
 		t.Fatal("first status build unexpectedly succeeded")
 	}
 	// Expire the failed sample and let the forwarder floor pass: the retry's
@@ -436,9 +450,149 @@ func TestSharedViewerFailedStatusBuildKeepsRoutePressure(t *testing.T) {
 	// still report the incident the failed build consumed.
 	clock.Advance(viewerSampleWindow + time.Second)
 	time.Sleep(250 * time.Millisecond)
-	status, _, err := svc.SharedStatus(t.Context())
+	status, _, delivery, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("recovered SharedStatus: %v", err)
 	}
+	delivery.Acknowledge()
 	assertRoutePressureCounts(t, status, 1, 1, 1)
+}
+
+// startCancelledSharedStatusBuild runs one shared status build, cancels its
+// request while the detached build is in flight, and returns once the detached
+// build has published its status part. No delivery is acknowledged.
+func startCancelledSharedStatusBuild(t *testing.T, svc *Service, clock *viewerTestClock) {
+	t.Helper()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	configureViewerRoutePressureHook(svc, clock, func(context.Context) error {
+		first := false
+		once.Do(func() { first = true })
+		if first {
+			close(entered)
+			<-release
+		}
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := svc.SharedStatus(ctx)
+		done <- err
+	}()
+	<-entered
+	cancel()
+	close(release)
+	if err := <-done; err == nil {
+		t.Fatal("cancelled shared status reader unexpectedly received a status")
+	}
+}
+
+// A shared status response acknowledges the route-pressure observation it
+// rendered only after the response reached a viable viewer. A cancelled
+// request, an unacknowledged (failed-write) response and a reader that never
+// receives the ready sample all retain the observation for the next viable
+// status response.
+func TestSharedViewerDeliveryBeforeAcknowledgment(t *testing.T) {
+	t.Run("cancelled_ready_reader_keeps_pressure", func(t *testing.T) {
+		svc, clock, fwd := newViewerRoutePressureFixture(t)
+		triggerViewerRouteQueueDrop(t, fwd)
+		startCancelledSharedStatusBuild(t, svc, clock)
+
+		// The detached build published a ready sample carrying the drop. A
+		// reader whose request is cancelled before the response boundary must
+		// not acknowledge that observation.
+		readyCtx, cancelReady := context.WithCancel(context.Background())
+		status, _, delivery, err := svc.SharedStatus(readyCtx)
+		if err != nil {
+			t.Fatalf("ready SharedStatus: %v", err)
+		}
+		assertRoutePressureCounts(t, status, 1, 1, 1)
+		cancelReady()
+		if readyCtx.Err() == nil {
+			t.Fatal("ready reader context was not cancelled before the response boundary")
+		}
+		_ = delivery // cancelled request: the handler boundary never acknowledges.
+
+		clock.Advance(viewerSampleWindow + time.Second)
+		time.Sleep(250 * time.Millisecond)
+		next, _, nextDelivery, err := svc.SharedStatus(t.Context())
+		if err != nil {
+			t.Fatalf("next-window SharedStatus: %v", err)
+		}
+		assertRoutePressureCounts(t, next, 1, 1, 1)
+		nextDelivery.Acknowledge()
+	})
+
+	t.Run("failed_write_retains_pressure", func(t *testing.T) {
+		svc, clock, fwd := newViewerRoutePressureFixture(t)
+		triggerViewerRouteQueueDrop(t, fwd)
+
+		status, _, delivery, err := svc.SharedStatus(t.Context())
+		if err != nil {
+			t.Fatalf("SharedStatus: %v", err)
+		}
+		assertRoutePressureCounts(t, status, 1, 1, 1)
+		_ = delivery // response write failed: no acknowledgment was delivered.
+
+		clock.Advance(viewerSampleWindow + time.Second)
+		time.Sleep(250 * time.Millisecond)
+		next, _, nextDelivery, err := svc.SharedStatus(t.Context())
+		if err != nil {
+			t.Fatalf("next-window SharedStatus: %v", err)
+		}
+		assertRoutePressureCounts(t, next, 1, 1, 1)
+		nextDelivery.Acknowledge()
+	})
+
+	t.Run("delivered_once_control", func(t *testing.T) {
+		svc, clock, fwd := newViewerRoutePressureFixture(t)
+		triggerViewerRouteQueueDrop(t, fwd)
+
+		status, meta, delivery, err := svc.SharedStatus(t.Context())
+		if err != nil {
+			t.Fatalf("SharedStatus: %v", err)
+		}
+		delivery.Acknowledge()
+		assertRoutePressureCounts(t, status, 1, 1, 1)
+
+		same, sameMeta, sameDelivery, err := svc.SharedStatus(t.Context())
+		if err != nil {
+			t.Fatalf("same-window SharedStatus: %v", err)
+		}
+		if sameMeta.Version != meta.Version {
+			t.Fatalf("same-window version = %d, want %d", sameMeta.Version, meta.Version)
+		}
+		sameDelivery.Acknowledge()
+		assertRoutePressureCounts(t, same, 1, 1, 1)
+
+		clock.Advance(viewerSampleWindow + time.Second)
+		time.Sleep(250 * time.Millisecond)
+		next, _, nextDelivery, err := svc.SharedStatus(t.Context())
+		if err != nil {
+			t.Fatalf("next-window SharedStatus: %v", err)
+		}
+		nextDelivery.Acknowledge()
+		// Delivered exactly once: the next window reports the lifetime total
+		// without repeating the recent incident.
+		assertRoutePressureCounts(t, next, 1, 0, 0)
+	})
+
+	t.Run("no_reader_control", func(t *testing.T) {
+		svc, clock, fwd := newViewerRoutePressureFixture(t)
+		triggerViewerRouteQueueDrop(t, fwd)
+		startCancelledSharedStatusBuild(t, svc, clock)
+
+		// Nobody reads the ready sample at all. The next viable reader still
+		// receives the incident instead of a fabricated recent count.
+		clock.Advance(viewerSampleWindow + time.Second)
+		time.Sleep(250 * time.Millisecond)
+		next, _, nextDelivery, err := svc.SharedStatus(t.Context())
+		if err != nil {
+			t.Fatalf("next-window SharedStatus: %v", err)
+		}
+		assertRoutePressureCounts(t, next, 1, 1, 1)
+		nextDelivery.Acknowledge()
+	})
 }

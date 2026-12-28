@@ -471,6 +471,61 @@ function vpnRenderActiveProblemsCards(status, context) {
     return rows.length;
 }
 
+// vpnRenderEngineStatusRow writes the Advanced Diagnostics engine row from the
+// listener classification and the virtual-TUN evidence. The listener half comes
+// from listener_state alone (vpnListenerState), independent of the forwarder
+// availability gate, so a failed or unavailable dataplane sample still reports
+// the observation the payload carries (or the localized Unavailable state when
+// it carries none) instead of a generic dash. Neither the Overview badge nor
+// this row can disagree about the listener because both derive from the same
+// classifier.
+function vpnRenderEngineStatusRow(status) {
+    const dEngine = document.getElementById('vpn-diag-engine-status');
+    if (!dEngine) return;
+    const s = (status && typeof status === 'object') ? status : {};
+    const listenerState = vpnListenerState(status);
+    const awgState = listenerState === 'running' ? (_('vpn_diag_state_active') || 'active')
+        : listenerState === 'stopped' ? (_('vpn_diag_state_stopped') || 'stopped')
+            : (_('vpn_diag_peer_sync_unavailable') || 'Unavailable');
+    const vt = s.virtual_tun || {};
+    const vtUp = vt.upstream_to_nexus || {};
+    const vtNexus = vt.nexus_to_upstream || {};
+    const dc = s.drop_categories || {};
+    const rates = dc.reason_rates || {};
+    const vtDropRate = (dc.rates_available === true) ? (Number(rates['client_virtualtun_drops'] || 0) + Number(rates['return_virtualtun_drops'] || 0)) : 0;
+    const upCap = Number(vtUp.capacity || 0);
+    const nexusCap = Number(vtNexus.capacity || 0);
+    const upOcc = Number(vtUp.occupancy || 0);
+    const nexusOcc = Number(vtNexus.occupancy || 0);
+    const upUtil = upCap > 0 ? upOcc / upCap : 0;
+    const nexusUtil = nexusCap > 0 ? nexusOcc / nexusCap : 0;
+
+    let vtStatus = _('vpn_fwd_healthy') || 'Healthy';
+    let isVtDegraded = false;
+    let isVtWarning = false;
+
+    if (vt.available === false || (upCap === 0 && nexusCap === 0 && upOcc === 0 && nexusOcc === 0)) {
+        vtStatus = _('vpn_diag_loss_unavailable') || 'Unavailable';
+    } else if (upUtil >= 0.8 || nexusUtil >= 0.8 || vtDropRate >= 10.0) {
+        isVtDegraded = true;
+        vtStatus = _('vpn_fwd_degraded') || 'Degraded';
+    } else if (upUtil >= 0.5 || nexusUtil >= 0.5 || vtDropRate > 0) {
+        isVtWarning = true;
+        vtStatus = _('vpn_fwd_warning') || 'Warning';
+    }
+
+    dEngine.textContent = 'amneziawg-go (' + awgState + ') \u2022 VirtualTUN: ' + vtStatus;
+    if (listenerState === 'stopped' || isVtDegraded) {
+        dEngine.style.color = 'var(--danger)';
+    } else if (isVtWarning) {
+        dEngine.style.color = 'var(--warning)';
+    } else if (listenerState === 'unavailable' || vt.available === false || vtStatus === (_('vpn_diag_loss_unavailable') || 'Unavailable')) {
+        dEngine.style.color = 'var(--text-muted)';
+    } else {
+        dEngine.style.color = 'var(--success)';
+    }
+}
+
 function vpnRenderTechDiagnosticCards(status, context) {
     const ctx = context || {};
     const cap = Number(ctx.cap || 0);
@@ -607,50 +662,7 @@ function vpnRenderTechDiagnosticCards(status, context) {
     }
 
     // Engine & Route Integrity
-    const dEngine = document.getElementById('vpn-diag-engine-status');
-    if (dEngine) {
-        const listenerState = vpnListenerState(status);
-        const awgState = listenerState === 'running' ? (_('vpn_diag_state_active') || 'active')
-            : listenerState === 'stopped' ? (_('vpn_diag_state_stopped') || 'stopped')
-                : (_('vpn_diag_peer_sync_unavailable') || 'Unavailable');
-        const vt = status.virtual_tun || {};
-        const vtUp = vt.upstream_to_nexus || {};
-        const vtNexus = vt.nexus_to_upstream || {};
-        const dc = status.drop_categories || {};
-        const rates = dc.reason_rates || {};
-        const vtDropRate = (dc.rates_available === true) ? (Number(rates['client_virtualtun_drops'] || 0) + Number(rates['return_virtualtun_drops'] || 0)) : 0;
-        const upCap = Number(vtUp.capacity || 0);
-        const nexusCap = Number(vtNexus.capacity || 0);
-        const upOcc = Number(vtUp.occupancy || 0);
-        const nexusOcc = Number(vtNexus.occupancy || 0);
-        const upUtil = upCap > 0 ? upOcc / upCap : 0;
-        const nexusUtil = nexusCap > 0 ? nexusOcc / nexusCap : 0;
-
-        let vtStatus = _('vpn_fwd_healthy') || 'Healthy';
-        let isVtDegraded = false;
-        let isVtWarning = false;
-
-        if (vt.available === false || (upCap === 0 && nexusCap === 0 && upOcc === 0 && nexusOcc === 0)) {
-            vtStatus = _('vpn_diag_loss_unavailable') || 'Unavailable';
-        } else if (upUtil >= 0.8 || nexusUtil >= 0.8 || vtDropRate >= 10.0) {
-            isVtDegraded = true;
-            vtStatus = _('vpn_fwd_degraded') || 'Degraded';
-        } else if (upUtil >= 0.5 || nexusUtil >= 0.5 || vtDropRate > 0) {
-            isVtWarning = true;
-            vtStatus = _('vpn_fwd_warning') || 'Warning';
-        }
-
-        dEngine.textContent = 'amneziawg-go (' + awgState + ') \u2022 VirtualTUN: ' + vtStatus;
-        if (listenerState === 'stopped' || isVtDegraded) {
-            dEngine.style.color = 'var(--danger)';
-        } else if (isVtWarning) {
-            dEngine.style.color = 'var(--warning)';
-        } else if (listenerState === 'unavailable' || vt.available === false || vtStatus === (_('vpn_diag_loss_unavailable') || 'Unavailable')) {
-            dEngine.style.color = 'var(--text-muted)';
-        } else {
-            dEngine.style.color = 'var(--success)';
-        }
-    }
+    vpnRenderEngineStatusRow(status);
     const peerSyncUnavailable = _('vpn_diag_peer_sync_unavailable');
     const ps = status.peer_sync;
     const psAvailable = !!ps && typeof ps === 'object';
@@ -819,12 +831,15 @@ function vpnResetHealthProblems() {
 }
 
 function vpnResetTechDiagnosticCards() {
+    // The engine row is deliberately absent from this reset list: its listener
+    // half derives from listener_state independently of forwarder availability
+    // and is rendered by vpnRenderEngineStatusRow on the unavailable path too.
     const diagIds = [
         'vpn-diag-throughput', 'vpn-diag-ewma5m', 'vpn-diag-ewma1h',
         'vpn-diag-lat-percentiles',
         'vpn-diag-queue-occ', 'vpn-diag-queue-peak',
         'vpn-diag-drops-client', 'vpn-diag-drops-return', 'vpn-diag-drops-total', 'vpn-diag-drop-reasons',
-        'vpn-diag-engine-status', 'vpn-diag-peers-status', 'vpn-diag-hs-freshness', 'vpn-diag-routing-counts',
+        'vpn-diag-peers-status', 'vpn-diag-hs-freshness', 'vpn-diag-routing-counts',
         'vpn-diag-write-stalls-recent',
         'vpn-diag-res-cpu', 'vpn-diag-res-mem', 'vpn-diag-res-fd',
         'vpn-fwd-counters-since'
@@ -886,6 +901,7 @@ if (typeof window !== 'undefined') {
     window.vpnFormatHealthWindow = vpnFormatHealthWindow;
     window.vpnResetHealthProblems = vpnResetHealthProblems;
     window.vpnResetTechDiagnosticCards = vpnResetTechDiagnosticCards;
+    window.vpnRenderEngineStatusRow = vpnRenderEngineStatusRow;
 }
 
 // This file has been evaluated: the page boot asks this registry before it

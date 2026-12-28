@@ -444,19 +444,29 @@ func (s *Service) buildSessionsSample(ctx context.Context, seed viewerSampleSeed
 }
 
 // SharedStatus returns the shared versioned status sample for the calling
-// viewer. The returned Status is shared and must be treated as read-only.
-func (s *Service) SharedStatus(ctx context.Context) (*Status, ViewerSampleMeta, error) {
+// viewer plus the delivery handle for the route-pressure observation it
+// carries. The returned Status is shared and must be treated as read-only.
+//
+// The route-pressure observation is not acknowledged here. The caller must
+// acknowledge the delivery handle only after the response reaches a viable
+// viewer, so a canceled request or a failed write never discards an
+// observation nobody received (see ViewerStatusDelivery).
+func (s *Service) SharedStatus(ctx context.Context) (*Status, ViewerSampleMeta, ViewerStatusDelivery, error) {
 	if s == nil {
-		return nil, ViewerSampleMeta{}, errors.New("vpn service not initialized")
+		return nil, ViewerSampleMeta{}, ViewerStatusDelivery{}, errors.New("vpn service not initialized")
 	}
 	if s.viewerSampleSharingDisabled() {
 		seed, routes, _ := s.observeViewerStatus(nil)
 		status, err := s.buildStatusSample(ctx, seed, routes, resolveKnownClientEndpoint)
-		return status, ViewerSampleMeta{Generation: uint64(seed.generation)}, err
+		return status, ViewerSampleMeta{Generation: uint64(seed.generation)}, ViewerStatusDelivery{}, err
 	}
-	return fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) (*Status, error) {
+	status, meta, sample, err := fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) (*Status, error) {
 		return sample.getStatus(reqCtx, s)
-	}, s.markViewerStatusDelivered)
+	})
+	if err != nil {
+		return status, meta, ViewerStatusDelivery{}, err
+	}
+	return status, meta, ViewerStatusDelivery{svc: s, sample: sample}, nil
 }
 
 // SharedSessions returns the shared versioned live-session enrichment for the
@@ -470,17 +480,21 @@ func (s *Service) SharedSessions(ctx context.Context) ([]models.EnrichedVPNSessi
 		sessions, err := s.buildSessionsSample(ctx, seed)
 		return sessions, ViewerSampleMeta{Generation: uint64(seed.generation)}, err
 	}
-	return fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) ([]models.EnrichedVPNSession, error) {
+	rows, meta, _, err := fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) ([]models.EnrichedVPNSession, error) {
 		return sample.getSessions(reqCtx, s)
-	}, nil)
+	})
+	return rows, meta, err
 }
 
+// fetchSharedViewerSample resolves the shared sample a request reads and
+// returns it alongside the sample that served it. Delivery acknowledgment is
+// deliberately NOT performed here: the pending route-pressure observation is
+// cleared only at the caller's response boundary after the write succeeds.
 func fetchSharedViewerSample[T any](
 	s *Service,
 	ctx context.Context,
 	get func(context.Context, *viewerSample) (T, error),
-	onDelivered func(*viewerSample),
-) (T, ViewerSampleMeta, error) {
+) (T, ViewerSampleMeta, *viewerSample, error) {
 	var zero T
 	reqCtx, cancel := s.viewerSampleRequestContext(ctx)
 	defer cancel()
@@ -491,25 +505,22 @@ func fetchSharedViewerSample[T any](
 			if errors.Is(err, errViewerSampleSuperseded) && reqCtx.Err() == nil {
 				continue
 			}
-			return zero, ViewerSampleMeta{}, err
+			return zero, ViewerSampleMeta{}, nil, err
 		}
 		value, err := get(reqCtx, sample)
 		meta := s.viewerSampleMeta(sample)
 		lastMeta = meta
 		if s.viewerSampleCurrent(sample) {
 			if err != nil {
-				return zero, meta, err
+				return zero, meta, nil, err
 			}
-			if onDelivered != nil {
-				onDelivered(sample)
-			}
-			return value, meta, nil
+			return value, meta, sample, nil
 		}
 		if reqCtx.Err() != nil {
-			return zero, meta, reqCtx.Err()
+			return zero, meta, nil, reqCtx.Err()
 		}
 	}
-	return zero, lastMeta, errViewerSampleSuperseded
+	return zero, lastMeta, nil, errViewerSampleSuperseded
 }
 
 func (s *Service) acquireViewerSample(ctx context.Context) (*viewerSample, error) {

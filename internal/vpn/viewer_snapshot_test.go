@@ -70,7 +70,7 @@ func TestSharedViewerSampleConcurrentViewersOneBuildPerWindow(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			st, smeta, err := svc.SharedStatus(ctx)
+			st, smeta, _, err := svc.SharedStatus(ctx)
 			if err != nil {
 				errs <- fmt.Errorf("viewer %d status: %w", i, err)
 				return
@@ -123,7 +123,7 @@ func TestSharedViewerSampleConcurrentViewersOneBuildPerWindow(t *testing.T) {
 
 	// The sample is reused inside its window without rebuilding.
 	clock.Advance(30 * time.Second)
-	again, metaAgain, err := svc.SharedStatus(ctx)
+	again, metaAgain, _, err := svc.SharedStatus(ctx)
 	if err != nil {
 		t.Fatalf("second status failed: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestSharedViewerSampleConcurrentViewersOneBuildPerWindow(t *testing.T) {
 
 	// Crossing the window publishes a new version and rebuilds once.
 	clock.Advance(31 * time.Second)
-	_, metaNext, err := svc.SharedStatus(ctx)
+	_, metaNext, _, err := svc.SharedStatus(ctx)
 	if err != nil {
 		t.Fatalf("post-window status failed: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestSharedViewerSampleLifecycleAndGenerationIsolation(t *testing.T) {
 		RequestTimeout: 5 * time.Second,
 	})
 
-	if _, meta1, err := svc.SharedStatus(ctx); err != nil {
+	if _, meta1, _, err := svc.SharedStatus(ctx); err != nil {
 		t.Fatal(err)
 	} else if meta1.Version != 1 {
 		t.Fatalf("first sample version = %d, want 1", meta1.Version)
@@ -179,7 +179,7 @@ func TestSharedViewerSampleLifecycleAndGenerationIsolation(t *testing.T) {
 	if err := svc.Stop(); err != nil {
 		t.Fatalf("Stop failed: %v", err)
 	}
-	_, metaAfterStop, err := svc.SharedStatus(ctx)
+	_, metaAfterStop, _, err := svc.SharedStatus(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestSharedViewerSampleLifecycleAndGenerationIsolation(t *testing.T) {
 	if newGeneration <= oldGeneration {
 		t.Fatalf("resetDiagnosticsGeneration did not advance: old=%d new=%d", oldGeneration, newGeneration)
 	}
-	_, metaAfterGen, err := svc.SharedStatus(ctx)
+	_, metaAfterGen, _, err := svc.SharedStatus(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestSharedViewerSampleLifecycleAndGenerationIsolation(t *testing.T) {
 	oldDone := make(chan ViewerSampleMeta, 1)
 	oldErr := make(chan error, 1)
 	go func() {
-		_, meta, err := svc.SharedStatus(ctx)
+		_, meta, _, err := svc.SharedStatus(ctx)
 		if err != nil {
 			oldErr <- err
 			return
@@ -260,7 +260,7 @@ func TestSharedViewerSampleLifecycleAndGenerationIsolation(t *testing.T) {
 		t.Fatalf("generation did not advance during in-flight build: old=%d new=%d", oldBuildGen, newGen)
 	}
 
-	_, newMeta, err := svc.SharedStatus(ctx)
+	_, newMeta, _, err := svc.SharedStatus(ctx)
 	if err != nil {
 		t.Fatalf("new-generation status failed: %v", err)
 	}
@@ -313,7 +313,7 @@ func TestSharedViewerSampleSlowFailureBoundedAndHonest(t *testing.T) {
 		},
 	})
 
-	status1, meta1, err := svc.SharedStatus(ctx)
+	status1, meta1, _, err := svc.SharedStatus(ctx)
 	if err != nil {
 		t.Fatalf("initial status failed: %v", err)
 	}
@@ -337,7 +337,7 @@ func TestSharedViewerSampleSlowFailureBoundedAndHonest(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			st, _, err := svc.SharedStatus(ctx)
+			st, _, _, err := svc.SharedStatus(ctx)
 			if err != nil {
 				errs <- err
 				return
@@ -370,7 +370,7 @@ func TestSharedViewerSampleSlowFailureBoundedAndHonest(t *testing.T) {
 
 	// A repeated viewer inside the same window gets the cached failure without
 	// another build: the single waiter failure is shared.
-	if _, _, err := svc.SharedStatus(ctx); err == nil || !strings.Contains(err.Error(), "simulated shared status build failure") {
+	if _, _, _, err := svc.SharedStatus(ctx); err == nil || !strings.Contains(err.Error(), "simulated shared status build failure") {
 		t.Fatalf("repeated failure = %v, want cached shared failure", err)
 	}
 	if builds, _ := svc.ViewerSampleBuildCountsForTest(); builds != 2 {
@@ -379,7 +379,7 @@ func TestSharedViewerSampleSlowFailureBoundedAndHonest(t *testing.T) {
 
 	// Crossing the window recovers honestly with a new version.
 	clock.Advance(2 * time.Minute)
-	status3, meta3, err := svc.SharedStatus(ctx)
+	status3, meta3, _, err := svc.SharedStatus(ctx)
 	if err != nil {
 		t.Fatalf("recovered status failed: %v", err)
 	}
@@ -417,7 +417,7 @@ func TestSharedViewerSampleSlowRefreshDoesNotWedgeWaiters(t *testing.T) {
 	})
 
 	start := time.Now()
-	_, _, err := svc.SharedStatus(ctx)
+	_, _, _, err := svc.SharedStatus(ctx)
 	if err == nil {
 		t.Fatal("slow build returned success before being released")
 	}
@@ -431,7 +431,7 @@ func TestSharedViewerSampleSlowRefreshDoesNotWedgeWaiters(t *testing.T) {
 	releaseOnce.Do(func() { close(release) })
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		st, meta, err := svc.SharedStatus(ctx)
+		st, meta, _, err := svc.SharedStatus(ctx)
 		if err == nil {
 			if st == nil || meta.Version == 0 {
 				t.Fatal("completed slow build sample is missing")
@@ -462,7 +462,7 @@ func TestSharedViewerSampleSessionsFailureAndLazyDetail(t *testing.T) {
 	})
 
 	// Detail is lazy: a status-only viewer does not invoke the sessions builder.
-	if _, _, err := svc.SharedStatus(ctx); err != nil {
+	if _, _, _, err := svc.SharedStatus(ctx); err != nil {
 		t.Fatalf("status failed: %v", err)
 	}
 	if statusBuilds, sessionBuilds := svc.ViewerSampleBuildCountsForTest(); statusBuilds != 1 || sessionBuilds != 0 {
@@ -554,7 +554,7 @@ func TestSharedViewerSampleParityAndRoutePressure(t *testing.T) {
 		<-queue
 	}
 
-	status, meta, err := svc.SharedStatus(ctx)
+	status, meta, _, err := svc.SharedStatus(ctx)
 	if err != nil {
 		t.Fatalf("SharedStatus failed: %v", err)
 	}
@@ -585,7 +585,7 @@ func TestSharedViewerSampleParityAndRoutePressure(t *testing.T) {
 
 	// Cached viewers inside the window see the same route pressure observation
 	// rather than a second sampling that consumes the recent event.
-	cached, _, err := svc.SharedStatus(ctx)
+	cached, _, _, err := svc.SharedStatus(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -634,7 +634,7 @@ func TestSharedViewerSampleNegativeControlDisablingSharingBuildsPerViewer(t *tes
 		go func() {
 			defer wg.Done()
 			<-start
-			if _, _, err := svc.SharedStatus(ctx); err != nil {
+			if _, _, _, err := svc.SharedStatus(ctx); err != nil {
 				errs <- err
 				return
 			}
@@ -660,7 +660,7 @@ func TestSharedViewerSampleNegativeControlDisablingSharingBuildsPerViewer(t *tes
 
 func TestSharedViewerSampleZeroValueCacheAndNilService(t *testing.T) {
 	var nilSvc *Service
-	if _, _, err := nilSvc.SharedStatus(context.Background()); err == nil {
+	if _, _, _, err := nilSvc.SharedStatus(context.Background()); err == nil {
 		t.Fatal("nil service SharedStatus must error")
 	}
 	if _, _, err := nilSvc.SharedSessions(context.Background()); err == nil {

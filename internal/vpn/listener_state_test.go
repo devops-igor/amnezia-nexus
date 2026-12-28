@@ -71,7 +71,7 @@ func TestGetStatusListenerStateSeparatesUnavailableFromStopped(t *testing.T) {
 func TestSharedStatusListenerStateThroughStartedService(t *testing.T) {
 	svc, _, _ := startViewerEndpointServiceForTest(t)
 
-	running, _, err := svc.SharedStatus(t.Context())
+	running, _, _, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("SharedStatus (running): %v", err)
 	}
@@ -83,7 +83,7 @@ func TestSharedStatusListenerStateThroughStartedService(t *testing.T) {
 	if err := svc.Stop(); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	stopped, _, err := svc.SharedStatus(t.Context())
+	stopped, _, _, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("SharedStatus (stopped): %v", err)
 	}
