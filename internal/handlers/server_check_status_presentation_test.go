@@ -23,6 +23,7 @@ import (
 
 // serverCardView is one protocol card as the page rendered it.
 type serverCardView struct {
+	Protocol     string `json:"proto"`
 	Title        string `json:"title"`
 	Healthy      bool   `json:"healthy"`
 	Stop         bool   `json:"stop"`
@@ -52,7 +53,7 @@ type serverCheckView struct {
 
 // presentationProtocols is the card order the renderer mounts for this fixture.
 // It matches the protocol population the check reports.
-var presentationProtocols = []string{"vless", "naive"}
+var presentationProtocols = []string{"awg", "telemt", "vless", "naive"}
 
 // serverCardCaptureJS reads one rendered protocol card out of the page. Both
 // renderer regressions use it, so the controls they assert on cannot drift into
@@ -69,6 +70,7 @@ const card = proto => {
   const installButton = Array.from(actions.querySelectorAll('button'))
     .find(b => (b.getAttribute('onclick') || '').includes('openInstallModal'));
   return {
+    proto: proto,
     title: status.textContent.trim(),
     healthy: Boolean(status.querySelector('.badge-success')),
     stop: stopOn.some(v => v.includes("toggleContainer('" + proto + "', true)")),
@@ -82,9 +84,9 @@ const card = proto => {
 `
 
 func (v serverCheckView) card(proto string) serverCardView {
-	for i, name := range presentationProtocols {
-		if name == proto && i < len(v.Cards) {
-			return v.Cards[i]
+	for _, card := range v.Cards {
+		if card.Protocol == proto {
+			return card
 		}
 	}
 	return serverCardView{}
@@ -122,7 +124,7 @@ const dom = new JSDOM(
   '<span id="checkSpinner" class="hidden"></span><span id="checkIcon"></span>' +
   '<span id="protocols-count"></span>' +
   '<section id="connectionsSection"><select id="connProtoSelect"></select></section>' +
-  ['vless', 'naive'].map(p => '<div id="' + p + '-status"></div>' +
+  ['awg', 'telemt', 'vless', 'naive'].map(p => '<div id="' + p + '-status"></div>' +
     '<div id="' + p + '-info" class="hidden"></div><div id="' + p + '-info-grid"></div>' +
     '<div id="' + p + '-actions"></div><div id="' + p + '-ctrl"></div>').join(''),
   {runScripts: 'outside-only'});
@@ -155,7 +157,7 @@ w.eval(moduleSource);
     views.push({
       state: step.state,
       preselect: step.preselect || '',
-      cards: ['vless', 'naive'].map(card),
+      cards: ['awg', 'telemt', 'vless', 'naive'].map(card),
       count: byID('protocols-count').textContent,
       choices: Array.from(byID('connProtoSelect').options, o => ({value: o.value, disabled: Boolean(o.disabled)})),
       selected: byID('connProtoSelect').value,
