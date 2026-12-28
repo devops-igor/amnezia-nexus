@@ -40,8 +40,10 @@ func TestVPNStatusHandler_ExposesOversizedReturnSplit(t *testing.T) {
 		"return_packet_too_large":                   0,
 		"return_packet_too_large_backend":           0,
 		"return_packet_too_large_direct":            0,
+		"return_packet_too_large_portal":            0,
 		"return_packet_too_large_backend_max_bytes": 0,
 		"return_packet_too_large_direct_max_bytes":  0,
+		"return_packet_too_large_portal_max_bytes":  0,
 	}
 	for key, expected := range want {
 		got, ok := body.DropCategories[key]
