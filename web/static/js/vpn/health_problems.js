@@ -446,21 +446,42 @@ function vpnRenderActiveProblemsCards(status, context) {
         action.setAttribute('data-action', 'vpn-issue-inspect');
         action.setAttribute('data-issue-key', row.key);
         // The handler is also stored on the node so a test harness without a real
-        // event dispatcher can invoke exactly the code a click runs. Enter and
-        // Space are handled here so keyboard activation reaches the same action in
-        // every host, including JSDOM where native button keys do not synthesize
-        // a click.
-        const inspectHandler = (function(captured) {
+        // event dispatcher can invoke exactly the code a click runs.
+        //
+        // The detail this action reveals belongs to the deferred diagnostics
+        // controller, and the row can paint before that module arrives. So the
+        // handler asks whether the controller is present BEFORE it does anything:
+        // a symbol that has not loaded is never called, and a key is never
+        // cancelled unless something can deliver it. While the controller is
+        // pending, a click is left to the page boot's click/replay path (which
+        // mounts the section and replays the press once the module is ready), and
+        // a key is handed to that same path as the button's own click, so early
+        // Enter, Space and click all produce exactly one activation on arrival.
+        // Enter and Space are handled here because not every host (JSDOM) turns a
+        // native button key into a click.
+        const activateIssueAction = (function(captured) {
             return function(event) {
-                if (event && typeof event.preventDefault === 'function') event.preventDefault();
-                vpnFocusIssueTarget(captured);
+                if (typeof vpnFocusIssueTarget === 'function') {
+                    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+                    vpnFocusIssueTarget(captured);
+                    return;
+                }
+                // Only a key needs translating; a click is already on the boot's
+                // replay path and re-dispatching it here would queue it twice.
+                if (!event || event.type !== 'keydown') return;
+                // With no mount/replay path there is nothing to queue the key for,
+                // so leave the native activation alone instead of consuming it.
+                if (typeof vpnMountSection !== 'function') return;
+                if (typeof action.click !== 'function') return;
+                if (typeof event.preventDefault === 'function') event.preventDefault();
+                action.click();
             };
         })(row);
-        action._vpnIssueAction = inspectHandler;
-        action.addEventListener('click', inspectHandler);
+        action._vpnIssueAction = activateIssueAction;
+        action.addEventListener('click', activateIssueAction);
         action.addEventListener('keydown', function(event) {
             if (!event || (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar')) return;
-            inspectHandler(event);
+            activateIssueAction(event);
         });
         li.appendChild(action);
 
