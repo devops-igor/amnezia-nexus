@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/xray"
 )
@@ -69,6 +70,11 @@ func (f *protocolProbeFixture) cmd(_ context.Context, cmd string) (string, strin
 
 	if strings.Contains(cmd, "docker --version") {
 		return "Docker version 25.0.3", "", 0, nil
+	}
+	if strings.Contains(cmd, "test -f") && strings.Contains(cmd, mtproxyl.DefaultCLIPath) {
+		// These fixtures model a host whose Telemt CLI is genuinely absent, so
+		// its own managed-CLI lookup settles not_found.
+		return "not_found", "", 0, nil
 	}
 	var name string
 	switch {

@@ -536,7 +536,7 @@ func TestMTProxyL_GetServerStatus_ErrorsAndAbsence(t *testing.T) {
 		t.Errorf("expected error when binary check command fails")
 	}
 
-	// 2. Binary absent -> container_exists: false, err: nil
+	// 2. Binary absent -> only an exact settled "not_found" is absence.
 	pAbs := &customMTProxyLSSHProvider{client: &customMTProxyLSSHClient{binOut: "not_found\n", binCode: 0}}
 	mAbs := NewMTProxyLManager(pAbs)
 	stAbs, err := mAbs.GetServerStatus(ctx, server)
@@ -548,6 +548,18 @@ func TestMTProxyL_GetServerStatus_ErrorsAndAbsence(t *testing.T) {
 	}
 	if running, _ := stAbs["container_running"].(bool); running {
 		t.Errorf("expected container_running: false")
+	}
+
+	// 2b. Empty or unrecognized lookup output is not settled absence.
+	for _, lookup := range []struct {
+		name string
+		out  string
+	}{{"empty", ""}, {"whitespace", "  \n"}, {"unrecognized", "maybe\n"}, {"not_found_with_extra", "not_found\nfound\n"}} {
+		pLookup := &customMTProxyLSSHProvider{client: &customMTProxyLSSHClient{binOut: lookup.out, binCode: 0}}
+		mLookup := NewMTProxyLManager(pLookup)
+		if _, err := mLookup.GetServerStatus(ctx, server); err == nil {
+			t.Errorf("lookup output %q (%s) must not be accepted as settled not_found", lookup.out, lookup.name)
+		}
 	}
 
 	// 3. Binary present, but status command fails -> explicit error returned
