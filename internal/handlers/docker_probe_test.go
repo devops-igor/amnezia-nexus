@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/awg"
+	"github.com/devops-igor/amnezia-nexus/internal/manager/mtproxyl"
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
@@ -34,6 +36,9 @@ func issue724VersionFailProtocolOK() func(ctx context.Context, cmd string) (stri
 		}
 		// Privileged protocol observations succeed on the same host, which is
 		// what made the failing response self-contradictory.
+		if strings.Contains(cmd, "test -f") && strings.Contains(cmd, mtproxyl.DefaultCLIPath) {
+			return "not_found", "", 0, nil
+		}
 		if strings.Contains(cmd, "docker ps -a") && strings.Contains(cmd, "amnezia-awg") {
 			return "amnezia-awg2\n", "", 0, nil
 		}
@@ -55,7 +60,11 @@ func issue724VersionFailProtocolOK() func(ctx context.Context, cmd string) (stri
 
 func newDockerProbeServer(t *testing.T, cmdFunc func(ctx context.Context, cmd string) (string, string, int, error)) (*Handlers, int64) {
 	t.Helper()
-	mockSSH := &testMockSSHClient{cmdFunc: cmdFunc}
+	return newDockerProbeServerWithMock(t, &testMockSSHClient{cmdFunc: cmdFunc})
+}
+
+func newDockerProbeServerWithMock(t *testing.T, mockSSH *testMockSSHClient) (*Handlers, int64) {
+	t.Helper()
 	h, db, _ := setupTestHandlersWithMockSSH(t, mockSSH)
 	ctx := context.Background()
 	srv := &models.Server{
@@ -252,6 +261,10 @@ func TestProbeDockerPresence_Classification(t *testing.T) {
 		{"not found", "", "bash: docker: command not found\n", 127, nil, false, probeOutEmpty, probeErrNone},
 		{"empty stdout exit0", "", "", 0, nil, false, probeOutEmpty, probeErrNone},
 		{"non-docker text", "podman 4.9\n", "", 0, nil, false, probeOutOther, probeErrNone},
+		{"other non-zero exit", "", "permission denied", 1, nil, false, probeOutEmpty, probeErrNone},
+		{"not found with stdout text", "wrapper output\n", "", 127, nil, false, probeOutOther, probeErrNone},
+		{"not found with transport error", "", "bash: docker: command not found", 127, errors.New("session write failed"), false, probeOutEmpty, probeErrOther},
+		{"session unavailable", "", "", -1, ssh.ErrSessionUnavailable, false, probeOutEmpty, probeErrOther},
 		{"timeout", "", "", -1, fmt.Errorf("wrap: %w", ssh.ErrCommandTimeout), false, probeOutEmpty, probeErrTimeout},
 		{"canceled", "", "", -1, context.Canceled, false, probeOutEmpty, probeErrCanceled},
 	}

@@ -64,6 +64,53 @@ func TestAWGManager_GetServerStatus_LegacyContainersAndErrors(t *testing.T) {
 	}
 }
 
+// TestGetServerStatus_ExistenceThenFailedStateReadReturnsError pins the
+// manager contract for the absence rule: existence observed by the inventory
+// does not turn a failed running-state read into a status answer. The call
+// returns no status beside the error, so a caller classifies the protocol as
+// unknown rather than absent; a settled stopped read still answers explicitly.
+func TestGetServerStatus_ExistenceThenFailedStateReadReturnsError(t *testing.T) {
+	failState := false
+	client := newMockAWGSSHClient()
+	client.sudoCmdHandler = func(cmd string) (string, string, int, error) {
+		if strings.Contains(cmd, "docker ps -a --filter name=^'amnezia-awg2'$") {
+			return "amnezia-awg2\n", "", 0, nil
+		}
+		if strings.Contains(cmd, "docker ps -a --filter") {
+			return "", "", 0, nil
+		}
+		if strings.Contains(cmd, "docker ps --filter name=^'amnezia-awg2'$") {
+			if failState {
+				return "", "", -1, errors.New("ssh: channel open failed")
+			}
+			return "", "", 0, nil
+		}
+		return "", "", 0, nil
+	}
+	mgr := NewAWGManager(&mockAWGSSHProvider{client: client})
+	server := &models.Server{ID: 1, Host: "1.2.3.4"}
+
+	stopped, err := mgr.GetServerStatus(context.Background(), server)
+	if err != nil {
+		t.Fatalf("settled stopped read: %v", err)
+	}
+	if exists, _ := stopped["container_exists"].(bool); !exists {
+		t.Errorf("settled stopped status = %v, want container_exists true", stopped)
+	}
+	if running, _ := stopped["container_running"].(bool); running {
+		t.Errorf("settled stopped status = %v, want container_running false", stopped)
+	}
+
+	failState = true
+	status, err := mgr.GetServerStatus(context.Background(), server)
+	if err == nil {
+		t.Fatal("expected the failed running-state query to be returned as an error")
+	}
+	if status != nil {
+		t.Errorf("status = %v, want nil beside the error (no partial existence map)", status)
+	}
+}
+
 func TestGetServerStatus_ProtocolGenerationEnrichment(t *testing.T) {
 	tests := []struct {
 		name              string
