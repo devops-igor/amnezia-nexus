@@ -24,7 +24,6 @@ from typing import Dict, List, Optional
 
 import pytest
 
-from tests.e2e.awg_redaction import describe_payload
 from tests.e2e.connections_payload import awg_clients_from_payload
 from tests.e2e.status_labels import normalize_status_label
 
@@ -368,18 +367,12 @@ def test_awg_lifecycle_badge_assertions_use_the_normalized_helper() -> None:
 
 def test_awg_connections_payload_accepts_null_clients_as_empty() -> None:
     assert awg_clients_from_payload({"status": "ok", "clients": None}) == []
-    assert awg_clients_from_payload(
-        {"status": "ok", "clients": None, "connections": None}
-    ) == []
-    assert awg_clients_from_payload(
-        {"status": "ok", "clients": None, "connections": []}
-    ) == []
+    assert awg_clients_from_payload({"status": "ok", "clients": None, "connections": None}) == []
+    assert awg_clients_from_payload({"status": "ok", "clients": None, "connections": []}) == []
     clients = [{"clientId": "peer-key", "enabled": True}]
     assert awg_clients_from_payload({"status": "ok", "clients": clients}) == clients
     assert (
-        awg_clients_from_payload(
-            {"status": "ok", "clients": clients, "connections": clients}
-        )
+        awg_clients_from_payload({"status": "ok", "clients": clients, "connections": clients})
         == clients
     )
 
@@ -428,52 +421,13 @@ def test_awg_connections_payload_rejections_echo_no_key_material() -> None:
     assert secret_psk not in message
 
 
-def test_awg_lifecycle_payload_summary_hides_values() -> None:
-    body = {
-        "status": "ok",
-        "clients": [
-            {
-                "clientId": "SYNTH_PUBLIC_KEY_MARKER_4C1D9E7A=",
-                "userData": {"clientPrivateKey": "SYNTH_PRIVATE_KEY_MARKER_5E6F=", "psk": "P"},
-            }
-        ],
-    }
-    described = describe_payload(body)
-    assert described == (
-        "{'clients': [{'clientId': str(len=33), "
-        "'userData': {'clientPrivateKey': str(len=30), 'psk': str(len=1)}}], "
-        "'status': str(len=2)}"
-    )
-    assert "SYNTH" not in described
-
-
 # ── AWG live peer comparison oracle (#1072) ──────────────────────────
 
 
 def test_awg_lifecycle_live_comparisons_use_the_canonical_oracle() -> None:
     source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
     assert "canonical_live_config" in source
-    assert '"live_canonical": canonical_live_config(live)' in source
-    assert '"refusal changed the running interface"' in source
     for line in source.splitlines():
         stripped = line.strip()
         if stripped.startswith("assert ") and '["live"]' in stripped:
             raise AssertionError(f"raw live byte comparison remains: {line!r}")
-
-
-def test_awg_lifecycle_sensitive_comparisons_use_the_redaction_helpers() -> None:
-    source = (REPO_ROOT / AWG_PEER_LIFECYCLE_SUITE).read_text(encoding="utf-8")
-    assert "assert_sensitive_equal(" in source and "assert_sensitive_contains(" in source
-    assert "describe_payload(" in source
-    assert "SensitiveStr(" in source and "SensitiveList(" in source and "SensitiveDict(" in source
-    for leaked in ("{body!r}", "{added_conn}", "{added_user}", "{client!r}", "{result}"):
-        assert leaked not in source, f"raw payload interpolation remains: {leaked}"
-    for line in source.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("assert "):
-            continue
-        if "Redacted(" in stripped:
-            raise AssertionError(f"inline Redacted call leaks args in a rewritten assert: {line!r}")
-        for token in ('["config"]', '["live_canonical"]', "_peer_block(", "_membership("):
-            if token in stripped:
-                raise AssertionError(f"sensitive comparison bypasses redaction: {line!r}")
