@@ -192,6 +192,10 @@ func (m *mockProtocolManager) GetClientConfig(ctx context.Context, server *model
 type testMockSSHClient struct {
 	serverID          *int64
 	cmdFunc           func(ctx context.Context, cmd string) (string, string, int, error)
+	sudoCmdFunc       func(ctx context.Context, cmd string) (string, string, int, error)
+	commandMu         sync.Mutex
+	runCommands       []string
+	sudoCommands      []string
 	downloadFn        func(ctx context.Context, path string) ([]byte, error)
 	uploadFn          func(ctx context.Context, path string, content []byte) error
 	fileExistsFn      func(ctx context.Context, path string) (bool, error)
@@ -217,7 +221,40 @@ func awgPublishedPortMap(conf []byte) string {
 	return "{}"
 }
 
+// RunCommand executes on the unprivileged login-shell lane and records the
+// command there, so a fixture can tell which lane production actually chose.
 func (m *testMockSSHClient) RunCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	m.recordCommand(false, cmd)
+	return m.executeCommand(ctx, cmd)
+}
+
+// recordCommand keeps the two lanes apart. A test that only sets cmdFunc still
+// serves both lanes through executeCommand, but any fixture that sets
+// sudoCmdFunc gets a strict split and can assert the actual selection.
+func (m *testMockSSHClient) recordCommand(sudo bool, cmd string) {
+	m.commandMu.Lock()
+	defer m.commandMu.Unlock()
+	if sudo {
+		m.sudoCommands = append(m.sudoCommands, cmd)
+		return
+	}
+	m.runCommands = append(m.runCommands, cmd)
+}
+
+func (m *testMockSSHClient) clearRecordedCommands() {
+	m.commandMu.Lock()
+	defer m.commandMu.Unlock()
+	m.runCommands = nil
+	m.sudoCommands = nil
+}
+
+func (m *testMockSSHClient) recordedCommands() (run, sudo []string) {
+	m.commandMu.Lock()
+	defer m.commandMu.Unlock()
+	return append([]string(nil), m.runCommands...), append([]string(nil), m.sudoCommands...)
+}
+
+func (m *testMockSSHClient) executeCommand(ctx context.Context, cmd string) (string, string, int, error) {
 	if m.cmdFunc != nil {
 		out, errOut, code, err := m.cmdFunc(ctx, cmd)
 		if strings.Contains(cmd, "docker inspect") && out == "" && errOut == "" && code == 0 && err == nil {
@@ -451,7 +488,11 @@ func (m *testMockSSHClient) RunSudoScript(ctx context.Context, script string) (s
 }
 
 func (m *testMockSSHClient) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
-	return m.RunCommand(ctx, cmd)
+	m.recordCommand(true, cmd)
+	if m.sudoCmdFunc != nil {
+		return m.sudoCmdFunc(ctx, cmd)
+	}
+	return m.executeCommand(ctx, cmd)
 }
 
 func (m *testMockSSHClient) UploadFile(ctx context.Context, remotePath string, content []byte, mode os.FileMode) error {

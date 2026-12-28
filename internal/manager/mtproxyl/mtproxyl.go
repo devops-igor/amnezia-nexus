@@ -395,29 +395,26 @@ func (m *MTProxyLManager) EditClient(ctx context.Context, server *models.Server,
 	return nil
 }
 
-// GetServerStatus queries `mtproxyl status --json` and secrets count.
-func (m *MTProxyLManager) GetServerStatus(ctx context.Context, server *models.Server) (map[string]any, error) {
-	client, err := m.getSSHClient(ctx, server)
-	if err != nil {
-		return nil, err
-	}
-
-	// 1. Check if MTProxyL binary exists
+// telemtBinaryPresent answers the managed-CLI presence lookup. Only an exact
+// settled "not_found" or "found" is an answer; empty or unrecognized output is
+// an error so the status caller reports the protocol unknown instead of absent.
+func (m *MTProxyLManager) telemtBinaryPresent(ctx context.Context, client ssh.SSHClient) (bool, error) {
 	outBin, errOutBin, codeBin, errBin := client.RunCommand(ctx, fmt.Sprintf("test -f %s && echo found || echo not_found", DefaultCLIPath))
 	if errBin != nil || codeBin != 0 {
-		return nil, fmt.Errorf("failed to check mtproxyl binary (code %d): %s, %w", codeBin, errOutBin, errBin)
+		return false, fmt.Errorf("failed to check mtproxyl binary (code %d): %s, %w", codeBin, errOutBin, errBin)
 	}
-
-	trimmedBin := strings.TrimSpace(outBin)
-	if strings.Contains(trimmedBin, "not_found") || !strings.Contains(trimmedBin, "found") {
-		return map[string]any{
-			"protocol":          "telemt",
-			"container_exists":  false,
-			"container_running": false,
-		}, nil
+	switch strings.TrimSpace(outBin) {
+	case "not_found":
+		return false, nil
+	case "found":
+		return true, nil
+	default:
+		return false, errors.New("unrecognized mtproxyl binary lookup result")
 	}
+}
 
-	// 2. Query status JSON from CLI
+// queryMTProxyLStatus reads and decodes `mtproxyl status --json`.
+func queryMTProxyLStatus(ctx context.Context, client ssh.SSHClient) (map[string]any, error) {
 	out, errOut, code, err := client.RunCommand(ctx, fmt.Sprintf("%s status --json", DefaultCLIPath))
 	if err != nil || code != 0 {
 		return nil, fmt.Errorf("mtproxyl status failed (code %d): %s, %w", code, errOut, err)
@@ -431,6 +428,34 @@ func (m *MTProxyLManager) GetServerStatus(ctx context.Context, server *models.Se
 	var statusData map[string]any
 	if err := json.Unmarshal([]byte(trimmedOut), &statusData); err != nil {
 		return nil, fmt.Errorf("failed to parse mtproxyl status JSON (%s): %w", trimmedOut, err)
+	}
+	return statusData, nil
+}
+
+// GetServerStatus queries `mtproxyl status --json` and secrets count.
+func (m *MTProxyLManager) GetServerStatus(ctx context.Context, server *models.Server) (map[string]any, error) {
+	client, err := m.getSSHClient(ctx, server)
+	if err != nil {
+		return nil, err
+	}
+
+	// 1. Check if MTProxyL binary exists
+	found, err := m.telemtBinaryPresent(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return map[string]any{
+			"protocol":          "telemt",
+			"container_exists":  false,
+			"container_running": false,
+		}, nil
+	}
+
+	// 2. Query status JSON from CLI
+	statusData, err := queryMTProxyLStatus(ctx, client)
+	if err != nil {
+		return nil, err
 	}
 
 	isRunning := statusData["status"] == "running"
