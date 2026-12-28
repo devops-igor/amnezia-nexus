@@ -192,8 +192,11 @@ func (h *Handlers) writeServerStatsError(w http.ResponseWriter, serverID int64, 
 			h.serverNotMeasured(w)
 			return
 		case serverStatsFailureHostKey:
-			// A host identity mismatch retires any predecessor sample so the old
-			// host's telemetry cannot be served as stale for the new identity.
+			// The shared passive worker already retired the retained sample of
+			// its own generation, so this is idempotent for a passive refusal;
+			// it stays the trigger only for an explicit live measurement, which
+			// no shared worker owns. A host identity mismatch must never leave a
+			// predecessor sample available as stale for the new identity.
 			h.retireServerStatsIfGeneration(serverID, observed)
 			h.writeServerStatsUnavailable(w, http.StatusBadRequest, "connection_failed", "SSH connection failed")
 			return

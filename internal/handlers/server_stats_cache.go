@@ -21,9 +21,12 @@ package handlers
 // A failed or timed-out refresh never publishes a sample. If an earlier complete
 // sample is retained it is served explicitly as stale with its original
 // measured_at, age_seconds and ttl_seconds; with nothing retained the response
-// reports unavailable rather than a fabricated sample. An explicit live refresh
-// bypasses this cache in both directions: it neither reads a retained answer
-// nor overwrites one.
+// reports unavailable rather than a fabricated sample. A hard refusal (provider
+// absence or host-key mismatch) retires that retained sample when the shared
+// refresh worker completes, whether or not any request is still waiting for the
+// outcome; retirement drops only the sample and keeps the scope's authority. An
+// explicit live refresh bypasses this cache in both directions: it neither
+// reads a retained answer nor overwrites one.
 //
 // IDENTITY AND INVALIDATION: the cache is keyed by server row, and its scope
 // records the host/port/user identity that produced the answer plus three
@@ -368,6 +371,18 @@ func (c *serverStatsCache) fenceLocked(scope *serverStatsScope) {
 	scope.identity = serverStatsHostIdentity{}
 }
 
+// retireSampleLocked removes the retained sample of one scope without touching
+// its authority: the incarnation and ownership epoch stay current, so a waiter
+// handling the same refusal still belongs to the authority, while the content
+// generation advances, so an older observation cannot retire a later sample.
+// The caller holds c.mu.
+func (c *serverStatsCache) retireSampleLocked(serverID int64, now time.Time) {
+	scope := c.scopes[serverID]
+	scope.generation = c.nextGenerationLocked()
+	scope.lastUsed = now
+	delete(c.entries, serverID)
+}
+
 // retireLocked advances the scope generations and removes the retained entry.
 // The caller holds c.mu.
 func (c *serverStatsCache) retireLocked(serverID int64, now time.Time) {
@@ -490,19 +505,22 @@ func (c *serverStatsCache) refresh(ctx context.Context, serverID int64, identity
 	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeout)
 	defer cancel()
 	if err := c.acquire(fetchCtx); err != nil {
-		return c.recordFailure(serverID, identity, epoch, &serverStatsFetchError{
+		// A collect failure never retires the retained sample, so it needs no
+		// starting content generation.
+		return c.recordFailure(serverID, identity, epoch, 0, &serverStatsFetchError{
 			kind: serverStatsFailureCollect,
 			err:  err,
 		})
 	}
 	defer c.release()
-	if !c.authorityCurrent(serverID, identity, epoch) {
+	generation, ok := c.authorityGeneration(serverID, identity, epoch)
+	if !ok {
 		return serverStatsRefreshOutcome{err: errServerStatsInvalidated}
 	}
 
 	sample, err := fetch(fetchCtx)
 	if err != nil {
-		return c.recordFailure(serverID, identity, epoch, asServerStatsFetchError(err))
+		return c.recordFailure(serverID, identity, epoch, generation, asServerStatsFetchError(err))
 	}
 	return c.publish(serverID, identity, epoch, sample)
 }
@@ -547,23 +565,31 @@ func (c *serverStatsCache) publish(serverID int64, identity serverStatsHostIdent
 	return serverStatsRefreshOutcome{read: c.readFromSnapshot(snapshot, false, capturedAt)}
 }
 
-func (c *serverStatsCache) recordFailure(serverID int64, identity serverStatsHostIdentity, epoch uint64, fetchErr *serverStatsFetchError) serverStatsRefreshOutcome {
+// recordFailure ends one shared worker run that could not produce a sample.
+// generation is the content generation the worker started from: a hard refusal
+// retires the retained sample only while that generation is still current, so
+// a successor sample published in between is never cleared. The shared worker
+// owns this retirement, so it happens whether or not an HTTP waiter survives to
+// consume the refusal; the refusal keeps its own classification for waiters.
+func (c *serverStatsCache) recordFailure(serverID int64, identity serverStatsHostIdentity, epoch, generation uint64, fetchErr *serverStatsFetchError) serverStatsRefreshOutcome {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if !c.scopeMatchesLocked(serverID, identity, epoch) {
-		c.mu.Unlock()
 		return serverStatsRefreshOutcome{err: errServerStatsInvalidated}
 	}
+	now := c.now()
+	scope := c.scopes[serverID]
 	if fetchErr.clearsRetained() {
-		c.mu.Unlock()
+		if scope.generation == generation {
+			c.retireSampleLocked(serverID, now)
+		}
 		return serverStatsRefreshOutcome{err: fetchErr}
 	}
 	var snap *serverStatsSnapshot
 	if entry := c.entries[serverID]; entry != nil && entry.snapshot != nil {
 		snap = entry.snapshot
 	}
-	now := c.now()
-	c.scopes[serverID].lastUsed = now
-	c.mu.Unlock()
+	scope.lastUsed = now
 	if snap != nil {
 		return serverStatsRefreshOutcome{read: c.readFromSnapshot(snap, true, now)}
 	}
@@ -571,9 +597,19 @@ func (c *serverStatsCache) recordFailure(serverID int64, identity serverStatsHos
 }
 
 func (c *serverStatsCache) authorityCurrent(serverID int64, identity serverStatsHostIdentity, epoch uint64) bool {
+	_, ok := c.authorityGeneration(serverID, identity, epoch)
+	return ok
+}
+
+// authorityGeneration reports the scope's current content generation while the
+// scope still belongs to this worker's identity and ownership epoch.
+func (c *serverStatsCache) authorityGeneration(serverID int64, identity serverStatsHostIdentity, epoch uint64) (uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.scopeMatchesLocked(serverID, identity, epoch)
+	if !c.scopeMatchesLocked(serverID, identity, epoch) {
+		return 0, false
+	}
+	return c.scopes[serverID].generation, true
 }
 
 func (c *serverStatsCache) scopeMatchesLocked(serverID int64, identity serverStatsHostIdentity, epoch uint64) bool {
