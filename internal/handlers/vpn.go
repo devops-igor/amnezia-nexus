@@ -39,6 +39,7 @@ func (h *Handlers) VPNStatusHandler(w http.ResponseWriter, r *http.Request) {
 			ActiveEngine:       "none",
 			ReturnRouteOwner:   "none",
 			ListenerRunning:    false,
+			ListenerState:      vpn.ListenerStateUnavailable,
 			EngineRunning:      false,
 			ActiveTunnels:      0,
 			ConnectedSessions:  0,

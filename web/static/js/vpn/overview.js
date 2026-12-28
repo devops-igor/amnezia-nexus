@@ -162,7 +162,7 @@ function vpnRenderSignals(status) {
 // instead of rendering an empty line.
 function vpnRenderConfiguration(status, cfg) {
     const config = (cfg && typeof cfg === 'object') ? cfg : {};
-    vpnSetListenerBadge(!!(status && status.listener_running));
+    vpnSetListenerBadge(vpnListenerState(status));
 
     vpnConfiguredPublicEndpoint = config.public_endpoint ? String(config.public_endpoint).trim() : '';
     const epElem = document.getElementById('vpn-public-endpoint');

@@ -1,7 +1,9 @@
 package vpn
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,4 +323,122 @@ func TestSharedViewerStatusOnlyRepeatedWindowsDoNotDuplicateOrFabricate(t *testi
 	}(); err != nil {
 		t.Fatalf("second-incident SharedStatus: %v", err)
 	}
+}
+
+// configureViewerRoutePressureHook reinstalls the route-pressure fixture's
+// viewer sample controls with a status hook, keeping its fake clock and window.
+func configureViewerRoutePressureHook(svc *Service, clock *viewerTestClock, hook func(context.Context) error) {
+	svc.ConfigureViewerSamplesForTest(ViewerSampleTestControls{
+		Now:            clock.Now,
+		Window:         viewerSampleWindow,
+		RequestTimeout: 2 * time.Second,
+		StatusHook:     hook,
+	})
+}
+
+// An expired status build has already consumed the route-pressure delta when
+// its sample stops being deliverable. The next delivered status response must
+// still report that incident instead of dropping it.
+func TestSharedViewerExpiredStatusBuildKeepsRoutePressure(t *testing.T) {
+	t.Run("rebuild_after_floor", func(t *testing.T) {
+		svc, clock, fwd := newViewerRoutePressureFixture(t)
+		var calls atomic.Int32
+		configureViewerRoutePressureHook(svc, clock, func(context.Context) error {
+			if calls.Add(1) == 1 {
+				// The sample expires while its status build is in flight and the
+				// forwarder sampling floor passes before the retry inspects.
+				clock.Advance(viewerSampleWindow + time.Second)
+				time.Sleep(250 * time.Millisecond)
+			}
+			return nil
+		})
+		triggerViewerRouteQueueDrop(t, fwd)
+
+		status, meta, err := svc.SharedStatus(t.Context())
+		if err != nil {
+			t.Fatalf("SharedStatus: %v", err)
+		}
+		assertRoutePressureCounts(t, status, 1, 1, 1)
+		if meta.Version < 2 {
+			t.Fatalf("expired first build was delivered as version %d; want a fresh version", meta.Version)
+		}
+		if builds, _ := svc.ViewerSampleBuildCountsForTest(); builds != 2 {
+			t.Fatalf("status builds = %d, want 2 (expired build + delivered rebuild)", builds)
+		}
+	})
+
+	t.Run("rebuild_within_floor_no_double_count", func(t *testing.T) {
+		svc, clock, fwd := newViewerRoutePressureFixture(t)
+		var calls atomic.Int32
+		configureViewerRoutePressureHook(svc, clock, func(context.Context) error {
+			if calls.Add(1) == 1 {
+				clock.Advance(viewerSampleWindow + time.Second)
+			}
+			return nil
+		})
+		triggerViewerRouteQueueDrop(t, fwd)
+
+		status, _, err := svc.SharedStatus(t.Context())
+		if err != nil {
+			t.Fatalf("SharedStatus: %v", err)
+		}
+		// The retry inspects inside the forwarder sampling floor and re-reads the
+		// same window; the carried observation is reported once, not doubled.
+		assertRoutePressureCounts(t, status, 1, 1, 1)
+	})
+}
+
+// A status build superseded before delivery (the sample is retired while the
+// build is in flight) consumed the pressure delta too; the next delivered
+// response must carry it.
+func TestSharedViewerSupersededStatusBuildKeepsRoutePressure(t *testing.T) {
+	svc, clock, fwd := newViewerRoutePressureFixture(t)
+	var calls atomic.Int32
+	configureViewerRoutePressureHook(svc, clock, func(context.Context) error {
+		if calls.Add(1) == 1 {
+			// A lifecycle/sample invalidation retires the sample mid-build; the
+			// forwarder sampling floor passes before the retry inspects.
+			svc.invalidateViewerSamples()
+			time.Sleep(250 * time.Millisecond)
+		}
+		return nil
+	})
+	triggerViewerRouteQueueDrop(t, fwd)
+
+	status, _, err := svc.SharedStatus(t.Context())
+	if err != nil {
+		t.Fatalf("SharedStatus: %v", err)
+	}
+	assertRoutePressureCounts(t, status, 1, 1, 1)
+	if builds, _ := svc.ViewerSampleBuildCountsForTest(); builds != 2 {
+		t.Fatalf("status builds = %d, want 2 (superseded build + delivered rebuild)", builds)
+	}
+}
+
+// A failed status build consumed the pressure delta before returning its error.
+// The recovered build after the failed sample expires must still report it.
+func TestSharedViewerFailedStatusBuildKeepsRoutePressure(t *testing.T) {
+	svc, clock, fwd := newViewerRoutePressureFixture(t)
+	var calls atomic.Int32
+	configureViewerRoutePressureHook(svc, clock, func(context.Context) error {
+		if calls.Add(1) == 1 {
+			return errors.New("simulated shared status build failure")
+		}
+		return nil
+	})
+	triggerViewerRouteQueueDrop(t, fwd)
+
+	if _, _, err := svc.SharedStatus(t.Context()); err == nil {
+		t.Fatal("first status build unexpectedly succeeded")
+	}
+	// Expire the failed sample and let the forwarder floor pass: the retry's
+	// fresh inspection reports no new drops, so only the carried observation can
+	// still report the incident the failed build consumed.
+	clock.Advance(viewerSampleWindow + time.Second)
+	time.Sleep(250 * time.Millisecond)
+	status, _, err := svc.SharedStatus(t.Context())
+	if err != nil {
+		t.Fatalf("recovered SharedStatus: %v", err)
+	}
+	assertRoutePressureCounts(t, status, 1, 1, 1)
 }

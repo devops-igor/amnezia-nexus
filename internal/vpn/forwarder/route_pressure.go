@@ -43,6 +43,11 @@ type routePressureWindow struct {
 	stallsDelta  uint64
 	dropRatePPS  float64
 	elapsedSec   float64
+	// seq counts accepted samples so a caller that defers delivery of an
+	// observation can tell a repeat of a window it already folded from a
+	// window it has never seen. A repeat inside the sampling floor keeps the
+	// previous value; every accepted (or priming) sample advances it.
+	seq uint64
 }
 
 // pressureSnapshot is one route's recent-change view of its lifetime counters.
@@ -67,6 +72,16 @@ type pressureSnapshot struct {
 //   - a counter that DECREASED (a route generation replaced under the same
 //     peer key) contributes no new loss this window.
 func (w *routePressureWindow) sample(now time.Time, drops, writeErrors, writeStalls uint64) pressureSnapshot {
+	snap, _ := w.sampleWithSeq(now, drops, writeErrors, writeStalls)
+	return snap
+}
+
+// sampleWithSeq is sample plus the sequence number of the accepted sample the
+// returned deltas belong to: a floor repeat returns the previous sequence
+// unchanged (the same observation again), a new accepted sample advances it.
+// Callers that hold an observation until delivery use the sequence to tell
+// "the same window reported twice" from "a window not yet reported".
+func (w *routePressureWindow) sampleWithSeq(now time.Time, drops, writeErrors, writeStalls uint64) (pressureSnapshot, uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -76,7 +91,8 @@ func (w *routePressureWindow) sample(now time.Time, drops, writeErrors, writeSta
 		w.lastSampleAt = now
 		w.dropsDelta, w.errorsDelta, w.stallsDelta = 0, 0, 0
 		w.dropRatePPS, w.elapsedSec = 0, 0
-		return pressureSnapshot{}
+		w.seq++
+		return pressureSnapshot{}, w.seq
 	}
 
 	if now.Sub(w.lastSampleAt) < routePressureSampleInterval {
@@ -86,7 +102,7 @@ func (w *routePressureWindow) sample(now time.Time, drops, writeErrors, writeSta
 			WriteStallsRecent:    w.stallsDelta,
 			DropRatePPS:          w.dropRatePPS,
 			ElapsedSec:           w.elapsedSec,
-		}
+		}, w.seq
 	}
 
 	elapsedSec := now.Sub(w.lastSampleAt).Seconds()
@@ -114,6 +130,7 @@ func (w *routePressureWindow) sample(now time.Time, drops, writeErrors, writeSta
 	}
 	w.dropRatePPS = dropRate
 	w.elapsedSec = elapsedSec
+	w.seq++
 
 	return pressureSnapshot{
 		QueueFullDropsRecent: w.dropsDelta,
@@ -121,5 +138,5 @@ func (w *routePressureWindow) sample(now time.Time, drops, writeErrors, writeSta
 		WriteStallsRecent:    w.stallsDelta,
 		DropRatePPS:          dropRate,
 		ElapsedSec:           elapsedSec,
-	}
+	}, w.seq
 }

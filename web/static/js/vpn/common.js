@@ -62,15 +62,41 @@ function vpnStatusLabel(status) {
     }
 }
 
-function vpnSetListenerBadge(running) {
+// vpnListenerState classifies the listener evidence a status payload carries.
+// The server sends listener_state: 'running' when engine telemetry confirms the
+// listener is up, 'stopped' when it confirms it is down, and 'unavailable' when
+// the state could not be observed at all (a failed or timed-out status sample,
+// or a running service whose engine handle is absent). A payload without the
+// explicit state keeps the legacy boolean contract. Every surface derives its
+// listener label and severity from this one classification so an unavailable
+// observation is never presented as a confirmed stopped listener.
+function vpnListenerState(status) {
+    if (!status || typeof status !== 'object') return 'unavailable';
+    switch (status.listener_state) {
+        case 'running':
+        case 'stopped':
+        case 'unavailable':
+            return status.listener_state;
+        default:
+            return status.listener_running === true ? 'running' : 'stopped';
+    }
+}
+
+function vpnSetListenerBadge(state) {
     const badge = document.getElementById('vpn-listener-badge');
     if (!badge) return;
-    badge.className = 'badge ' + (running ? 'badge-success' : 'badge-secondary');
+    const resolved = (state === true || state === 'running') ? 'running'
+        : (state === false || state === 'stopped') ? 'stopped'
+            : 'unavailable';
+    badge.className = 'badge ' + (resolved === 'running' ? 'badge-success' : 'badge-secondary');
     badge.textContent = '';
     const dot = document.createElement('span');
     dot.className = 'badge-dot';
     badge.appendChild(dot);
-    badge.appendChild(document.createTextNode(' ' + (running ? _('vpn_running') : _('vpn_stopped'))));
+    const label = resolved === 'running' ? _('vpn_running')
+        : resolved === 'stopped' ? _('vpn_stopped')
+            : _('vpn_listener_unavailable');
+    badge.appendChild(document.createTextNode(' ' + label));
 }
 
 // vpnSignalMeasured reports whether a numeric value is an actual measurement.
@@ -304,6 +330,7 @@ if (typeof window !== 'undefined') {
     window.vpnFormatApiError = vpnFormatApiError;
     window.vpnStatusBadgeClass = vpnStatusBadgeClass;
     window.vpnStatusLabel = vpnStatusLabel;
+    window.vpnListenerState = vpnListenerState;
     window.vpnSetListenerBadge = vpnSetListenerBadge;
     window.vpnSignalMeasured = vpnSignalMeasured;
     window.vpnFormatHealthBps = vpnFormatHealthBps;

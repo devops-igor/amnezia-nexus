@@ -439,6 +439,15 @@ type RouteInfo struct {
 	LastTrafficAgeSec int64           `json:"last_traffic_age_sec"`
 	Traffic           TrafficSnapshot `json:"traffic"`
 	HasPressure       bool            `json:"has_pressure"`
+
+	// PressureSampleSeq identifies the route-pressure sample window
+	// Stats.QueueFullDropsRecent and the other *Recent fields report: a read
+	// inside the sampling floor repeats the previous window and returns the
+	// same sequence. PressureElapsedSec is that window's length. Both are
+	// out-of-band metadata for callers that hold an observation across
+	// delivery; they are never serialized.
+	PressureSampleSeq  uint64  `json:"-"`
+	PressureElapsedSec float64 `json:"-"`
 }
 
 // InspectRoutes returns a point-in-time inventory of all currently registered routes.
@@ -507,7 +516,7 @@ func (f *Forwarder) InspectRoutes() []RouteInfo {
 	routes := make([]RouteInfo, 0, len(raw))
 	for _, item := range raw {
 		p95 := item.latencies.p95()
-		recent := item.route.pressure.sample(now, item.queueFullDrops, item.writes.Errors, item.writes.Stalls)
+		recent, pressureSeq := item.route.pressure.sampleWithSeq(now, item.queueFullDrops, item.writes.Errors, item.writes.Stalls)
 		stats := RouteQueueStats{
 			Occupancy:            item.occupancy,
 			Capacity:             item.capacity,
@@ -536,18 +545,20 @@ func (f *Forwarder) InspectRoutes() []RouteInfo {
 			stats.WriteStallsRecent > 0
 
 		routes = append(routes, RouteInfo{
-			PeerKey:           item.peerKey,
-			AssignedIP:        item.assignedIP,
-			SessionID:         item.sessionID,
-			ConnectionID:      item.connectionID,
-			BackendTunnelID:   item.backendTunnelID,
-			HasReturnPath:     item.hasReturnPath,
-			ReturnPathClosed:  item.returnPathClosed,
-			Stats:             stats,
-			SessionAgeSec:     int64(now.Sub(item.createdAt) / time.Second),
-			LastTrafficAgeSec: item.route.traffic.lastTrafficAge(now),
-			Traffic:           item.route.traffic.snapshot(now),
-			HasPressure:       hasPressure,
+			PeerKey:            item.peerKey,
+			AssignedIP:         item.assignedIP,
+			SessionID:          item.sessionID,
+			ConnectionID:       item.connectionID,
+			BackendTunnelID:    item.backendTunnelID,
+			HasReturnPath:      item.hasReturnPath,
+			ReturnPathClosed:   item.returnPathClosed,
+			Stats:              stats,
+			SessionAgeSec:      int64(now.Sub(item.createdAt) / time.Second),
+			LastTrafficAgeSec:  item.route.traffic.lastTrafficAge(now),
+			Traffic:            item.route.traffic.snapshot(now),
+			HasPressure:        hasPressure,
+			PressureSampleSeq:  pressureSeq,
+			PressureElapsedSec: recent.ElapsedSec,
 		})
 	}
 	return routes

@@ -609,7 +609,10 @@ function vpnRenderTechDiagnosticCards(status, context) {
     // Engine & Route Integrity
     const dEngine = document.getElementById('vpn-diag-engine-status');
     if (dEngine) {
-        const awgState = status.listener_running ? (_('vpn_diag_state_active') || 'active') : (_('vpn_diag_state_stopped') || 'stopped');
+        const listenerState = vpnListenerState(status);
+        const awgState = listenerState === 'running' ? (_('vpn_diag_state_active') || 'active')
+            : listenerState === 'stopped' ? (_('vpn_diag_state_stopped') || 'stopped')
+                : (_('vpn_diag_state_unavailable') || 'unavailable');
         const vt = status.virtual_tun || {};
         const vtUp = vt.upstream_to_nexus || {};
         const vtNexus = vt.nexus_to_upstream || {};
@@ -638,11 +641,11 @@ function vpnRenderTechDiagnosticCards(status, context) {
         }
 
         dEngine.textContent = 'amneziawg-go (' + awgState + ') \u2022 VirtualTUN: ' + vtStatus;
-        if (!status.listener_running || isVtDegraded) {
+        if (listenerState === 'stopped' || isVtDegraded) {
             dEngine.style.color = 'var(--danger)';
         } else if (isVtWarning) {
             dEngine.style.color = 'var(--warning)';
-        } else if (vt.available === false || vtStatus === (_('vpn_diag_loss_unavailable') || 'Unavailable')) {
+        } else if (listenerState === 'unavailable' || vt.available === false || vtStatus === (_('vpn_diag_loss_unavailable') || 'Unavailable')) {
             dEngine.style.color = 'var(--text-muted)';
         } else {
             dEngine.style.color = 'var(--success)';

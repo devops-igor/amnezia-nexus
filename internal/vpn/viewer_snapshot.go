@@ -41,9 +41,11 @@ const (
 	// viewers. It is deliberately shorter than the five-second poll cadence so
 	// a viewer can never read a sample older than one poll interval.
 	viewerSampleWindow = 2 * time.Second
-	// viewerSampleRequestTimeout bounds how long one request waits for another
-	// request's build. A slow build returns an honest error instead of wedging
-	// the handler; the build may still finish and serve later viewers.
+	// viewerSampleRequestTimeout bounds one request's share of the shared
+	// sample: both the initial acquisition that creates the sample and waiting
+	// for another request's in-flight build. A slow first capture returns an
+	// honest error instead of wedging the handler; the build may still finish
+	// and serve later viewers.
 	viewerSampleRequestTimeout = time.Second
 	// viewerSampleBuildTimeout bounds a detached build so a stuck dependency
 	// cannot retain the build goroutine indefinitely.
@@ -93,6 +95,11 @@ type viewerSample struct {
 	expiresAt  time.Time
 	seed       viewerSampleSeed
 
+	// statusPendingID is the undelivered route-pressure observation id this
+	// sample's status part folded in. Delivering that status clears the
+	// pending observation; abandoning the sample keeps it for the next build.
+	statusPendingID uint64
+
 	status   viewerSamplePart[*Status]
 	sessions viewerSamplePart[[]models.EnrichedVPNSession]
 }
@@ -125,6 +132,15 @@ type viewerSampleCache struct {
 	sample   *viewerSample
 	creating *viewerSampleCreation
 	seq      uint64
+
+	// routePressureMu guards the undelivered route-pressure carry-over. It is
+	// separate from mu so a status build can hold it across InspectRoutes
+	// (Service.mu -> forwarder locks) without blocking sample lookup. Lock
+	// order: routePressureMu -> Service.mu -> forwarder locks. No path holds
+	// Service.mu or mu while taking routePressureMu.
+	routePressureMu sync.Mutex
+	pendingRoutes   *viewerPendingRoutePressure
+	pendingSeq      uint64
 
 	now            func() time.Time
 	window         time.Duration
@@ -179,6 +195,9 @@ func (s *Service) ConfigureViewerSamplesForTest(c ViewerSampleTestControls) {
 	cache.epoch++
 	cache.sample = nil
 	cache.creating = nil
+	cache.routePressureMu.Lock()
+	cache.pendingRoutes = nil
+	cache.routePressureMu.Unlock()
 	cache.now = c.Now
 	cache.window = c.Window
 	cache.requestTimeout = c.RequestTimeout
@@ -406,7 +425,7 @@ func (s *Service) buildStatusSample(
 // version carrying the observed cohort and the requester retries against it —
 // never serving the old session count/table beside the new route inventory.
 func (s *Service) buildSharedStatusSample(ctx context.Context, sample *viewerSample) (*Status, error) {
-	seed, routes, coherent := s.observeViewerStatus(&sample.seed)
+	seed, routes, coherent := s.observeSharedStatusRoutes(sample)
 	if !coherent {
 		s.replaceStaleViewerSample(sample, seed)
 		return nil, errViewerSampleSuperseded
@@ -437,7 +456,7 @@ func (s *Service) SharedStatus(ctx context.Context) (*Status, ViewerSampleMeta, 
 	}
 	return fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) (*Status, error) {
 		return sample.getStatus(reqCtx, s)
-	})
+	}, s.markViewerStatusDelivered)
 }
 
 // SharedSessions returns the shared versioned live-session enrichment for the
@@ -453,13 +472,14 @@ func (s *Service) SharedSessions(ctx context.Context) ([]models.EnrichedVPNSessi
 	}
 	return fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) ([]models.EnrichedVPNSession, error) {
 		return sample.getSessions(reqCtx, s)
-	})
+	}, nil)
 }
 
 func fetchSharedViewerSample[T any](
 	s *Service,
 	ctx context.Context,
 	get func(context.Context, *viewerSample) (T, error),
+	onDelivered func(*viewerSample),
 ) (T, ViewerSampleMeta, error) {
 	var zero T
 	reqCtx, cancel := s.viewerSampleRequestContext(ctx)
@@ -480,6 +500,9 @@ func fetchSharedViewerSample[T any](
 			if err != nil {
 				return zero, meta, err
 			}
+			if onDelivered != nil {
+				onDelivered(sample)
+			}
 			return value, meta, nil
 		}
 		if reqCtx.Err() != nil {
@@ -497,18 +520,25 @@ func (s *Service) acquireViewerSample(ctx context.Context) (*viewerSample, error
 		cache.mu.Unlock()
 		return sample, nil
 	}
-	if creating := cache.pendingCreationLocked(gen); creating != nil {
-		cache.mu.Unlock()
-		return waitViewerSampleCreation(ctx, creating)
+	creating := cache.pendingCreationLocked(gen)
+	started := false
+	if creating == nil {
+		creating = &viewerSampleCreation{
+			generation: gen,
+			epoch:      cache.epoch,
+			done:       make(chan struct{}),
+		}
+		cache.creating = creating
+		started = true
 	}
-	creating := &viewerSampleCreation{
-		generation: gen,
-		epoch:      cache.epoch,
-		done:       make(chan struct{}),
-	}
-	cache.creating = creating
 	cache.mu.Unlock()
-	return s.finishViewerSampleCreation(creating, s.captureViewerSampleSeed())
+	if started {
+		s.startViewerSampleCreation(creating)
+	}
+	// Every caller — the request that admitted the creation included — waits
+	// for the sample under its own request context, exactly like waiting on
+	// another request's in-flight build.
+	return waitViewerSampleCreation(ctx, creating)
 }
 
 func (c *viewerSampleCache) validSampleLocked(gen diagGeneration, now time.Time) *viewerSample {
@@ -545,14 +575,44 @@ func waitViewerSampleCreation(ctx context.Context, creating *viewerSampleCreatio
 	}
 }
 
+// startViewerSampleCreation runs one sample creation on its own goroutine. The
+// admitting request does not perform the capture inline: it waits for the
+// result through waitViewerSampleCreation under the same request timeout as any
+// joiner, so the initial acquisition path is bounded by the request deadline
+// too. The creation finishes on its own and publishes the sample for later
+// viewers even when the admitting request has already returned, matching the
+// detached status/sessions build contract.
+func (s *Service) startViewerSampleCreation(creating *viewerSampleCreation) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				cache := &s.viewerSamples
+				cache.mu.Lock()
+				if cache.creating == creating {
+					cache.creating = nil
+				}
+				cache.mu.Unlock()
+				creating.sample = nil
+				creating.err = fmt.Errorf("vpn viewer sample creation panic: %v", r)
+			}
+			close(creating.done)
+		}()
+		sample, err := s.finishViewerSampleCreation(creating, s.captureViewerSampleSeed())
+		if err == nil {
+			creating.sample = sample
+		}
+	}()
+}
+
 func (s *Service) finishViewerSampleCreation(creating *viewerSampleCreation, seed viewerSampleSeed) (*viewerSample, error) {
 	sample, err := s.publishViewerSample(creating, seed)
 	if err != nil {
+		creating.sample = nil
 		creating.err = err
-		close(creating.done)
 		return nil, err
 	}
-	close(creating.done)
+	creating.err = nil
+	creating.sample = sample
 	return sample, nil
 }
 
@@ -747,6 +807,24 @@ func applyStatusLifetime(status *Status, startedAt time.Time) {
 	}
 }
 
+// listenerStateFor classifies the evidence the status observation has about
+// the VPN listener: a running service with an engine handle answers running or
+// stopped; a running service without one has no evidence and reports
+// unavailable; a stopped service has no listener running. This is the single
+// derivation every status consumer reads.
+func listenerStateFor(inputs diagnosticsInputs, running bool) string {
+	if !running {
+		return ListenerStateStopped
+	}
+	if inputs.ingressEngine == nil {
+		return ListenerStateUnavailable
+	}
+	if inputs.ingressEngine.Running() {
+		return ListenerStateRunning
+	}
+	return ListenerStateStopped
+}
+
 func applyStatusEngine(status *Status, inputs diagnosticsInputs, running bool) {
 	if running && inputs.ingressEngine != nil && inputs.ingressEngine.Running() {
 		status.EngineRunning = true
@@ -756,7 +834,8 @@ func applyStatusEngine(status *Status, inputs diagnosticsInputs, running bool) {
 		status.UpstreamActualPeers = syncStat.ActualPeers
 		status.PeerSync = &syncStat
 	}
-	status.ListenerRunning = status.EngineRunning
+	status.ListenerState = listenerStateFor(inputs, running)
+	status.ListenerRunning = status.ListenerState == ListenerStateRunning
 	if status.EngineRunning && inputs.forwarder != nil {
 		status.ReturnRouteOwner = inputs.forwarder.ReturnRouteOwner()
 	}

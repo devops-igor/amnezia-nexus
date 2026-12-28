@@ -32,6 +32,17 @@ import (
 // keys forwarder_route_queues by opaque peer fingerprints instead of raw keys.
 const VPNStatusSchemaVersion = 2
 
+// Listener lifecycle states reported by Status.ListenerState. A confirmed
+// listener observation is running or stopped; unavailable means the listener
+// state could not be observed at all (a failed or timed-out status build, or a
+// running service whose engine telemetry is absent). An unavailable observation
+// must never be presented as a confirmed stopped listener.
+const (
+	ListenerStateRunning     = "running"
+	ListenerStateStopped     = "stopped"
+	ListenerStateUnavailable = "unavailable"
+)
+
 // Status represents the overall runtime telemetry of the VPN endpoint and load balancing subsystem.
 type Status struct {
 	SchemaVersion              int    `json:"status_schema_version"`
@@ -41,6 +52,7 @@ type Status struct {
 	ListenPort                 int    `json:"listen_port"`
 	ReturnRouteOwner           string `json:"return_route_owner"`
 	ListenerRunning            bool   `json:"listener_running"`
+	ListenerState              string `json:"listener_state"`
 	ActiveTunnels              int    `json:"active_tunnels"`
 	ConnectedSessions          int    `json:"connected_sessions"`
 	RestartInvalidatedSessions int64  `json:"restart_invalidated_sessions"`
