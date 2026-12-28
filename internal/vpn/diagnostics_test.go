@@ -133,6 +133,14 @@ func buildTestIPv4Packet(srcIP, dstIP net.IP, length int) []byte {
 
 func newSingleOwnerFixture(t *testing.T) (*Service, *forwarder.Forwarder, *IngressEngine, *ingress.Resolver, *testSingleOwnerAdmission) {
 	t.Helper()
+	return newSingleOwnerFixtureWithPortalTUN(t, virtualtun.Config{Name: "test-portal", MTU: 1280, InboundCapacity: 2})
+}
+
+// newSingleOwnerFixtureWithPortalTUN is newSingleOwnerFixture with an explicit
+// portal VirtualTUN configuration, so a test can build its portal at the
+// production MTU (virtualtun.DefaultMTU) rather than the 1280-byte fixture MTU.
+func newSingleOwnerFixtureWithPortalTUN(t *testing.T, portalTUN virtualtun.Config) (*Service, *forwarder.Forwarder, *IngressEngine, *ingress.Resolver, *testSingleOwnerAdmission) {
+	t.Helper()
 
 	fwd, err := forwarder.NewForwarderWithLimits(nil, "10.100.0.0/16", 10, 100)
 	if err != nil {
@@ -170,11 +178,7 @@ func newSingleOwnerFixture(t *testing.T) (*Service, *forwarder.Forwarder, *Ingre
 	portal, err := clientawg.NewDeviceWithSuspendedReadsForTest(clientawg.Config{
 		PrivateKey: base64.StdEncoding.EncodeToString(key[:]),
 		PublicKey:  base64.StdEncoding.EncodeToString(pub),
-		TUN: virtualtun.Config{
-			Name:            "test-portal",
-			MTU:             1280,
-			InboundCapacity: 2,
-		},
+		TUN:        portalTUN,
 		Peers: []clientawg.Peer{
 			{
 				PublicKey: base64.StdEncoding.EncodeToString(peerPub),

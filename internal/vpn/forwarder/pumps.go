@@ -588,7 +588,7 @@ func (f *Forwarder) RouteBackendToClient(backendTunnelID int64, packet []byte, d
 	}
 
 	pktLen := int64(len(packet))
-	if len(packet) > MaxClientQueuePacketBytes {
+	if backendReturnRejectedForSize(packet) {
 		f.recordOversizedReturn(&f.oversizedBackendReturns, len(packet))
 		returnEvidence.recordReturnRefused(FlowReturnOversized)
 		return ErrPacketTooLarge
