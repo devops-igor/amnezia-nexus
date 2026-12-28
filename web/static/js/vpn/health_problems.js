@@ -612,7 +612,7 @@ function vpnRenderTechDiagnosticCards(status, context) {
         const listenerState = vpnListenerState(status);
         const awgState = listenerState === 'running' ? (_('vpn_diag_state_active') || 'active')
             : listenerState === 'stopped' ? (_('vpn_diag_state_stopped') || 'stopped')
-                : (_('vpn_diag_state_unavailable') || 'unavailable');
+                : (_('vpn_diag_peer_sync_unavailable') || 'Unavailable');
         const vt = status.virtual_tun || {};
         const vtUp = vt.upstream_to_nexus || {};
         const vtNexus = vt.nexus_to_upstream || {};

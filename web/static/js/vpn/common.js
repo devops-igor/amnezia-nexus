@@ -95,7 +95,7 @@ function vpnSetListenerBadge(state) {
     badge.appendChild(dot);
     const label = resolved === 'running' ? _('vpn_running')
         : resolved === 'stopped' ? _('vpn_stopped')
-            : _('vpn_listener_unavailable');
+            : _('vpn_diag_peer_sync_unavailable');
     badge.appendChild(document.createTextNode(' ' + label));
 }
 

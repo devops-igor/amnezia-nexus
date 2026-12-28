@@ -36,19 +36,19 @@ func TestVPNPageOverviewListenerStateSeparatesUnavailableFromStopped(t *testing.
 
     // Unavailable telemetry: never the confirmed stopped label.
     let text = await render({ listener_state: 'unavailable', listener_running: false });
-    assert.ok(text.includes(w._('vpn_listener_unavailable')), 'unavailable listener label: ' + text);
+    assert.ok(text.includes(w._('vpn_diag_peer_sync_unavailable')), 'unavailable listener label: ' + text);
     assert.ok(!text.includes(w._('vpn_stopped')), 'unavailable telemetry must not render stopped: ' + text);
     assert.ok(!badge.className.includes('badge-success'), 'unavailable listener is not an active badge: ' + badge.className);
 
     // A failed status read has no listener evidence at all: also unavailable.
     text = await render(null, true);
-    assert.ok(text.includes(w._('vpn_listener_unavailable')), 'failed status read renders unavailable: ' + text);
+    assert.ok(text.includes(w._('vpn_diag_peer_sync_unavailable')), 'failed status read renders unavailable: ' + text);
     assert.ok(!text.includes(w._('vpn_stopped')), 'failed status read must not render stopped: ' + text);
 
     // Confirmed stopped is still reported as stopped.
     text = await render({ listener_state: 'stopped', listener_running: false });
     assert.ok(text.includes(w._('vpn_stopped')), 'confirmed stopped listener label: ' + text);
-    assert.ok(!text.includes(w._('vpn_listener_unavailable')), 'stopped listener is not unavailable: ' + text);
+    assert.ok(!text.includes(w._('vpn_diag_peer_sync_unavailable')), 'stopped listener is not unavailable: ' + text);
 
     // Confirmed running is still reported as running.
     text = await render({ listener_state: 'running', listener_running: true });
@@ -98,12 +98,12 @@ func TestVPNPageDiagnosticsListenerStateSeparatesUnavailableFromStopped(t *testi
     const engine = w.document.getElementById('vpn-diag-engine-status');
 
     w.vpnRenderForwarderHealth(payload('unavailable', false));
-    assert.ok(engine.textContent.includes('amneziawg-go (' + w._('vpn_diag_state_unavailable') + ')'), 'unavailable engine state: ' + engine.textContent);
+    assert.ok(engine.textContent.includes('amneziawg-go (' + w._('vpn_diag_peer_sync_unavailable') + ')'), 'unavailable engine state: ' + engine.textContent);
     assert.ok(!engine.textContent.includes(w._('vpn_diag_state_stopped')), 'unavailable telemetry must not render stopped: ' + engine.textContent);
 
     w.vpnRenderForwarderHealth(payload('stopped', false));
     assert.ok(engine.textContent.includes('amneziawg-go (' + w._('vpn_diag_state_stopped') + ')'), 'stopped engine state: ' + engine.textContent);
-    assert.ok(!engine.textContent.includes(w._('vpn_diag_state_unavailable')), 'stopped listener is not unavailable: ' + engine.textContent);
+    assert.ok(!engine.textContent.includes(w._('vpn_diag_peer_sync_unavailable')), 'stopped listener is not unavailable: ' + engine.textContent);
 
     w.vpnRenderForwarderHealth(payload('running', true));
     assert.ok(engine.textContent.includes('amneziawg-go (' + w._('vpn_diag_state_active') + ')'), 'running engine state: ' + engine.textContent);
@@ -125,10 +125,10 @@ func TestVPNPageDiagnosticsListenerStateSeparatesUnavailableFromStopped(t *testi
 
 func TestVPNListenerUnavailableLabelsTranslatedInAllLocales(t *testing.T) {
 	distinct := []struct{ newKey, otherKey string }{
-		{"vpn_listener_unavailable", "vpn_stopped"},
-		{"vpn_listener_unavailable", "vpn_running"},
-		{"vpn_diag_state_unavailable", "vpn_diag_state_stopped"},
-		{"vpn_diag_state_unavailable", "vpn_diag_state_active"},
+		{"vpn_diag_peer_sync_unavailable", "vpn_stopped"},
+		{"vpn_diag_peer_sync_unavailable", "vpn_running"},
+		{"vpn_diag_peer_sync_unavailable", "vpn_diag_state_stopped"},
+		{"vpn_diag_peer_sync_unavailable", "vpn_diag_state_active"},
 	}
 	for _, lang := range []string{"en", "ru", "fa", "fr", "zh"} {
 		dict := vpnDiagnosticsLocale(t, lang)
