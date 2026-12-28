@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
 // oversizedReturnPacket builds a well-formed IPv4/UDP reply of exactly size
@@ -109,9 +111,11 @@ func TestOversizedReturnSizeMetadataTracksLargestRefusalOnly(t *testing.T) {
 	f, _ := newOversizedReturnFixture(t)
 	dest := "10.100.0.2"
 
-	// Accepted at the bound: no rejection, therefore no size metadata.
-	if err := f.RouteBackendToClient(7, oversizedReturnPacket(dest, MaxClientQueuePacketBytes), dest); err != nil {
-		t.Fatalf("reply at the bound must be accepted: %v", err)
+	// Accepted at the portal MTU: no rejection, therefore no size metadata.
+	// The deliverable bound is the client portal MTU (a reply above it must be
+	// segmented or refused as oversized), not the queue budget constant.
+	if err := f.RouteBackendToClient(7, oversizedReturnPacket(dest, virtualtun.DefaultMTU), dest); err != nil {
+		t.Fatalf("reply at the portal MTU must be accepted: %v", err)
 	}
 	assertAttribution(t, f, OversizedReturnAttribution{})
 

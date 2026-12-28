@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/clientawg"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/forwarder"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
@@ -28,6 +29,34 @@ type returnCounters struct {
 	// makes the diagnostics-side subtraction exact, instead of an unsound
 	// subtraction of two unrelated aggregates.
 	injectionTunDrops atomic.Uint64
+	// oversizedReturns counts plaintext replies the portal refused because they
+	// exceed its configured MTU. That is a size refusal at the client portal
+	// MTU gate, not a correctness failure of the injection path, so it is
+	// published as an oversized return (return_packet_too_large) and never as
+	// return_injection_errors. oversizedMaxBytes is the largest refused size.
+	oversizedReturns  atomic.Uint64
+	oversizedMaxBytes atomic.Uint64
+}
+
+// recordOversizedReturn books one portal-MTU size refusal. The max is a
+// high-water mark, so a later smaller refusal never hides a larger one.
+func (c *returnCounters) recordOversizedReturn(size int) {
+	c.oversizedReturns.Add(1)
+	// #nosec G115 -- size is len(packet) from a validated slice, never negative.
+	raiseAtomicUint64Max(&c.oversizedMaxBytes, uint64(size))
+}
+
+// raiseAtomicUint64Max stores n into c when it exceeds the current value.
+func raiseAtomicUint64Max(c *atomic.Uint64, n uint64) {
+	for {
+		current := c.Load()
+		if n <= current {
+			return
+		}
+		if c.CompareAndSwap(current, n) {
+			return
+		}
+	}
 }
 
 // ReturnStatsSnapshot describes plaintext submission to the client engine.
@@ -45,6 +74,14 @@ type ReturnStatsSnapshot struct {
 	// therefore InjectionErrors - InjectionTunDrops: exact rather than
 	// approximated from unrelated inbound drop reasons.
 	InjectionTunDrops uint64
+	// OversizedReturns and OversizedMaxBytes report plaintext replies the
+	// portal refused for exceeding its configured MTU. They are oversized
+	// returns (return_packet_too_large), not injection errors: the refusal is
+	// the portal MTU gate's capacity outcome, and it is attributed to the
+	// portal hop because the rejecting layer does not know which producer
+	// offered the reply.
+	OversizedReturns  uint64
+	OversizedMaxBytes uint64
 	TUN               virtualtun.StatsSnapshot
 }
 
@@ -59,7 +96,10 @@ func (e *IngressEngine) ReturnStats() ReturnStatsSnapshot {
 		AcceptedPackets: e.returnCounters.accepted.Load(), MalformedDrops: e.returnCounters.malformed.Load(),
 		UnmappedDrops: e.returnCounters.unmapped.Load(), OwnershipMismatchDrops: e.returnCounters.mismatch.Load(),
 		InjectionErrors:   e.returnCounters.injectionErrors.Load(),
-		InjectionTunDrops: e.returnCounters.injectionTunDrops.Load(), TUN: tun,
+		InjectionTunDrops: e.returnCounters.injectionTunDrops.Load(),
+		OversizedReturns:  e.returnCounters.oversizedReturns.Load(),
+		OversizedMaxBytes: e.returnCounters.oversizedMaxBytes.Load(),
+		TUN:               tun,
 	}
 }
 
@@ -111,6 +151,17 @@ func (e *IngressEngine) writeReturnPacket(peerKey, assignedIP string, packet []b
 	}
 	err := e.portal.InjectInbound(packet)
 	if err != nil {
+		if errors.Is(err, clientawg.ErrPacketTooLarge) {
+			// The client portal's MTU gate refused a decrypted reply that is
+			// larger than the client device can carry. That is a size refusal
+			// at the portal boundary, not a correctness failure of the injection
+			// path, so it is booked as an oversized return (return_packet_too_large,
+			// portal partition) instead of return_injection_errors; ordinary
+			// large traffic must not raise the critical injection alert
+			// (issue #1178).
+			e.returnCounters.recordOversizedReturn(len(packet))
+			return 0, err
+		}
 		e.returnCounters.injectionMu.Lock()
 		e.returnCounters.injectionErrors.Add(1)
 		// ErrQueueFull is the only rejection the VirtualTUN already counted
