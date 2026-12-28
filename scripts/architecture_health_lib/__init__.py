@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from scripts.architecture_health.cli import main
-from scripts.architecture_health.constants import (
+from scripts.architecture_health_lib.cli import main
+from scripts.architecture_health_lib.constants import (
     BINARY_EXTENSIONS,
     CHURN_LONG_DAYS,
     CHURN_SHORT_DAYS,
@@ -16,7 +16,7 @@ from scripts.architecture_health.constants import (
     is_excluded,
     is_generated_or_vendor,
 )
-from scripts.architecture_health.discovery import (
+from scripts.architecture_health_lib.discovery import (
     analyze_go_functions,
     classify_component,
     compute_git_churn,
@@ -27,7 +27,7 @@ from scripts.architecture_health.discovery import (
     get_commit_metadata,
     get_tracked_files,
 )
-from scripts.architecture_health.policy import (
+from scripts.architecture_health_lib.policy import (
     calculate_risk_metrics,
     generate_baseline,
     rebase_ceilings,
@@ -36,7 +36,7 @@ from scripts.architecture_health.policy import (
     scan_repository,
     update_downward_ratchet,
 )
-from scripts.architecture_health.pull_request import (
+from scripts.architecture_health_lib.pull_request import (
     EXCEPTION_LABEL,
     JUSTIFICATION_HEADING,
     PrSizeGateError,
@@ -49,11 +49,11 @@ from scripts.architecture_health.pull_request import (
     resolve_exception,
     size_transition,
 )
-from scripts.architecture_health.render import (
+from scripts.architecture_health_lib.render import (
     generate_json_report,
     generate_markdown_summary,
 )
-from scripts.architecture_health.storage import (
+from scripts.architecture_health_lib.storage import (
     load_baseline,
     save_baseline,
     validate_baseline,

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from scripts.architecture_health import (
+from scripts.architecture_health_lib import (
     BINARY_EXTENSIONS,
     EXCLUDED_DIRS,
     EXCLUDED_FILES,

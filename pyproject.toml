@@ -6,6 +6,11 @@ target-version = ['py310']
 python_version = "3.12"
 mypy_path = "."
 explicit_package_bases = true
+
+# Pillow is only used by the manual CAPTCHA asset generator and is not
+# installed in the Python lint environment; keep the exception narrow.
+[[tool.mypy.overrides]]
+module = ["PIL", "PIL.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

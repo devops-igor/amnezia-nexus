@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from scripts.architecture_health import (
+from scripts.architecture_health_lib import (
     load_baseline,
     main,
     save_baseline,

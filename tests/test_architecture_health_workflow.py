@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-from scripts.architecture_health import EXCEPTION_LABEL
+from scripts.architecture_health_lib import EXCEPTION_LABEL
 from tests.test_architecture_health_pull_request import WORKFLOW_PATH, _gate_step_block
 
 # Every act that can grant or withdraw an exception, plus the three defaults
