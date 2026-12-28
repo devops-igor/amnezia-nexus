@@ -82,6 +82,61 @@ func (h *Handlers) fetchServerStats(ctx context.Context, server *models.Server) 
 	return stats, nil
 }
 
+// ServerStatsHandler collects telemetry and resource utilization from the remote host.
+// Passive polls share one per-host sample for the configured refresh window; an
+// explicit ?refresh=true (or ?force=true) request measures live without reading or
+// updating that cache. Provider absence, host-key and error responses are unchanged.
+func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
+	serverID, err := parseServerID(r)
+	if err != nil {
+		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
+		return
+	}
+
+	ctx := r.Context()
+	cache := h.statsCache()
+	// Record the cache generation before reading the server row. Identity
+	// adoption and retirement based on this row are only honored while the
+	// scope is still in this generation; a delayed request cannot invalidate or
+	// replace a newer host measurement.
+	observed := cache.observe(serverID)
+	server, err := h.db.GetServer(ctx, serverID)
+	if err != nil || server == nil {
+		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
+		return
+	}
+
+	// A server the provider's inventory no longer lists is not measured: no SSH
+	// session is opened, and the answer says so instead of reporting zeros that
+	// would read as a real sample of a healthy or a dead host. Retire any sample
+	// retained before that observation so it cannot reappear when the mark clears.
+	if server.ProviderAbsent() {
+		h.retireServerStatsIfGeneration(serverID, observed)
+		h.serverNotMeasured(w)
+		return
+	}
+
+	identity := serverStatsHostIdentity{host: server.Host, port: server.SSHPort, user: server.SSHUser}
+	fetch := func(ctx context.Context) (models.ServerStatsResponse, error) {
+		return h.fetchServerStats(ctx, server)
+	}
+	if serverStatsExplicitRefresh(r) {
+		live, err := cache.live(ctx, fetch)
+		if err != nil {
+			h.writeServerStatsError(w, serverID, observed, err)
+			return
+		}
+		h.writeServerStatsLive(w, live)
+		return
+	}
+	read, err := cache.read(ctx, serverID, identity, observed, fetch)
+	if err != nil {
+		h.writeServerStatsError(w, serverID, observed, err)
+		return
+	}
+	h.writeServerStatsRead(w, read)
+}
+
 func (h *Handlers) writeServerStatsRead(w http.ResponseWriter, read serverStatsRead) {
 	resp := read.sample
 	resp.Status = models.ServerStatsStatusFresh
