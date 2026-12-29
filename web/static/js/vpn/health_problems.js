@@ -392,10 +392,8 @@ function vpnRenderProblemState(state) {
 }
 
 // ---- Active problem activation owner ----
-// One accepted press, one terminal outcome: one current operation and the latest
-// authoritative status rows under a monotonic token; delivery waits for that token's
-// WHOLE fresh health paint. A refused read is UNKNOWN, not removal; a usable read
-// stages its exact rows at its outcome and revokes a proven-absent intent there.
+// One accepted press, one terminal outcome: one current operation and the latest authoritative status rows under a monotonic token; delivery waits for that token's WHOLE fresh health paint.
+// A refused read is UNKNOWN, not removal; a usable read stages its exact rows at its outcome and revokes a proven-absent intent there.
 const VPN_PROBLEM_INTENT_LIFETIME_MS = 60000;
 let vpnProblemPending = null;
 let vpnProblemDelivering = null;
@@ -459,7 +457,9 @@ function vpnProblemCommitStatusPaint(seq, status) {
     const a = vpnProblemAuthority;
     if (!seq || seq !== a.stagedSeq || a.state !== 'awaiting-paint' || a.stagedSample !== status) return false;
     a.state = 'committed'; a.committedSeq = seq; a.committedSample = status; a.committedMap = a.stagedMap;
-    return vpnProblemActivationSettle();
+    const settled = vpnProblemActivationSettle();
+    if (typeof window !== 'undefined' && typeof window.vpnInventoryOnStatusCommit === 'function') window.vpnInventoryOnStatusCommit();
+    return settled;
 }
 
 // vpnProblemPressEligibility is the ONE authority a held or transferred press asks before it may act: current unrevoked press, original deadline, live arrival and address, and a COMMITTED painted sample carrying its condition. Unknown/unpainted holds; removal, replacement, expiry, newer press or arrival cancels.

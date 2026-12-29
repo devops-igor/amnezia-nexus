@@ -152,6 +152,7 @@ let vpnHeldInspect = null;
 let vpnInventoryInFlight = null;
 let vpnInventoryReadSeq = 0;
 let vpnInventoryPaintedSeq = 0;
+let vpnInventoryUsablePaint = null;
 
 // vpnInventoryLiveArrivalId reads the page boot's live arrival generation when this
 // document has one, so a deferred module can never act on a stale local copy.
@@ -165,6 +166,7 @@ function vpnInventoryLiveArrivalId() {
 function vpnInventoryArrivalBegan(arrivalId) {
     vpnLiveArrival = arrivalId;
     if (vpnHeldInspect && vpnHeldInspect.arrival !== arrivalId) vpnHeldInspect = null;
+    if (vpnInventoryUsablePaint && vpnInventoryUsablePaint.arrival !== arrivalId) vpnInventoryUsablePaint = null;
 }
 
 // vpnInventoryHoldInspect adopts a legacy Inspect request claimed while the fragment
@@ -187,6 +189,7 @@ function vpnInventoryAdoptProblemGrant(grant, arrivalId) {
     if (!grant || !grant.tunnelId) return false;
     const live = vpnInventoryLiveArrivalId();
     if (grant.arrival && live && grant.arrival !== live) return false;
+    vpnInventoryUsablePaint = null;
     vpnHeldInspect = {
         tunnelId: String(grant.tunnelId),
         arrival: live || arrivalId || 0,
@@ -212,6 +215,7 @@ function vpnInventoryReadForInspect() {
 // operator moved on (another arrival, another accepted press) or left the page.
 function vpnInventoryCancelInspect() {
     vpnHeldInspect = null;
+    vpnInventoryUsablePaint = null;
 }
 
 // vpnHoldInspectRequest is the cold/legacy claim for an Inspect fragment: a document
@@ -263,6 +267,8 @@ async function vpnRunInventoryRead(read) {
     } catch (err) {
         // An older read's refusal cannot mark a newer read's success stale.
         if (read.seq < vpnInventoryPaintedSeq) return null;
+        // The latest read refused: any earlier usable paint is no longer current.
+        vpnInventoryUsablePaint = null;
         // A cold page has nothing to keep, so it states the failure in place of the
         // inventory. A populated one keeps its rows and says the refresh failed
         // instead of looking current, which is what the sessions table does too.
@@ -280,6 +286,7 @@ async function vpnRunInventoryRead(read) {
     if (!backends) {
         // An unusable response is UNKNOWN, not an empty inventory: it proves nothing.
         if (read.seq >= vpnInventoryPaintedSeq) {
+            vpnInventoryUsablePaint = null;
             if (Array.isArray(vpnCurrentBackends) && vpnCurrentBackends.length) vpnRenderBackendsStaleRow();
             else vpnRenderBackendsError(_('error'));
         }
@@ -311,6 +318,9 @@ async function vpnRunInventoryRead(read) {
 
     if (replacingFocus) vpnFocusIfFocusable(vpnReplacementBackendFocus(focused, tbodyBefore));
 
+    // This validated paint is the arrival's current usable inventory: a later
+    // status commit may settle the held Inspect from it without another read.
+    vpnInventoryUsablePaint = { seq: read.seq, arrival: read.arrival };
     // The entity outcome belongs to THIS read's arrival and to a validated paint.
     vpnFinishHeldInspect(read);
     return backends;
@@ -389,6 +399,7 @@ function vpnBackendFocusLanded(el) {
 // vpnCompleteHeldInspect retires the held request and its page grant together.
 function vpnCompleteHeldInspect(hold) {
     if (vpnHeldInspect === hold) vpnHeldInspect = null;
+    vpnInventoryUsablePaint = null;
     if (typeof window !== 'undefined' && typeof window.vpnProblemInspectGrantConsumed === 'function') {
         window.vpnProblemInspectGrantConsumed((hold && hold.pressSeq) || 0);
     }
@@ -433,6 +444,17 @@ function vpnFinishHeldInspect(read) {
     vpnCompleteHeldInspect(hold);
     if (typeof window !== 'undefined' && typeof window.vpnPublishBackendsHash === 'function') window.vpnPublishBackendsHash();
     return 'inspect';
+}
+
+// vpnInventoryOnStatusCommit is the status owner's reverse notification: a matching
+// committed sample can settle a held Inspect whose usable inventory paint already ran
+// while that status was still staged. It answers only from this arrival's current
+// usable paint; it never fetches, waits for a read or moves status.
+function vpnInventoryOnStatusCommit() {
+    const paint = vpnInventoryUsablePaint;
+    if (!vpnHeldInspect || !paint) return null;
+    if (paint.arrival !== vpnInventoryLiveArrivalId() || paint.seq !== vpnInventoryPaintedSeq) return null;
+    return vpnFinishHeldInspect(paint);
 }
 
 // vpnApplyBackendsLanding positions the reader for a landing page.js ASKED for.
@@ -534,6 +556,7 @@ if (typeof window !== 'undefined') {
     window.vpnInventoryReadForInspect = vpnInventoryReadForInspect;
     window.vpnInventoryCancelInspect = vpnInventoryCancelInspect;
     window.vpnInventorySupersedeInspect = vpnInventoryCancelInspect;
+    window.vpnInventoryOnStatusCommit = vpnInventoryOnStatusCommit;
     window.initVpnBackendsListeners = initVpnBackendsListeners;
 }
 

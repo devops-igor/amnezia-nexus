@@ -273,6 +273,12 @@ func TestVPN1166R9ProblemHandoffEligibility(t *testing.T) {
 		}, vpn1166R9BoundaryStart+`
 const realGet = w.API.get;
 let refuse = true;
+const writes = [];
+const rawPush = w.History.prototype.pushState;
+w.History.prototype.pushState = function (state, title, url) { writes.push(String(url)); return rawPush.call(this, state, title, url); };
+const scrolls = [];
+const rawScroll = w.HTMLElement.prototype.scrollIntoView;
+w.HTMLElement.prototype.scrollIntoView = function () { scrolls.push(this.getAttribute && this.getAttribute('data-backend-name')); if (rawScroll) return rawScroll.apply(this, arguments); };
 w.vpnTestStatusReadRefuse = function () { return refuse; };
 w.API.get = function (endpoint) {
     if (endpoint === '/api/vpn/status' && refuse) { refuse = false; return Promise.reject(new Error('status refused')); }
@@ -289,12 +295,19 @@ assert.strictEqual(announcement.textContent, '', 'and never announces absence fr
 assert(!d.activeElement.closest('#vpn-backends-tbody'), 'and no backend cell takes focus');
 await w.vpnTickOnce();
 await drain();
+const liveCell = w.backendRow('43').querySelector('[data-backend-name]');
+assert.strictEqual(d.activeElement, liveCell, 'the confirmed problem delivers on the status commit');
+assert.deepStrictEqual(backendFocus, ['43'], 'one terminal outcome at the confirmed commit');
+assert.strictEqual(writes.length, 1, 'one canonical publication at the confirmed commit');
+assert.strictEqual(scrolls.length, 1, 'one terminal reveal scroll at the confirmed commit');
 w.vpnTestInventoryHold = false;
 await w.vpnLoadBackends();
 await drain();
-const liveCell = w.backendRow('43').querySelector('[data-backend-name]');
-assert.strictEqual(d.activeElement, liveCell, 'the confirmed problem lets the next paint deliver once');
-assert.deepStrictEqual(backendFocus, ['43'], 'exactly one terminal outcome');
+const refreshedCell = w.backendRow('43').querySelector('[data-backend-name]');
+assert.strictEqual(d.activeElement, refreshedCell, 'the repaint keeps focus on the same live cell');
+assert(backendFocus.every(id => id === '43'), 'the terminal outcome never moved to another row');
+assert.strictEqual(writes.length, 1, 'a later repaint never repeats the terminal publication');
+assert.strictEqual(scrolls.length, 1, 'a later repaint never repeats the terminal reveal');
 console.log('VPN_R9_ELIGIBILITY_UNKNOWN_OK');
 })().catch(e => { console.error(e && e.stack || e); process.exit(1); });
 `, "VPN_R9_ELIGIBILITY_UNKNOWN_OK")
