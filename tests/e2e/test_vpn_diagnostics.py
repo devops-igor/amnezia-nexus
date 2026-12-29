@@ -975,4 +975,3 @@ def test_vpn_dashboard_sections_visual_order_and_vertical_layout(
     trigger_box = dict(boxes)["advanced-trigger"]
     panel_box = dict(boxes)["advanced-panel"]
     assert trigger_box["y"] + trigger_box["height"] <= panel_box["y"] + 1
-

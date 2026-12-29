@@ -69,7 +69,7 @@ def step_run_block(name: str) -> str:
 
 def executable_lines(block: str) -> str:
     """The block without comments: a token in a comment is not a command."""
-    return "\n".join(l for l in block.splitlines() if not l.lstrip().startswith("#"))
+    return "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))
 
 
 class Run(NamedTuple):
@@ -106,7 +106,7 @@ UNUSABLE_LOADER = 'echo "musl libc (x86_64) Version 1.2.5" >&2\nreturn 77'
 
 def stub(command: str, body: str) -> str:
     """Bash function shadowing ``command``; records each call's argv in $MARKS."""
-    record = "  printf '%s %s\\n' '" + command + "' \"$*\" >> \"$MARKS\""
+    record = "  printf '%s %s\\n' '" + command + '\' "$*" >> "$MARKS"'
     body_lines = ["  " + line for line in body.splitlines()]
     return "\n".join(["function " + command + " {", record, *body_lines, "}", "", ""])
 
@@ -133,8 +133,13 @@ def run_script(
     env = {**os.environ, "MARKS": str(marks), "TMPDIR": str(tmp_path)}  # mktemp stays inside
     env.pop("GITHUB_PATH", None)
     result = subprocess.run(
-        ["bash", str(script)], cwd=tmp_path, env=env, capture_output=True, text=True,
-        timeout=120, check=False,
+        ["bash", str(script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
     )
     calls = marks.read_text(encoding="utf-8").splitlines()
     return Run(result.returncode, calls, result.stdout + result.stderr)

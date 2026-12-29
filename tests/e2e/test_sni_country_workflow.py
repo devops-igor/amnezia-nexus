@@ -12,7 +12,6 @@ third-party target is contacted.
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -160,10 +159,7 @@ def country_env() -> Any:
             if value.startswith("error:")
             or value == "incomplete"
             or (name == "resolver" and not value.startswith(("content", "symlink:", "already")))
-            or (
-                name == "host_addresses"
-                and not country_fixture.host_cleanup_complete(value)
-            )
+            or (name == "host_addresses" and not country_fixture.host_cleanup_complete(value))
             or (name == "catalog_fixture" and value != "stopped")
         ]
         assert not failed, f"country fixture teardown incomplete for {failed}: {steps}"
@@ -262,14 +258,10 @@ def _revoke(page: Page, csrf: str, sid: int, domain: str) -> Dict[str, Any]:
     )
 
 
-def _scan(
-    page: Page, csrf: str, sid: int, domains: Optional[List[str]] = None
-) -> Dict[str, Any]:
+def _scan(page: Page, csrf: str, sid: int, domains: Optional[List[str]] = None) -> Dict[str, Any]:
     """POST one scan request; ``domains is None`` scans the effective admission set."""
     payload: Dict[str, Any] = {} if domains is None else {"domains": domains}
-    return api_post(
-        page, f"/api/servers/{sid}/reality/scan-sni", payload, csrf, timeout=180_000
-    )
+    return api_post(page, f"/api/servers/{sid}/reality/scan-sni", payload, csrf, timeout=180_000)
 
 
 def _server_row(env: CountryEnvironment, sid: int) -> Dict[str, Any]:
@@ -389,9 +381,9 @@ def test_country_catalog_context_scan_admission_and_default_refresh(
     # The refresh source is enabled by default, and reading the workflow or
     # scanning never downloads a catalog snapshot on its own.
     assert state["refresh_enabled"] is True
-    assert country_env.refresh.requests() == [], (
-        f"reading the workflow downloaded the catalog: {country_env.refresh.requests()}"
-    )
+    assert (
+        country_env.refresh.requests() == []
+    ), f"reading the workflow downloaded the catalog: {country_env.refresh.requests()}"
     assert country_fixture.fixture_status(country_env.db_path) == db_status
 
     # Default scan admits only the global inventory; the reference-only row is absent.
@@ -595,8 +587,12 @@ def test_ui_automatic_run_recommends_selects_and_keeps_manual_target(
         assert auth_posts == [], f"the automatic run wrote an authorization: {auth_posts}"
         expect(modal.locator("#vlessSniCountryValue")).to_have_text(COUNTRY)
         expect(modal.locator("#vlessSniSnapshotMonth")).to_have_text(country_env.seed["snapshot"])
-        expect(modal.locator("#vlessSniSnapshotFreshness")).to_have_attribute("data-freshness", "current")
-        expect(modal.locator("#vlessSniSnapshotSource")).to_have_text(country_env.seed["source_url"])
+        expect(modal.locator("#vlessSniSnapshotFreshness")).to_have_attribute(
+            "data-freshness", "current"
+        )
+        expect(modal.locator("#vlessSniSnapshotSource")).to_have_text(
+            country_env.seed["source_url"]
+        )
         expect(modal.locator("#vlessSniStaleNotice")).to_be_hidden()
 
         # The compatible catalog candidate is recommended and offered for
@@ -604,7 +600,9 @@ def test_ui_automatic_run_recommends_selects_and_keeps_manual_target(
         ok_row = modal.locator(f'#vlessScanResults li[data-domain="{OK_HOST}"]')
         expect(ok_row).to_have_count(1)
         expect(ok_row).to_have_attribute("data-recommended", "true")
-        expect(modal.locator(f'#vlessScanResults li[data-domain="{REFERENCE_HOST}"]')).to_have_count(0)
+        expect(
+            modal.locator(f'#vlessScanResults li[data-domain="{REFERENCE_HOST}"]')
+        ).to_have_count(0)
         failure = modal.locator(f'#vlessSniBatchLog li[data-domain="{REFERENCE_HOST}"]')
         expect(failure).to_have_count(1)
         expect(failure).to_have_attribute("data-reason", "unreachable")
@@ -856,9 +854,9 @@ def test_catalog_page_is_reference_only_and_refresh_is_available(
     assert all("sni-catalog/refresh" not in url for _method, url in requests), requests
     for _method, url in requests:
         assert all(m not in url for m in ("scan-sni", INSTALL_SUFFIX, "sni-authorizations"))
-    assert country_env.refresh.requests() == [], (
-        f"viewing or searching the catalog downloaded a snapshot: {country_env.refresh.requests()}"
-    )
+    assert (
+        country_env.refresh.requests() == []
+    ), f"viewing or searching the catalog downloaded a snapshot: {country_env.refresh.requests()}"
     state = _workflow(page, sid)
     assert state["authorized"] == []
     search = api_get(page, f"/api/admin/sni-catalog/search?q={REFERENCE_HOST}")
@@ -896,9 +894,10 @@ def test_catalog_refresh_downloads_from_the_fixture_upstream(
     # The panel listed the country directory and downloaded the snapshot from
     # the authorized fixture only.
     directory = f"/data/country/{catalog_refresh.COUNTRY}"
-    assert country_env.refresh.requests() == [directory, f"{directory}/{snapshot}.csv.gz"], (
-        country_env.refresh.requests()
-    )
+    assert country_env.refresh.requests() == [
+        directory,
+        f"{directory}/{snapshot}.csv.gz",
+    ], country_env.refresh.requests()
     after = country_fixture.fixture_status(country_env.db_path)
     assert (after["refresh_snapshots"], after["refresh_entries"]) == (1, 1), after
     # The seeded country snapshot the other checks assert is untouched.

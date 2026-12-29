@@ -99,6 +99,7 @@ class CatalogFixtureServer:
     def start(self) -> "CatalogFixtureServer":
         """Bind the fixture port on every interface and serve until stopped."""
         port = urlsplit(base_url()).port
+        assert port is not None, base_url()
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -113,9 +114,9 @@ class CatalogFixtureServer:
                 directory = f"/data/country/{fixture.country}"
                 snapshot_path = f"{directory}/{fixture.snapshot}.csv.gz"
                 if path == directory:
-                    body = json.dumps(
-                        [{"name": f"{fixture.snapshot}.csv.gz", "size": 128}]
-                    ).encode("utf-8")
+                    body = json.dumps([{"name": f"{fixture.snapshot}.csv.gz", "size": 128}]).encode(
+                        "utf-8"
+                    )
                     content_type = "application/json"
                 elif path == snapshot_path:
                     body = csv_bytes()

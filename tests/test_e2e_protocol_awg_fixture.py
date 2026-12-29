@@ -11,7 +11,7 @@ failed Docker observation raises instead of reporting a path as absent.
 from __future__ import annotations
 
 import subprocess
-from typing import List, Optional
+from typing import Iterator, List, Optional
 
 import pytest
 
@@ -82,7 +82,7 @@ def awg_host(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
-def fake_awg_host(monkeypatch: pytest.MonkeyPatch) -> FakeHost:
+def fake_awg_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeHost]:
     """A host whose docker commands complete without DelayedHost's ack loss."""
     fake = FakeHost()
     fake.docker_names = [CONTAINER, "amnezia-xray"]
@@ -247,7 +247,9 @@ def test_container_test_unanswerable_probe_raises_instead_of_absent(
         protocol_fixtures._container_test(CONTAINER, "-f", HIDDEN)
 
 
-def test_container_test_host_command_error_is_never_absence(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_container_test_host_command_error_is_never_absence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def sudo(argv: List[str], **kwargs) -> subprocess.CompletedProcess:
         raise protocol_fixtures.HostCommandError("docker exec timed out")
 
@@ -256,9 +258,13 @@ def test_container_test_host_command_error_is_never_absence(monkeypatch: pytest.
         protocol_fixtures._container_test(CONTAINER, "-x", VISIBLE)
 
 
-def test_container_test_subprocess_timeout_is_never_absence(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_container_test_subprocess_timeout_is_never_absence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def timeout(argv, **kwargs):
-        raise subprocess.TimeoutExpired(cmd=argv, timeout=protocol_fixtures.HOST_COMMAND_TIMEOUT_SECONDS)
+        raise subprocess.TimeoutExpired(
+            cmd=argv, timeout=protocol_fixtures.HOST_COMMAND_TIMEOUT_SECONDS
+        )
 
     monkeypatch.setattr(protocol_fixtures.subprocess, "run", timeout)
     with pytest.raises(protocol_fixtures.FixtureError, match="could not be run"):
@@ -270,19 +276,25 @@ def test_awg_restored_is_false_when_probe_is_unanswerable(monkeypatch: pytest.Mo
     assert protocol_fixtures._awg_restored(CONTAINER, BINARY, VISIBLE, HIDDEN) is False
 
 
-def test_unanswerable_probe_blocks_hide_before_any_rename(awg_host, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unanswerable_probe_blocks_hide_before_any_rename(
+    awg_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
     host = awg_host("completed")
     original = protocol_fixtures._sudo
 
     def hook(argv: List[str], **kwargs) -> subprocess.CompletedProcess:
         if argv[:2] == ["docker", "exec"] and argv[5].startswith("test "):
-            return subprocess.CompletedProcess(argv, 125, b"", b"Cannot connect to the Docker daemon")
+            return subprocess.CompletedProcess(
+                argv, 125, b"", b"Cannot connect to the Docker daemon"
+            )
         return original(argv, **kwargs)
 
     monkeypatch.setattr(protocol_fixtures, "_sudo", hook)
     with pytest.raises(protocol_fixtures.FixtureError, match="exit 125"):
         protocol_fixtures.hide_awg_binary(CONTAINER, BINARY)
-    renames = [cmd for cmd in host.commands if cmd[:2] == ["docker", "exec"] and cmd[5] == 'mv "$1" "$2"']
+    renames = [
+        cmd for cmd in host.commands if cmd[:2] == ["docker", "exec"] and cmd[5] == 'mv "$1" "$2"'
+    ]
     assert renames == []
     assert host.containers[CONTAINER][BINARY] == VISIBLE
     assert protocol_fixtures._HIDDEN_AWG_BINARIES == {}
@@ -296,8 +308,14 @@ def test_unanswerable_absence_probe_keeps_restore_ownership(
     original = protocol_fixtures._sudo
 
     def hook(argv: List[str], **kwargs) -> subprocess.CompletedProcess:
-        if argv[:2] == ["docker", "exec"] and argv[5].startswith('test -f "$1"') and argv[7] == hidden:
-            return subprocess.CompletedProcess(argv, 125, b"", b"Cannot connect to the Docker daemon")
+        if (
+            argv[:2] == ["docker", "exec"]
+            and argv[5].startswith('test -f "$1"')
+            and argv[7] == hidden
+        ):
+            return subprocess.CompletedProcess(
+                argv, 125, b"", b"Cannot connect to the Docker daemon"
+            )
         return original(argv, **kwargs)
 
     monkeypatch.setattr(protocol_fixtures, "_sudo", hook)
@@ -307,7 +325,9 @@ def test_unanswerable_absence_probe_keeps_restore_ownership(
     assert KEY in protocol_fixtures._HIDDEN_AWG_BINARIES
 
 
-def test_failed_reconcile_probe_keeps_ownership_and_names_it(awg_host, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_failed_reconcile_probe_keeps_ownership_and_names_it(
+    awg_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
     host = awg_host("delayed")
     original = protocol_fixtures._sudo
     probes = {"n": 0}
@@ -316,7 +336,9 @@ def test_failed_reconcile_probe_keeps_ownership_and_names_it(awg_host, monkeypat
         if argv[:2] == ["docker", "exec"] and argv[5].startswith("test "):
             probes["n"] += 1
             if probes["n"] > 1:
-                return subprocess.CompletedProcess(argv, 125, b"", b"Cannot connect to the Docker daemon")
+                return subprocess.CompletedProcess(
+                    argv, 125, b"", b"Cannot connect to the Docker daemon"
+                )
         return original(argv, **kwargs)
 
     monkeypatch.setattr(protocol_fixtures, "_sudo", hook)

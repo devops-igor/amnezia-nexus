@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from scripts.architecture_health import (
+from scripts.architecture_health_lib import (
     calculate_risk_metrics,
     detect_renames,
     find_repo_root,
@@ -189,7 +189,7 @@ def test_scan_repository_detects_violations_and_ratchets(tmp_path: Path) -> None
         "nominal.go": 1000,
     }
 
-    with patch("scripts.architecture_health.get_tracked_files", return_value=mock_tracked):
+    with patch("scripts.architecture_health_lib.get_tracked_files", return_value=mock_tracked):
         files_data, summary, violations, ratchets = scan_repository(
             repo_root=repo_root,
             baseline_ceilings=baseline_ceilings,
@@ -227,7 +227,7 @@ def test_scan_repository_generated_assets_exempt(tmp_path: Path) -> None:
         "web/static/js/qrcode.min.js": 1000,
     }
 
-    with patch("scripts.architecture_health.get_tracked_files", return_value=mock_tracked):
+    with patch("scripts.architecture_health_lib.get_tracked_files", return_value=mock_tracked):
         files_data, summary, violations, ratchets = scan_repository(
             repo_root=repo_root,
             baseline_ceilings=baseline_ceilings,
@@ -265,7 +265,7 @@ def test_scan_repository_1000_lines_boundary_partitioning(tmp_path: Path) -> Non
         "file_1500.go": 2000,
     }
 
-    with patch("scripts.architecture_health.get_tracked_files", return_value=mock_tracked):
+    with patch("scripts.architecture_health_lib.get_tracked_files", return_value=mock_tracked):
         files_data, summary, violations, ratchets = scan_repository(
             repo_root=repo_root,
             baseline_ceilings=baseline_ceilings,
@@ -311,7 +311,7 @@ def test_scan_repository_line_delta_and_growing_files(tmp_path: Path) -> None:
         "shrunk.go": {"lines": 200, "ceiling": 1000},
     }
 
-    with patch("scripts.architecture_health.get_tracked_files", return_value=mock_tracked):
+    with patch("scripts.architecture_health_lib.get_tracked_files", return_value=mock_tracked):
         files_data, summary, _, _ = scan_repository(
             repo_root=repo_root,
             baseline_files=baseline_files,
@@ -353,9 +353,9 @@ def test_generate_baseline_upward_ratchet_refusal(tmp_path: Path) -> None:
 
     mock_meta = ("abcdef1234567890abcdef1234567890abcdef12", "2026-10-19T12:00:00Z", 1792411200)
     with (
-        patch("scripts.architecture_health.get_tracked_files", return_value=["file.go"]),
-        patch("scripts.architecture_health.get_commit_metadata", return_value=mock_meta),
-        patch("scripts.architecture_health.compute_git_churn", return_value=({}, {})),
+        patch("scripts.architecture_health_lib.get_tracked_files", return_value=["file.go"]),
+        patch("scripts.architecture_health_lib.get_commit_metadata", return_value=mock_meta),
+        patch("scripts.architecture_health_lib.compute_git_churn", return_value=({}, {})),
     ):
         with pytest.raises(ValueError, match="Cannot increase ceilings"):
             generate_baseline(
@@ -385,9 +385,9 @@ def test_generate_baseline_carries_renames(tmp_path: Path) -> None:
 
     mock_meta = ("abcdef1234567890abcdef1234567890abcdef12", "2026-10-19T12:00:00Z", 1792411200)
     with (
-        patch("scripts.architecture_health.get_tracked_files", return_value=["moved.go"]),
-        patch("scripts.architecture_health.get_commit_metadata", return_value=mock_meta),
-        patch("scripts.architecture_health.compute_git_churn", return_value=({}, {})),
+        patch("scripts.architecture_health_lib.get_tracked_files", return_value=["moved.go"]),
+        patch("scripts.architecture_health_lib.get_commit_metadata", return_value=mock_meta),
+        patch("scripts.architecture_health_lib.compute_git_churn", return_value=({}, {})),
     ):
         # Renamed file inherits 1500 ceiling, so 1500 lines is not an increase
         baseline = generate_baseline(
@@ -414,7 +414,7 @@ def test_scan_repository_newly_added_files_sorting_and_normal_ceiling(tmp_path: 
 
     mock_tracked = ["small.go", "medium.go", "huge.go"]
     # Empty baseline files/ceilings -> all 3 are newly added
-    with patch("scripts.architecture_health.get_tracked_files", return_value=mock_tracked):
+    with patch("scripts.architecture_health_lib.get_tracked_files", return_value=mock_tracked):
         files_data, summary, violations, _ = scan_repository(
             repo_root=repo_root,
             baseline_ceilings={},

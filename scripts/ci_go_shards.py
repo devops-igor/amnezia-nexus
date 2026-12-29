@@ -134,9 +134,7 @@ def _reject_unsupported_entries(listed: List[str]) -> None:
             f"{HANDLER_PACKAGE}: unsupported test kind(s) for the split groups: "
             f"{', '.join(unsupported)}"
         )
-    unexpected = sorted(
-        name for name in listed if not name.startswith(("Test", "Benchmark"))
-    )
+    unexpected = sorted(name for name in listed if not name.startswith(("Test", "Benchmark")))
     if unexpected:
         raise ValueError(
             f"{HANDLER_PACKAGE}: unexpected go test -list entries: {', '.join(unexpected)}"
@@ -213,8 +211,7 @@ def _selector_problems(
         observed = sorted(observe(selector))
         if observed != matched:
             problems.append(
-                f"selector {index} selects {observed} from Go registration, "
-                f"expected {matched}"
+                f"selector {index} selects {observed} from Go registration, " f"expected {matched}"
             )
     return matched, problems
 
@@ -256,9 +253,7 @@ def validate_handler_selectors(
 
     counts = {name: 0 for name in registered}
     for index, selector in enumerate(selectors, start=1):
-        matched, selector_problems = _selector_problems(
-            index, selector, registered, observe
-        )
+        matched, selector_problems = _selector_problems(index, selector, registered, observe)
         problems.extend(selector_problems)
         for name in matched:
             counts[name] += 1
@@ -275,9 +270,7 @@ def handler_groups() -> List[List[str]]:
     buckets: List[List[str]] = [[] for _ in range(count)]
     for index, name in enumerate(names):
         buckets[index % count].append(name)
-    validate_handler_selectors(
-        names, [handler_group_pattern(bucket) for bucket in buckets]
-    )
+    validate_handler_selectors(names, [handler_group_pattern(bucket) for bucket in buckets])
     return buckets
 
 

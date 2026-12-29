@@ -44,7 +44,9 @@ def _set_theme(page: Page, theme: str) -> None:
     page.evaluate("theme => document.documentElement.setAttribute('data-theme', theme)", theme)
 
 
-def _open(page: Page, base_url: str, width: int, height: int, theme: str, hash_fragment: str = "") -> None:
+def _open(
+    page: Page, base_url: str, width: int, height: int, theme: str, hash_fragment: str = ""
+) -> None:
     page.set_viewport_size({"width": width, "height": height})
     page.goto(f"{base_url}/vpn{hash_fragment}")
     page.wait_for_load_state("networkidle")
@@ -60,8 +62,7 @@ def _wait_for_scroll_settled(page: Page) -> None:
     correct readiness signal is that scrolling has finished - not a fixed delay,
     and not a positional bound, which a mid-animation frame can already satisfy.
     """
-    page.evaluate(
-        """() => new Promise(resolve => {
+    page.evaluate("""() => new Promise(resolve => {
             let last = window.scrollY;
             let stable = 0;
             const step = () => {
@@ -75,8 +76,7 @@ def _wait_for_scroll_settled(page: Page) -> None:
                 requestAnimationFrame(step);
             };
             requestAnimationFrame(step);
-        })"""
-    )
+        })""")
 
 
 def _wait_for_focus_scroll(page: Page, before: float) -> None:
@@ -134,7 +134,9 @@ def _bottom(locator) -> float:
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("theme", THEMES)
-def test_vpn_fold_desktop_signals_and_headline(authenticated_page: Page, base_url: str, theme: str) -> None:
+def test_vpn_fold_desktop_signals_and_headline(
+    authenticated_page: Page, base_url: str, theme: str
+) -> None:
     """At 1440x900 the four readouts and the health headline are above the fold.
 
     The design's desktop promise is stronger than the phone's: the Backends section
@@ -160,14 +162,18 @@ def test_vpn_fold_desktop_signals_and_headline(authenticated_page: Page, base_ur
 
     # The endpoint summary is a collapsed row above the fold, and Backends' heading
     # and its action are both in the first viewport.
-    assert _bottom(page.locator("#vpn-configuration")) <= fold, "the collapsed endpoint summary is below the fold"
+    assert (
+        _bottom(page.locator("#vpn-configuration")) <= fold
+    ), "the collapsed endpoint summary is below the fold"
     assert _bottom(page.locator("#backends")) <= fold, "the Backends heading is below the fold"
     assert _bottom(page.locator("#vpn-add-backend-btn")) <= fold, "Add Backend is below the fold"
 
 
 @pytest.mark.e2e
 @pytest.mark.parametrize("theme", THEMES)
-def test_vpn_fold_phone_signals_and_headline(authenticated_page: Page, base_url: str, theme: str) -> None:
+def test_vpn_fold_phone_signals_and_headline(
+    authenticated_page: Page, base_url: str, theme: str
+) -> None:
     """At 390x844 the four readouts and the headline fit between the shell bars.
 
     The phone measure is the visible band the two sticky bars leave, not the whole
@@ -185,10 +191,12 @@ def test_vpn_fold_phone_signals_and_headline(authenticated_page: Page, base_url:
         expect(page.locator(signal)).to_be_visible()
         box = page.locator(signal).bounding_box()
         assert box is not None
-        assert box["y"] + box["height"] <= band_bottom, (
-            f"{signal} falls under the bottom bar: bottom {box['y'] + box['height']:.0f} > {band_bottom}"
-        )
-        assert box["y"] >= band_top, f"{signal} starts under the top bar: {box['y']:.0f} < {band_top}"
+        assert (
+            box["y"] + box["height"] <= band_bottom
+        ), f"{signal} falls under the bottom bar: bottom {box['y'] + box['height']:.0f} > {band_bottom}"
+        assert (
+            box["y"] >= band_top
+        ), f"{signal} starts under the top bar: {box['y']:.0f} < {band_top}"
 
     headline = page.locator("#vpn-forwarder-card")
     assert _bottom(headline) <= band_bottom, "the health headline falls under the bottom bar"
@@ -199,7 +207,9 @@ def test_vpn_fold_phone_signals_and_headline(authenticated_page: Page, base_url:
     rail_box = rail.bounding_box()
     assert rail_box is not None
     assert rail_box["y"] >= band_top - 1 and rail_box["y"] + rail_box["height"] <= band_bottom
-    overflow = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    overflow = page.evaluate(
+        "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
+    )
     assert overflow <= 0, f"the document pans sideways by {overflow}px"
 
     # The four readouts are a two-by-two grid here, in source order.
@@ -238,8 +248,7 @@ def test_vpn_jump_rail_scrolls_away_and_still_reaches_every_section(
 
         # The rail's own box and paint, before anything scrolls: transparent, in the
         # page, and carrying only the divider at desktop width.
-        band = page.evaluate(
-            """() => {
+        band = page.evaluate("""() => {
               const rail = document.getElementById('vpnSubnav');
               const s = getComputedStyle(rail);
               const de = document.documentElement;
@@ -254,8 +263,7 @@ def test_vpn_jump_rail_scrolls_away_and_still_reaches_every_section(
                 clientWidth: de.clientWidth, scrollWidth: de.scrollWidth,
                 barShown: barShown,
               };
-            }"""
-        )
+            }""")
         assert band["position"] == "static", band
         assert band["zIndex"] in ("auto", "0"), band
         assert band["background"] in ("rgba(0, 0, 0, 0)", "transparent"), band
@@ -298,9 +306,9 @@ def test_vpn_jump_rail_scrolls_away_and_still_reaches_every_section(
                 f"the jump to {fragment} landed under the shell bar: "
                 f"heading top {heading['y']:.1f}, clearance {clearance:.1f}"
             )
-            assert heading["y"] < height / 2, (
-                f"the jump to {fragment} did not bring the heading into view: y={heading['y']:.0f}"
-            )
+            assert (
+                heading["y"] < height / 2
+            ), f"the jump to {fragment} did not bring the heading into view: y={heading['y']:.0f}"
             expect(page.locator(f"#vpnSubnav a[href='{fragment}']")).to_have_attribute(
                 "aria-current", "true"
             )
@@ -317,9 +325,9 @@ def test_vpn_jump_rail_scrolls_away_and_still_reaches_every_section(
             " scrollY: window.scrollY})"
         )
         assert deep["scrollY"] > 100, deep
-        assert deep["navTop"] <= band["top"] - deep["scrollY"] + 1, (
-            f"the rail is still over the content at the end of the page: {deep}, resting top {band['top']:.1f}"
-        )
+        assert (
+            deep["navTop"] <= band["top"] - deep["scrollY"] + 1
+        ), f"the rail is still over the content at the end of the page: {deep}, resting top {band['top']:.1f}"
 
 
 def _tab_to_rail_link(page: Page, href: str, limit: int = 40) -> None:
@@ -342,8 +350,7 @@ def _tab_to_rail_link(page: Page, href: str, limit: int = 40) -> None:
 
 def _focused_rail_link_geometry(page: Page) -> dict:
     """Where the focused rail link, its focus ring and the shell bar are."""
-    return page.evaluate(
-        """() => {
+    return page.evaluate("""() => {
           const bar = document.querySelector('.mobile-topbar');
           const barBox = bar && getComputedStyle(bar).display !== 'none'
               ? bar.getBoundingClientRect() : null;
@@ -361,8 +368,7 @@ def _focused_rail_link_geometry(page: Page) -> dict:
             barBottom: barBox ? barBox.bottom : 0,
             scrollY: window.scrollY,
           };
-        }"""
-    )
+        }""")
 
 
 @pytest.mark.e2e
@@ -402,9 +408,9 @@ def test_vpn_rail_link_focus_returns_clear_of_the_shell_bar(
     _wait_for_focus_scroll(page, before_return)
     returned = _focused_rail_link_geometry(page)
 
-    assert returned["href"] == "#diagnostics", (
-        f"Shift+Tab must return to the link before Overview, got {returned['href']!r}"
-    )
+    assert (
+        returned["href"] == "#diagnostics"
+    ), f"Shift+Tab must return to the link before Overview, got {returned['href']!r}"
     assert returned["focusVisible"] is True, returned
     assert returned["barShown"] is True, "the shell bar is the thing that covers the ring"
     assert returned["scrollY"] > 0, "the browser did not scroll the returned link into view"
@@ -421,7 +427,9 @@ def test_vpn_rail_link_focus_returns_clear_of_the_shell_bar(
 
 
 @pytest.mark.e2e
-def test_vpn_retired_routes_redirect_into_their_section(authenticated_page: Page, base_url: str) -> None:
+def test_vpn_retired_routes_redirect_into_their_section(
+    authenticated_page: Page, base_url: str
+) -> None:
     """The retired child routes answer with a redirect into the merged page.
 
     Proven by request: the redirect status and its Location are read from the
@@ -438,16 +446,22 @@ def test_vpn_retired_routes_redirect_into_their_section(authenticated_page: Page
         assert response.status == 302, f"{path} answered {response.status}, want a 302"
         location = response.headers["location"]
         assert location == expected, f"{path} redirects to {location!r}, want {expected!r}"
-        assert "#" not in location, "the redirect must not restate a fragment the browser would replace"
+        assert (
+            "#" not in location
+        ), "the redirect must not restate a fragment the browser would replace"
 
         # Following it lands on the section, and the query marker is consumed: the
         # address bar becomes the canonical shareable URL.
         page.goto(f"{base_url}{path}")
         page.wait_for_load_state("networkidle")
         assert "/vpn" in page.url
-        assert "section=" not in page.url, f"{path} left its transient marker in the URL: {page.url}"
+        assert (
+            "section=" not in page.url
+        ), f"{path} left its transient marker in the URL: {page.url}"
         section = expected.rsplit("=", 1)[1]
-        assert page.url.endswith(f"#{section}"), f"{path} landed at {page.url}, want the {section} section"
+        assert page.url.endswith(
+            f"#{section}"
+        ), f"{path} landed at {page.url}, want the {section} section"
         expect(page.locator(f"#{section}")).to_be_visible()
 
     # A legacy deep link inherited from the retired route still resolves to its
@@ -455,7 +469,9 @@ def test_vpn_retired_routes_redirect_into_their_section(authenticated_page: Page
     page.goto(f"{base_url}/vpn/diagnostics#vpnSessionsTable")
     page.wait_for_load_state("networkidle")
     expect(page.locator("#vpnSessionsTable")).to_be_visible()
-    assert page.url.endswith("#vpnSessionsTable"), f"the legacy deep link was not preserved: {page.url}"
+    assert page.url.endswith(
+        "#vpnSessionsTable"
+    ), f"the legacy deep link was not preserved: {page.url}"
 
 
 # The landing focus assertion a jump has to satisfy: the heading must own focus (a keyboard
@@ -601,8 +617,7 @@ def test_vpn_tab_focus_keeps_a_visible_ring_on_the_rail(
     # it is the browser - not this test - that decides when it applies.
     page.keyboard.press("Shift+Tab")
     page.keyboard.press("Tab")
-    ring = page.evaluate(
-        """() => {
+    ring = page.evaluate("""() => {
           const el = document.activeElement;
           if (!el || !el.matches('.settings-subnav-link')) return null;
           const style = getComputedStyle(el);
@@ -613,8 +628,7 @@ def test_vpn_tab_focus_keeps_a_visible_ring_on_the_rail(
             outlineColor: style.outlineColor,
             focusVisible: el.matches(':focus-visible'),
           };
-        }"""
-    )
+        }""")
     assert ring is not None, "the rail link could not take focus"
     assert ring["focusVisible"] is True, ring
     assert ring["outlineStyle"] == "solid", ring
@@ -622,7 +636,9 @@ def test_vpn_tab_focus_keeps_a_visible_ring_on_the_rail(
 
 
 @pytest.mark.e2e
-def test_vpn_shell_offers_one_entry_and_no_retired_link(authenticated_page: Page, base_url: str) -> None:
+def test_vpn_shell_offers_one_entry_and_no_retired_link(
+    authenticated_page: Page, base_url: str
+) -> None:
     """The shell has exactly one VPN entry, and nothing links a retired route."""
     page = authenticated_page
     page.goto(f"{base_url}/vpn")

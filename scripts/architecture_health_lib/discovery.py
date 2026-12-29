@@ -8,7 +8,7 @@ import re
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from scripts.architecture_health.constants import (
+from scripts.architecture_health_lib.constants import (
     CHURN_LONG_DAYS,
     CHURN_SHORT_DAYS,
     is_generated_or_vendor,

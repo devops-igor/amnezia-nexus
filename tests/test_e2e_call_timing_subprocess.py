@@ -30,65 +30,65 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 HARNESS = """package main
 
 import (
-	"context"
-	"log/slog"
-	"net"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"time"
+    "context"
+    "log/slog"
+    "net"
+    "net/http"
+    "net/http/httptest"
+    "os"
+    "time"
 
-	"github.com/devops-igor/amnezia-nexus/internal/provider/gigahost"
+    "github.com/devops-igor/amnezia-nexus/internal/provider/gigahost"
 )
 
 func main() {
-	mode := os.Args[1]
+    mode := os.Args[1]
 
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch mode {
-		case "stall":
-			<-r.Context().Done()
-		case "status":
-			w.WriteHeader(http.StatusTeapot)
-		default:
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[]`))
-		}
-	})
-	srv := httptest.NewServer(handler)
-	defer srv.Close()
+    handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        switch mode {
+        case "stall":
+            <-r.Context().Done()
+        case "status":
+            w.WriteHeader(http.StatusTeapot)
+        default:
+            w.Header().Set("Content-Type", "application/json")
+            _, _ = w.Write([]byte(`[]`))
+        }
+    })
+    srv := httptest.NewServer(handler)
+    defer srv.Close()
 
-	onCall := func(t gigahost.CallTiming) {
-		slog.Info(gigahost.CallTimingMarker, gigahost.TimingRecord(t)...)
-	}
-	client, err := gigahost.NewClient(gigahost.Config{
-		BaseURL: srv.URL,
-		APIKey:  "flux_live_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-		Timeout: 200 * time.Millisecond,
-		OnCall:  onCall,
-	})
-	if err != nil {
-		panic(err)
-	}
+    onCall := func(t gigahost.CallTiming) {
+        slog.Info(gigahost.CallTimingMarker, gigahost.TimingRecord(t)...)
+    }
+    client, err := gigahost.NewClient(gigahost.Config{
+        BaseURL: srv.URL,
+        APIKey:  "flux_live_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        Timeout: 200 * time.Millisecond,
+        OnCall:  onCall,
+    })
+    if err != nil {
+        panic(err)
+    }
 
-	// A closed port for the network-error case.
-	if mode == "refused" {
-		l, _ := net.Listen("tcp", "127.0.0.1:0")
-		addr := l.Addr().String()
-		_ = l.Close()
-		client, err = gigahost.NewClient(gigahost.Config{
-			BaseURL: "http://" + addr,
-			APIKey:  "flux_live_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-			Timeout: 200 * time.Millisecond,
-			OnCall:  onCall,
-		})
-		if err != nil {
-			panic(err)
-		}
-	}
+    // A closed port for the network-error case.
+    if mode == "refused" {
+        l, _ := net.Listen("tcp", "127.0.0.1:0")
+        addr := l.Addr().String()
+        _ = l.Close()
+        client, err = gigahost.NewClient(gigahost.Config{
+            BaseURL: "http://" + addr,
+            APIKey:  "flux_live_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            Timeout: 200 * time.Millisecond,
+            OnCall:  onCall,
+        })
+        if err != nil {
+            panic(err)
+        }
+    }
 
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
-	_, _ = client.GetServers(context.Background())
+    slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
+    _, _ = client.GetServers(context.Background())
 }
 """
 
@@ -114,7 +114,14 @@ def harness_binary(tmp_path_factory) -> Iterator[Path]:
     env.update({"GOTOOLCHAIN": "local", "GOPROXY": "off", "GOSUMDB": "off", "GOMAXPROCS": "2"})
     try:
         result = subprocess.run(
-            [go, "build", "-tags=with_utls", "-o", str(binary), "./test-artifacts/call-timing-harness"],
+            [
+                go,
+                "build",
+                "-tags=with_utls",
+                "-o",
+                str(binary),
+                "./test-artifacts/call-timing-harness",
+            ],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
@@ -132,9 +139,7 @@ def harness_binary(tmp_path_factory) -> Iterator[Path]:
 
 def run_harness(binary: Path, mode: str) -> str:
     sys.path.insert(0, str(REPO_ROOT))
-    result = subprocess.run(
-        [str(binary), mode], capture_output=True, text=True, timeout=120
-    )
+    result = subprocess.run([str(binary), mode], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     return result.stdout
 

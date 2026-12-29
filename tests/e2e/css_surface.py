@@ -14,6 +14,7 @@ from the design tokens, and the VPN health values in the web package's tests
 (reduced-motion, RTL logical properties, 44px targets, and a ban on new global
 VPN custom properties).
 """
+
 from __future__ import annotations
 
 import re
@@ -24,79 +25,162 @@ import re
 # Kept separate from VPN_SURFACE_CLASSES because the Settings sheet is only
 # allowed to hold Settings-surface selectors (see surface_violations): a legacy
 # selector sharing a rule with a VPN class must still be rejected there.
-SETTINGS_SURFACE_CLASSES = frozenset({
-    "mb-md", "mb-sm", "mt-sm", "spinner-sm",
-    # The per-client flows table's cell disclosure: the row keeps four cells and
-    # reveals the rest of a fact in place, which the reference never had.
-    "cell-detail", "cell-detail-toggle",
-    "settings-bar", "settings-bullets",
-    "settings-button-row", "settings-button-row-tight",
-    "settings-card-header-split", "settings-card-stacked",
-    "settings-choice", "settings-choice-hint", "settings-choice-title",
-    "settings-cluster", "settings-divider", "settings-field-label",
-    "settings-field-pair", "settings-fieldset", "settings-flush",
-    # The Gigahost status widget: its row, the two sides of that row, the progression
-    # badge and its steps. The rules lay the row out and mark which step is in flight,
-    # and the reference predates the widget. Settings-only, so they are named here
-    # rather than with the VPN surface.
-    "gigahost-order-identity", "gigahost-order-row", "gigahost-order-state",
-    "gigahost-order-status", "gigahost-order-status-stage",
-    "gigahost-order-status-toggle",
-    "settings-grid", "settings-group", "settings-group-title", "settings-inline",
-    "settings-list",
-    "settings-list-title", "settings-loading", "settings-notice",
-    "settings-immediate", "settings-notice-danger", "settings-notice-icon",
-    "settings-notice-spaced", "settings-notice-success",
-    "settings-notice-warning", "settings-offset", "settings-row",
-    "settings-result", "settings-row-card", "settings-source-stats", "settings-stack",
-    "settings-stack-sm", "settings-subheading", "settings-subnav",
-    "settings-subnav-link", "settings-subnav-list", "settings-subsection",
-    "settings-subsection-header", "settings-subsection-spaced",
-    "settings-subsection-title", "settings-toolbar",
-    "upstream-checked-at", "upstream-component", "upstream-component-link",
-    "upstream-component-meta", "upstream-component-mono",
-    "upstream-component-name", "upstream-component-row",
-    "upstream-component-sep", "upstream-component-title", "upstream-footer",
-})
+SETTINGS_SURFACE_CLASSES = frozenset(
+    {
+        "mb-md",
+        "mb-sm",
+        "mt-sm",
+        "spinner-sm",
+        # The per-client flows table's cell disclosure: the row keeps four cells and
+        # reveals the rest of a fact in place, which the reference never had.
+        "cell-detail",
+        "cell-detail-toggle",
+        "settings-bar",
+        "settings-bullets",
+        "settings-button-row",
+        "settings-button-row-tight",
+        "settings-card-header-split",
+        "settings-card-stacked",
+        "settings-choice",
+        "settings-choice-hint",
+        "settings-choice-title",
+        "settings-cluster",
+        "settings-divider",
+        "settings-field-label",
+        "settings-field-pair",
+        "settings-fieldset",
+        "settings-flush",
+        # The Gigahost status widget: its row, the two sides of that row, the progression
+        # badge and its steps. The rules lay the row out and mark which step is in flight,
+        # and the reference predates the widget. Settings-only, so they are named here
+        # rather than with the VPN surface.
+        "gigahost-order-identity",
+        "gigahost-order-row",
+        "gigahost-order-state",
+        "gigahost-order-status",
+        "gigahost-order-status-stage",
+        "gigahost-order-status-toggle",
+        "settings-grid",
+        "settings-group",
+        "settings-group-title",
+        "settings-inline",
+        "settings-list",
+        "settings-list-title",
+        "settings-loading",
+        "settings-notice",
+        "settings-immediate",
+        "settings-notice-danger",
+        "settings-notice-icon",
+        "settings-notice-spaced",
+        "settings-notice-success",
+        "settings-notice-warning",
+        "settings-offset",
+        "settings-row",
+        "settings-result",
+        "settings-row-card",
+        "settings-source-stats",
+        "settings-stack",
+        "settings-stack-sm",
+        "settings-subheading",
+        "settings-subnav",
+        "settings-subnav-link",
+        "settings-subnav-list",
+        "settings-subsection",
+        "settings-subsection-header",
+        "settings-subsection-spaced",
+        "settings-subsection-title",
+        "settings-toolbar",
+        "upstream-checked-at",
+        "upstream-component",
+        "upstream-component-link",
+        "upstream-component-meta",
+        "upstream-component-mono",
+        "upstream-component-name",
+        "upstream-component-row",
+        "upstream-component-sep",
+        "upstream-component-title",
+        "upstream-footer",
+    }
+)
 
 # Every class the VPN health surface adds beyond the frozen reference. The
 # reference predates the health panel, the four-signal overview, the Advanced
 # Diagnostics disclosure and the configuration strip, so their selectors are not
 # in it. Named here so the differential sets them aside by name instead of
 # comparing them against a copy of themselves.
-VPN_SURFACE_CLASSES = frozenset({
-    "vpn-alerts", "vpn-backend-select", "vpn-card-head",
-    "vpn-chart", "vpn-chart-axis", "vpn-chart-body", "vpn-chart-caption",
-    "vpn-chart-grid", "vpn-chart-tooltip", "vpn-chevron",
-    "vpn-config", "vpn-config-body", "vpn-config-field", "vpn-config-grow",
-    "vpn-config-label",
-    "vpn-diag-entry", "vpn-diag-fold", "vpn-diag-header", "vpn-diag-heading",
-    "vpn-diag-section", "vpn-diagnostics",
-    "vpn-empty",
-    # Focus and scroll targets the page moves to programmatically. The reference
-    # has no such rule, so nothing here could be a copy of it.
-    "vpn-focus-target", "vpn-region-target",
-    "vpn-fold-actions", "vpn-fold-label",
-    "vpn-health", "vpn-health-copy", "vpn-health-counts", "vpn-health-head",
-    "vpn-health-live", "vpn-health-main", "vpn-health-summary",
-    "vpn-health-title",
-    "vpn-io-down", "vpn-io-up",
-    "vpn-issue", "vpn-issue-action", "vpn-issue-copy", "vpn-issue-entity",
-    "vpn-issue-list", "vpn-issue-severity", "vpn-issue-title",
-    "vpn-metrics", "vpn-modal-footer", "vpn-modal-hint",
-    # Renders the literal words "not measured" where a signal could not be read,
-    # so an absent window cannot be mistaken for a zero.
-    "vpn-not-measured",
-    "vpn-numeric", "vpn-overview", "vpn-page-title",
-    "vpn-route-table-region", "vpn-secondary", "vpn-signal-mismatch",
-    "vpn-signal-unit", "vpn-subsection", "vpn-table-card", "vpn-table-loading",
-    # The Transferred column's own states: the value is one isolated, unbreakable
-    # token, and the not-measured label carries its own colour and wrapping.
-    "vpn-transferred-head", "vpn-transferred-missing", "vpn-transferred-value",
-    # Accessible-name sink for the problem announcement.
-    "vpn-visually-hidden",
-    "vpn-windows",
-})
+VPN_SURFACE_CLASSES = frozenset(
+    {
+        "vpn-alerts",
+        "vpn-backend-select",
+        "vpn-card-head",
+        "vpn-chart",
+        "vpn-chart-axis",
+        "vpn-chart-body",
+        "vpn-chart-caption",
+        "vpn-chart-grid",
+        "vpn-chart-tooltip",
+        "vpn-chevron",
+        "vpn-config",
+        "vpn-config-body",
+        "vpn-config-field",
+        "vpn-config-grow",
+        "vpn-config-label",
+        "vpn-diag-entry",
+        "vpn-diag-fold",
+        "vpn-diag-header",
+        "vpn-diag-heading",
+        "vpn-diag-section",
+        "vpn-diagnostics",
+        "vpn-empty",
+        # Focus and scroll targets the page moves to programmatically. The reference
+        # has no such rule, so nothing here could be a copy of it.
+        "vpn-focus-target",
+        "vpn-region-target",
+        "vpn-fold-actions",
+        "vpn-fold-label",
+        "vpn-health",
+        "vpn-health-copy",
+        "vpn-health-counts",
+        "vpn-health-head",
+        "vpn-health-live",
+        "vpn-health-main",
+        "vpn-health-summary",
+        "vpn-health-title",
+        "vpn-io-down",
+        "vpn-io-up",
+        "vpn-issue",
+        "vpn-issue-action",
+        "vpn-issue-copy",
+        "vpn-issue-entity",
+        "vpn-issue-list",
+        "vpn-issue-severity",
+        "vpn-issue-title",
+        "vpn-metrics",
+        "vpn-modal-footer",
+        "vpn-modal-hint",
+        # Renders the literal words "not measured" where a signal could not be read,
+        # so an absent window cannot be mistaken for a zero.
+        "vpn-not-measured",
+        "vpn-numeric",
+        "vpn-overview",
+        "vpn-page-title",
+        "vpn-route-table-region",
+        "vpn-secondary",
+        "vpn-signal-mismatch",
+        "vpn-signal-unit",
+        "vpn-subsection",
+        "vpn-table-card",
+        "vpn-table-loading",
+        # The Transferred column's own states: the value is one isolated, unbreakable
+        # token, and the not-measured label carries its own colour and wrapping.
+        "vpn-transferred-head",
+        "vpn-transferred-missing",
+        "vpn-transferred-value",
+        # Accessible-name sink for the problem announcement.
+        "vpn-visually-hidden",
+        "vpn-windows",
+    }
+)
 
 # Every class the page-content surface adds beyond the frozen reference. The
 # shell's content area carries it so the two-step button scale reaches the
@@ -106,11 +190,13 @@ VPN_SURFACE_CLASSES = frozenset({
 # `nav-group` is the sidebar's labelled group: the reference predates it, and the
 # rule that lays the group out lives in the shell's own layout sheet, so it is a
 # page-shell class rather than one of the VPN page's own.
-PORTAL_SURFACE_CLASSES = frozenset({
-    "portal-page",
-    "nav-tab",
-    "nav-group",
-})
+PORTAL_SURFACE_CLASSES = frozenset(
+    {
+        "portal-page",
+        "nav-tab",
+        "nav-group",
+    }
+)
 
 # Every class newly introduced beyond the frozen reference, whichever sheet holds
 # it. tests/test_css_reference_frozen.py asserts this equals the real difference
@@ -121,29 +207,31 @@ SURFACE_CLASSES = SETTINGS_SURFACE_CLASSES | VPN_SURFACE_CLASSES | PORTAL_SURFAC
 # place controls inside it. Named exactly, so no other legacy rule is set aside by
 # accident. The last one takes an empty unsaved badge out of the layout without
 # hiding it, which keeps its live region in the accessibility tree.
-SETTINGS_SCOPED_OVERRIDES = frozenset({
-    ".settings-section-card .btn",
-    ".settings-section-card .btn-sm",
-    ".settings-card-header .badge",
-    ".settings-section-card [data-dirty]:empty",
-    # Informative text inside the cards uses --text-secondary instead of the
-    # reference's --text-muted, which fails the 4.5:1 minimum. A deliberate
-    # difference from the reference, so it is named here rather than compared.
-    ".settings-section-card .form-hint",
-    ".settings-section-card .info-card-label",
-    ".settings-section-card .text-muted",
-    ".settings-section-card .data-table th",
-    ".settings-section-card .form-input::placeholder",
-    # The Hosting card's one-time association controls carry sentence-sized labels in
-    # several locales, and the shared .btn and .switch-container rules cannot break
-    # their text. Allowing the label to wrap inside the existing control is a rule
-    # about that section's own buttons and switch row, named exactly as the other
-    # scoped overrides are.
-    ".settings-section-card #gigahostAssociationSection .btn",
-    ".settings-section-card #gigahostAssociationSection .btn > span",
-    ".settings-section-card #gigahostAssociationSection .switch-container",
-    ".settings-section-card #gigahostAssociationSection .switch-label-text",
-})
+SETTINGS_SCOPED_OVERRIDES = frozenset(
+    {
+        ".settings-section-card .btn",
+        ".settings-section-card .btn-sm",
+        ".settings-card-header .badge",
+        ".settings-section-card [data-dirty]:empty",
+        # Informative text inside the cards uses --text-secondary instead of the
+        # reference's --text-muted, which fails the 4.5:1 minimum. A deliberate
+        # difference from the reference, so it is named here rather than compared.
+        ".settings-section-card .form-hint",
+        ".settings-section-card .info-card-label",
+        ".settings-section-card .text-muted",
+        ".settings-section-card .data-table th",
+        ".settings-section-card .form-input::placeholder",
+        # The Hosting card's one-time association controls carry sentence-sized labels in
+        # several locales, and the shared .btn and .switch-container rules cannot break
+        # their text. Allowing the label to wrap inside the existing control is a rule
+        # about that section's own buttons and switch row, named exactly as the other
+        # scoped overrides are.
+        ".settings-section-card #gigahostAssociationSection .btn",
+        ".settings-section-card #gigahostAssociationSection .btn > span",
+        ".settings-section-card #gigahostAssociationSection .switch-container",
+        ".settings-section-card #gigahostAssociationSection .switch-label-text",
+    }
+)
 
 
 # The three spacing utilities the Settings templates use. They live in vpn.css,

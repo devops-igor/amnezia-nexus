@@ -3,10 +3,11 @@
 import json
 from pathlib import Path
 import subprocess
+from typing import Any
 
 import pytest
 
-from scripts.architecture_health import (
+from scripts.architecture_health_lib import (
     load_baseline,
     main,
     save_baseline,
@@ -640,7 +641,7 @@ def test_validate_baseline_structural_completeness(tmp_path: Path) -> None:
         )
 
     # Valid baseline structure
-    valid = {
+    valid: dict[str, Any] = {
         "metadata": {
             "baseline_commit": "3eea2b6fe0381d8dfe1ec693a9b12bacb1738e6f",
             "reference_timestamp": "2026-10-22T09:42:52Z",

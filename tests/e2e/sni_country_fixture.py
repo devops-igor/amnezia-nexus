@@ -152,9 +152,7 @@ def _host_interface_exists() -> bool:
     message = f"{shown.stdout or ''}{shown.stderr or ''}".strip().lower()
     if "does not exist" in message or "cannot find device" in message:
         return False
-    raise CountryFixtureUnavailable(
-        f"cannot inspect interface {HOST_INTERFACE}: {message[:200]!r}"
-    )
+    raise CountryFixtureUnavailable(f"cannot inspect interface {HOST_INTERFACE}: {message[:200]!r}")
 
 
 def _route_line(address: str) -> str:

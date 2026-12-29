@@ -74,7 +74,9 @@ def test_slide_captcha_rejects_replay(
     try:
         assert api_post(admin, "/api/settings/save", settings, csrf_token)["status"] == 200
         guest = guest_context.new_page()
-        with guest.expect_response(lambda response: response.url.endswith("/api/auth/captcha")) as issued:
+        with guest.expect_response(
+            lambda response: response.url.endswith("/api/auth/captcha")
+        ) as issued:
             guest.goto(f"{base_url}/login")
         guest.locator("#captchaHandle:not([disabled])").wait_for()
         challenge = issued.value.json()
@@ -82,6 +84,7 @@ def test_slide_captcha_rejects_replay(
         assert guest.locator("#captchaPiece").get_attribute("src") == challenge["thumb"]
         assert challenge["captcha_id"] and challenge["thumb_y"] >= 0
         token = guest.locator('meta[name="csrf-token"]').get_attribute("content")
+        assert token is not None, "the login page did not expose a CSRF token"
         attempt = {
             "captcha_id": challenge["captcha_id"],
             "point": {"x": challenge["thumb_x"], "y": challenge["thumb_y"]},
@@ -106,8 +109,12 @@ def test_slide_captcha_rejects_replay(
     reason="The puzzle's test-only target is available only with E2E_TESTING enabled",
 )
 def test_slide_captcha_browser_login(
-    authenticated_page: Page, browser: Browser, base_url: str, csrf_token: str,
-    admin_user: str, admin_pass: str,
+    authenticated_page: Page,
+    browser: Browser,
+    base_url: str,
+    csrf_token: str,
+    admin_user: str,
+    admin_pass: str,
 ) -> None:
     """Drag the rendered slider, receive a ticket, and log in through the page."""
     admin = authenticated_page
@@ -119,7 +126,9 @@ def test_slide_captcha_browser_login(
     try:
         assert api_post(admin, "/api/settings/save", settings, csrf_token)["status"] == 200
         guest = guest_context.new_page()
-        with guest.expect_response(lambda response: response.url.endswith("/api/auth/captcha")) as issued:
+        with guest.expect_response(
+            lambda response: response.url.endswith("/api/auth/captcha")
+        ) as issued:
             guest.goto(f"{base_url}/login")
         challenge = issued.value.json()
         target_x = int(issued.value.headers["x-e2e-captcha-target-x"])
@@ -146,7 +155,8 @@ def test_slide_captcha_browser_login(
         guest.locator("#username").fill(admin_user)
         guest.locator("#password").fill(admin_pass)
         with guest.expect_response(
-            lambda response: response.url.endswith("/api/auth/login") and response.request.method == "POST"
+            lambda response: response.url.endswith("/api/auth/login")
+            and response.request.method == "POST"
         ) as login:
             guest.locator("#loginBtn").click()
         assert login.value.status == 200, login.value.text()[:200]
