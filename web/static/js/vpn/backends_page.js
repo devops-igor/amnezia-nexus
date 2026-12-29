@@ -152,6 +152,10 @@ let vpnHeldInspect = null;
 let vpnInventoryInFlight = null;
 let vpnInventoryReadSeq = 0;
 let vpnInventoryPaintedSeq = 0;
+// vpnInventoryCompletedSeq is the newest read that has FINISHED - painted, refused,
+// unusable or malformed. Any older completion is fenced by it, so a newer failed
+// refresh retires the usable paint and an older in-flight success cannot reinstate it.
+let vpnInventoryCompletedSeq = 0;
 let vpnInventoryUsablePaint = null;
 
 // vpnInventoryLiveArrivalId reads the page boot's live arrival generation when this
@@ -265,9 +269,12 @@ async function vpnRunInventoryRead(read) {
     try {
         backendData = await API.get('/api/vpn/backends');
     } catch (err) {
-        // An older read's refusal cannot mark a newer read's success stale.
-        if (read.seq < vpnInventoryPaintedSeq) return null;
-        // The latest read refused: any earlier usable paint is no longer current.
+        // A newer completed read already decided this inventory (painted it or
+        // failed): this older refusal cannot mark its outcome stale.
+        if (read.seq < vpnInventoryCompletedSeq) return null;
+        // The newest completed read refused: any earlier usable paint is no longer
+        // current, and the fence stops an older in-flight success from reinstating one.
+        vpnInventoryCompletedSeq = read.seq;
         vpnInventoryUsablePaint = null;
         // A cold page has nothing to keep, so it states the failure in place of the
         // inventory. A populated one keeps its rows and says the refresh failed
@@ -285,16 +292,19 @@ async function vpnRunInventoryRead(read) {
         : (Array.isArray(backendData.tunnels) ? backendData.tunnels : null));
     if (!backends) {
         // An unusable response is UNKNOWN, not an empty inventory: it proves nothing.
-        if (read.seq >= vpnInventoryPaintedSeq) {
-            vpnInventoryUsablePaint = null;
-            if (Array.isArray(vpnCurrentBackends) && vpnCurrentBackends.length) vpnRenderBackendsStaleRow();
-            else vpnRenderBackendsError(_('error'));
-        }
+        if (read.seq < vpnInventoryCompletedSeq) return null;
+        vpnInventoryCompletedSeq = read.seq;
+        vpnInventoryUsablePaint = null;
+        if (Array.isArray(vpnCurrentBackends) && vpnCurrentBackends.length) vpnRenderBackendsStaleRow();
+        else vpnRenderBackendsError(_('error'));
         return null;
     }
-    // A newer read already painted the inventory: this older answer must not
-    // overwrite the accepted paint, reset its focus or reopen its filter state.
-    if (read.seq < vpnInventoryPaintedSeq) return backends;
+    // A newer read already completed (painted the inventory or failed): this
+    // older answer must not overwrite the accepted paint, reset its focus or
+    // reopen its filter state, or reinstate the usable paint a newer refusal
+    // or unusable response retired.
+    if (read.seq < vpnInventoryCompletedSeq) return backends;
+    vpnInventoryCompletedSeq = read.seq;
     vpnInventoryPaintedSeq = read.seq;
 
     vpnCurrentBackends = backends;
@@ -453,7 +463,7 @@ function vpnFinishHeldInspect(read) {
 function vpnInventoryOnStatusCommit() {
     const paint = vpnInventoryUsablePaint;
     if (!vpnHeldInspect || !paint) return null;
-    if (paint.arrival !== vpnInventoryLiveArrivalId() || paint.seq !== vpnInventoryPaintedSeq) return null;
+    if (paint.arrival !== vpnInventoryLiveArrivalId() || paint.seq !== vpnInventoryPaintedSeq || paint.seq !== vpnInventoryCompletedSeq) return null;
     return vpnFinishHeldInspect(paint);
 }
 
