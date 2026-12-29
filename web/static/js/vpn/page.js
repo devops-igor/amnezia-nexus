@@ -551,7 +551,7 @@
     // vpnLandOnFragment mounts the owning section, then lands on the resolver's
     // canonical target. A section id (the rail's own href) lands on the section
     // heading even though the section element itself is not focusable.
-    async function vpnLandOnFragment(hash, source) {
+    async function vpnLandOnFragment(hash, source, press) {
         var arrival = vpnBeginArrival(LANDING_FRAGMENT);
         if (typeof vpnIsInspectFragment === 'function' && vpnIsInspectFragment(hash)) {
             return vpnLandOnInspect(arrival);
@@ -563,6 +563,9 @@
         // The reader moved on while the section's controllers were loading: the newer
         // arrival owns the position, and this one focuses nothing.
         if (!vpnArrivalCurrent(arrival)) return null;
+        // A problem-originated heading landing stays under the accepted press's authority until it lands here: a newer accepted press, an expired press or an
+        // authoritative status without its condition revokes it immediately before anything scrolls or focuses.
+        if (press && !(typeof vpnProblemPressAuthorises === 'function' && vpnProblemPressAuthorises(press.seq, press.key, press.deadline))) return null;
 
         // Each section's own landing function owns the details only it knows: the
         // configuration reveal and the dialog-opener canonicalisation for Overview,

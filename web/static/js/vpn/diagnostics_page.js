@@ -28,6 +28,15 @@ var vpnSessionsReadState = 'idle';
 var vpnSessionsReadSeq = 0;
 var vpnSessionsPaintedSeq = 0;
 
+// vpnSessionsPaintedCurrent reports whether the table is showing the CURRENT successful read: the latest read succeeded and its own paint ran. A pending,
+// refused or unusable read keeps the last-good rows as a display cache, which can show a session but cannot prove one gone.
+function vpnSessionsPaintedCurrent() {
+    if (typeof vpnSessionsReadState === 'undefined') return false;
+    if (vpnSessionsReadState === 'ok' && vpnSessionsPaintedSeq > 0 && vpnSessionsPaintedSeq === vpnSessionsReadSeq) return true;
+    // 'idle' is a controller-only host that runs no sessions stream; on the page boot a read is on its way.
+    return vpnSessionsReadState === 'idle' && typeof vpnMountSection !== 'function';
+}
+
 function vpnToggleShowAllRoutes() {
     vpnShowAllRoutes = !vpnShowAllRoutes;
     const btn = document.getElementById('vpn-routes-toggle-all-btn');
@@ -218,6 +227,8 @@ function vpnFocusSessionIssue(row) {
     if (!wanted) return false;
     const tr = vpnRevealSessionRow(wanted);
     if (!tr) {
+        // The missing-session statement is terminal, so only a CURRENT successful painted read may make it: a pending, refused or unusable read proves nothing.
+        if (!vpnSessionsPaintedCurrent()) return false;
         const known = (typeof vpnFindSessionById === 'function') ? vpnFindSessionById(wanted) : null;
         return vpnFocusHeading('vpn-troubleshooting-title', known ? null : 'vpn_issue_entity_missing_session');
     }
@@ -286,14 +297,14 @@ function vpnIssueDestinationHeading(category, message) {
 // It is a named seam so the handoff can be observed without driving a real
 // navigation: the section is mounted, the landing runs, and the fragment is the
 // canonical one the rail and a bookmark use.
-function vpnNavigateToBackends(targetId) {
+function vpnNavigateToBackends(targetId, press) {
     const hash = '#' + encodeURIComponent(targetId || 'backends');
     if (typeof window === 'undefined' || !window.history) return;
     if (typeof window.history.pushState === 'function') {
         window.history.pushState(window.history.state, '', hash);
     }
     if (typeof window.vpnLandOnFragment === 'function') {
-        window.vpnLandOnFragment(hash, 'click');
+        window.vpnLandOnFragment(hash, 'click', press || null);
     }
 }
 
@@ -312,9 +323,11 @@ function vpnFocusBackendIssue(row) {
             deadline: intent && intent.expiresAt ? intent.expiresAt : 0
         };
     }
+    // A fleet heading has no entity to hand off: its deferred landing carries the accepted press's authority, so a newer accepted press, an expired press or an authoritative status without the condition can revoke it before it moves the reader.
+    const press = (!nonce && intent) ? { seq: intent.pressSeq || 0, key: intent.semantic || '', deadline: intent.expiresAt || 0 } : null;
     // The URL carries only a random arrival identity, never an entity id. If
     // storage is unavailable the heading remains a usable destination.
-    vpnNavigateToBackends(nonce ? 'vpn-inspect-' + nonce : 'backends');
+    vpnNavigateToBackends(nonce ? 'vpn-inspect-' + nonce : 'backends', press);
 }
 
 // vpnFocusGlobalIssue reveals the existing Advanced Diagnostics section that
@@ -475,6 +488,7 @@ if (typeof window !== 'undefined') {
     window.vpnLoadDiagnostics = vpnLoadDiagnostics;
     window.vpnLoadSessions = vpnLoadSessions;
     window.vpnRenderSessionsFromCache = vpnRenderSessionsFromCache;
+    window.vpnSessionsPaintedCurrent = vpnSessionsPaintedCurrent;
     window.vpnStopPolling = vpnStopPolling;
     window.vpnStopPagePolling = vpnStopPagePolling;
     window.vpnToggleShowAllRoutes = vpnToggleShowAllRoutes;

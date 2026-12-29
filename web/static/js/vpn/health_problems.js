@@ -1,5 +1,4 @@
-// VPN Forwarder Health Problems, Normalization, Disclosures & Diagnostic Cards
-// Extracted from web/templates/vpn.html per #496 (Epic #475 Phase 3).
+// VPN Forwarder Health Problems, Normalization, Disclosures & Diagnostic Cards (extracted from web/templates/vpn.html per #496, Epic #475 Phase 3).
 
 let vpnLastActiveProblemKeys = null;
 let vpnLastActiveProblemCount = 0;
@@ -191,8 +190,7 @@ function extractConditionEntities(item) {
     return parts.join(';');
 }
 
-// vpnConditionKind names WHAT a rendered condition measures, never how it is presented: a producer message_key is the stable raw name, and the rest are the producer's own
-// anchored phrases, because distinct measures share one category and even one diagnostic section - so a category or heading cannot stand in for a measure.
+// vpnConditionKind names WHAT a rendered condition measures, never how it is presented: a producer message_key is the stable raw name, and the rest are the producer's own anchored phrases, because distinct measures share one category and even one diagnostic section - so a category or heading cannot stand in for a measure.
 function vpnConditionKind(category, message, messageKey) {
     const c = String(category || '').toLowerCase(), m = String(message || '');
     if (messageKey) return c + ':' + messageKey;
@@ -394,14 +392,12 @@ function vpnRenderProblemState(state) {
 }
 
 // ---- Active problem activation owner ----
-// One accepted press, one terminal outcome. The owner keeps one intent and the rows of the latest authoritative status read under a monotonic token, and delivers
-// only after that token's WHOLE fresh health paint. A refused read is UNKNOWN, not removal: it revokes authority without cancelling the intent. A usable read
-// stages its exact rows at the read's outcome and cancels a proven-absent intent there, for good.
+// One accepted press, one terminal outcome: the owner keeps one intent and the latest authoritative status rows under a monotonic token and delivers only after that token's WHOLE fresh health paint. A refused read is UNKNOWN, not removal (it revokes authority, cancels nothing); a usable read stages its exact rows at its outcome and revokes a proven-absent intent there, for good.
 const VPN_PROBLEM_INTENT_LIFETIME_MS = 60000;
 let vpnProblemPending = null;
 let vpnProblemDelivering = null;
 let vpnProblemRenderedRows = new Map();
-let vpnProblemLocalPaintSeq = 0;
+let vpnProblemLocalPaintSeq = 0, vpnProblemPressSeq = 0, vpnProblemPressRevoked = 0, vpnProblemLastPress = null;
 let vpnProblemAuthority = {
     state: 'unknown',          // unknown | awaiting-paint | committed
     stagedSeq: 0, stagedSample: null, stagedRows: null, stagedMap: null,
@@ -422,7 +418,7 @@ function vpnProblemIntentFor(row) {
     const kind = session ? 'session' : row.connectionId ? 'connection' : row.backendId ? 'backend' : 'condition';
     const id = session ? String(session) : row.connectionId ? String(row.connectionId) : row.backendId ? String(row.backendId) : '';
     const acceptedAt = Date.now();
-    return { kind: kind, id: id, semantic: vpnRowActivationKey(row), acceptedAt: acceptedAt,
+    return { kind: kind, id: id, semantic: vpnRowActivationKey(row), acceptedAt: acceptedAt, pressSeq: ++vpnProblemPressSeq,
         expiresAt: acceptedAt + VPN_PROBLEM_INTENT_LIFETIME_MS, state: 'accepted' };
 }
 
@@ -430,11 +426,8 @@ function vpnProblemDestinationReady(intent) {
     if (typeof vpnFocusIssueTarget !== 'function') return false;
     if (intent.kind !== 'session' && intent.kind !== 'connection') return true;
     if (typeof vpnModuleRegistered === 'function' && !vpnModuleRegistered('sessions')) return false;
-    if (typeof vpnSessionsReadState === 'undefined') return false;
-    // The sessions cache must have RENDERED a successful read: a read status of 'ok' ahead of its render is not a painted row.
-    if (typeof vpnSessionsPaintedSeq !== 'undefined' && vpnSessionsPaintedSeq > 0) return true;
-    // 'idle' is a controller-only host that runs no sessions stream; on the page boot a read is on its way, and a pending or refused read is not an answer.
-    return vpnSessionsReadState === 'idle' && typeof vpnMountSection !== 'function';
+    // Only a CURRENT successful painted sessions read answers for the table; a pending, refused or unusable read leaves a display cache, not authority.
+    return typeof vpnSessionsPaintedCurrent === 'function' && vpnSessionsPaintedCurrent();
 }
 
 function vpnProblemCancelIntent(intent, state) {
@@ -443,8 +436,7 @@ function vpnProblemCancelIntent(intent, state) {
     return false;
 }
 
-// vpnProblemStageStatusSample takes one status read's outcome, BEFORE the independent configuration request: a refusal revokes authority and cancels nothing,
-// a usable sample stages its exact rows for that token and cancels an intent the row set proves absent.
+// vpnProblemStageStatusSample takes one status read's outcome, BEFORE the independent configuration request: a refusal revokes authority and cancels nothing, a usable sample stages its exact rows for that token and revokes an intent the row set proves absent.
 function vpnProblemStageStatusSample(seq, status) {
     const a = vpnProblemAuthority;
     if (!status || typeof status !== 'object' || status.forwarder_available !== true) {
@@ -455,6 +447,7 @@ function vpnProblemStageStatusSample(seq, status) {
     const map = new Map();
     for (let i = 0; i < rows.length; i++) map.set(vpnRowActivationKey(rows[i]), rows[i]);
     a.state = 'awaiting-paint'; a.stagedSeq = seq; a.stagedSample = status; a.stagedRows = rows; a.stagedMap = map;
+    if (vpnProblemLastPress && !map.has(vpnProblemLastPress.semantic)) vpnProblemPressRevoked = vpnProblemLastPress.seq;
     if (vpnProblemPending && !map.has(vpnProblemPending.semantic)) vpnProblemCancelIntent(vpnProblemPending, 'absent');
 }
 
@@ -466,13 +459,20 @@ function vpnProblemCommitStatusPaint(seq, status) {
     return vpnProblemActivationSettle();
 }
 
-// vpnProblemBackendHandoffEligibility answers whether a handed-off backend Inspect may still act: only the exact originating problem in the latest
-// authoritative painted sample authorises it. Unknown or unpainted holds; removal cancels for good.
+// vpnProblemBackendHandoffEligibility answers whether a handed-off backend Inspect may still act: only the exact originating problem in the latest authoritative painted sample authorises it. Unknown or unpainted holds; removal cancels for good.
 function vpnProblemBackendHandoffEligibility(problemKey, deadline) {
     if (deadline && Date.now() > deadline) return 'cancelled';
     const a = vpnProblemAuthority;
     if (a.state !== 'committed' || !a.committedMap) return 'hold';
     return a.committedMap.has(problemKey) ? 'eligible' : 'cancelled';
+}
+// vpnProblemPressAuthorises reports whether the accepted press behind a deferred problem landing may still act: a newer or expired press, or an authoritative status without its condition (a staged sample included), revokes it; unknown status holds.
+function vpnProblemPressAuthorises(seq, key, deadline) {
+    if (!seq || seq !== vpnProblemPressSeq || seq <= vpnProblemPressRevoked) return false;
+    if (deadline && Date.now() > deadline) return false;
+    const a = vpnProblemAuthority;
+    const map = a.state === 'committed' ? a.committedMap : (a.state === 'awaiting-paint' ? a.stagedMap : null);
+    return !map || map.has(key);
 }
 
 function vpnProblemActivationSettle() {
@@ -485,8 +485,7 @@ function vpnProblemActivationSettle() {
     const row = a.committedMap.get(intent.semantic);
     if (!row) return vpnProblemCancelIntent(intent, 'absent');
     if (!vpnProblemDestinationReady(intent)) return false;
-    // Claim the attempt before delivering: a duplicate or re-entrant notification cannot start a second one, and only a real landed focus
-    // (or a completed handoff) is terminal - a present row whose focus did not land keeps the intent.
+    // Claim the attempt before delivering: a duplicate or re-entrant notification cannot start a second one, and only a real landed focus (or a completed handoff) is terminal - a present row whose focus did not land keeps the intent.
     intent.state = 'claimed';
     vpnProblemPending = null;
     vpnProblemDelivering = intent;
@@ -507,6 +506,7 @@ function vpnProblemActivateRow(row) {
     // Only a control in the CURRENT row set may be activated: a detached row is not evidence its condition is still listed.
     if (!vpnProblemRenderedRows || vpnProblemRenderedRows.get(semantic) !== row) return false;
     const intent = vpnProblemIntentFor(row);
+    vpnProblemLastPress = { seq: intent.pressSeq, semantic: semantic };
     vpnProblemPending = intent;
     // A later session/global acceptance ends any inventory handoff this document still holds: the operator moved on.
     if (!(intent.kind === 'backend' && row.backendId) && typeof vpnInventorySupersedeInspect === 'function') {
@@ -524,8 +524,7 @@ function vpnProblemActivateRow(row) {
     return true;
 }
 
-// vpnProblemPublishPaint records the rows this render painted - the only controls a press may activate - and, in a host WITHOUT the page's status tick, treats
-// this render as the whole paint of its sample. A staged sample waits for the tick's commit; a repaint of the committed sample publishes no authority.
+// vpnProblemPublishPaint records the rows this render painted - the only controls a press may activate - and, in a host WITHOUT the page's status tick, treats this render as the whole paint of its sample. A staged sample waits for the tick's commit; a repaint of the committed sample publishes no authority.
 function vpnProblemPublishPaint(status, rows, rowsKnown) {
     const rendered = new Map();
     for (const row of rows) rendered.set(vpnRowActivationKey(row), row);
@@ -606,8 +605,7 @@ function vpnRenderActiveProblemsCards(status, context) {
         action.textContent = (row.sessionId || row.connectionId) ? _('vpn_issue_inspect_session') : _('vpn_issue_inspect');
         action.setAttribute('data-action', 'vpn-issue-inspect');
         action.setAttribute('data-issue-key', row.key);
-        // Stored on the node too, so a harness without an event dispatcher runs the same code a click runs. The press goes to the one activation owner, which
-        // records it by stable identity and delivers once the destination is ready; only an accepted key is cancelled.
+        // Stored on the node too, so a harness without an event dispatcher runs the same code a click runs. The press goes to the one activation owner, which records it by stable identity and delivers once the destination is ready; only an accepted key is cancelled.
         const activateIssueAction = function(event) {
             const isKey = !!event && event.type === 'keydown';
             if (isKey && event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return;
@@ -656,8 +654,7 @@ function vpnRenderTechDiagnosticCards(status, context) {
             'Rx: ' + fmtBps(r[f[1]] || 0) + ' | Tx: ' + fmtBps(r[f[2]] || 0);
     });
 
-    // Recent forward-write p95. The gate is the SAMPLE COUNT plus a finite value: p95_health_samples == 0 means nothing was written, so the percentile is
-    // NOT MEASURED (never a numeric zero); write_total increments before completion and the historical reservoir has no provable sample.
+    // Recent forward-write p95. The gate is the SAMPLE COUNT plus a finite value: p95_health_samples == 0 means nothing was written, so the percentile is NOT MEASURED (never a numeric zero); write_total increments before completion and the historical reservoir has no provable sample.
     const dLatPct = document.getElementById('vpn-diag-lat-percentiles'); if (dLatPct) {
         const fl = status.forward_latency || {};
         const samples = Number(fl.p95_health_samples || 0);
@@ -796,8 +793,7 @@ function vpnRenderTechDiagnosticCards(status, context) {
         dHsFresh.textContent = '<2m: ' + (hsf.under_2m_count || 0) + ' | 2-5m: ' + (hsf.between_2m_5m_count || 0) + ' | >5m: ' + (hsf.over_5m_count || 0) + ' | ' + _('vpn_diag_peer_sync_never') + ': ' + (hsf.never_count || 0);
     }
 
-    // Aggregate recent write stalls: stalls_recent counts over stalls_window_sec, and the horizon is printed with it so the number cannot be read as a
-    // since-reset total. A window of 0 means no horizon was reported, so the count is not measured rather than silently timeless.
+    // Aggregate recent write stalls: stalls_recent counts over stalls_window_sec, and the horizon is printed with it so the number cannot be read as a since-reset total. A window of 0 means no horizon was reported, so the count is not measured rather than silently timeless.
     const dStallsRecent = document.getElementById('vpn-diag-write-stalls-recent'); if (dStallsRecent) {
         const fl = status.forward_latency || {};
         const recentStalls = fl.stalls_recent;
@@ -986,8 +982,9 @@ if (typeof window !== 'undefined') {
     window.vpnProblemStageStatusSample = vpnProblemStageStatusSample;
     window.vpnProblemCommitStatusPaint = vpnProblemCommitStatusPaint;
     window.vpnProblemBackendHandoffEligibility = vpnProblemBackendHandoffEligibility;
+    window.vpnProblemPressAuthorises = vpnProblemPressAuthorises;
     window.vpnProblemDeliveringIntent = function () { return vpnProblemDelivering; };
-    window.vpnProblemCancelAll = function () { if (vpnProblemPending) vpnProblemCancelIntent(vpnProblemPending, 'left'); };
+    window.vpnProblemCancelAll = function () { vpnProblemPressRevoked = vpnProblemPressSeq; if (vpnProblemPending) vpnProblemCancelIntent(vpnProblemPending, 'left'); };
     window.vpnIssueSeverityLabel = vpnIssueSeverityLabel;
     window.vpnAnnounceProblems = vpnAnnounceProblems;
     window.vpnFormatHealthWindow = vpnFormatHealthWindow;
