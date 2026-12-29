@@ -232,25 +232,24 @@ func TestCaddyIntegration_NativeUpstreamBidirectionalEgress(t *testing.T) {
 	}()
 
 	// 2. Launch Caddy forward_proxy server
-	caddyProxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	caddyProxyPort, err := allocateCaddyPort(ephemeralCaddyPortCandidate, caddyPortAllocAttempts)
 	if err != nil {
 		t.Fatalf("failed to allocate caddy proxy port: %v", err)
 	}
-	caddyProxyPort := caddyProxyLn.Addr().(*net.TCPAddr).Port
-	_ = caddyProxyLn.Close()
 
-	caddyHTTPRedirectLn, err := net.Listen("tcp", "127.0.0.1:0")
+	caddyHTTPPort, err := allocateCaddyPort(ephemeralCaddyPortCandidate, caddyPortAllocAttempts, caddyProxyPort)
 	if err != nil {
 		t.Fatalf("failed to allocate caddy http redirect port: %v", err)
 	}
-	caddyHTTPPort := caddyHTTPRedirectLn.Addr().(*net.TCPAddr).Port
-	_ = caddyHTTPRedirectLn.Close()
 
 	caddyfilePath := filepath.Join(tmpDir, "Caddyfile")
 	caddyfileContent := fmt.Sprintf(`{
     admin off
     auto_https disable_redirects
     http_port %d
+    servers {
+        protocols h1 h2
+    }
 }
 127.0.0.1:%d {
     tls %s %s
@@ -408,25 +407,24 @@ func TestCaddyIntegration_H3Enabled_FallbackToHTTPS(t *testing.T) {
 	}()
 
 	// 2. Launch Caddy forward_proxy server
-	caddyProxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	caddyProxyPort, err := allocateCaddyPort(ephemeralCaddyPortCandidate, caddyPortAllocAttempts)
 	if err != nil {
 		t.Fatalf("failed to allocate caddy proxy port: %v", err)
 	}
-	caddyProxyPort := caddyProxyLn.Addr().(*net.TCPAddr).Port
-	_ = caddyProxyLn.Close()
 
-	caddyHTTPRedirectLn, err := net.Listen("tcp", "127.0.0.1:0")
+	caddyHTTPPort, err := allocateCaddyPort(ephemeralCaddyPortCandidate, caddyPortAllocAttempts, caddyProxyPort)
 	if err != nil {
 		t.Fatalf("failed to allocate caddy http redirect port: %v", err)
 	}
-	caddyHTTPPort := caddyHTTPRedirectLn.Addr().(*net.TCPAddr).Port
-	_ = caddyHTTPRedirectLn.Close()
 
 	caddyfilePath := filepath.Join(tmpDir, "Caddyfile")
 	caddyfileContent := fmt.Sprintf(`{
     admin off
     auto_https disable_redirects
     http_port %d
+    servers {
+        protocols h1 h2
+    }
 }
 127.0.0.1:%d {
     tls %s %s
