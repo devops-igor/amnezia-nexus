@@ -19,6 +19,12 @@ import shlex
 import subprocess
 from pathlib import Path
 
+from tests.test_ci_python_baseline_gates import (
+    WORKFLOW_MUTATIONS,
+    wiring_violations,
+    workflow_text,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 SCRIPTS = REPO_ROOT / "scripts"
@@ -350,3 +356,26 @@ jobs:
 
     executed = mentioned.replace("echo ./scripts/run_e2e.sh", "./scripts/run_e2e.sh")
     assert harness_selections_from_text(executed) == {"tests/e2e/test_auth.py"}
+
+
+# ── The baseline-gate wiring oracle runs in this lane too ───────────
+# tests/test_ci_python_baseline_gates.py is selected by the python-baseline-gates
+# job whose pytest step it guards: a filter there (--collect-only, -k) could
+# silence the guard by not collecting its tests. This module is selected by the
+# separately scheduled offline privacy job, which that step cannot deselect, so
+# the same wiring oracle is exercised from here as well.
+
+
+def test_the_python_baseline_wiring_guard_accepts_the_shipped_workflow() -> None:
+    assert wiring_violations(workflow_text()) == []
+
+
+def test_the_python_baseline_wiring_guard_rejects_a_weakened_workflow() -> None:
+    """Candidate workflow texts stay in memory; the checkout is never written."""
+    intact = workflow_text()
+    assert wiring_violations(intact) == []
+    for mutation, (weaken, expected) in sorted(WORKFLOW_MUTATIONS.items()):
+        weakened = weaken(intact)
+        assert weakened != intact, f"mutation did not apply: {mutation}"
+        problems = wiring_violations(weakened)
+        assert any(expected in problem for problem in problems), f"{mutation} missed: {problems}"
