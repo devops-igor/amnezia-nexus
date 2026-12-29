@@ -526,12 +526,14 @@ def test_prepare_records_ownership_before_each_host_mutation(
 
     def record_interface() -> None:
         ownership = fixture.read_ownership()
+        assert ownership is not None
         assert host.ownership_path.is_file()
         initial_ownership.append(True)
         events.append(f"interface:{ownership['claimed']['interface']}")
 
     def record_pki() -> List[str]:
         ownership = fixture.read_ownership()
+        assert ownership is not None
         assert ownership["claimed"]["host_ca"] is True
         pki = fixture.PKI_DIR
         pki.mkdir(parents=True, exist_ok=True)
@@ -543,6 +545,7 @@ def test_prepare_records_ownership_before_each_host_mutation(
 
     def record_sudo(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
         ownership = fixture.read_ownership()
+        assert ownership is not None
         assert ownership["claimed"]["host_ca"] is True
         events.append(f"sudo:{cmd[0]}")
         return real_sudo(cmd, check)
@@ -557,6 +560,7 @@ def test_prepare_records_ownership_before_each_host_mutation(
     assert events.index("interface:True") < events.index("pki") < events.index("sudo:install")
     assert result == {"routes": {}, "bundle": str(fixture.BUNDLE_PATH), "pki": ["ca"]}
     ownership = fixture.read_ownership()
+    assert ownership is not None
     assert ownership["claimed"] == {
         "interface": True,
         "host_ca": True,
@@ -588,6 +592,7 @@ def test_stub_resolv_conf_claims_resolver_before_mutation(monkeypatch: Any, tmp_
 
     def record_sudo(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
         ownership = fixture.read_ownership()
+        assert ownership is not None
         claimed_at_sudo.append(bool(ownership["claimed"]["resolver"]))
         assert fixture.BACKUP_PATH.is_file()
         return real_sudo(cmd, check)
@@ -596,5 +601,7 @@ def test_stub_resolv_conf_claims_resolver_before_mutation(monkeypatch: Any, tmp_
     result = fixture.stub_resolv_conf()
     assert result["upstreams"] == ["168.63.129.16"]
     assert claimed_at_sudo and all(claimed_at_sudo)
-    assert fixture.read_ownership()["claimed"]["resolver"] is True
+    ownership = fixture.read_ownership()
+    assert ownership is not None
+    assert ownership["claimed"]["resolver"] is True
     assert fixture.BACKUP_PATH.is_file()

@@ -66,6 +66,7 @@ def _insert_server(conn: sqlite3.Connection, name: str, host: str = "192.0.2.10"
         "INSERT INTO servers (name, host, ssh_user, ssh_port, protocols) VALUES (?, ?, ?, ?, ?)",
         (name, host, "ubuntu", 22, "{}"),
     )
+    assert cur.lastrowid is not None
     return int(cur.lastrowid)
 
 
@@ -96,7 +97,9 @@ def test_seed_status_remove_roundtrip_preserves_unrelated_rows(tmp_path: Path) -
                 "VALUES ('us', 'example.com', 1000)"
             )
             unrelated_id = _insert_server(conn, "production-server")
-            fixture_id = _insert_server(conn, "sni-country-e2e-control", country_fixture.PRIMARY_HOST)
+            fixture_id = _insert_server(
+                conn, "sni-country-e2e-control", country_fixture.PRIMARY_HOST
+            )
             conn.execute(
                 "INSERT INTO known_hosts (server_id, fingerprint) VALUES (?, 'SHA256:fixture')",
                 (fixture_id,),
@@ -157,15 +160,22 @@ def test_seed_status_remove_roundtrip_preserves_unrelated_rows(tmp_path: Path) -
             "SELECT source_url FROM sni_catalog_snapshots WHERE country = 'us'"
         ).fetchone()
         assert us_snapshot == ("https://upstream.example/us/202611.csv.gz",)
-        assert conn.execute(
-            "SELECT COUNT(*) FROM sni_catalog_entries WHERE country = 'us'"
-        ).fetchone()[0] == 1
-        assert conn.execute(
-            "SELECT COUNT(*) FROM servers WHERE name = 'production-server'"
-        ).fetchone()[0] == 1
-        assert conn.execute(
-            "SELECT COUNT(*) FROM servers WHERE id = ?", (unrelated_id,)
-        ).fetchone()[0] == 1
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM sni_catalog_entries WHERE country = 'us'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM servers WHERE name = 'production-server'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM servers WHERE id = ?", (unrelated_id,)).fetchone()[0]
+            == 1
+        )
     finally:
         conn.close()
 
@@ -201,7 +211,12 @@ def test_seed_refuses_unowned_snapshot_and_invalid_inputs(tmp_path: Path) -> Non
     empty_db = _schema_db(tmp_path / "second")
     with pytest.raises(dbseed.FixtureSeedError):
         dbseed.seed(
-            str(empty_db), "DE", seed["snapshot"], seed["source_url"], seed["imported_at"], seed["entries"]
+            str(empty_db),
+            "DE",
+            seed["snapshot"],
+            seed["source_url"],
+            seed["imported_at"],
+            seed["entries"],
         )
     with pytest.raises(dbseed.FixtureSeedError):
         dbseed.seed(
@@ -219,7 +234,12 @@ def test_seed_refuses_unowned_snapshot_and_invalid_inputs(tmp_path: Path) -> Non
     for entries in ([], ["sni-ok.sni-fixture.test"], ["bad host:1000"], ["h.example:0"]):
         with pytest.raises(dbseed.FixtureSeedError):
             dbseed.seed(
-                str(empty_db), "de", seed["snapshot"], seed["source_url"], seed["imported_at"], entries
+                str(empty_db),
+                "de",
+                seed["snapshot"],
+                seed["source_url"],
+                seed["imported_at"],
+                entries,
             )
 
 
@@ -248,16 +268,20 @@ def test_snapshot_month_freshness_and_seed_contract() -> None:
     december = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
     assert country_fixture.snapshot_month(december) == "202612"
     assert country_fixture.snapshot_stale("202612", december) is False
-    assert country_fixture.snapshot_stale("202610", datetime(2026, 12, 14, tzinfo=timezone.utc)) is False
-    assert country_fixture.snapshot_stale("202610", datetime(2026, 12, 15, tzinfo=timezone.utc)) is True
+    assert (
+        country_fixture.snapshot_stale("202610", datetime(2026, 12, 14, tzinfo=timezone.utc))
+        is False
+    )
+    assert (
+        country_fixture.snapshot_stale("202610", datetime(2026, 12, 15, tzinfo=timezone.utc))
+        is True
+    )
     assert country_fixture.snapshot_stale("202613", december) is True
     assert country_fixture.snapshot_stale("bad", december) is True
 
     seed = country_fixture.seed_environment(december)
     assert seed["country"] == "de" and seed["snapshot"] == "202612"
-    assert seed["source_url"] == (
-        "https://sni-fixture.invalid/crux-country/de/202612.csv.gz"
-    )
+    assert seed["source_url"] == ("https://sni-fixture.invalid/crux-country/de/202612.csv.gz")
     assert seed["entries"] == [
         f"{fixture.OK_HOST}:1000",
         f"{country_fixture.REFERENCE_HOST}:2000",
@@ -304,7 +328,9 @@ def test_panel_db_path_resolves_only_the_container_data_mount(monkeypatch: Any) 
     def docker_ok(cmd: List[str], check: bool = True) -> Any:
         calls.append(cmd)
         return type(
-            "Result", (), {"returncode": 0, "stdout": "/var/lib/docker/volumes/p/_data\n", "stderr": ""}
+            "Result",
+            (),
+            {"returncode": 0, "stdout": "/var/lib/docker/volumes/p/_data\n", "stderr": ""},
         )()
 
     monkeypatch.setattr(country_fixture, "_run", docker_ok)
@@ -350,7 +376,13 @@ def test_db_json_invokes_the_standalone_script_through_sudo(monkeypatch: Any) ->
     seed = country_fixture.seed_environment()
     country_fixture.seed_catalog("/var/lib/x/panel.db", seed)
     assert calls[-1][2] == "seed"
-    assert calls[-1][4:] == [seed["country"], seed["snapshot"], seed["source_url"], seed["imported_at"], *seed["entries"]]
+    assert calls[-1][4:] == [
+        seed["country"],
+        seed["snapshot"],
+        seed["source_url"],
+        seed["imported_at"],
+        *seed["entries"],
+    ]
 
     def bad_json(cmd: List[str], check: bool = True) -> Any:
         return type("Result", (), {"returncode": 0, "stdout": "not-json\n", "stderr": ""})()
@@ -374,7 +406,11 @@ class HostRunner:
             return self._result(
                 cmd,
                 0 if self.interface_exists else 1,
-                f"9: {country_fixture.HOST_INTERFACE}: <BROADCAST>\n" if self.interface_exists else "",
+                (
+                    f"9: {country_fixture.HOST_INTERFACE}: <BROADCAST>\n"
+                    if self.interface_exists
+                    else ""
+                ),
                 "" if self.interface_exists else "Device does not exist.\n",
             )
         if cmd[:3] == ["ip", "route", "get"]:
@@ -542,7 +578,7 @@ def test_workflow_and_lifecycle_wire_the_country_suite_hosted_only() -> None:
         "sni-ok.sni-fixture.test,sni-badcert.sni-fixture.test,sni-dead.sni-fixture.test,"
         "sni-moved.sni-fixture.test,sni-refused.sni-fixture.test"
     )
-    assert f"REALITY_SCAN_DOMAINS=${{SCAN_DOMAINS}}" in workflow
+    assert "REALITY_SCAN_DOMAINS=${SCAN_DOMAINS}" in workflow
     assert f'SCAN_DOMAINS="{scan_domains}"' in workflow
     assert country_fixture.REFERENCE_HOST not in scan_domains
     # The hosted panel downloads its catalog snapshot from the local fixture
@@ -559,9 +595,7 @@ def test_workflow_and_lifecycle_wire_the_country_suite_hosted_only() -> None:
     assert opt_in_line.index(COUNTRY_SUITE) < opt_in_line.index(COMPONENT_SUITE)
 
     runner_map = tomllib.loads(RUNNER_MAP.read_text(encoding="utf-8"))
-    lifecycle = next(
-        runner for runner in runner_map["runner"] if runner["name"] == "dev-lifecycle"
-    )
+    lifecycle = next(runner for runner in runner_map["runner"] if runner["name"] == "dev-lifecycle")
     assert COUNTRY_SUITE in lifecycle["paths"] and COMPONENT_SUITE in lifecycle["paths"]
 
     surface_map = tomllib.loads(SURFACE_MAP.read_text(encoding="utf-8"))

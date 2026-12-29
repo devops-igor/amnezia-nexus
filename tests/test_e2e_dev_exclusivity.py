@@ -64,11 +64,13 @@ def _on_block(text: str) -> str:
 # `ubuntu-anything` and `ubuntu-999.99`, which is exactly the drift this test
 # exists to catch: a label nobody chose would have passed. Add an image here
 # deliberately when it is the one the gate should run on.
-APPROVED_HOSTED_LABELS = frozenset({
-    "ubuntu-latest",
-    "ubuntu-24.04",
-    "ubuntu-22.04",
-})
+APPROVED_HOSTED_LABELS = frozenset(
+    {
+        "ubuntu-latest",
+        "ubuntu-24.04",
+        "ubuntu-22.04",
+    }
+)
 
 # A declaration, not a mention: `^[ \t]*runs-on:` cannot match a line whose
 # first non-space character is `#`, so a commented-out runner requests nothing.
@@ -144,9 +146,9 @@ def test_the_hosted_runner_guard_still_rejects_drift() -> None:
 
 def test_dev_workflow_serialises_runs_without_cancelling() -> None:
     text = _dev_text()
-    assert re.search(r"^\s+group:\s*dev-server-deployment\s*$", text, re.MULTILINE), (
-        "the cross-run concurrency group is what keeps two deployments off the host"
-    )
+    assert re.search(
+        r"^\s+group:\s*dev-server-deployment\s*$", text, re.MULTILINE
+    ), "the cross-run concurrency group is what keeps two deployments off the host"
     assert re.search(r"^\s+cancel-in-progress:\s*false\s*$", text, re.MULTILINE), (
         "cancelling an in-flight run would interrupt a destructive operation "
         "mid-teardown, leaving the host in an unknown state"
@@ -197,13 +199,11 @@ def test_multi_protocol_install_runs_once_per_module() -> None:
     """
     text = (E2E_DIR / "test_multiprotocol_clients.py").read_text(encoding="utf-8")
 
-    fixture = re.search(
-        r'@pytest\.fixture\(scope="module"\)\s*\ndef provisioned_protocols', text
-    )
+    fixture = re.search(r'@pytest\.fixture\(scope="module"\)\s*\ndef provisioned_protocols', text)
     assert fixture, "provisioned_protocols must stay module-scoped"
-    assert text.count('/install"') == 1, (
-        "the install POST must appear once, inside the provisioning fixture"
-    )
+    assert (
+        text.count('/install"') == 1
+    ), "the install POST must appear once, inside the provisioning fixture"
 
 
 def test_no_suite_repeats_a_real_protocol_install_per_test() -> None:

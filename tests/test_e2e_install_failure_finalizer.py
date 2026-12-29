@@ -233,9 +233,9 @@ def test_validator_unavailable_withholds_evidence(tmp_path: Path) -> None:
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "evidence withheld" in result.stdout + result.stderr
-    assert not (tmp_path / "e2e-diagnostics").exists(), (
-        "an unvalidated evidence directory must never survive to the upload step"
-    )
+    assert not (
+        tmp_path / "e2e-diagnostics"
+    ).exists(), "an unvalidated evidence directory must never survive to the upload step"
 
 
 def test_stage_two_failure_stops_before_dependent_stages(tmp_path: Path) -> None:

@@ -134,7 +134,7 @@ Managers are device abstractions. They talk to hosts; they do not know about HTT
 
 | Path | Owns |
 |------|------|
-| `scripts/` | Ops and CI scripts. `scripts/architecture_health/` implements the size/churn report; `scripts/architecture_baseline.json` holds the pinned ceilings. |
+| `scripts/` | Ops and CI scripts. `scripts/architecture_health_lib/` implements the size/churn report; `scripts/architecture_baseline.json` holds the pinned ceilings. |
 | `tests/` | Python tests for tooling and end-to-end suites (`tests/e2e/`). |
 | `docs/architecture/` | Architecture contracts (this directory). |
 | `useful_notes/` | Explanatory notes for readers (`HOW_IT_WORKS.md`). |
@@ -216,7 +216,7 @@ Never create a package merely to shorten a file. If extraction forces you to exp
 
 ### 4.3 Size signals
 
-- One rule for every file type (Go, tests, scripts, Markdown, JavaScript, CSS). Warning at 500 physical lines, review ceiling at 1,000 (`scripts/architecture_health/constants.py`). A PR must not push a file from below 1,000 lines to 1,000 or more, or grow a file that is already at or above 1,000 lines, without a stated per-PR responsibility justification. There are no blanket exemptions. An upward change to `scripts/architecture_baseline.json` needs the same per-PR rationale.
+- One rule for every file type (Go, tests, scripts, Markdown, JavaScript, CSS). Warning at 500 physical lines, review ceiling at 1,000 (`scripts/architecture_health_lib/constants.py`). A PR must not push a file from below 1,000 lines to 1,000 or more, or grow a file that is already at or above 1,000 lines, without a stated per-PR responsibility justification. There are no blanket exemptions. An upward change to `scripts/architecture_baseline.json` needs the same per-PR rationale.
 - Line count is a discovery signal, not a goal. Do not fragment cohesive code into many tiny files to hit a number; split along concerns the contracts name.
 - Mechanical moves and behavior changes **MUST** land in separate PRs.
 

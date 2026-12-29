@@ -705,9 +705,7 @@ def collect_probe_log(raw: str, directory: Path) -> int:
 CALL_TIMING_MARKER = "msg=gigahost_call"
 TIMING_SOURCE = "provider-call-timing"
 
-_TIMING_KEYS = frozenset(
-    {"schema_version", "source", "occurrences", "calls", "truncated"}
-)
+_TIMING_KEYS = frozenset({"schema_version", "source", "occurrences", "calls", "truncated"})
 _CALL_KEYS = frozenset(
     {
         "method",

@@ -20,6 +20,7 @@ from playwright.sync_api import Page
 
 from tests.e2e.settings_surface import SETTINGS_NAV_PROBE
 
+
 @pytest.mark.e2e
 @pytest.mark.parametrize("width", [1440, 1024, 1023, 390])
 def test_settings_subnav_names_and_moves_between_groups(
@@ -103,9 +104,7 @@ def test_settings_subnav_names_and_moves_between_groups(
 
     # At the top of the page the first group is the current one, exactly once.
     page.evaluate("window.scrollTo(0, 0)")
-    page.wait_for_function(
-        "document.querySelectorAll('[aria-current=\"true\"]').length === 1"
-    )
+    page.wait_for_function("document.querySelectorAll('[aria-current=\"true\"]').length === 1")
     assert (
         page.evaluate(
             "() => document.querySelector('[aria-current=\"true\"]').getAttribute('href')"
@@ -124,13 +123,11 @@ def test_settings_subnav_names_and_moves_between_groups(
     # assertion below for the wrong reason. This predicate names the group, so it
     # waits for exactly the state the design requires - the marker moves once the
     # group is in view, not before - and a marker that stays put never satisfies it.
-    page.wait_for_function(
-        """() => {
+    page.wait_for_function("""() => {
             const current = [...document.querySelectorAll('[aria-current="true"]')];
             return current.length === 1
                 && current[0].getAttribute('href') === '#group-notifications';
-        }"""
-    )
+        }""")
     after = page.evaluate(SETTINGS_NAV_PROBE)
     assert after["activeTag"] == "H2", after
     assert after["currentHref"] == "#group-notifications", after
@@ -172,15 +169,12 @@ def test_settings_subnav_names_and_moves_between_groups(
     # and no shadow, so a non-`none` shadow could not be mistaken for the ring,
     # and the ring cannot be mistaken for the current state.
     page.evaluate("window.scrollTo(0, 0)")
-    page.wait_for_function(
-        """() => {
+    page.wait_for_function("""() => {
             const c = [...document.querySelectorAll('[aria-current="true"]')];
             return c.length === 1 && c[0].getAttribute('href') === '#group-portal';
-        }"""
-    )
+        }""")
     page.keyboard.press("Tab")  # keyboard modality, so :focus-visible follows keys
-    focus = page.evaluate(
-        """() => {
+    focus = page.evaluate("""() => {
       const a = [...document.querySelectorAll('.app-main nav a')]
           .find(l => l.getAttribute('aria-current') !== 'true');
       a.focus();
@@ -191,8 +185,7 @@ def test_settings_subnav_names_and_moves_between_groups(
               outlineStyle: s.outlineStyle, outlineWidth: s.outlineWidth,
               outlineOffset: s.outlineOffset, boxShadow: s.boxShadow,
               backgroundImage: s.backgroundImage};
-    }"""
-    )
+    }""")
     assert focus["focused"] and focus["focusVisible"], focus
     assert focus["href"], focus
     assert focus["current"] != "true", focus
@@ -278,8 +271,7 @@ def test_a_card_handoff_lands_focused_and_clear_of_the_sticky_bar(
     page.goto(f"{base_url}/settings#policyRoutingCard")
     _wait_for_routing(page)
 
-    state = page.evaluate(
-        """() => {
+    state = page.evaluate("""() => {
       const card = document.getElementById('policyRoutingCard');
       const r = card.getBoundingClientRect();
       const bar = document.querySelector('.mobile-topbar');
@@ -287,8 +279,7 @@ def test_a_card_handoff_lands_focused_and_clear_of_the_sticky_bar(
       return {top: r.top, barBottom: barBottom,
               focused: document.activeElement === card,
               activeId: document.activeElement ? document.activeElement.id : ''};
-    }"""
-    )
+    }""")
     # The card is the reason the fragment exists, so it is what the reader lands on:
     # focus is on the card itself, its top edge is on screen, and that edge is clear
     # of the sticky bar rather than tucked underneath it. The band below the bar is
@@ -302,9 +293,7 @@ def test_a_card_handoff_lands_focused_and_clear_of_the_sticky_bar(
 
 
 @pytest.mark.e2e
-def test_back_after_a_handoff_does_not_bounce(
-    authenticated_page: Page, base_url: str
-) -> None:
+def test_back_after_a_handoff_does_not_bounce(authenticated_page: Page, base_url: str) -> None:
     """The handoff replaces its history entry, so Back reaches the page before it."""
     page = authenticated_page
     page.goto(f"{base_url}/vpn")
@@ -317,7 +306,9 @@ def test_back_after_a_handoff_does_not_bounce(
     from urllib.parse import urlparse
 
     landed = urlparse(page.url)
-    assert landed.path == "/vpn", f"Back landed on {page.url}, so the handoff pushed a history entry"
+    assert (
+        landed.path == "/vpn"
+    ), f"Back landed on {page.url}, so the handoff pushed a history entry"
 
 
 @pytest.mark.e2e
@@ -330,8 +321,7 @@ def test_sidebar_marks_the_routing_page_only_where_it_is(
     page.set_viewport_size({"width": width, "height": 900})
 
     def sidebar_state() -> dict:
-        return page.evaluate(
-            """() => {
+        return page.evaluate("""() => {
           const link = document.querySelector('.app-sidebar a[href="/routing"]');
           const settings = document.querySelector('.app-sidebar a[href="/settings"]');
           const vpn = document.querySelector('.app-sidebar a[href="/vpn"]');
@@ -342,8 +332,7 @@ def test_sidebar_marks_the_routing_page_only_where_it_is(
             settingsActive: settings ? settings.classList.contains('active') : null,
             vpnActive: vpn ? vpn.classList.contains('active') : null,
           };
-        }"""
-        )
+        }""")
 
     page.goto(f"{base_url}/routing")
     _wait_for_routing(page)

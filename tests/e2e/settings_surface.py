@@ -31,7 +31,9 @@ APPROVED_SPACING = {
 
 
 def token_px(name: str) -> float:
-    match = re.search(rf"--{re.escape(name)}:\s*([\d.]+)px;", TOKENS_CSS.read_text(encoding="utf-8"))
+    match = re.search(
+        rf"--{re.escape(name)}:\s*([\d.]+)px;", TOKENS_CSS.read_text(encoding="utf-8")
+    )
     assert match, f"token --{name} not found in tokens.css"
     return float(match.group(1))
 
@@ -78,8 +80,14 @@ SETTINGS_PROBE = """() => {
 # leaves or arrives is a visible edit here instead of a silent timeout, and the two
 # assertions built on it fail with the card named.
 SETTINGS_CARD_IDS = [
-    "appearanceCard", "sslCard", "captchaCard", "limitsCard",
-    "telegramCard", "notificationsCard", "upstreamCard", "backupCard",
+    "appearanceCard",
+    "sslCard",
+    "captchaCard",
+    "limitsCard",
+    "telegramCard",
+    "notificationsCard",
+    "upstreamCard",
+    "backupCard",
 ]
 
 # The readiness predicate every Settings measurement waits on. It is one definition

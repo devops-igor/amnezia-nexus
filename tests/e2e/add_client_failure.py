@@ -207,9 +207,7 @@ def validate_add_client_failure_report(payload: Any) -> List[str]:
     return problems + _scan_for_forbidden(payload)
 
 
-def write_add_client_failure_artifact(
-    directory: Path, payload: Dict[str, Any]
-) -> Optional[Path]:
+def write_add_client_failure_artifact(directory: Path, payload: Dict[str, Any]) -> Optional[Path]:
     """Write the client-creation failure report if, and only if, it validates."""
     return _write_checked(
         directory / "add-client-failure.json",

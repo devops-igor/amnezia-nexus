@@ -3,7 +3,7 @@
 import json
 from typing import Any, Dict, List, Optional
 
-from scripts.architecture_health.constants import CHURN_LONG_DAYS, CHURN_SHORT_DAYS
+from scripts.architecture_health_lib.constants import CHURN_LONG_DAYS, CHURN_SHORT_DAYS
 
 
 def generate_json_report(

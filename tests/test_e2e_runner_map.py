@@ -127,9 +127,9 @@ def test_dev_runner_runs_every_declared_live_suite() -> None:
         assert path in script, f"{path} is assigned to the DEV runner but never runs there"
 
     # The DEV job must execute the script, otherwise the paths above prove nothing.
-    assert runner["script"] in _workflow_text(runner), (
-        "e2e-dev.yml does not invoke the lifecycle script"
-    )
+    assert runner["script"] in _workflow_text(
+        runner
+    ), "e2e-dev.yml does not invoke the lifecycle script"
 
 
 def test_dev_runner_does_not_duplicate_hosted_suites() -> None:
