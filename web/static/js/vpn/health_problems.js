@@ -58,8 +58,7 @@ function vpnLossReasonLabels() {
 }
 
 function createSeverityBadge(sev) {
-    const sevBadge = document.createElement('span');
-    sevBadge.style.fontSize = '0.7rem';
+    const sevBadge = document.createElement('span'); sevBadge.style.fontSize = '0.7rem';
     sevBadge.style.padding = '1px 6px';
     sevBadge.style.borderRadius = 'var(--radius-sm, 4px)';
     sevBadge.style.fontWeight = '600';
@@ -112,9 +111,7 @@ function parseConditionMessage(msg) {
     s = s.replace(/;\s*[^;)]*cumulative\s*/gi, '');
     s = s.replace(/\b\d+\s+sync,\s+\d+\s+enqueue\s+cumulative\b/gi, '');
 
-    // For unresolved peer sync failures, the incident identity is the error message
-    // itself; volatile telemetry (reconcile duration/timestamp, recent activity and
-    // cumulative totals) must not alter the stable condition signature.
+    // For unresolved peer sync failures the incident identity is the error message itself: volatile telemetry must not alter it.
     if (/\bUnresolved peer sync failure:/i.test(s)) {
         s = s.replace(/(\bUnresolved peer sync failure:\s*[\s\S]*?)(?:\s*\(\s*(?:last successful reconcile|recent activity)[^)]*\))\s*$/gi, '$1');
         s = s.replace(/;\s*(?:recent activity|last successful reconcile)[^;)]*/gi, '');
@@ -194,34 +191,70 @@ function extractConditionEntities(item) {
     return parts.join(';');
 }
 
-// vpnConditionKind names WHAT a rendered condition measures, never how it is
-// presented. Severity rewording changes the message text, so only the measure or
-// a stable message key identifies the condition for activation.
+// vpnConditionKind names WHAT a rendered condition measures, never how it is presented: a producer message_key is the stable raw name, and the rest are the producer's own
+// anchored phrases, because distinct measures share one category and even one diagnostic section - so a category or heading cannot stand in for a measure.
 function vpnConditionKind(category, message, messageKey) {
     const c = String(category || '').toLowerCase(), m = String(message || '');
     if (messageKey) return c + ':' + messageKey;
-    const byCategory = { engine: 'engine:dataplane', backend: 'backend:fleet',
-        queue_pressure: 'queue_pressure:queue', virtual_tun: 'virtual_tun:queue' };
-    if (byCategory[c]) return byCategory[c];
-    const rules = [
-        ['latency', /\bp95\b/i, 'latency:p95'], ['latency', /\bstall\b|in-flight write/i, 'latency:write_stall'],
-        ['latency', /write errors/i, 'latency:write_errors'], ['drops', /injection failures/i, 'drops:injection'],
-        ['drops', /routine (?:drop rate|packet drops)/i, 'drops:routine'], ['drops', /queue drops/i, 'drops:queue'],
-        ['drops', /backend device drops/i, 'drops:backend_device'], ['routing', /lack a forwarder route/i, 'routing:missing_route'],
-        ['routing', /no corresponding active session/i, 'routing:orphan_route'], ['routing', /lack an assigned return owner/i, 'routing:missing_return'],
-        ['routing', /duplicate IP/i, 'routing:duplicate_ip'], ['routing', /ownership mismatch/i, 'routing:ownership_mismatch'],
-        ['peer_sync', /divergence/i, 'peer_sync:divergence'], ['peer_sync', /portal configuration changed/i, 'peer_sync:portal_restart'],
-        ['peer_sync', /invalid durable peer row/i, 'peer_sync:invalid_rows'], ['peer_sync', /unresolved peer sync failure/i, 'peer_sync:unresolved'],
-        ['peer_sync', /peer sync failures/i, 'peer_sync:failures']
-    ];
-    for (let i = 0; i < rules.length; i++) {
-        if (rules[i][0] === c && rules[i][1].test(m)) return rules[i][2];
+    if (c === 'drops') {
+        if (/^Active queue drops:/.test(m) && /due to full return queues/.test(m)) return 'drops:return_queue_full';
+        if (/^Active client queue drops:/.test(m) && /due to full backend queues/.test(m)) return 'drops:client_backend_queue_full';
+        if (/^Return-path injection failures/.test(m)) return 'drops:injection';
+        if (/^Elevated routine drop rate|^Active routine packet drops/.test(m)) return 'drops:routine';
+        if (/^Backend device drops are active/.test(m)) return 'drops:backend_device';
     }
-    return c + ':other';
+    if (c === 'latency') {
+        if (/\bp95\b/.test(m)) return 'latency:p95';
+        if (/write stall|in-flight write|slow in-flight write/i.test(m)) return 'latency:write_stall';
+        if (/write errors/i.test(m)) return 'latency:write_errors';
+    }
+    if (c === 'routing') {
+        if (/duplicate IP/i.test(m)) return 'routing:duplicate_ip';
+        if (/lack a forwarder route/i.test(m)) return 'routing:missing_route';
+        if (/no corresponding active session/i.test(m)) return 'routing:orphan_route';
+        if (/lack an assigned return owner/i.test(m)) return 'routing:missing_return';
+        if (/ownership mismatch/i.test(m)) {
+            const client = /client-direction/.test(m), ret = /return-direction/.test(m);
+            if (client || ret) return 'routing:ownership_mismatch_' + (client && ret ? 'both' : client ? 'client' : 'return');
+            return /observed historically/.test(m) ? 'routing:ownership_mismatch_historical' : 'routing:ownership_mismatch';
+        }
+    }
+    if (c === 'peer_sync') {
+        if (/portal configuration changed/i.test(m)) return 'peer_sync:portal_restart';
+        if (/invalid durable peer row/i.test(m)) return 'peer_sync:invalid_rows';
+        if (/unresolved peer sync failure/i.test(m)) return 'peer_sync:unresolved';
+        if (/peer sync failures/i.test(m)) return 'peer_sync:failures';
+        if (/divergence/i.test(m)) return 'peer_sync:divergence';
+    }
+    if (c === 'backend') {
+        if (/^No backends configured/i.test(m)) return 'backend:no_configured_fleet';
+        if (/administratively disabled/i.test(m)) return 'backend:all_disabled';
+        if (/No healthy backends available|enabled backends are degraded/i.test(m)) return 'backend:fleet_degraded';
+    }
+    if (c === 'engine') return 'engine:dataplane';
+    if (c === 'queue_pressure') return 'queue_pressure:occupancy';
+    if (c === 'virtual_tun') return 'virtual_tun:occupancy';
+    if (c === 'dataplane') return 'dataplane:dataplane';
+    // An unknown template keeps its destination by its exact raw fingerprint: a category carryover would hand a brand new measure an old accepted press.
+    return c + ':other:' + (deriveStableConditionCode(m) || 'unclassified');
 }
 
-// vpnIssueRows normalises problems/conditions into one ordered, deduplicated list
-// (critical -> degraded -> warning); key is presentation, conditionKind/scope semantic.
+// vpnResolveConnectionSession resolves a connection-only row to the session that owns it, only when the cached sessions make that resolution unique.
+function vpnResolveConnectionSession(connectionId) {
+    if (!connectionId) return '';
+    const list = (typeof vpnLastSessions !== 'undefined' && vpnLastSessions && Array.isArray(vpnLastSessions.sessions)) ? vpnLastSessions.sessions : [];
+    let found = '';
+    for (const s of list) {
+        if (!s || String(s.connection_id || '') !== String(connectionId)) continue;
+        const id = String(s.session_id || s.id || '');
+        if (!id) continue;
+        if (found && found !== id) return '';
+        found = id;
+    }
+    return found;
+}
+
+// vpnIssueRows normalises problems/conditions into one ordered, deduplicated list (critical -> degraded -> warning); key is presentation, conditionKind/scope semantic.
 function vpnIssueRows(status) {
     const ha = (status && status.health_assessment) || {};
     const assessment = ha.status ? String(ha.status).toUpperCase() : '';
@@ -245,27 +278,30 @@ function vpnIssueRows(status) {
         rows.push(row);
     }
 
+    // One row shape for both producers, so identity, rendered row and destination never disagree about the same condition.
+    function issueRow(src, prefix, stableMessage, entity, observedRate) {
+        return {
+            key: prefix + (src.category || '') + ':' + stableMessage + ':' + entity +
+                (src.backend_id ? ':' + src.backend_id : '') + ':' + (src.severity || ''),
+            conditionKind: vpnConditionKind(src.category, src.message, src.message_key), scope: entity,
+            severity: src.severity,
+            title: src.message_key && _(src.message_key) !== src.message_key ? _(src.message_key) : (src.message || ''),
+            category: src.category || '', user: src.username || src.user_id || '',
+            connectionName: src.connection_name || '', assignedIP: src.assigned_ip || '',
+            sessionId: src.session_id || '',
+            sessionTarget: src.session_id || vpnResolveConnectionSession(src.connection_id),
+            connectionId: src.connection_id || '',
+            backendId: (src.backend_id !== undefined && src.backend_id !== null && src.backend_id !== '') ? String(src.backend_id) : '',
+            observedRate: observedRate, firstObserved: src.first_observed || ''
+        };
+    }
+
     for (let i = 0; i < actionableProblems.length; i++) {
         const p = actionableProblems[i];
         if (!p) continue;
         const stableMessage = p.message_key || deriveStableConditionCode(p.message);
         const entityId = p.connection_id || p.session_id || p.user_id || p.assigned_ip || p.peer_key || p.entity_id || extractConditionEntities(p) || '';
-        const backendId = p.backend_id ? (':' + p.backend_id) : '';
-        push({
-            key: 'act:' + (p.category || '') + ':' + stableMessage + ':' + entityId + backendId + ':' + (p.severity || ''),
-            conditionKind: vpnConditionKind(p.category, p.message, p.message_key), scope: entityId,
-            severity: p.severity,
-            title: p.message_key && _(p.message_key) !== p.message_key ? _(p.message_key) : (p.message || ''),
-            category: p.category || '',
-            user: p.username || p.user_id || '',
-            connectionName: p.connection_name || '',
-            assignedIP: p.assigned_ip || '',
-            sessionId: p.session_id || '',
-            connectionId: p.connection_id || '',
-            backendId: (p.backend_id !== undefined && p.backend_id !== null && p.backend_id !== '') ? String(p.backend_id) : '',
-            observedRate: p.observed_rate || '',
-            firstObserved: p.first_observed || ''
-        });
+        push(issueRow(p, 'act:', stableMessage, entityId, p.observed_rate || ''));
     }
 
     const isDuplicateOfActionable = function(c) {
@@ -284,25 +320,10 @@ function vpnIssueRows(status) {
         if (isDuplicateOfActionable(c)) continue;
         const stableMessage = c.message_key || deriveStableConditionCode(c.message);
         const entities = extractConditionEntities(c);
-        push({
-            key: 'cond:' + (c.category || '') + ':' + stableMessage + ':' + entities + ':' + (c.severity || ''),
-            conditionKind: vpnConditionKind(c.category, c.message, c.message_key), scope: entities,
-            severity: c.severity,
-            title: c.message_key && _(c.message_key) !== c.message_key ? _(c.message_key) : (c.message || ''),
-            category: c.category || '',
-            user: c.username || c.user_id || '',
-            connectionName: c.connection_name || '',
-            assignedIP: c.assigned_ip || '',
-            sessionId: c.session_id || '',
-            connectionId: c.connection_id || '',
-            backendId: (c.backend_id !== undefined && c.backend_id !== null && c.backend_id !== '') ? String(c.backend_id) : '',
-            observedRate: '',
-            firstObserved: c.first_observed || ''
-        });
+        push(issueRow(c, 'cond:', stableMessage, entities, ''));
     }
 
-    // An assessment with no explicit row still needs one honest row: a degraded,
-    // down or critical verdict is itself the problem.
+    // An assessment with no explicit row still needs one honest row: a degraded, down or critical verdict is itself the problem.
     if (rows.length === 0 && (assessment === 'DEGRADED' || assessment === 'DOWN' || assessment === 'CRITICAL')) {
         push({
             key: 'status:' + assessment,
@@ -320,8 +341,7 @@ function vpnIssueRows(status) {
     return rows;
 }
 
-// vpnIssueEntityLabel renders the known affected entity for one row, isolating
-// identifiers/addresses with <bdi> so mixed-direction values cannot reorder text.
+// vpnIssueEntityLabel renders the known affected entity for one row, isolating identifiers/addresses with <bdi> so mixed-direction values cannot reorder text.
 function vpnIssueEntityLabel(row) {
     const parts = [];
     if (row.user) parts.push(_('vpn_fwd_user_prefix') + row.user);
@@ -340,16 +360,11 @@ function vpnIssueSeverityLabel(upperSev) {
         : _('vpn_forwarder_warning');
 }
 
-// vpnAnnounceProblems publishes the problem set into the polite live region:
-// severity, title and known entity for every row. vpnAssignText suppresses
-// identical text, so an unchanged poll stays silent while a new entity is read.
+// vpnAnnounceProblems publishes severity, title and known entity per row to the polite live region; vpnAssignText keeps an unchanged poll silent.
 function vpnAnnounceProblems(rows) {
     const sink = document.getElementById('vpn-fwd-problem-announcement');
     if (!sink) return;
-    if (!rows || rows.length === 0) {
-        vpnAssignText(sink, '');
-        return;
-    }
+    if (!rows || rows.length === 0) { vpnAssignText(sink, ''); return; }
     const parts = rows.map(function(row) {
         const severity = vpnIssueSeverityLabel(String(row.severity || '').toUpperCase());
         const entity = vpnIssueEntityLabel(row);
@@ -358,19 +373,15 @@ function vpnAnnounceProblems(rows) {
     vpnAssignText(sink, parts.join(' \u00b7 '));
 }
 
-// vpnProblemState classifies the problem set ONCE: a refused status read and a
-// successful read with no problems are different facts, and the list, the
-// "no active problems" line and the headline jump must all agree on the answer.
+// vpnProblemState classifies the problem set ONCE: a refused status read and an empty one are different facts, and every surface must agree on the answer.
 function vpnProblemState(status) {
     if (!status || status.forwarder_available !== true) return 'unavailable';
     return vpnIssueRows(status).length > 0 ? 'present' : 'none';
 }
 
-// vpnRenderProblemState writes every surface driven by that classification: the
-// empty/unavailable line and the headline jump; unavailable never means no issues.
+// vpnRenderProblemState writes every surface driven by that classification: the empty/unavailable line and the headline jump.
 function vpnRenderProblemState(state) {
-    const emptyElem = document.getElementById('vpn-fwd-problems-empty');
-    if (emptyElem) {
+    const emptyElem = document.getElementById('vpn-fwd-problems-empty'); if (emptyElem) {
         if (state === 'unavailable' || state === 'none') {
             vpnAssignText(emptyElem, state === 'unavailable' ? _('vpn_problems_unavailable') : _('vpn_no_active_problems'));
             emptyElem.hidden = false;
@@ -383,36 +394,36 @@ function vpnRenderProblemState(state) {
 }
 
 // ---- Active problem activation owner ----
-//
-// One owner carries the accepted press from the problem row to the detail that
-// answers it, recorded by SEMANTIC identity (entity, or condition kind plus
-// scope) rather than the pressed node or presentation key. Delivery waits for
-// the destination's real prerequisites then settles ONCE through the existing
-// reveal function. A failed status read is UNKNOWN, not removal: it holds the
-// intent (no delivery) until an authoritative sample; an intent also expires
-// after a bounded lifetime.
+// One accepted press, one terminal outcome. The owner keeps one intent and the rows of the latest authoritative status read under a monotonic token, and delivers
+// only after that token's WHOLE fresh health paint. A refused read is UNKNOWN, not removal: it revokes authority without cancelling the intent. A usable read
+// stages its exact rows at the read's outcome and cancels a proven-absent intent there, for good.
 const VPN_PROBLEM_INTENT_LIFETIME_MS = 60000;
-let vpnProblemActivationRows = new Map();
-let vpnProblemActivationPending = null;
-let vpnProblemActivationDataKnown = false;
+let vpnProblemPending = null;
+let vpnProblemDelivering = null;
+let vpnProblemRenderedRows = new Map();
+let vpnProblemLocalPaintSeq = 0;
+let vpnProblemAuthority = {
+    state: 'unknown',          // unknown | awaiting-paint | committed
+    stagedSeq: 0, stagedSample: null, stagedRows: null, stagedMap: null,
+    committedSeq: 0, committedSample: null, committedMap: null
+};
 
-// vpnRowActivationKey is the semantic identity of one rendered row: its entity
-// (session/connection/backend) or its condition kind plus entity/scope.
+// vpnRowActivationKey is the namespaced identity of one rendered row: measurement | scope kind | scope id. An entity id alone is not an identity.
 function vpnRowActivationKey(row) {
-    if (row.sessionId) return 'session:' + row.sessionId;
-    if (row.connectionId) return 'connection:' + row.connectionId;
-    if (row.backendId) return 'backend:' + row.backendId;
-    return 'condition:' + (row.conditionKind || '') + (row.scope ? ':' + row.scope : '');
+    const session = row.sessionTarget || row.sessionId;
+    if (session) return (row.conditionKind || '') + '|session|' + session;
+    if (row.connectionId) return (row.conditionKind || '') + '|connection|' + row.connectionId;
+    if (row.backendId) return (row.conditionKind || '') + '|tunnel|' + row.backendId;
+    return (row.conditionKind || '') + '|global|' + (row.scope || '');
 }
 
 function vpnProblemIntentFor(row) {
-    const kind = row.sessionId ? 'session' : row.connectionId ? 'connection'
-        : row.backendId ? 'backend' : 'condition';
-    const id = kind === 'session' ? String(row.sessionId)
-        : kind === 'connection' ? String(row.connectionId)
-        : kind === 'backend' ? String(row.backendId) : '';
-    return { kind: kind, id: id, semantic: vpnRowActivationKey(row),
-        acceptedAt: Date.now(), state: 'accepted' };
+    const session = row.sessionTarget || row.sessionId;
+    const kind = session ? 'session' : row.connectionId ? 'connection' : row.backendId ? 'backend' : 'condition';
+    const id = session ? String(session) : row.connectionId ? String(row.connectionId) : row.backendId ? String(row.backendId) : '';
+    const acceptedAt = Date.now();
+    return { kind: kind, id: id, semantic: vpnRowActivationKey(row), acceptedAt: acceptedAt,
+        expiresAt: acceptedAt + VPN_PROBLEM_INTENT_LIFETIME_MS, state: 'accepted' };
 }
 
 function vpnProblemDestinationReady(intent) {
@@ -420,72 +431,113 @@ function vpnProblemDestinationReady(intent) {
     if (intent.kind !== 'session' && intent.kind !== 'connection') return true;
     if (typeof vpnModuleRegistered === 'function' && !vpnModuleRegistered('sessions')) return false;
     if (typeof vpnSessionsReadState === 'undefined') return false;
-    if (vpnSessionsReadState === 'ok') return true;
-    // 'idle' is a controller-only host that runs no sessions stream; on the page
-    // boot a read is on its way, and a pending or refused read is not an answer.
+    // The sessions cache must have RENDERED a successful read: a read status of 'ok' ahead of its render is not a painted row.
+    if (typeof vpnSessionsPaintedSeq !== 'undefined' && vpnSessionsPaintedSeq > 0) return true;
+    // 'idle' is a controller-only host that runs no sessions stream; on the page boot a read is on its way, and a pending or refused read is not an answer.
     return vpnSessionsReadState === 'idle' && typeof vpnMountSection !== 'function';
 }
 
-function vpnProblemDropIntent(intent, state) {
+function vpnProblemCancelIntent(intent, state) {
     intent.state = state;
-    vpnProblemActivationPending = null;
+    if (vpnProblemPending === intent) vpnProblemPending = null;
     return false;
 }
 
+// vpnProblemStageStatusSample takes one status read's outcome, BEFORE the independent configuration request: a refusal revokes authority and cancels nothing,
+// a usable sample stages its exact rows for that token and cancels an intent the row set proves absent.
+function vpnProblemStageStatusSample(seq, status) {
+    const a = vpnProblemAuthority;
+    if (!status || typeof status !== 'object' || status.forwarder_available !== true) {
+        a.state = 'unknown'; a.stagedSeq = 0; a.stagedSample = null; a.stagedRows = null; a.stagedMap = null;
+        return;
+    }
+    const rows = vpnIssueRows(status);
+    const map = new Map();
+    for (let i = 0; i < rows.length; i++) map.set(vpnRowActivationKey(rows[i]), rows[i]);
+    a.state = 'awaiting-paint'; a.stagedSeq = seq; a.stagedSample = status; a.stagedRows = rows; a.stagedMap = map;
+    if (vpnProblemPending && !map.has(vpnProblemPending.semantic)) vpnProblemCancelIntent(vpnProblemPending, 'absent');
+}
+
+// vpnProblemCommitStatusPaint promotes the staged sample after the whole fresh paint of THAT sample. An unavailable paint grants nothing.
+function vpnProblemCommitStatusPaint(seq, status) {
+    const a = vpnProblemAuthority;
+    if (!seq || seq !== a.stagedSeq || a.state !== 'awaiting-paint' || a.stagedSample !== status) return false;
+    a.state = 'committed'; a.committedSeq = seq; a.committedSample = status; a.committedMap = a.stagedMap;
+    return vpnProblemActivationSettle();
+}
+
+// vpnProblemBackendHandoffEligibility answers whether a handed-off backend Inspect may still act: only the exact originating problem in the latest
+// authoritative painted sample authorises it. Unknown or unpainted holds; removal cancels for good.
+function vpnProblemBackendHandoffEligibility(problemKey, deadline) {
+    if (deadline && Date.now() > deadline) return 'cancelled';
+    const a = vpnProblemAuthority;
+    if (a.state !== 'committed' || !a.committedMap) return 'hold';
+    return a.committedMap.has(problemKey) ? 'eligible' : 'cancelled';
+}
+
 function vpnProblemActivationSettle() {
-    const intent = vpnProblemActivationPending;
-    if (!intent) return false;
-    if (Date.now() - intent.acceptedAt > VPN_PROBLEM_INTENT_LIFETIME_MS) {
-        return vpnProblemDropIntent(intent, 'expired');
-    }
-    // An unavailable status read leaves the rows unknown: hold the intent and
-    // deliver nothing until an authoritative sample resolves it.
-    if (!vpnProblemActivationDataKnown) return false;
-    const row = vpnProblemActivationRows.get(intent.semantic);
-    if (!row) return vpnProblemDropIntent(intent, 'dropped');
+    const intent = vpnProblemPending;
+    if (!intent || intent.state !== 'accepted') return false;
+    if (Date.now() > intent.expiresAt) return vpnProblemCancelIntent(intent, 'expired');
+    const a = vpnProblemAuthority;
+    // Unknown status, or a sample whose paint has not run yet: hold, deliver nothing.
+    if (a.state !== 'committed' || !a.committedMap) return false;
+    const row = a.committedMap.get(intent.semantic);
+    if (!row) return vpnProblemCancelIntent(intent, 'absent');
     if (!vpnProblemDestinationReady(intent)) return false;
-    intent.state = 'settled';
-    vpnProblemActivationPending = null;
-    vpnFocusIssueTarget(row);
-    return true;
-}
-
-function vpnProblemActivationRowsChanged(rows) {
-    const next = new Map();
-    for (let i = 0; i < rows.length; i++) {
-        next.set(vpnRowActivationKey(rows[i]), rows[i]);
+    // Claim the attempt before delivering: a duplicate or re-entrant notification cannot start a second one, and only a real landed focus
+    // (or a completed handoff) is terminal - a present row whose focus did not land keeps the intent.
+    intent.state = 'claimed';
+    vpnProblemPending = null;
+    vpnProblemDelivering = intent;
+    const outcome = vpnFocusIssueTarget(row);
+    vpnProblemDelivering = null;
+    if (outcome === 'landed' || outcome === 'handed-off' || outcome === true) {
+        intent.state = outcome === 'handed-off' ? 'handed-off' : 'delivered';
+        return true;
     }
-    vpnProblemActivationRows = next;
-    vpnProblemActivationDataKnown = true;
-    vpnProblemActivationSettle();
-}
-
-// A refused or unavailable status read is not proof the condition ended.
-function vpnProblemActivationDataUnknown() {
-    vpnProblemActivationDataKnown = false;
+    intent.state = 'accepted';
+    vpnProblemPending = intent;
+    return false;
 }
 
 function vpnProblemActivateRow(row) {
     if (!row) return false;
+    const semantic = vpnRowActivationKey(row);
+    // Only a control in the CURRENT row set may be activated: a detached row is not evidence its condition is still listed.
+    if (!vpnProblemRenderedRows || vpnProblemRenderedRows.get(semantic) !== row) return false;
     const intent = vpnProblemIntentFor(row);
-    vpnProblemActivationRows.set(intent.semantic, row);
+    vpnProblemPending = intent;
+    // A later session/global acceptance ends any inventory handoff this document still holds: the operator moved on.
+    if (!(intent.kind === 'backend' && row.backendId) && typeof vpnInventorySupersedeInspect === 'function') {
+        vpnInventorySupersedeInspect();
+    }
     if (!vpnProblemDestinationReady(intent)) {
-        // Without the page boot's loader nothing will arrive later, and an
-        // already evaluated controller is not fetched again: refuse the press
-        // rather than hold an intent nothing can deliver.
-        if (typeof vpnMountSection !== 'function') return false;
+        // Without the page boot's loader nothing arrives later and an evaluated controller is not fetched again: refuse the press instead.
+        if (typeof vpnMountSection !== 'function') return vpnProblemCancelIntent(intent, 'refused');
         if (typeof vpnModuleRegistered === 'function' && vpnModuleRegistered('diagnostics_page') &&
-            typeof vpnFocusIssueTarget !== 'function') return false;
-        vpnProblemActivationPending = intent;
+            typeof vpnFocusIssueTarget !== 'function') return vpnProblemCancelIntent(intent, 'refused');
         vpnMountSection('diagnostics');
         return true;
     }
-    vpnProblemActivationPending = intent;
-    return vpnProblemActivationSettle();
+    vpnProblemActivationSettle();
+    return true;
 }
 
-// vpnRenderActiveProblemsCards renders the problem rows and returns their count.
-// It never changes the Advanced Diagnostics open state.
+// vpnProblemPublishPaint records the rows this render painted - the only controls a press may activate - and, in a host WITHOUT the page's status tick, treats
+// this render as the whole paint of its sample. A staged sample waits for the tick's commit; a repaint of the committed sample publishes no authority.
+function vpnProblemPublishPaint(status, rows, rowsKnown) {
+    const rendered = new Map();
+    for (const row of rows) rendered.set(vpnRowActivationKey(row), row);
+    vpnProblemRenderedRows = rendered;
+    const a = vpnProblemAuthority;
+    if ((a.stagedSeq && status === a.stagedSample) || (a.committedSeq && status === a.committedSample)) return;
+    const seq = ++vpnProblemLocalPaintSeq;
+    vpnProblemStageStatusSample(seq, rowsKnown ? status : null);
+    vpnProblemCommitStatusPaint(seq, rowsKnown ? status : null);
+}
+
+// vpnRenderActiveProblemsCards renders the problem rows and returns their count. It never changes the Advanced Diagnostics open state.
 function vpnRenderActiveProblemsCards(status, context) {
     const ctx = context || {};
     const problemListElem = document.getElementById('vpn-fwd-problem-list');
@@ -493,12 +545,9 @@ function vpnRenderActiveProblemsCards(status, context) {
     const rows = rowsKnown ? vpnIssueRows(status) : [];
 
     vpnRenderProblemState(vpnProblemState(status));
+    vpnProblemPublishPaint(status, rows, rowsKnown);
 
-    if (!problemListElem) {
-        if (rowsKnown) vpnProblemActivationRowsChanged(rows);
-        else vpnProblemActivationDataUnknown();
-        return rows.length;
-    }
+    if (!problemListElem) return rows.length;
 
     if (rows.length === 0) {
         problemListElem.textContent = '';
@@ -506,8 +555,6 @@ function vpnRenderActiveProblemsCards(status, context) {
         vpnLastActiveProblemKeys = new Set();
         if (typeof window !== 'undefined') window.vpnLastActiveProblemKeys = vpnLastActiveProblemKeys;
         vpnAnnounceProblems([]);
-        if (rowsKnown) vpnProblemActivationRowsChanged([]);
-        else vpnProblemActivationDataUnknown();
         return 0;
     }
 
@@ -517,70 +564,50 @@ function vpnRenderActiveProblemsCards(status, context) {
     for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
         const upperSev = String(row.severity || '').toUpperCase();
-        const severity = (upperSev === 'CRITICAL' || upperSev === 'DOWN') ? 'critical'
-            : upperSev === 'DEGRADED' ? 'degraded' : 'warning';
+        const severity = (upperSev === 'CRITICAL' || upperSev === 'DOWN') ? 'critical' : upperSev === 'DEGRADED' ? 'degraded' : 'warning';
 
-        const li = document.createElement('li');
-        li.className = 'vpn-issue';
+        const li = document.createElement('li'); li.className = 'vpn-issue';
         li.setAttribute('data-severity', severity);
         li.setAttribute('data-issue-key', row.key);
 
-        const copy = document.createElement('div');
-        copy.className = 'vpn-issue-copy';
+        const copy = document.createElement('div'); copy.className = 'vpn-issue-copy';
 
-        const severityEl = document.createElement('span');
-        severityEl.className = 'vpn-issue-severity';
-        const severityIcon = document.createElement('span');
-        severityIcon.setAttribute('aria-hidden', 'true');
+        const severityEl = document.createElement('span'); severityEl.className = 'vpn-issue-severity';
+        const severityIcon = document.createElement('span'); severityIcon.setAttribute('aria-hidden', 'true');
         severityIcon.textContent = severity === 'critical' ? '\u2297' : '\u26a0';
         severityEl.appendChild(severityIcon);
-        const severityLabel = document.createElement('span');
-        severityLabel.textContent = vpnIssueSeverityLabel(upperSev);
+        const severityLabel = document.createElement('span'); severityLabel.textContent = vpnIssueSeverityLabel(upperSev);
         severityEl.appendChild(severityLabel);
         copy.appendChild(severityEl);
 
-        const title = document.createElement('h3');
-        title.className = 'vpn-issue-title';
+        const title = document.createElement('h3'); title.className = 'vpn-issue-title';
         title.textContent = row.title;
         copy.appendChild(title);
 
         const entityText = vpnIssueEntityLabel(row);
         if (entityText) {
-            const entity = document.createElement('p');
-            entity.className = 'vpn-issue-entity';
-            const bdi = document.createElement('bdi');
-            bdi.textContent = entityText;
+            const entity = document.createElement('p'); entity.className = 'vpn-issue-entity';
+            const bdi = document.createElement('bdi'); bdi.textContent = entityText;
             entity.appendChild(bdi);
             copy.appendChild(entity);
         }
 
-        // The onset is a separate line so the explanation and the known entity stay
-        // readable on their own. vpn_fwd_onset is printf-style, so format it directly.
+        // The onset is its own line so the explanation and the entity stay readable apart; vpn_fwd_onset is printf-style.
         if (row.firstObserved) {
-            const onset = document.createElement('p');
-            onset.className = 'vpn-issue-entity';
+            const onset = document.createElement('p'); onset.className = 'vpn-issue-entity';
             const onsetFmt = _('vpn_fwd_onset') || 'Onset: %s';
             onset.textContent = onsetFmt.replace('%s', vpnFormatTime(row.firstObserved));
             copy.appendChild(onset);
         }
         li.appendChild(copy);
 
-        const action = document.createElement('button');
-        action.type = 'button';
+        const action = document.createElement('button'); action.type = 'button';
         action.className = 'btn btn-secondary btn-sm vpn-issue-action';
         action.textContent = (row.sessionId || row.connectionId) ? _('vpn_issue_inspect_session') : _('vpn_issue_inspect');
         action.setAttribute('data-action', 'vpn-issue-inspect');
         action.setAttribute('data-issue-key', row.key);
-        // The handler is also stored on the node so a test harness without a real
-        // event dispatcher can invoke exactly the code a click runs.
-        //
-        // The detail this action reveals belongs to the deferred diagnostics
-        // controller, and the row can paint - and be replaced by an ordinary
-        // status refresh - before that module arrives. The press is therefore
-        // handed to the one activation owner, which records it by the row's
-        // stable identity and delivers it once the destination is ready. Only an
-        // accepted key is cancelled; Enter and Space are handled here because
-        // not every host (JSDOM) turns a native button key into a click.
+        // Stored on the node too, so a harness without an event dispatcher runs the same code a click runs. The press goes to the one activation owner, which
+        // records it by stable identity and delivers once the destination is ready; only an accepted key is cancelled.
         const activateIssueAction = function(event) {
             const isKey = !!event && event.type === 'keydown';
             if (isKey && event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return;
@@ -603,7 +630,6 @@ function vpnRenderActiveProblemsCards(status, context) {
         window.vpnLastActiveProblemCount = rows.length;
     }
     vpnAnnounceProblems(rows);
-    vpnProblemActivationRowsChanged(rows);
     return rows.length;
 }
 
@@ -618,10 +644,8 @@ function vpnRenderTechDiagnosticCards(status, context) {
     const fmtBps = typeof ctx.fmtBps === 'function' ? ctx.fmtBps : function(b) { return String(b || 0) + ' bps'; };
     const notMeasured = _('vpn_diag_not_measured');
 
-    // Data Plane Performance
     const r = status.rates || {};
-    const dThroughput = document.getElementById('vpn-diag-throughput');
-    if (dThroughput) {
+    const dThroughput = document.getElementById('vpn-diag-throughput'); if (dThroughput) {
         dThroughput.textContent = r.available !== true ? _('vpn_diag_traffic_unavailable') :
             'Rx: ' + fmtBps(r.rx_bps || 0) + ' | Tx: ' + fmtBps(r.tx_bps || 0);
     }
@@ -632,12 +656,9 @@ function vpnRenderTechDiagnosticCards(status, context) {
             'Rx: ' + fmtBps(r[f[1]] || 0) + ' | Tx: ' + fmtBps(r[f[2]] || 0);
     });
 
-    // Recent forward-write p95. The gate is the SAMPLE COUNT plus a finite value:
-    // p95_health_samples == 0 means nothing was written in the window, so the
-    // percentile is NOT MEASURED (never a numeric zero); write_total increments
-    // before completion and the historical reservoir has no provable sample.
-    const dLatPct = document.getElementById('vpn-diag-lat-percentiles');
-    if (dLatPct) {
+    // Recent forward-write p95. The gate is the SAMPLE COUNT plus a finite value: p95_health_samples == 0 means nothing was written, so the percentile is
+    // NOT MEASURED (never a numeric zero); write_total increments before completion and the historical reservoir has no provable sample.
+    const dLatPct = document.getElementById('vpn-diag-lat-percentiles'); if (dLatPct) {
         const fl = status.forward_latency || {};
         const samples = Number(fl.p95_health_samples || 0);
         const p95 = Number(fl.p95_health_ms);
@@ -653,21 +674,18 @@ function vpnRenderTechDiagnosticCards(status, context) {
         }
     }
 
-    const dQueueOcc = document.getElementById('vpn-diag-queue-occ');
-    if (dQueueOcc) {
+    const dQueueOcc = document.getElementById('vpn-diag-queue-occ'); if (dQueueOcc) {
         const qp = status.queue_pressure || {};
         const uPct = qp.utilization_pct !== undefined ? qp.utilization_pct.toFixed(1) : (cap > 0 ? (occ / cap * 100).toFixed(1) : '0.0');
         dQueueOcc.textContent = occ + ' / ' + cap + ' (' + uPct + '%)';
         dQueueOcc.style.color = (qp.utilization_pct >= 80 || (cap > 0 && occ >= cap * 0.8)) ? 'var(--danger)' : '';
     }
-    const dQueuePeak = document.getElementById('vpn-diag-queue-peak');
-    if (dQueuePeak) {
+    const dQueuePeak = document.getElementById('vpn-diag-queue-peak'); if (dQueuePeak) {
         const qp = status.queue_pressure || {};
         const hwPct = qp.high_water_pct !== undefined ? qp.high_water_pct.toFixed(1) : (cap > 0 ? (peak / cap * 100).toFixed(1) : '0.0');
         dQueuePeak.textContent = peak + ' (' + hwPct + '%)';
     }
 
-    // Traffic Drops
     const liveHorizon = _('vpn_fwd_horizon_current') || 'Current / Live';
     const resetHorizon = _('vpn_fwd_horizon_since_reset') || 'Since Startup / Reset';
     const dc = status.drop_categories || {};
@@ -687,8 +705,7 @@ function vpnRenderTechDiagnosticCards(status, context) {
         el.style.color = dc.rates_available === true && Number(rawRate) > 0 ? 'var(--danger)' : '';
     });
 
-    const reasonTable = document.getElementById('vpn-diag-drop-reasons');
-    if (reasonTable) {
+    const reasonTable = document.getElementById('vpn-diag-drop-reasons'); if (reasonTable) {
         reasonTable.textContent = '';
         const dc = status.drop_categories || {};
         const labels = vpnLossReasonLabels();
@@ -713,8 +730,7 @@ function vpnRenderTechDiagnosticCards(status, context) {
             reasonTable.appendChild(row);
         }
         if (renderedCount === 0) {
-            const emptyRow = document.createElement('div');
-            emptyRow.className = 'text-muted';
+            const emptyRow = document.createElement('div'); emptyRow.className = 'text-muted';
             emptyRow.textContent = dc.rates_available === false ?
                 _('vpn_diag_loss_unavailable') :
                 (_('vpn_diag_no_active_drops') || 'No active drops');
@@ -723,8 +739,7 @@ function vpnRenderTechDiagnosticCards(status, context) {
     }
 
     // Engine & Route Integrity
-    const dEngine = document.getElementById('vpn-diag-engine-status');
-    if (dEngine) {
+    const dEngine = document.getElementById('vpn-diag-engine-status'); if (dEngine) {
         const awgState = status.listener_running ? (_('vpn_diag_state_active') || 'active') : (_('vpn_diag_state_stopped') || 'stopped');
         const vt = status.virtual_tun || {};
         const vtUp = vt.upstream_to_nexus || {};
@@ -767,8 +782,7 @@ function vpnRenderTechDiagnosticCards(status, context) {
     const peerSyncUnavailable = _('vpn_diag_peer_sync_unavailable');
     const ps = status.peer_sync;
     const psAvailable = !!ps && typeof ps === 'object';
-    const dPeers = document.getElementById('vpn-diag-peers-status');
-    if (dPeers) {
+    const dPeers = document.getElementById('vpn-diag-peers-status'); if (dPeers) {
         if (psAvailable) {
             dPeers.textContent = (ps.desired_peers || 0) + ' / ' + (ps.actual_peers || 0);
             dPeers.style.color = (ps.desired_peers || 0) === (ps.actual_peers || 0) ? '' : 'var(--warning)';
@@ -777,19 +791,14 @@ function vpnRenderTechDiagnosticCards(status, context) {
             dPeers.style.color = 'var(--text-muted)';
         }
     }
-    const dHsFresh = document.getElementById('vpn-diag-hs-freshness');
-    if (dHsFresh) {
+    const dHsFresh = document.getElementById('vpn-diag-hs-freshness'); if (dHsFresh) {
         const hsf = status.handshake_freshness || {};
         dHsFresh.textContent = '<2m: ' + (hsf.under_2m_count || 0) + ' | 2-5m: ' + (hsf.between_2m_5m_count || 0) + ' | >5m: ' + (hsf.over_5m_count || 0) + ' | ' + _('vpn_diag_peer_sync_never') + ': ' + (hsf.never_count || 0);
     }
 
-    // Aggregate recent write stalls. Issue #955 retires the slow-write summary tile
-    // but requires its raw value to stay reachable here. stalls_recent is the count
-    // over stalls_window_sec; the horizon is printed with it so the number cannot be
-    // read as a since-reset total. A window of 0 means the producer reported no
-    // horizon, so the count is not measured rather than silently timeless.
-    const dStallsRecent = document.getElementById('vpn-diag-write-stalls-recent');
-    if (dStallsRecent) {
+    // Aggregate recent write stalls: stalls_recent counts over stalls_window_sec, and the horizon is printed with it so the number cannot be read as a
+    // since-reset total. A window of 0 means no horizon was reported, so the count is not measured rather than silently timeless.
+    const dStallsRecent = document.getElementById('vpn-diag-write-stalls-recent'); if (dStallsRecent) {
         const fl = status.forward_latency || {};
         const recentStalls = fl.stalls_recent;
         const windowSec = Number(fl.stalls_window_sec || 0);
@@ -854,14 +863,11 @@ function vpnRenderTechDiagnosticCards(status, context) {
         }
     }
 
-    // System & Fleet Resources
-    const dResCpu = document.getElementById('vpn-diag-res-cpu');
-    if (dResCpu) {
+    const dResCpu = document.getElementById('vpn-diag-res-cpu'); if (dResCpu) {
         const rr = status.runtime_resources || {};
         dResCpu.textContent = (rr.cpu_percent || 0).toFixed(1) + '%';
     }
-    const dResMem = document.getElementById('vpn-diag-res-mem');
-    if (dResMem) {
+    const dResMem = document.getElementById('vpn-diag-res-mem'); if (dResMem) {
         const rr = status.runtime_resources || {};
         const allocMB = ((rr.memory_alloc_bytes || 0) / 1048576).toFixed(1);
         const limitMB = ((rr.memory_limit_bytes || 0) / 1048576).toFixed(1);
@@ -869,14 +875,12 @@ function vpnRenderTechDiagnosticCards(status, context) {
         dResMem.textContent = vpnDiagText('vpn_diag_heap_memory', {value:allocMB}) + ' / ' +
             (rr.memory_limit_available === true ? limitMB + ' MiB (' + pct + '%)' : _('vpn_diag_memory_limit_unavailable'));
     }
-    const dResFd = document.getElementById('vpn-diag-res-fd');
-    if (dResFd) {
+    const dResFd = document.getElementById('vpn-diag-res-fd'); if (dResFd) {
         const rr = status.runtime_resources || {};
         dResFd.textContent = (rr.open_file_desc || 0) + ' / ' + (rr.max_file_desc || 0);
     }
 
-    const backendTraffic = document.getElementById('vpn-diag-be-traffic');
-    if (backendTraffic) {
+    const backendTraffic = document.getElementById('vpn-diag-be-traffic'); if (backendTraffic) {
         backendTraffic.textContent = '';
         const beList = (status.backends && status.backends.backends) || [];
         const activeBackends = beList.filter(b => b.enabled !== false && b.routable !== false);
@@ -896,8 +900,7 @@ function vpnRenderTechDiagnosticCards(status, context) {
                 const pct = totalTraffic > 0 ? Math.round((traffic / totalTraffic) * 100) : 0;
                 return name + ' (' + pct + '%)';
             });
-            const row = document.createElement('div');
-            row.textContent = parts.join(' \u2022 ');
+            const row = document.createElement('div'); row.textContent = parts.join(' \u2022 ');
             backendTraffic.appendChild(row);
         }
     }
@@ -912,16 +915,13 @@ function vpnFormatHealthWindow(sec) {
 }
 
 function vpnResetHealthProblems() {
-    const problemListElem = document.getElementById('vpn-fwd-problem-list');
-    if (problemListElem) {
+    const problemListElem = document.getElementById('vpn-fwd-problem-list'); if (problemListElem) {
         problemListElem.textContent = '';
         problemListElem.hidden = true;
     }
-    // The announcement sink belongs to the live region, so a failed poll clears it
-    // together with the rows it described.
+    // The announcement sink belongs to the live region, so a failed poll clears it together with the rows it described.
     vpnAnnounceProblems([]);
-    // The Advanced Diagnostics open state belongs to the operator: not reset here,
-    // so a failed poll never closes a panel the operator opened.
+    // The Advanced Diagnostics open state belongs to the operator: not reset here, so a failed poll never closes a panel the operator opened.
     vpnLastActiveProblemKeys = null;
     vpnLastActiveProblemCount = 0;
     if (typeof window !== 'undefined') {
@@ -942,32 +942,27 @@ function vpnResetTechDiagnosticCards() {
         'vpn-fwd-counters-since'
     ];
     for (let i = 0; i < diagIds.length; i++) {
-        const el = document.getElementById(diagIds[i]);
-        if (el) {
+        const el = document.getElementById(diagIds[i]); if (el) {
             el.textContent = '-';
             el.style.color = '';
         }
     }
     // Rows with no sample after a failed poll read Not measured, never zero.
     ['vpn-diag-lat-percentiles', 'vpn-diag-write-stalls-recent'].forEach(function(id) {
-        const el = document.getElementById(id);
-        if (el) {
+        const el = document.getElementById(id); if (el) {
             el.textContent = _('vpn_diag_not_measured');
             el.classList.add('vpn-not-measured');
         }
     });
-    const dRoutBadge = document.getElementById('vpn-diag-routing-badge');
-    if (dRoutBadge) {
+    const dRoutBadge = document.getElementById('vpn-diag-routing-badge'); if (dRoutBadge) {
         dRoutBadge.className = 'badge';
         dRoutBadge.textContent = '-';
     }
-    const dRoutAlerts = document.getElementById('vpn-diag-routing-alerts');
-    if (dRoutAlerts) {
+    const dRoutAlerts = document.getElementById('vpn-diag-routing-alerts'); if (dRoutAlerts) {
         dRoutAlerts.textContent = '';
         dRoutAlerts.hidden = true;
     }
-    const beTraffic = document.getElementById('vpn-diag-be-traffic');
-    if (beTraffic) {
+    const beTraffic = document.getElementById('vpn-diag-be-traffic'); if (beTraffic) {
         beTraffic.textContent = '';
         beTraffic.innerHTML = '';
     }
@@ -987,6 +982,12 @@ if (typeof window !== 'undefined') {
     window.vpnRenderActiveProblemsCards = vpnRenderActiveProblemsCards;
     window.vpnRenderTechDiagnosticCards = vpnRenderTechDiagnosticCards;
     window.vpnIssueRows = vpnIssueRows;
+    window.vpnRowActivationKey = vpnRowActivationKey;
+    window.vpnProblemStageStatusSample = vpnProblemStageStatusSample;
+    window.vpnProblemCommitStatusPaint = vpnProblemCommitStatusPaint;
+    window.vpnProblemBackendHandoffEligibility = vpnProblemBackendHandoffEligibility;
+    window.vpnProblemDeliveringIntent = function () { return vpnProblemDelivering; };
+    window.vpnProblemCancelAll = function () { if (vpnProblemPending) vpnProblemCancelIntent(vpnProblemPending, 'left'); };
     window.vpnIssueSeverityLabel = vpnIssueSeverityLabel;
     window.vpnAnnounceProblems = vpnAnnounceProblems;
     window.vpnFormatHealthWindow = vpnFormatHealthWindow;
@@ -994,6 +995,5 @@ if (typeof window !== 'undefined') {
     window.vpnResetTechDiagnosticCards = vpnResetTechDiagnosticCards;
 }
 
-// This file has been evaluated: the page boot asks this registry before it
-// requests a module, so the module itself records the answer.
+// This file has been evaluated: the page boot asks this registry before it requests a module, so the module itself records the answer.
 if (typeof vpnMarkModule === 'function') vpnMarkModule('health_problems');

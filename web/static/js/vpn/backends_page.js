@@ -119,7 +119,9 @@ if (typeof window !== 'undefined') {
 }
 
 // Resolve a replaced row control by its action and server identity, never by
-// row position. A removed or filtered-out row falls back to the stable heading.
+// row position. A focused row cell is restored to the SAME entity's cell in the
+// freshly rendered rows: a refresh replaces the node, not the reader's place. A
+// removed or filtered-out row falls back to the stable heading.
 function vpnReplacementBackendFocus(focused, tbody) {
     if (focused.dataset.action === 'vpn-open-add-backend') {
         return document.getElementById('vpn-add-backend-btn');
@@ -128,7 +130,63 @@ function vpnReplacementBackendFocus(focused, tbody) {
         return candidate.dataset.action === focused.dataset.action && candidate.dataset.serverId === focused.dataset.serverId;
     });
     if (equivalent && equivalent.closest('tr').style.display !== 'none') return equivalent;
+    const focusedRow = focused.closest ? focused.closest('tr[data-tunnel-id]') : null;
+    if (focusedRow) {
+        const sameRow = vpnFindBackendRowByTunnelId(tbody, focusedRow.getAttribute('data-tunnel-id'));
+        const sameCell = sameRow ? vpnBackendFocusCell(sameRow) : null;
+        if (sameCell && sameRow.style.display !== 'none') return sameCell;
+    }
     return document.getElementById('backends');
+}
+
+// ---- The arrival's Inspect request and the inventory read -------------------
+//
+// vpnHeldInspect is the ONE bounded record this owner holds for an Inspect arrival:
+// the tunnel id asked for, the arrival that carried it and - when a problem press
+// originated it - that press's identity and ORIGINAL deadline. It is claimed either
+// at the Inspect ingress (page.js, before this deferred module loads) or, on a cold
+// document, at the first read. It is never revived once cancelled, and its one
+// terminal outcome can only be produced by a validated inventory paint.
+let vpnLiveArrival = 0;
+let vpnHeldInspect = null;
+let vpnInventoryInFlight = null;
+let vpnInventoryReadSeq = 0;
+let vpnInventoryPaintedSeq = 0;
+
+// vpnInventoryArrivalBegan tells this owner that a new arrival owns the page: the
+// previous arrival's Inspect request belongs to a navigation the reader has left.
+function vpnInventoryArrivalBegan(arrivalId) {
+    vpnLiveArrival = arrivalId;
+    if (vpnHeldInspect && vpnHeldInspect.arrival !== arrivalId) vpnHeldInspect = null;
+}
+
+// vpnInventoryHoldInspect adopts the request the Inspect ingress claimed while the
+// fragment still named it, together with the press that issued it.
+function vpnInventoryHoldInspect(arrivalId, tunnelId, press) {
+    if (vpnHeldInspect || !tunnelId) return;
+    vpnHeldInspect = {
+        tunnelId: String(tunnelId),
+        arrival: arrivalId || vpnLiveArrival,
+        problemKey: press && press.key ? press.key : '',
+        deadline: press && press.deadline ? press.deadline : 0
+    };
+}
+
+// vpnInventoryCancelInspect ends this document's Inspect request for good: the
+// operator moved on (another arrival, another accepted press) or left the page.
+function vpnInventoryCancelInspect() {
+    vpnHeldInspect = null;
+}
+
+// vpnHoldInspectRequest is the cold/legacy claim: a document that did not come
+// through page.js's ingress takes the arrival's one-shot request off durable storage
+// here, through the SAME helper common.js already owns. The helper returns a tunnel
+// id only when the fragment names that request's nonce, so an unrelated visit
+// discards a stale slot without adopting it.
+function vpnHoldInspectRequest(arrivalId) {
+    if (vpnHeldInspect) return;
+    const tunnelId = (typeof vpnConsumeBackendHandoff === 'function') ? vpnConsumeBackendHandoff() : null;
+    if (tunnelId) vpnInventoryHoldInspect(arrivalId, tunnelId, null);
 }
 
 // vpnLoadBackends refreshes the inventory only.
@@ -143,14 +201,27 @@ function vpnReplacementBackendFocus(focused, tbody) {
 // position. A read that also landed would reposition the document the moment its
 // response arrived, pulling the reader out of whichever section page.js had landed
 // them in, and a slow inventory was enough to trigger it.
-async function vpnLoadBackends() {
-    // The arrival's Inspect request is taken off durable storage before the read, so a
-    // failed first read cannot leave it for a later visit to replay.
-    vpnHoldInspectRequest();
+function vpnLoadBackends() {
+    vpnHoldInspectRequest(vpnLiveArrival);
+    let read = { seq: ++vpnInventoryReadSeq, arrival: vpnLiveArrival };
+    read.promise = vpnRunInventoryRead(read).then(function (value) {
+        if (vpnInventoryInFlight === read) vpnInventoryInFlight = null;
+        return value;
+    }, function (err) {
+        if (vpnInventoryInFlight === read) vpnInventoryInFlight = null;
+        throw err;
+    });
+    vpnInventoryInFlight = read;
+    return read.promise;
+}
+
+async function vpnRunInventoryRead(read) {
     let backendData;
     try {
         backendData = await API.get('/api/vpn/backends');
     } catch (err) {
+        // An older read's refusal cannot mark a newer read's success stale.
+        if (read.seq < vpnInventoryPaintedSeq) return null;
         // A cold page has nothing to keep, so it states the failure in place of the
         // inventory. A populated one keeps its rows and says the refresh failed
         // instead of looking current, which is what the sessions table does too.
@@ -159,10 +230,25 @@ async function vpnLoadBackends() {
         } else {
             vpnRenderBackendsError(_('error'));
         }
+        // A refusal keeps the request for this arrival's retry; it is not absence.
         return null;
     }
 
-    const backends = (backendData && (backendData.backends || backendData.tunnels)) || [];
+    const backends = backendData && (Array.isArray(backendData.backends) ? backendData.backends
+        : (Array.isArray(backendData.tunnels) ? backendData.tunnels : null));
+    if (!backends) {
+        // An unusable response is UNKNOWN, not an empty inventory: it proves nothing.
+        if (read.seq >= vpnInventoryPaintedSeq) {
+            if (Array.isArray(vpnCurrentBackends) && vpnCurrentBackends.length) vpnRenderBackendsStaleRow();
+            else vpnRenderBackendsError(_('error'));
+        }
+        return null;
+    }
+    // A newer read already painted the inventory: this older answer must not
+    // overwrite the accepted paint, reset its focus or reopen its filter state.
+    if (read.seq < vpnInventoryPaintedSeq) return backends;
+    vpnInventoryPaintedSeq = read.seq;
+
     vpnCurrentBackends = backends;
     const staleBanner = document.getElementById('vpnBackendsStaleBanner');
     if (staleBanner) staleBanner.remove();
@@ -184,13 +270,8 @@ async function vpnLoadBackends() {
 
     if (replacingFocus) vpnFocusIfFocusable(vpnReplacementBackendFocus(focused, tbodyBefore));
 
-    if (vpnPendingInspectTunnelId !== null) {
-        // A pending Inspect is the one position a read is allowed to take: it names a
-        // specific row, only a SUCCESSFUL read can say whether that row is there, and
-        // the request is consumed by the render that can answer it. An arrival with no
-        // such request leaves the reader exactly where page.js put them.
-        vpnApplyBackendsLanding();
-    }
+    // The entity outcome belongs to THIS read's arrival and to a validated paint.
+    vpnFinishHeldInspect(read);
     return backends;
 }
 
@@ -245,72 +326,77 @@ function vpnFocusBackendsHeading() {
     }
 }
 
-// vpnApplyBackendsLanding positions the reader for a landing page.js ASKED for, or
-// finishes a one-shot Inspect request this arrival is carrying.
-//
-// The callers are exactly two, and neither is a data path:
-//
-//   - page.js, when it resolves a fragment, a rail jump or Back/Forward to this
-//     section, passes the canonical target it decided on;
-//   - vpnLoadBackends, and only while a pending Inspect request is held, because
-//     such a request names a row whose existence no read has yet confirmed.
-//
-// Nothing else may call it. In particular a plain successful read must NOT reach
-// this function: an ordinary arrival's position belongs to page.js, and a read that
-// landed here would move the reader to whatever the URL last named, however much
-// later its response arrived.
-//
-// The Inspect handoff wins over a plain fragment: it is a one-shot request that
-// names a specific row. It is consumed here and nowhere else, so an ordinary
-// bookmark or a reload never replays a previous Inspect. A row that is absent
-// after a SUCCESSFUL read is genuinely missing, and the existing missing-entity
-// statement is announced at the destination heading.
-//
-// landingTarget is the id the page's resolver decided on. A legacy inventory id
-// whose node no longer exists (the split's card title is now the section heading)
-// still lands where the id MEANS, instead of being looked up by its removed raw id
-// and silently doing nothing. Called with no argument and no pending request it
-// does nothing at all, so a landing can never be invented from the fragment.
-
-// vpnPendingInspectTunnelId holds this ARRIVAL's Inspect request once the page has
-// taken it off durable tab storage. The request belongs to the navigation that carried
-// it: leaving it in storage let a later ordinary visit replay an arrival whose first
-// read had failed, so the first thing the page and its landing do is take it.
-let vpnPendingInspectTunnelId = null;
-
-// vpnHoldInspectRequest pulls the durable request into this page, if it has not been
-// taken already. It does not consume the page-local copy: the arrival keeps its
-// request while a failed read is retried, and drops it only once a render has used it.
-function vpnHoldInspectRequest() {
-    if (vpnPendingInspectTunnelId !== null) return;
-    vpnPendingInspectTunnelId = (typeof vpnConsumeBackendHandoff === 'function')
-        ? vpnConsumeBackendHandoff()
-        : null;
-}
-
-function vpnTakePendingInspect() {
-    const tunnelId = vpnPendingInspectTunnelId;
-    vpnPendingInspectTunnelId = null;
-    return tunnelId;
-}
-
-function vpnApplyBackendsLanding(landingTarget) {
-    vpnHoldInspectRequest();
-    const tunnelId = vpnTakePendingInspect();
-    if (tunnelId) {
-        const row = vpnFindBackendRowByTunnelId(document.getElementById('vpn-backends-tbody'), tunnelId);
-        const tr = vpnRevealBackendRow(row);
-        if (tr) {
-            const nameCell = vpnBackendFocusCell(tr);
-            vpnScrollToTarget(nameCell || tr);
-            if (!vpnFocusIfFocusable(nameCell)) vpnFocusBackendsHeading();
-            return 'inspect';
+// vpnBackendFocusLanded verifies a focus attempt instead of trusting the call: the
+// cell is connected, painted and the document's activeElement. The same three facts
+// are checked by the diagnostics delivery seam; they are stated here as well because
+// this controller also runs on an inventory-only document that does not load it.
+function vpnBackendFocusLanded(el) {
+    if (!el || el.isConnected !== true || typeof document === 'undefined') return false;
+    if (document.activeElement !== el) return false;
+    let node = el;
+    while (node && node.nodeType === 1) {
+        if (node.hidden === true) return false;
+        if (typeof getComputedStyle === 'function') {
+            const cs = getComputedStyle(node);
+            if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;
         }
+        node = node.parentElement;
+    }
+    return true;
+}
+
+// vpnFinishHeldInspect gives the held Inspect request its ONE terminal outcome, and
+// only while that request and its arrival are still the live ones. A row that is
+// present but could not be revealed or focused is NOT absent: nothing is announced
+// and the request stays pending for a later paint. Only a validated inventory that
+// really lacks the row is the missing-entity outcome.
+function vpnFinishHeldInspect(read) {
+    const hold = vpnHeldInspect;
+    if (!hold) return null;
+    if (read.arrival !== vpnLiveArrival || hold.arrival !== vpnLiveArrival) return null;
+    if (hold.deadline && Date.now() > hold.deadline) {
+        vpnHeldInspect = null;
+        return null;
+    }
+    if (hold.problemKey && typeof vpnProblemBackendHandoffEligibility === 'function') {
+        const state = vpnProblemBackendHandoffEligibility(hold.problemKey, hold.deadline);
+        if (state === 'hold') return null;
+        if (state === 'cancelled') {
+            vpnHeldInspect = null;
+            return null;
+        }
+    }
+    const row = vpnFindBackendRowByTunnelId(document.getElementById('vpn-backends-tbody'), hold.tunnelId);
+    if (!row) {
         vpnAnnounceBackends(_('vpn_issue_entity_missing_backend'));
         vpnFocusBackendsHeading();
+        vpnHeldInspect = null;
         return 'inspect-missing';
     }
+    const tr = vpnRevealBackendRow(row);
+    const nameCell = tr ? vpnBackendFocusCell(tr) : null;
+    if (tr && nameCell) {
+        vpnScrollToTarget(nameCell);
+        vpnFocusIfFocusable(nameCell);
+        if (vpnBackendFocusLanded(nameCell)) {
+            vpnHeldInspect = null;
+            return 'inspect';
+        }
+    }
+    return null;
+}
 
+// vpnApplyBackendsLanding positions the reader for a landing page.js ASKED for.
+//
+// Its caller is page.js, when it resolves a fragment, a rail jump or Back/Forward to
+// this section, and it passes the canonical target it decided on. It positions that
+// target (or the dialog opener it canonicalises to) and nothing else: an entity
+// outcome belongs to the inventory read that can actually answer it, so an ordinary
+// navigation never takes a pending Inspect, never replays one and never announces a
+// missing entity. Called with no target it reads the fragment this document owns,
+// which is what the section's own document does; a fragment that resolves to no
+// element lands nowhere at all.
+function vpnApplyBackendsLanding(landingTarget) {
     const id = (typeof landingTarget === 'string' && landingTarget)
         ? landingTarget
         : vpnOwnedAnchorId();
@@ -393,6 +479,10 @@ if (typeof window !== 'undefined') {
     window.vpnRevealBackendRow = vpnRevealBackendRow;
     window.vpnApplyBackendsLanding = vpnApplyBackendsLanding;
     window.vpnAnnounceBackends = vpnAnnounceBackends;
+    window.vpnInventoryArrivalBegan = vpnInventoryArrivalBegan;
+    window.vpnInventoryHoldInspect = vpnInventoryHoldInspect;
+    window.vpnInventoryCancelInspect = vpnInventoryCancelInspect;
+    window.vpnInventorySupersedeInspect = vpnInventoryCancelInspect;
     window.initVpnBackendsListeners = initVpnBackendsListeners;
 }
 

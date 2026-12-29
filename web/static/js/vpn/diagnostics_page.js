@@ -22,6 +22,12 @@ let vpnShowAllRoutes = false;
 // host whose page never started a sessions stream.
 var vpnSessionsReadState = 'idle';
 
+// vpnSessionsPaintedSeq is the read whose successful cache has actually RENDERED.
+// An 'ok' status ahead of its render is not a painted row: the health tick renders
+// the table from the cache too, so the readiness signal names the render boundary.
+var vpnSessionsReadSeq = 0;
+var vpnSessionsPaintedSeq = 0;
+
 function vpnToggleShowAllRoutes() {
     vpnShowAllRoutes = !vpnShowAllRoutes;
     const btn = document.getElementById('vpn-routes-toggle-all-btn');
@@ -38,9 +44,13 @@ function vpnToggleShowAllRoutes() {
 // The payload is cached, not rendered here, so the renderer that runs after it sees
 // the same rows whichever order the boot's reads complete in.
 async function vpnLoadSessions() {
+    const seq = ++vpnSessionsReadSeq;
     vpnSessionsReadState = 'pending';
     try {
         const sessionsData = await API.get('/api/vpn/sessions');
+        // A read that settles after a newer one already painted is an answer nobody
+        // is waiting for: it cannot replace the newer cache or flip its state.
+        if (seq < vpnSessionsPaintedSeq) return vpnLastSessions;
         vpnLastSessions = sessionsData;
         vpnSessionsStale = false;
         vpnSessionsReadState = 'ok';
@@ -48,6 +58,7 @@ async function vpnLoadSessions() {
         // Failure: keep showing the LAST successful payload and flag the table as
         // stale instead of faking an empty list. The read state stays failed so a
         // refused read is never mistaken for a session being gone.
+        if (seq < vpnSessionsPaintedSeq) return vpnLastSessions;
         vpnSessionsStale = true;
         vpnSessionsReadState = 'failed';
     }
@@ -61,6 +72,8 @@ function vpnRenderSessionsFromCache() {
     if (typeof renderSessions !== 'function') return false;
     if (vpnLastSessions && Array.isArray(vpnLastSessions.sessions)) {
         renderSessions(vpnLastSessions.sessions);
+        // Only a successful read that has now RENDERED makes the table an answer.
+        if (vpnSessionsReadState === 'ok') vpnSessionsPaintedSeq = vpnSessionsReadSeq;
         if (typeof vpnProblemActivationSettle === 'function') vpnProblemActivationSettle();
         return true;
     }
@@ -124,6 +137,25 @@ function vpnFindSessionRow(sessionId) {
     return null;
 }
 
+// vpnFocusLanded is the delivery seam's REAL result: the node is connected, it is
+// the document's activeElement and it is painted. A focus() call on a detached or
+// display:none node reports success and moves nothing a reader can see, so neither
+// a focus invocation nor a focusability predicate answers this question.
+function vpnFocusLanded(el) {
+    if (!el || el.isConnected !== true || typeof document === 'undefined') return false;
+    if (document.activeElement !== el) return false;
+    let node = el;
+    while (node && node.nodeType === 1) {
+        if (node.hidden === true) return false;
+        if (typeof getComputedStyle === 'function') {
+            const cs = getComputedStyle(node);
+            if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;
+        }
+        node = node.parentElement;
+    }
+    return true;
+}
+
 // vpnFocusHeading moves the caller's focus to a heading that already exists in
 // the template with tabindex="-1", so it is genuinely focusable.
 function vpnFocusHeading(id, explanationKey) {
@@ -134,18 +166,19 @@ function vpnFocusHeading(id, explanationKey) {
     }
     const summaryEl = document.getElementById('vpn-fwd-headline-summary');
     if (summaryEl && explanationKey) summaryEl.textContent = _(explanationKey);
+    return vpnFocusLanded(heading);
 }
 
 // vpnFocusFirstFocusable focuses the first candidate that can actually take
 // focus. A plain element satisfies typeof node.focus === 'function' even when the
 // browser refuses to focus it, so focusability is read from the attribute that
-// grants it.
+// grants it. It returns the node it focused, so the caller can verify the result.
 function vpnFocusFirstFocusable(candidates) {
     for (let i = 0; i < candidates.length; i++) {
         const node = candidates[i];
-        if (vpnFocusIfFocusable(node)) return true;
+        if (vpnFocusIfFocusable(node)) return node;
     }
-    return false;
+    return null;
 }
 
 // vpnRevealSessionRow makes one session row EXIST and be visible, so a focus call
@@ -175,20 +208,18 @@ function vpnRevealSessionRow(sessionId) {
 // vpnFocusSessionIssue reveals one session's drill-down and moves focus to the
 // affected session row's action cell. Advanced Diagnostics is never touched.
 //
-// The missing-entity explanation is reported only when the session is genuinely
-// not in the polled data. A session the problems-only filter excluded exists in
-// the data, so it is revealed instead.
+// The missing-entity explanation is reported only when a session the cache names
+// is genuinely not in the polled data. A session the problems-only filter excluded
+// exists in the data, so it is revealed instead; a connection-only row is resolved
+// to its session when the cache names exactly one, and otherwise keeps the existing
+// named fallback (readiness already required a successful painted sessions read).
 function vpnFocusSessionIssue(row) {
-    const wanted = String(row.sessionId || row.connectionId);
+    const wanted = String(row.sessionTarget || row.sessionId || row.connectionId || '');
+    if (!wanted) return false;
     const tr = vpnRevealSessionRow(wanted);
     if (!tr) {
         const known = (typeof vpnFindSessionById === 'function') ? vpnFindSessionById(wanted) : null;
-        if (!known) {
-            vpnFocusHeading('vpn-troubleshooting-title', 'vpn_issue_entity_missing_session');
-            return;
-        }
-        vpnFocusHeading('vpn-troubleshooting-title', null);
-        return;
+        return vpnFocusHeading('vpn-troubleshooting-title', known ? null : 'vpn_issue_entity_missing_session');
     }
     // Reveal, never toggle: the action means "show me this", so it must not close
     // a fold the operator is already reading.
@@ -196,9 +227,9 @@ function vpnFocusSessionIssue(row) {
         vpnSetSessionDrilldownOpen(wanted, tr, true);
     }
     const cell = (typeof tr.querySelector === 'function') ? tr.querySelector('[data-action="vpn-toggle-session"]') : null;
-    if (!vpnFocusFirstFocusable([cell, tr])) {
-        vpnFocusHeading('vpn-troubleshooting-title', null);
-    }
+    const landed = vpnFocusFirstFocusable([cell, tr]);
+    if (landed && vpnFocusLanded(landed)) return true;
+    return vpnFocusHeading('vpn-troubleshooting-title', null);
 }
 
 // vpnIssueDestinationHeading names the surface that owns a problem carrying no
@@ -267,11 +298,20 @@ function vpnNavigateToBackends(targetId) {
 }
 
 // vpnFocusBackendIssue hands a backend problem to the backends document. Only the
-// opaque tunnel id travels, in a one-shot slot; the URL carries no payload. A
-// backend-category problem with no id goes straight to the inventory heading with
-// no handoff and no missing-entity statement.
+// opaque tunnel id travels, in a one-shot slot; the URL carries no payload. The
+// handoff also carries the press it came from - its identity and ORIGINAL expiry -
+// so the inventory cannot act on it once that problem was replaced or the press
+// aged out, and claiming it never renews the lifetime. A backend-category problem
+// with no id goes straight to the inventory heading with no handoff.
 function vpnFocusBackendIssue(row) {
     const nonce = row && row.backendId ? vpnStoreBackendHandoff(row.backendId) : null;
+    const intent = (typeof vpnProblemDeliveringIntent === 'function') ? vpnProblemDeliveringIntent() : null;
+    if (nonce && typeof window !== 'undefined') {
+        window.vpnProblemHandoffContext = {
+            key: intent && intent.semantic ? intent.semantic : '',
+            deadline: intent && intent.expiresAt ? intent.expiresAt : 0
+        };
+    }
     // The URL carries only a random arrival identity, never an entity id. If
     // storage is unavailable the heading remains a usable destination.
     vpnNavigateToBackends(nonce ? 'vpn-inspect-' + nonce : 'backends');
@@ -293,21 +333,22 @@ function vpnFocusGlobalIssue(row) {
         typeof vpnSetDiagnosticsOpen === 'function') {
         vpnSetDiagnosticsOpen(true, null);
     }
-    vpnFocusHeading(headingId, null);
+    return vpnFocusHeading(headingId, null);
 }
 
-// vpnFocusIssueTarget moves focus to the existing detail for a problem. Session
-// Inspect reveals its drilldown without opening Advanced Diagnostics; a global
-// condition opens the detail section that reports it. Both are idempotent: a
-// second Inspect keeps the detail open instead of toggling it shut.
+// vpnFocusIssueTarget delivers a still-active problem to its destination and
+// reports WHAT happened: 'landed' on a real connected, visible activeElement, or
+// 'handed-off' to the inventory that now owns the entity outcome. Both are
+// idempotent: a second Inspect keeps the detail open instead of toggling it shut.
 function vpnFocusIssueTarget(row) {
-    if (row.sessionId || row.connectionId) {
-        vpnFocusSessionIssue(row);
-    } else if (row.backendId || vpnIssueDestinationHeading(row.category, row.title) === 'backends') {
-        vpnFocusBackendIssue(row);
-    } else {
-        vpnFocusGlobalIssue(row);
+    if (row.sessionTarget || row.sessionId || row.connectionId) {
+        return vpnFocusSessionIssue(row) ? 'landed' : 'unlanded';
     }
+    if (row.backendId || vpnIssueDestinationHeading(row.category, row.title) === 'backends') {
+        vpnFocusBackendIssue(row);
+        return 'handed-off';
+    }
+    return vpnFocusGlobalIssue(row) ? 'landed' : 'unlanded';
 }
 
 const VPN_DIAGNOSTICS_ACTIONS = {

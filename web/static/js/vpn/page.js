@@ -389,22 +389,43 @@
     // reads the status and the configuration, and the same status object paints the
     // health headline immediately.
     //
+    // The status read has a monotonic token, and health authority follows that token
+    // rather than the paint alone: the outcome of the read is reported to the owner
+    // BEFORE the independent configuration request (so a refusal revokes authority at
+    // once and a usable sample stages its exact rows), and the token is committed only
+    // after the WHOLE fresh health paint has run - which includes the sessions table
+    // the same render repaints. No delivery can therefore act on rows the paint is
+    // about to replace, and a sample that never painted never authorises anything.
+    //
     // The sessions read is deliberately NOT awaited here. It belongs to the sessions
     // stream, which renders its own table when it completes; awaiting it made the
     // health headline and the whole tick wait on another section's request, so a
     // slow or failing sessions read froze the essential picture.
     async function vpnTickOnce() {
+        var ticket = { onStatusOutcome: reportStatusOutcome };
         var status = null;
         try {
-            status = await vpnLoadOverview();
+            status = await vpnLoadOverview(ticket);
         } catch (_) {
             status = null;
         }
+        // A newer read took the page while this one was waiting: painting this older
+        // sample would republish what the newer read replaced.
+        if (ticket.superseded) return null;
+        var painted = false;
         if (typeof vpnRenderForwarderHealth === 'function') {
             vpnRenderForwarderHealth(status);
+            painted = true;
+        }
+        if (painted && typeof vpnProblemCommitStatusPaint === 'function') {
+            vpnProblemCommitStatusPaint(ticket.seq, status);
         }
         releaseFirstTickWaiters();
         return status;
+    }
+
+    function reportStatusOutcome(seq, status) {
+        if (typeof vpnProblemStageStatusSample === 'function') vpnProblemStageStatusSample(seq, status);
     }
 
     // releaseFirstTickWaiters unblocks the pending landing. It runs once per page:
@@ -435,6 +456,34 @@
                 return vpnTickOnce();
             }, 5000);
         }
+    }
+
+    // ---- Arrival identity ----------------------------------------------------
+
+    // Every explicit arrival at a section takes a NEW identity before its first wait.
+    // An asynchronous continuation compares itself with the live arrival before it
+    // reveals, filters, focuses or announces anything, so a slow module load or a
+    // slow read can never let an abandoned arrival act on the reader's newer position.
+    // The inventory owner learns about succession from the same call.
+    var arrivalSeq = 0;
+    var liveArrival = 0;
+
+    function vpnBeginArrival(kind) {
+        arrivalSeq++;
+        liveArrival = arrivalSeq;
+        if (typeof vpnInventoryArrivalBegan === 'function') vpnInventoryArrivalBegan(liveArrival);
+        return liveArrival;
+    }
+
+    function vpnArrivalCurrent(id) {
+        return !!id && id === liveArrival;
+    }
+
+    // A document the reader leaves ends its arrival's grants: a page restored from
+    // the Back/Forward cache keeps its JS state, so nothing may resume from it.
+    function vpnEndArrival() {
+        if (typeof vpnInventoryCancelInspect === 'function') vpnInventoryCancelInspect();
+        if (typeof vpnProblemCancelAll === 'function') vpnProblemCancelAll();
     }
 
     // ---- Landing -------------------------------------------------------------
@@ -478,8 +527,22 @@
     // mounted, the inventory is read, and the landing that consumes the request runs
     // from that read. A fragment whose request is gone (a reload, a bookmark, Back)
     // leaves the reader on the inventory heading.
-    async function vpnLandOnInspect() {
+    //
+    // The request is claimed HERE, synchronously, while the fragment still names it:
+    // the inventory controller is a deferred module, and another arrival started
+    // while it loads may replace both the fragment and the stored nonce. Claiming
+    // later would consume the successor's request - or leave this one reusable.
+    async function vpnLandOnInspect(arrival) {
+        var id = arrival || vpnBeginArrival(LANDING_FRAGMENT);
+        var tunnelId = (typeof vpnConsumeBackendHandoff === 'function') ? vpnConsumeBackendHandoff() : null;
+        var press = null;
+        if (tunnelId && typeof window !== 'undefined' && window.vpnProblemHandoffContext) {
+            press = window.vpnProblemHandoffContext;
+            window.vpnProblemHandoffContext = null;
+        }
         await vpnMountSection('backends');
+        if (!vpnArrivalCurrent(id)) return null;
+        if (typeof vpnInventoryHoldInspect === 'function') vpnInventoryHoldInspect(id, tunnelId, press);
         if (typeof vpnLoadBackends !== 'function') return null;
         await vpnLoadBackends();
         return 'inspect';
@@ -489,20 +552,24 @@
     // canonical target. A section id (the rail's own href) lands on the section
     // heading even though the section element itself is not focusable.
     async function vpnLandOnFragment(hash, source) {
+        var arrival = vpnBeginArrival(LANDING_FRAGMENT);
         if (typeof vpnIsInspectFragment === 'function' && vpnIsInspectFragment(hash)) {
-            return vpnLandOnInspect();
+            return vpnLandOnInspect(arrival);
         }
         if (typeof vpnResolveFragment !== 'function') return null;
         var resolved = vpnResolveFragment(hash);
         if (!resolved) return null;
         await vpnMountSection(resolved.section);
+        // The reader moved on while the section's controllers were loading: the newer
+        // arrival owns the position, and this one focuses nothing.
+        if (!vpnArrivalCurrent(arrival)) return null;
 
         // Each section's own landing function owns the details only it knows: the
         // configuration reveal and the dialog-opener canonicalisation for Overview,
-        // the table reveal and Inspect consumption for Backends, the panel and fold
-        // reveal for Diagnostics. The CANONICAL target travels with the call: a
-        // legacy id whose node this document no longer has still lands where the id
-        // means, instead of being looked up by its removed raw id.
+        // the table reveal for Backends, the panel and fold reveal for Diagnostics.
+        // The CANONICAL target travels with the call: a legacy id whose node this
+        // document no longer has still lands where the id means, instead of being
+        // looked up by its removed raw id.
         if (resolved.section === 'backends' && typeof vpnApplyBackendsLanding === 'function') {
             vpnApplyBackendsLanding(resolved.target);
             vpnMarkSection();
@@ -526,7 +593,9 @@
     // vpnLandOnSection is the rail's own landing: the section heading is the
     // destination, because "show me Backends" means the top of Backends.
     async function vpnLandOnSection(section) {
+        var arrival = vpnBeginArrival(LANDING_CLICK);
         await vpnMountSection(section);
+        if (!vpnArrivalCurrent(arrival)) return null;
         var headingId = (typeof vpnSectionHeadingId === 'function')
             ? vpnSectionHeadingId(section)
             : section;
@@ -601,17 +670,45 @@
         on(window, 'resize', vpnMarkSection);
     }
 
+    // One history step is one arrival. A traversal that changes the fragment fires
+    // BOTH popstate and hashchange for that single step, while a traversal between two
+    // entries that display the SAME fragment fires popstate alone - so the pair is
+    // coalesced and a popstate always advances, even at an unchanged URL. A hashchange
+    // with no traversal behind it (an anchor, an explicit assignment) is its own
+    // arrival. A navigation to a fragment this document does not know still ends the
+    // previous arrival's ownership; it never focuses an unknown target.
+    var handledTraversalHref = null;
+
+    function vpnRunHistoryLanding() {
+        vpnConsumeSectionMarker();
+        var hash = (vpnLocation() && vpnLocation().hash) || '';
+        if (!hash || hash.length < 2) {
+            vpnBeginArrival(LANDING_FRAGMENT);
+            vpnMarkSection();
+            return;
+        }
+        vpnLandOnFragment(hash, LANDING_FRAGMENT);
+    }
+
     function vpnBindHashChange() {
+        on(window, 'popstate', function () {
+            handledTraversalHref = vpnLocation() ? vpnLocation().href : '';
+            vpnRunHistoryLanding();
+        });
         on(window, 'hashchange', function () {
-            // A marker arriving from a child route is consumed before it is treated
-            // as a position on this page: the URL is about to be canonicalised.
-            vpnConsumeSectionMarker();
-            var hash = (vpnLocation() && vpnLocation().hash) || '';
-            if (!hash || hash.length < 2) {
-                vpnMarkSection();
+            var href = vpnLocation() ? vpnLocation().href : '';
+            if (handledTraversalHref !== null && handledTraversalHref === href) {
+                handledTraversalHref = null;
                 return;
             }
-            vpnLandOnFragment(hash, LANDING_FRAGMENT);
+            handledTraversalHref = null;
+            vpnRunHistoryLanding();
+        });
+        // Leaving the document ends its arrival's grants: a page restored from the
+        // Back/Forward cache keeps its JS state, unlike a fresh load.
+        on(window, 'pagehide', vpnEndArrival);
+        on(window, 'pageshow', function (event) {
+            if (event && event.persisted) vpnEndArrival();
         });
     }
 
@@ -718,8 +815,12 @@
         var hash = (vpnLocation() && vpnLocation().hash) || '';
         var wanted = marker ? marker.hash : (hash && hash.length > 1 ? hash : '');
         if (wanted) {
+            // The boot's own arrival is recorded before it waits: an explicit landing
+            // the reader made while the first tick was pending owns the position, and
+            // this captured fragment must not focus over it.
+            var bootArrival = vpnBeginArrival(LANDING_FRAGMENT);
             await awaitFirstTick();
-            if (!firstLandingDone) {
+            if (vpnArrivalCurrent(bootArrival) && !firstLandingDone) {
                 firstLandingDone = true;
                 await vpnLandOnFragment(wanted, LANDING_FRAGMENT);
             }
