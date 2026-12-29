@@ -64,8 +64,11 @@ def _sni_classified_result(
 ) -> Dict[str, Any]:
     """Build one classified candidate using the landed compatibility vocabulary."""
     result: Dict[str, Any] = {
-        "domain": domain, "status": status, "compatibility": compatibility,
-        "sample_count": 1, "reason": reason,
+        "domain": domain,
+        "status": status,
+        "compatibility": compatibility,
+        "sample_count": 1,
+        "reason": reason,
     }
     result.update(overrides)
     return result
@@ -74,7 +77,9 @@ def _sni_classified_result(
 def _sni_workflow_state(server_name: str) -> Dict[str, Any]:
     """Build one scan-eligible workflow read for the mocked server dialog."""
     return {
-        "server_name": server_name, "server_host": "198.51.100.10", "host_fingerprint": "SHA256:fixture",
+        "server_name": server_name,
+        "server_host": "198.51.100.10",
+        "host_fingerprint": "SHA256:fixture",
         "country": "us",
         "snapshot": {
             "month": "202611",
@@ -122,22 +127,37 @@ def _sni_auto_batch(
     """Build one automatic Find Best SNIs batch response for the mocked panel."""
     hosts = [row["domain"] for row in results]
     payload: Dict[str, Any] = {
-        "server_name": "e2e-sni-server", "run_id": "e2e-auto-run-1", "country": "us",
+        "server_name": "e2e-sni-server",
+        "run_id": "e2e-auto-run-1",
+        "country": "us",
         "snapshot": {
-            "month": "202611", "stale": False, "freshness_known": True,
+            "month": "202611",
+            "stale": False,
+            "freshness_known": True,
             "source_url": "https://example.invalid/data/country/us/202611.csv.gz",
-            "imported_at": "2026-11-05T00:00:00Z", "attribution": "Chrome UX Report",
+            "imported_at": "2026-11-05T00:00:00Z",
+            "attribution": "Chrome UX Report",
         },
-        "snapshot_refreshed": False, "blocked": False,
-        "batch": hosts, "attempted": sorted(hosts),
-        "batch_size": 10, "max_batches": 10, "max_candidates": 100,
-        "remaining": 0, "exhausted": True,
-        "recommended": recommended, "failures": failures,
+        "snapshot_refreshed": False,
+        "blocked": False,
+        "batch": hosts,
+        "attempted": sorted(hosts),
+        "batch_size": 10,
+        "max_batches": 10,
+        "max_candidates": 100,
+        "remaining": 0,
+        "exhausted": True,
+        "recommended": recommended,
+        "failures": failures,
         "report": {
             "outcome": "measured" if not failures else "partial",
-            "scope": "deployment_host_native", "engine_profile": "legacy",
-            "scanned_at": scanned_at or _utc_now_iso(), "server_ip": "198.51.100.1",
-            "server_country": "US", "server_asn": 714, "results": results,
+            "scope": "deployment_host_native",
+            "engine_profile": "legacy",
+            "scanned_at": scanned_at or _utc_now_iso(),
+            "server_ip": "198.51.100.1",
+            "server_country": "US",
+            "server_asn": 714,
+            "results": results,
         },
     }
     payload.update(overrides)
@@ -436,9 +456,9 @@ def test_vless_reality_install_modal_ui(
         expect(submit_btn).to_be_visible()
         submit_btn.click()
         expect(modal.locator("#installForm")).to_be_visible()
-        assert not captured_install, (
-            "an untouched prefilled SNI must not dispatch an install request"
-        )
+        assert (
+            not captured_install
+        ), "an untouched prefilled SNI must not dispatch an install request"
 
         # Enter the target explicitly, then install.
         sni_input.fill("")
@@ -503,14 +523,27 @@ def test_reality_sni_scanner_ui_flow(
     results = [
         _sni_ok_result("ok-one.example.net", recommended=True),
         _sni_ok_result(
-            "ok-two.example.net", rtt_ms=26, country="DE", asn=15169, recommended=True,
+            "ok-two.example.net",
+            rtt_ms=26,
+            country="DE",
+            asn=15169,
+            recommended=True,
             reason="server country=US (AS714), candidate country=DE (AS15169), non-CDN ASN",
         ),
         _sni_classified_result(
-            "bad-tls.example.net", "tls_failed", "protocol_incompatible",
-            "requires ALPN h2 negotiation", recommended=False,
-            rtt_ms=22, country="US", asn=714, tls13=True, x25519=True,
-            alpn="http/1.1", alpn_h2=False, negotiation_measured=True,
+            "bad-tls.example.net",
+            "tls_failed",
+            "protocol_incompatible",
+            "requires ALPN h2 negotiation",
+            recommended=False,
+            rtt_ms=22,
+            country="US",
+            asn=714,
+            tls13=True,
+            x25519=True,
+            alpn="http/1.1",
+            alpn_h2=False,
+            negotiation_measured=True,
         ),
         {
             "domain": "destination-rejected.example.net",
@@ -519,16 +552,31 @@ def test_reality_sni_scanner_ui_flow(
             "reason": "destination address is not permitted",
         },
         _sni_classified_result(
-            "timeout.example.net", "tls_failed", "transport_failure", "tcp dial failed",
+            "timeout.example.net",
+            "tls_failed",
+            "transport_failure",
+            "tcp dial failed",
             recommended=False,
         ),
     ]
     batch_body = _sni_auto_batch(
         results,
         failures=[
-            {"hostname": "bad-tls.example.net", "reason": "incompatible", "detail": "requires ALPN h2 negotiation"},
-            {"hostname": "destination-rejected.example.net", "reason": "disallowed", "detail": "destination address is not permitted"},
-            {"hostname": "timeout.example.net", "reason": "unreachable", "detail": "tcp dial failed"},
+            {
+                "hostname": "bad-tls.example.net",
+                "reason": "incompatible",
+                "detail": "requires ALPN h2 negotiation",
+            },
+            {
+                "hostname": "destination-rejected.example.net",
+                "reason": "disallowed",
+                "detail": "destination address is not permitted",
+            },
+            {
+                "hostname": "timeout.example.net",
+                "reason": "unreachable",
+                "detail": "tcp dial failed",
+            },
         ],
         recommended=["ok-one.example.net", "ok-two.example.net"],
         scanned_at=scanned_at,
@@ -599,15 +647,15 @@ def test_reality_sni_scanner_ui_flow(
         expect(modal.locator("#installForm")).to_be_visible()
         assert install_requests == [], "automatic run plus untouched prefill dispatched an install"
 
-        # Evidence metadata of the recommended rows is rendered by the existing
-        # scanner evidence renderer.
-        expect(region).to_contain_text("Measured natively on the deployment host")
-        expect(region).to_contain_text("connect and TLS durations are observed there")
-        expect(region).not_to_contain_text("Measured from the panel host")
+        # Metadata lives in panel Details; the complete counts sentence is gone.
+        meta = modal.locator("#vlessScanMeta")
+        expect(meta).to_contain_text("Measured natively on the deployment host")
+        expect(meta).to_contain_text("connect and TLS durations are observed there")
+        expect(meta).not_to_contain_text("Measured from the panel host")
+        expect(meta).to_contain_text("Address: 198.51.100.1")
+        expect(meta.locator("time")).to_have_attribute("datetime", scanned_at)
+        expect(region).not_to_contain_text("2 compatible, 0 rejected, 0 inconclusive")
         expect(region).to_contain_text("Probe attempts: 1")
-        expect(region).to_contain_text("Address: 198.51.100.1")
-        expect(region).to_contain_text("2 compatible, 0 rejected, 0 inconclusive")
-        expect(region.locator("time")).to_have_attribute("datetime", scanned_at)
         expect(region).to_contain_text("candidate country=DE (AS15169)")
 
         expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(2)
@@ -720,50 +768,113 @@ def test_reality_sni_scan_evidence_states(
         sni_input.fill("typed.example.com")
 
         failures = [
-            {"hostname": "cert-failed.example.net", "reason": "incompatible", "detail": "certificate verification failed"},
-            {"hostname": "tls-failed.example.net", "reason": "incompatible", "detail": "requires X25519 key exchange"},
-            {"hostname": "timeout.example.net", "reason": "unreachable", "detail": "tcp dial failed"},
-            {"hostname": "unknown.example.net", "reason": "unknown", "detail": "required handshake evidence was not measured"},
-            {"hostname": "dns-failed.example.net", "reason": "dns", "detail": "DNS resolution failed"},
-            {"hostname": "many.example.net", "reason": "too_many_addresses", "detail": "DNS resolution returned too many addresses"},
+            {
+                "hostname": "cert-failed.example.net",
+                "reason": "incompatible",
+                "detail": "certificate verification failed",
+            },
+            {
+                "hostname": "tls-failed.example.net",
+                "reason": "incompatible",
+                "detail": "requires X25519 key exchange",
+            },
+            {
+                "hostname": "timeout.example.net",
+                "reason": "unreachable",
+                "detail": "tcp dial failed",
+            },
+            {
+                "hostname": "unknown.example.net",
+                "reason": "unknown",
+                "detail": "required handshake evidence was not measured",
+            },
+            {
+                "hostname": "dns-failed.example.net",
+                "reason": "dns",
+                "detail": "DNS resolution failed",
+            },
+            {
+                "hostname": "many.example.net",
+                "reason": "too_many_addresses",
+                "detail": "DNS resolution returned too many addresses",
+            },
         ]
         results = [
             _sni_classified_result(
-                "cert-failed.example.net", "tls_failed", "certificate_failure",
-                "certificate verification failed", recommended=False, cert_failure_kind="hostname",
+                "cert-failed.example.net",
+                "tls_failed",
+                "certificate_failure",
+                "certificate verification failed",
+                recommended=False,
+                cert_failure_kind="hostname",
             ),
             _sni_classified_result(
-                "tls-failed.example.net", "tls_failed", "protocol_incompatible",
-                "requires X25519 key exchange", recommended=False,
-                rtt_ms=31, negotiation_measured=True, tls13=True, x25519=False,
-                alpn="h2", alpn_h2=True,
+                "tls-failed.example.net",
+                "tls_failed",
+                "protocol_incompatible",
+                "requires X25519 key exchange",
+                recommended=False,
+                rtt_ms=31,
+                negotiation_measured=True,
+                tls13=True,
+                x25519=False,
+                alpn="h2",
+                alpn_h2=True,
             ),
             _sni_classified_result(
-                "timeout.example.net", "tls_failed", "transport_failure", "tcp dial failed",
+                "timeout.example.net",
+                "tls_failed",
+                "transport_failure",
+                "tcp dial failed",
                 recommended=False,
             ),
             _sni_classified_result(
-                "unknown.example.net", "measurement_unavailable", "unknown_capability",
-                "required handshake evidence was not measured", recommended=False,
+                "unknown.example.net",
+                "measurement_unavailable",
+                "unknown_capability",
+                "required handshake evidence was not measured",
+                recommended=False,
             ),
-            {"domain": "dns-failed.example.net", "status": "dns_failed", "recommended": False, "reason": "DNS resolution failed"},
-            {"domain": "many.example.net", "status": "dns_failed", "recommended": False, "reason": "DNS resolution returned too many addresses"},
+            {
+                "domain": "dns-failed.example.net",
+                "status": "dns_failed",
+                "recommended": False,
+                "reason": "DNS resolution failed",
+            },
+            {
+                "domain": "many.example.net",
+                "status": "dns_failed",
+                "recommended": False,
+                "reason": "DNS resolution returned too many addresses",
+            },
         ]
         state["body"] = _sni_auto_batch(results, failures=failures, recommended=[])
         opener.click()
         expect(panel).to_have_attribute("data-state", "exhausted")
         log = modal.locator("#vlessSniBatchLog")
         expect(log.locator("li.sni-auto-failure")).to_have_count(6)
-        expect(log.locator('li[data-domain="cert-failed.example.net"] .badge')).to_have_text("Incompatible protocol")
-        expect(log.locator('li[data-domain="timeout.example.net"] .badge')).to_have_text("Unreachable")
-        expect(log.locator('li[data-domain="unknown.example.net"] .badge')).to_have_text("Inconclusive evidence")
-        expect(log.locator('li[data-domain="dns-failed.example.net"] .badge')).to_have_text("DNS lookup failed")
-        expect(log.locator('li[data-domain="many.example.net"] .badge')).to_have_text("Too many DNS addresses")
+        expect(log.locator('li[data-domain="cert-failed.example.net"] .badge')).to_have_text(
+            "Incompatible protocol"
+        )
+        expect(log.locator('li[data-domain="timeout.example.net"] .badge')).to_have_text(
+            "Unreachable"
+        )
+        expect(log.locator('li[data-domain="unknown.example.net"] .badge')).to_have_text(
+            "Inconclusive evidence"
+        )
+        expect(log.locator('li[data-domain="dns-failed.example.net"] .badge')).to_have_text(
+            "DNS lookup failed"
+        )
+        expect(log.locator('li[data-domain="many.example.net"] .badge')).to_have_text(
+            "Too many DNS addresses"
+        )
         summary = modal.locator("#vlessSniFailureSummary")
         expect(summary).to_contain_text("Checked 6 candidates")
         expect(summary).to_contain_text("Incompatible protocol: 2")
         expect(summary).to_contain_text("Too many DNS addresses: 1")
-        expect(modal.locator("#vlessSniPanelStatus")).to_contain_text("No suitable target was found")
+        expect(modal.locator("#vlessSniPanelStatus")).to_contain_text(
+            "No suitable target was found"
+        )
         expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(0)
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(0)
         expect(modal.locator("#vlessSniRetryBtn")).to_be_visible()
@@ -772,7 +883,9 @@ def test_reality_sni_scan_evidence_states(
         # Retry runs a fresh batch; a recommended row becomes selectable.
         state["body"] = _sni_auto_batch(
             [_sni_ok_result("recovered.example.net", recommended=True)],
-            failures=[], recommended=["recovered.example.net"], exhausted=True,
+            failures=[],
+            recommended=["recovered.example.net"],
+            exhausted=True,
         )
         modal.locator("#vlessSniRetryBtn").click()
         expect(panel).to_have_attribute("data-state", "ready")
@@ -789,10 +902,12 @@ def test_reality_sni_scan_evidence_states(
             route.fulfill(
                 status=403,
                 content_type="application/json",
-                body=json.dumps({
-                    "error": "sni_catalog_disabled",
-                    "detail": "the owner must set SNI_CATALOG_REFRESH_ENABLED before this source is used",
-                }),
+                body=json.dumps(
+                    {
+                        "error": "sni_catalog_disabled",
+                        "detail": "the owner must set SNI_CATALOG_REFRESH_ENABLED before this source is used",
+                    }
+                ),
             )
 
         page.route("**/api/servers/*/reality/auto-scan", handle_disabled_gate)
@@ -834,7 +949,8 @@ def test_reality_sni_scan_can_be_cancelled(
 
     batch = _sni_auto_batch(
         [_sni_ok_result("ok.example.net", recommended=True)],
-        failures=[], recommended=["ok.example.net"],
+        failures=[],
+        recommended=["ok.example.net"],
     )
 
     def handle_auto_scan_request(route: Route) -> None:

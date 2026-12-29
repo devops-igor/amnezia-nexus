@@ -552,9 +552,9 @@ func (h *Handlers) ServerCheckHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check docker
 	dockerProbe := probeDockerPresence(ctx, client)
-	protocolsStatus := h.queryProtocolsStatus(ctx, server)
+	runtimeMissing := dockerRuntimeMissingFor(ctx, client, dockerProbe)
+	protocolsStatus := h.queryProtocolsStatus(ctx, server, runtimeMissing)
 	absent, err := h.db.IsServerProviderAbsent(ctx, serverID)
 	if err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to read server observation")

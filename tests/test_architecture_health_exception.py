@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-from scripts.architecture_health import (
+from scripts.architecture_health_lib import (
     EXCEPTION_LABEL,
     JUSTIFICATION_HEADING,
     PrSizeGateError,
@@ -37,7 +37,7 @@ from scripts.architecture_health import (
     report_excused_result,
     resolve_exception,
 )
-from scripts.architecture_health.pull_request import CROSSED_TRANSITION, GREW_TRANSITION
+from scripts.architecture_health_lib.pull_request import CROSSED_TRANSITION, GREW_TRANSITION
 from tests.test_architecture_health_pull_request import (
     _build_pr,
     _git,
@@ -112,7 +112,7 @@ def test_exception_label_is_a_maintainer_control_not_a_cli_flag() -> None:
         main(["--check-pr-size", "--force"])
 
     source = (
-        Path(__file__).resolve().parents[1] / "scripts" / "architecture_health" / "cli.py"
+        Path(__file__).resolve().parents[1] / "scripts" / "architecture_health_lib" / "cli.py"
     ).read_text(encoding="utf-8")
     for forbidden in ("--allow-transition", "--force", "--waive", "--exception"):
         assert forbidden not in source
@@ -418,7 +418,10 @@ def _run_named_tests(*node_ids: str) -> subprocess.CompletedProcess:
 def test_exception_guard_mutations_are_killed(replace: str, mutant: str, killed_by: str) -> None:
     """Each guard, broken on its own, must turn its own test red."""
     source_path = (
-        Path(__file__).resolve().parents[1] / "scripts" / "architecture_health" / "pull_request.py"
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "architecture_health_lib"
+        / "pull_request.py"
     )
     original = source_path.read_text(encoding="utf-8")
     assert replace in original, "mutation anchor no longer present in the exception guards"
@@ -435,7 +438,10 @@ def test_exception_guard_mutations_are_killed(replace: str, mutant: str, killed_
 def test_exception_mutation_control_leaves_source_intact() -> None:
     """The mutation tests restore the module, so the rest of the suite sees real code."""
     source_path = (
-        Path(__file__).resolve().parents[1] / "scripts" / "architecture_health" / "pull_request.py"
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "architecture_health_lib"
+        / "pull_request.py"
     )
     text = source_path.read_text(encoding="utf-8")
     assert "label_present = EXCEPTION_LABEL in label_names" in text

@@ -16,12 +16,12 @@ from pathlib import Path
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional
 
-from scripts.architecture_health.constants import (
+from scripts.architecture_health_lib.constants import (
     DEFAULT_CEILING_LINES,
     is_excluded,
     is_generated_or_vendor,
 )
-from scripts.architecture_health.discovery import count_content_lines_and_bytes
+from scripts.architecture_health_lib.discovery import count_content_lines_and_bytes
 
 logger = logging.getLogger("architecture_health")
 

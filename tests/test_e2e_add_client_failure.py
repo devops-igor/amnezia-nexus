@@ -98,9 +98,7 @@ def test_add_client_failure_emits_bounded_artifact(tmp_path: Path, capsys) -> No
     ]
 
 
-def test_gate_routes_the_new_artifact_to_its_own_validator(
-    tmp_path: Path, capsys
-) -> None:
+def test_gate_routes_the_new_artifact_to_its_own_validator(tmp_path: Path, capsys) -> None:
     """A valid report survives the pre-upload gate.
 
     The gate's catch-all validator rejects any key set it does not know, so a
@@ -152,9 +150,7 @@ def test_step_classification_is_closed(err: str, step: str) -> None:
     assert step in add_client_failure.STEPS
 
 
-def test_repeated_identical_failures_are_counted_not_duplicated(
-    tmp_path: Path, capsys
-) -> None:
+def test_repeated_identical_failures_are_counted_not_duplicated(tmp_path: Path, capsys) -> None:
     """Identical failures collapse to one record with a distinct count."""
     log = operator_log(
         failure_line(),
@@ -167,9 +163,10 @@ def test_repeated_identical_failures_are_counted_not_duplicated(
     payload = json.loads((directory / "add-client-failure.json").read_text(encoding="utf-8"))
     assert payload["occurrences"] == 3
     assert len(payload["add_client_failures"]) == 2
-    assert sorted(
-        (f["step"], f["occurrences"]) for f in payload["add_client_failures"]
-    ) == [("clients_table_save", 2), ("remote_lock", 1)]
+    assert sorted((f["step"], f["occurrences"]) for f in payload["add_client_failures"]) == [
+        ("clients_table_save", 2),
+        ("remote_lock", 1),
+    ]
 
 
 def test_protocol_aliases_normalise_to_the_canonical_name() -> None:
@@ -196,9 +193,7 @@ def test_missing_failure_line_writes_no_artifact(tmp_path: Path, capsys) -> None
     assert not (directory / "add-client-failure.json").exists()
 
 
-def test_clean_lifecycle_emits_no_misleading_failure_artifact(
-    tmp_path: Path, capsys
-) -> None:
+def test_clean_lifecycle_emits_no_misleading_failure_artifact(tmp_path: Path, capsys) -> None:
     """A successful run produces no failure evidence and no stdout claim."""
     log_path = tmp_path / "panel-operator.log"
     log_path.write_text(operator_log(), encoding="utf-8")
@@ -233,9 +228,7 @@ def test_absent_log_is_tolerated(tmp_path: Path, capsys) -> None:
 # ── Hostile logs: nothing but the closed schema leaves ──────────────
 
 
-def test_error_text_and_remote_output_never_reach_the_artifact(
-    tmp_path: Path, capsys
-) -> None:
+def test_error_text_and_remote_output_never_reach_the_artifact(tmp_path: Path, capsys) -> None:
     """Credentials, host names, paths and stderr in error= are never published."""
     hostile = (
         "failed to upsert peer in config: "
@@ -280,9 +273,7 @@ def test_unexpected_extra_field_rejects_the_whole_line() -> None:
 def test_non_numeric_server_id_rejects_the_line() -> None:
     """A malformed id drops the line entirely."""
     assert (
-        add_client_failure.parse_add_client_failure_log(
-            operator_log(failure_line(server_id="one"))
-        )
+        add_client_failure.parse_add_client_failure_log(operator_log(failure_line(server_id="one")))
         is None
     )
 
@@ -294,9 +285,7 @@ def test_injected_marker_inside_error_text_cannot_forge_a_line() -> None:
         'time=2026-11-14T09:15:55Z level=ERROR msg="failed to add client" '
         "server_id=9 protocol=awg error=failed to save clients table"
     )
-    payload = add_client_failure.parse_add_client_failure_log(
-        operator_log(failure_line(injected))
-    )
+    payload = add_client_failure.parse_add_client_failure_log(operator_log(failure_line(injected)))
     assert payload is not None
     assert payload["occurrences"] == 1
     assert payload["add_client_failures"][0]["step"] == "other"
@@ -364,9 +353,7 @@ def test_gate_withholds_a_tampered_report(tmp_path: Path) -> None:
     "bad_step",
     [["clients_table_save"], {"name": "clients_table_save"}, 7, None, True],
 )
-def test_malformed_nested_step_withholds_instead_of_raising(
-    tmp_path: Path, bad_step: Any
-) -> None:
+def test_malformed_nested_step_withholds_instead_of_raising(tmp_path: Path, bad_step: Any) -> None:
     """An unhashable field is rejected, not allowed to abort validation.
 
     ``failure.get("step") not in STEPS`` hashed untrusted JSON. A list or object
@@ -396,9 +383,7 @@ def test_validator_exception_withholds_the_directory(
 
     directory = tmp_path / "e2e-diagnostics"
     directory.mkdir()
-    (directory / "add-client-failure.json").write_text(
-        json.dumps(_report()), encoding="utf-8"
-    )
+    (directory / "add-client-failure.json").write_text(json.dumps(_report()), encoding="utf-8")
 
     assert diagnostics.main(["--validate-dir", str(directory)]) == 1
     assert not directory.exists()

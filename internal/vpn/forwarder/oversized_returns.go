@@ -2,27 +2,52 @@ package forwarder
 
 // Oversized return attribution.
 //
-// Two producers refuse a return reply for exceeding MaxClientQueuePacketBytes:
-// the proxy/backend return path (RouteBackendToClient) and the direct WAN return
-// path (DeliverDirectWANReply). The aggregate dropsPacketTooLarge counter keeps
-// its existing meaning; these two tallies say WHICH producer refused the reply
-// and how large the largest refused reply was, so an operator no longer has to
-// infer the origin of the loss.
+// Two producers refuse a return reply that cannot be delivered to the client at
+// the portal's plaintext boundary: the proxy/backend return path
+// (RouteBackendToClient) and the direct WAN return path
+// (DeliverDirectWANReply). The aggregate dropsPacketTooLarge counter keeps its
+// existing meaning; these two tallies say WHICH producer refused the reply and
+// how large the largest refused reply was, so an operator no longer has to
+// infer the origin of the loss. A reply above the portal MTU that the shared
+// TCP segmenter can split is not refused here: it is delivered as portal-MTU
+// pieces (issue #1178).
 //
 // The record is descriptive and deliberately minimal: a count and one size in
 // bytes per producer. No payload, address, peer key, session identifier or
 // per-flow entry is kept or logged, so the cost is fixed no matter how much
 // traffic is dropped. A count of zero means that producer refused nothing; a
-// non-zero maximum says only that some reply was larger than the queue bound,
-// never why (aggregation, offload or a mis-sized sender remain unproven).
+// non-zero maximum says only that some reply was larger than the deliverable
+// bound, never why (aggregation, offload or a mis-sized sender remain
+// unproven).
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
+)
 
 // oversizedReturnTally is one return producer's oversized-rejection record: how
 // many replies it refused and the largest refused payload size it saw.
 type oversizedReturnTally struct {
 	count    atomic.Uint64
 	maxBytes atomic.Uint64
+}
+
+// backendReturnRejectedForSize reports whether a reply arriving from a backend
+// tunnel cannot be admitted for client delivery: it exceeds the client queue
+// budget (MaxClientQueuePacketBytes), or it is larger than the client portal
+// MTU and the shared segmenter cannot split it into portal-MTU TCP pieces. A
+// reply that only exceeds the portal MTU but splits safely is admitted and
+// written as its pieces (issue #1178).
+func backendReturnRejectedForSize(packet []byte) bool {
+	if len(packet) > MaxClientQueuePacketBytes {
+		return true
+	}
+	if len(packet) <= virtualtun.DefaultMTU {
+		return false
+	}
+	_, err := segmentReturnTCPForPortal(packet, virtualtun.DefaultMTU)
+	return err != nil
 }
 
 // OversizedReturnAttribution splits oversized return rejections by the producer

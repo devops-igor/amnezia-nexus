@@ -1292,5 +1292,6 @@
   "sni_auto_reason_partial": "Неполные данные",
   "sni_auto_reason_unknown": "Неоднозначные данные",
   "sni_auto_reason_disallowed": "Назначение запрещено",
-  "sni_auto_reason_canceled": "Отменено"
+  "sni_auto_reason_canceled": "Отменено",
+  "sni_details_toggle": "Подробности"
 }

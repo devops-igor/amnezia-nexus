@@ -17,13 +17,13 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-from scripts.architecture_health import (
+from scripts.architecture_health_lib import (
     PrSizeGateError,
     evaluate_pull_request,
     main,
     size_transition,
 )
-from scripts.architecture_health.pull_request import CROSSED_TRANSITION, GREW_TRANSITION
+from scripts.architecture_health_lib.pull_request import CROSSED_TRANSITION, GREW_TRANSITION
 
 CEILING = 1000
 
@@ -713,7 +713,7 @@ def test_boundary_mutations_are_killed_by_the_boundary_tests(
     source_path = (
         Path(__file__).resolve().parents[1]
         / "scripts"
-        / "architecture_health"
+        / "architecture_health_lib"
         / ("pull_request.py")
     )
     original = source_path.read_text(encoding="utf-8")
@@ -731,7 +731,10 @@ def test_boundary_mutations_are_killed_by_the_boundary_tests(
 def test_mutation_control_leaves_source_intact() -> None:
     """The mutation tests restore the module, so the rest of the suite sees real code."""
     source_path = (
-        Path(__file__).resolve().parents[1] / "scripts" / "architecture_health" / "pull_request.py"
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "architecture_health_lib"
+        / "pull_request.py"
     )
     assert "base_lines < ceiling_lines <= head_lines" in source_path.read_text(encoding="utf-8")
     assert size_transition(999, 1000, CEILING) == CROSSED_TRANSITION

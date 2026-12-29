@@ -92,7 +92,6 @@ def test_probe_budget_covers_container_start_apart_from_the_probe() -> None:
     assert "probe_timeout" in text, "a stalled start must not masquerade as a cause"
 
 
-
 def test_host_egress_is_measured_before_the_container_probe() -> None:
     """The run must show whether the host or the container is the blocked side."""
     text = SCRIPT.read_text(encoding="utf-8")

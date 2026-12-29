@@ -7,13 +7,13 @@ from playwright.sync_api import Page
 
 from tests.e2e import contrast
 from tests.e2e.conftest import api_post
+
 # The page probe and the transition switch are the settings suite's own, so the two
 # files cannot disagree about how the page is opened or how a theme is forced. The hex
 # reader moved with the contrast measurements, so it comes from the contrast module:
 # there is still exactly one conversion of a painted colour.
 from tests.e2e.test_settings import NO_TRANSITIONS, _open_settings
 from tests.e2e.test_settings_gigahost_contrast import _hex
-
 
 # --- Deploy VPS confirms before the order leaves the page --------------------
 # The design review found the first press posting an order: no confirmation, no
@@ -264,8 +264,7 @@ def test_deploy_confirmation_keeps_the_confirmed_controls_clear_at_narrow_width(
         _deploy_form(page, base_url, orders)
         page.set_viewport_size({"width": 390, "height": 844})
         page.evaluate("t => document.documentElement.setAttribute('data-theme', t)", theme)
-        page.locator("#deployPlanSelect").evaluate(
-            """el => {
+        page.locator("#deployPlanSelect").evaluate("""el => {
                 // Deterministic positioning for the test: the page scrolls smoothly,
                 // which would still be animating when the dialog opens.
                 const root = document.documentElement;
@@ -273,8 +272,7 @@ def test_deploy_confirmation_keeps_the_confirmed_controls_clear_at_narrow_width(
                 root.style.scrollBehavior = 'auto';
                 el.scrollIntoView(true);
                 root.style.scrollBehavior = previous;
-            }"""
-        )
+            }""")
         page.wait_for_timeout(150)
 
         page.locator("#btnDeployVPS").click()
@@ -504,16 +502,14 @@ def test_unrelated_confirmation_keeps_the_shared_modal(
             r, g, b, a = contrast.parse_color(value)
             return (round(r), round(g), round(b), round(a, 3))
 
-        assert channels(probe["bg"]) == channels(
-            contrast.resolve("bg-modal", tokens)
-        ), probe["bg"]
+        assert channels(probe["bg"]) == channels(contrast.resolve("bg-modal", tokens)), probe["bg"]
         assert "blur(8px)" in probe["filter"], probe["filter"]
         assert probe["align"] == "center", probe["align"]
         assert probe["padding"] == "0px", probe["padding"]
         assert probe["whiteSpace"] == "normal", probe["whiteSpace"]
-        assert channels(probe["okColor"]) == channels(
-            contrast.resolve("danger", tokens)
-        ), probe["okColor"]
+        assert channels(probe["okColor"]) == channels(contrast.resolve("danger", tokens)), probe[
+            "okColor"
+        ]
         assert probe["confirmKind"] is None, probe["confirmKind"]
         centred = probe["dialog"]["y"] + probe["dialog"]["h"] / 2
         assert abs(centred - probe["viewport"]["h"] / 2) <= 2, (
@@ -523,9 +519,12 @@ def test_unrelated_confirmation_keeps_the_shared_modal(
 
         page.keyboard.press("Escape")
         page.locator("#nexusConfirmModal.active").wait_for(state="detached")
-        assert page.evaluate(
-            "() => document.getElementById('nexusConfirmModal').getAttribute('data-confirm-kind')"
-        ) is None
+        assert (
+            page.evaluate(
+                "() => document.getElementById('nexusConfirmModal').getAttribute('data-confirm-kind')"
+            )
+            is None
+        )
     finally:
         api_post(page, f"/api/users/{user_id}/delete", {}, csrf_token)
 
@@ -706,11 +705,11 @@ def test_restore_confirmation_is_destructive_and_escape_cancels(
         page.keyboard.press("Escape")
         page.locator("#nexusConfirmModal.active").wait_for(state="detached")
         assert posts == [], "Escape sent a restore request"
-        assert page.evaluate("() => document.activeElement.id") == "restoreBtn", (
-            "Escape did not return focus to the restore control"
-        )
-        assert page.evaluate("() => document.getElementById('backupFile').value") == "", (
-            "cancelling left the chosen file selected"
-        )
+        assert (
+            page.evaluate("() => document.activeElement.id") == "restoreBtn"
+        ), "Escape did not return focus to the restore control"
+        assert (
+            page.evaluate("() => document.getElementById('backupFile').value") == ""
+        ), "cancelling left the chosen file selected"
     finally:
         page.unroute("**/api/settings/backup/restore")

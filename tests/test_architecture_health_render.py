@@ -2,7 +2,7 @@
 
 import json
 
-from scripts.architecture_health import (
+from scripts.architecture_health_lib import (
     generate_json_report,
     generate_markdown_summary,
 )

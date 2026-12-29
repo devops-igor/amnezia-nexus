@@ -3,8 +3,8 @@
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import scripts.architecture_health as ah
-from scripts.architecture_health.constants import (
+import scripts.architecture_health_lib as ah
+from scripts.architecture_health_lib.constants import (
     CHURN_LONG_DAYS,
     CHURN_SHORT_DAYS,
     DEFAULT_CEILING_LINES,

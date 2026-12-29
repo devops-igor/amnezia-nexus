@@ -11,6 +11,7 @@ copy that measured them while opening Settings would have measured nothing.
 """
 
 import re
+from typing import Any, Dict, Tuple
 
 import pytest
 from playwright.sync_api import Page
@@ -116,7 +117,7 @@ AWAITING_CREDENTIALS_JOB = {
     "observations": {},
 }
 # state -> (probe groups that must be present and informative, minimum node count)
-GIGAHOST_STATES = {
+GIGAHOST_STATES: Dict[str, Tuple[Dict[str, Any], Dict[str, int]]] = {
     "provisioning_order_with_address": (PROVISIONING_ORDER, {"labels": 7, "bare": 2}),
     "saved_job_awaiting_credentials": (AWAITING_CREDENTIALS_JOB, {"steps": 1, "recovery": 1}),
 }
@@ -132,7 +133,9 @@ def _hex(rgb_text: str) -> str:
     return "#%02x%02x%02x" % (r, g, b)
 
 
-def _render_gigahost(page: Page, base_url: str, theme: str, state: dict) -> dict:
+def _render_gigahost(
+    page: Page, base_url: str, theme: str, state: Dict[str, Any]
+) -> Dict[str, Any]:
     """Render the hosting containers on the page that renders them.
 
     The deployment list and the saved setup approvals moved out of Settings with the
@@ -201,4 +204,3 @@ def test_no_populated_gigahost_text_is_painted_in_the_muted_colour(
     assert probe["everything"], "the populated state rendered no text"
     offenders = [node for node in probe["everything"] if node["color"] == muted]
     assert offenders == [], (name, theme, offenders)
-

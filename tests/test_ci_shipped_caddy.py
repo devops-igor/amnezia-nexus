@@ -45,24 +45,24 @@ def test_the_reference_is_read_from_the_go_source() -> None:
     start, end = _step_span(_workflow(), STEP)
     step = _workflow()[start:end]
 
-    assert "internal/manager/naive/naive.go" in step, (
-        "the step must read the pinned reference from the Go source"
-    )
+    assert (
+        "internal/manager/naive/naive.go" in step
+    ), "the step must read the pinned reference from the Go source"
     assert "NaiveImageRepository" in step and "NaiveImageDigest" in step
-    assert "NaiveForwardProxyCommit" in step, (
-        "the reported plugin version must be checked against the binary"
-    )
+    assert (
+        "NaiveForwardProxyCommit" in step
+    ), "the reported plugin version must be checked against the binary"
     assert "sha256:" not in step, "the digest must not be repeated in the workflow"
 
 
 def test_no_second_caddy_build_remains() -> None:
     workflow = _workflow()
-    assert "xcaddy" not in workflow, (
-        "CI must not compile a second Caddy now that the shipped binary is used"
-    )
-    assert "actions/cache" not in workflow, (
-        "the image is already content-addressed; a second cache is another thing to poison"
-    )
+    assert (
+        "xcaddy" not in workflow
+    ), "CI must not compile a second Caddy now that the shipped binary is used"
+    assert (
+        "actions/cache" not in workflow
+    ), "the image is already content-addressed; a second cache is another thing to poison"
 
 
 def test_the_go_source_still_declares_both_constants() -> None:
@@ -78,15 +78,15 @@ def test_the_go_source_still_declares_both_constants() -> None:
 
 def test_the_binary_is_verified_before_it_is_used() -> None:
     block = executable_lines(step_run_block(STEP))
-    assert 'MODULES="$("$RUNNER_TEMP/caddy/caddy" list-modules)"' in block, (
-        "the complete module list must be captured before matching"
-    )
-    assert "list-modules | grep" not in block, (
-        "grep -q on a live list-modules pipe closes it early and SIGPIPE fails the step"
-    )
-    assert block.index("list-modules") < block.index("GITHUB_PATH"), (
-        "verification must happen before the binary is published on PATH"
-    )
+    assert (
+        'MODULES="$("$RUNNER_TEMP/caddy/caddy" list-modules)"' in block
+    ), "the complete module list must be captured before matching"
+    assert (
+        "list-modules | grep" not in block
+    ), "grep -q on a live list-modules pipe closes it early and SIGPIPE fails the step"
+    assert block.index("list-modules") < block.index(
+        "GITHUB_PATH"
+    ), "verification must happen before the binary is published on PATH"
 
 
 def test_no_list_modules_pipe_feeds_an_early_exit_grep() -> None:
@@ -115,9 +115,9 @@ def test_no_list_modules_pipe_feeds_an_early_exit_grep() -> None:
 def test_the_plugin_revision_is_read_from_build_metadata() -> None:
     """A module name does not say which forwardproxy revision is inside."""
     block = executable_lines(step_run_block(STEP))
-    assert "go version -m" in block, (
-        "the pinned forwardproxy revision must be verified from the binary's build info"
-    )
+    assert (
+        "go version -m" in block
+    ), "the pinned forwardproxy revision must be verified from the binary's build info"
     assert "github.com/klzgrad/forwardproxy" in block
     assert block.index("go version -m") < block.index("GITHUB_PATH")
 
@@ -193,14 +193,11 @@ def _run_step(
     bindir.mkdir()
     module_lines = [MODULE] if module_present else ["http.handlers.file_server"]
     if long_module_output:
-        module_lines.extend(
-            f"http.handlers.bulk_{i:05d} " + "x" * 80 for i in range(40000)
-        )
+        module_lines.extend(f"http.handlers.bulk_{i:05d} " + "x" * 80 for i in range(40000))
     modules_file = tmp / "modules.txt"
     modules_file.write_text("\n".join(module_lines) + "\n", encoding="utf-8")
     (bindir / "docker").write_text(
-        textwrap.dedent(
-            f"""\
+        textwrap.dedent(f"""\
             #!/bin/sh
             case "$1" in
               pull) [ {1 if pull_ok else 0} -eq 1 ] || exit 1 ;;
@@ -213,21 +210,18 @@ def _run_step(
                 ;;
               rm) exit 0 ;;
             esac
-            """
-        ),
+            """),
         encoding="utf-8",
     )
     (bindir / "docker").chmod(0o755)
 
     # `go version -m <binary>` is answered from the fixture above.
     (bindir / "go").write_text(
-        textwrap.dedent(
-            f"""\
+        textwrap.dedent(f"""\
             #!/bin/sh
             if [ "$1" = "version" ] && [ "$2" = "-m" ]; then cat "{build_info}"; exit 0; fi
             exit 1
-            """
-        ),
+            """),
         encoding="utf-8",
     )
     (bindir / "go").chmod(0o755)

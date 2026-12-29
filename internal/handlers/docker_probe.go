@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 )
@@ -68,6 +69,80 @@ func probeDockerPresence(ctx context.Context, client ssh.SSHClient) dockerPresen
 		StdoutState:    classifyProbeStdout(stdout),
 		StderrLen:      len(stderr),
 	}
+}
+
+// dockerRuntimeProofCmd is the fixed, read-only privileged proof used by a
+// server check whose unprivileged login-shell Docker version probe did not show
+// a CLI. It emits the marker only after its own completed missing-runtime
+// branch and stays silent on every veto:
+//
+//   - a nonempty DOCKER_HOST or DOCKER_CONTEXT endpoint override;
+//   - any standard Docker executable path, even when not executable or outside
+//     the current PATH;
+//   - an existing /var/run/docker.sock entry;
+//   - a docker or dockerd command resolvable in the management context.
+//
+// An empty PATH or a lookup/inspection that reports an error exits non-zero
+// without the marker. A silent command -v miss is 1 in Bash and 127 in ash/dash;
+// those are internal lookup statuses, not accepted remote witness exits.
+// The command never queries or starts a daemon.
+const dockerRuntimeProofCmd = `if [ -z "${PATH:-}" ]; then exit 2; fi; ` +
+	`if [ -n "${DOCKER_HOST:-}" ] || [ -n "${DOCKER_CONTEXT:-}" ]; then exit 0; fi; ` +
+	`for p in /usr/bin/docker /usr/local/bin/docker /usr/bin/dockerd /usr/sbin/dockerd /usr/local/bin/dockerd /usr/local/sbin/dockerd; do ` +
+	`[ -e "$p" ]; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; fi; if [ "$rc" -ne 1 ]; then exit 2; fi; ` +
+	`[ -L "$p" ]; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; fi; if [ "$rc" -ne 1 ]; then exit 2; fi; done; ` +
+	`[ -e /var/run/docker.sock ]; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; fi; if [ "$rc" -ne 1 ]; then exit 2; fi; ` +
+	`[ -L /var/run/docker.sock ]; rc=$?; if [ "$rc" -eq 0 ]; then exit 0; fi; if [ "$rc" -ne 1 ]; then exit 2; fi; ` +
+	`for c in docker dockerd; do lookup=$(command -v "$c" 2>&1); ` +
+	`case $? in 0) exit 0 ;; 1|127) [ -z "$lookup" ] || exit 2 ;; *) exit 2 ;; esac; done; ` +
+	`printf '%s\n' "nexus-docker-runtime-missing-v1"`
+
+// dockerRuntimeProofMarker is the entire trimmed stdout admitted as the
+// privileged missing-runtime witness.
+const dockerRuntimeProofMarker = "nexus-docker-runtime-missing-v1"
+
+// dockerRuntimeProofTimeout caps the single privileged witness command.
+const dockerRuntimeProofTimeout = 5 * time.Second
+
+// dockerRuntimeOutcome is the internal result of the privileged witness: either
+// the marker was admitted or the runtime question stays unproven. Zero value is
+// unproven so an unrun or failed proof can never authorize absence.
+type dockerRuntimeOutcome int
+
+const (
+	dockerRuntimeUnproven dockerRuntimeOutcome = iota
+	dockerRuntimeMissing
+)
+
+// proveDockerRuntimeMissing runs one fixed, read-only privileged witness
+// command on the acquired client. Only a settled command (nil error, exit 0)
+// printing exactly the marker with whitespace-only stderr is admitted; any
+// other answer, including a failed command that printed the marker, timeout,
+// refusal or malformed output, stays unproven.
+func proveDockerRuntimeMissing(ctx context.Context, client ssh.SSHClient) dockerRuntimeOutcome {
+	proofCtx, cancel := context.WithTimeout(ctx, dockerRuntimeProofTimeout)
+	defer cancel()
+	stdout, stderr, code, err := client.RunSudoCommand(proofCtx, dockerRuntimeProofCmd)
+	if err != nil || code != 0 {
+		return dockerRuntimeUnproven
+	}
+	if strings.TrimSpace(stdout) != dockerRuntimeProofMarker {
+		return dockerRuntimeUnproven
+	}
+	if strings.TrimSpace(stderr) != "" {
+		return dockerRuntimeUnproven
+	}
+	return dockerRuntimeMissing
+}
+
+// dockerRuntimeMissingFor applies the login-shell veto before running the
+// privileged proof: a successful version probe keeps the shortcut off, while a
+// negative version answer only permits the proof and never authorizes absence.
+func dockerRuntimeMissingFor(ctx context.Context, client ssh.SSHClient, probe dockerPresenceProbe) bool {
+	if probe.Installed {
+		return false
+	}
+	return proveDockerRuntimeMissing(ctx, client) == dockerRuntimeMissing
 }
 
 // classifyProbeError maps a probe transport error onto a bounded category.

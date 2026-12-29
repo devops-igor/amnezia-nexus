@@ -1749,11 +1749,7 @@ func (m *AWGManager) GetServerStatus(ctx context.Context, server *models.Server)
 		}
 	}
 
-	status := map[string]any{
-		"protocol":          "awg",
-		"container_exists":  exists,
-		"container_running": running,
-	}
+	status := map[string]any{"protocol": "awg", "container_exists": exists, "container_running": running}
 
 	if running {
 		cName := foundName

@@ -1292,5 +1292,6 @@
   "sni_auto_reason_partial": "شواهد ناقص",
   "sni_auto_reason_unknown": "شواهد نامعین",
   "sni_auto_reason_disallowed": "مقصد مجاز نیست",
-  "sni_auto_reason_canceled": "لغو شد"
+  "sni_auto_reason_canceled": "لغو شد",
+  "sni_details_toggle": "جزئیات"
 }
