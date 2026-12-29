@@ -29,7 +29,7 @@ package handlers
 // reads a retained answer nor overwrites one.
 //
 // IDENTITY AND INVALIDATION: the cache is keyed by server row, and its scope
-// records the host/port/user identity that produced the answer plus three
+// records the host/port/user identity that produced the answer plus four
 // tokens allocated from one global monotonic counter:
 //
 //	incarnation authority token, advanced with epoch; only an observation of
@@ -44,6 +44,12 @@ package handlers
 //	            identity and retiring the scope require the pair to still match.
 //	            A delayed result or failure response from an older observation
 //	            therefore cannot replace or invalidate a newer host measurement.
+//	retirement  retirement token, reallocated on scope creation, identity
+//	            change and retirement, never on publish. A response outcome
+//	            carries the token it was produced under and final response
+//	            selection refuses it once the token has moved, so a sample
+//	            retired after the outcome was obtained is not returned as a
+//	            measurement even though the authority pair still matches.
 //
 // Because generations come from one global counter, reclaiming a retired scope
 // cannot make its stale epoch collide with a later scope: in-flight refreshes
@@ -106,6 +112,7 @@ type serverStatsScope struct {
 	incarnation uint64
 	epoch       uint64
 	generation  uint64
+	retirement  uint64
 	pending     int
 	lastUsed    time.Time
 }
@@ -129,6 +136,7 @@ type serverStatsRead struct {
 	stale      bool
 	age        time.Duration
 	ttl        time.Duration
+	retirement uint64
 }
 
 // serverStatsLive is an explicit live refresh result, which is never retained or
@@ -136,6 +144,7 @@ type serverStatsRead struct {
 type serverStatsLive struct {
 	sample     models.ServerStatsResponse
 	capturedAt time.Time
+	retirement uint64
 }
 
 // serverStatsFetcher performs one remote stats measurement.
@@ -342,6 +351,25 @@ func (c *serverStatsCache) observe(serverID int64) serverStatsObservation {
 func (c *serverStatsCache) observationCurrent(serverID int64, observed serverStatsObservation) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.observationCurrentLocked(serverID, observed)
+}
+
+// responseCurrent reports whether the observation still names the current
+// authority and the response outcome was produced after the scope's latest
+// retirement. An ordinary publish leaves the retirement token unchanged, so the
+// request's own publish and a coalesced co-waiter of it remain current while a
+// sample retired after the outcome was captured is refused.
+func (c *serverStatsCache) responseCurrent(serverID int64, observed serverStatsObservation, retirement uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.observationCurrentLocked(serverID, observed) {
+		return false
+	}
+	scope := c.scopes[serverID]
+	return scope != nil && scope.retirement == retirement
+}
+
+func (c *serverStatsCache) observationCurrentLocked(serverID int64, observed serverStatsObservation) bool {
 	if observed.incarnation == 0 {
 		return !observed.pending && observed.serial == c.writerSerial
 	}
@@ -362,6 +390,7 @@ func (c *serverStatsCache) advanceLocked(scope *serverStatsScope) {
 	next := c.nextGenerationLocked()
 	scope.epoch = next
 	scope.generation = next
+	scope.retirement = c.nextGenerationLocked()
 }
 
 func (c *serverStatsCache) fenceLocked(scope *serverStatsScope) {
@@ -374,11 +403,13 @@ func (c *serverStatsCache) fenceLocked(scope *serverStatsScope) {
 // retireSampleLocked removes the retained sample of one scope without touching
 // its authority: the incarnation and ownership epoch stay current, so a waiter
 // handling the same refusal still belongs to the authority, while the content
-// generation advances, so an older observation cannot retire a later sample.
-// The caller holds c.mu.
+// generation and retirement token advance, so an older observation cannot
+// retire a later sample and a response captured before the retirement cannot be
+// written as a measurement. The caller holds c.mu.
 func (c *serverStatsCache) retireSampleLocked(serverID int64, now time.Time) {
 	scope := c.scopes[serverID]
 	scope.generation = c.nextGenerationLocked()
+	scope.retirement = c.nextGenerationLocked()
 	scope.lastUsed = now
 	delete(c.entries, serverID)
 }
@@ -469,7 +500,7 @@ func (c *serverStatsCache) lookup(serverID int64, identity serverStatsHostIdenti
 		entry.lastUsed = now
 	}
 	if snapshot := c.freshSnapshotLocked(serverID, now); snapshot != nil {
-		return c.readFromSnapshot(snapshot, false, now), true, scope.epoch, nil
+		return c.readFromSnapshot(snapshot, false, now, scope.retirement), true, scope.epoch, nil
 	}
 	return serverStatsRead{}, false, scope.epoch, nil
 }
@@ -536,7 +567,7 @@ func (c *serverStatsCache) reuseFresh(serverID int64, identity serverStatsHostId
 		return serverStatsRefreshOutcome{err: errServerStatsInvalidated}, true
 	}
 	if snapshot := c.freshSnapshotLocked(serverID, now); snapshot != nil {
-		return serverStatsRefreshOutcome{read: c.readFromSnapshot(snapshot, false, now)}, true
+		return serverStatsRefreshOutcome{read: c.readFromSnapshot(snapshot, false, now, c.scopes[serverID].retirement)}, true
 	}
 	return serverStatsRefreshOutcome{}, false
 }
@@ -562,7 +593,7 @@ func (c *serverStatsCache) publish(serverID int64, identity serverStatsHostIdent
 	entry.snapshot = snapshot
 	entry.lastUsed = capturedAt
 	c.evictLocked()
-	return serverStatsRefreshOutcome{read: c.readFromSnapshot(snapshot, false, capturedAt)}
+	return serverStatsRefreshOutcome{read: c.readFromSnapshot(snapshot, false, capturedAt, scope.retirement)}
 }
 
 // recordFailure ends one shared worker run that could not produce a sample.
@@ -591,14 +622,22 @@ func (c *serverStatsCache) recordFailure(serverID int64, identity serverStatsHos
 	}
 	scope.lastUsed = now
 	if snap != nil {
-		return serverStatsRefreshOutcome{read: c.readFromSnapshot(snap, true, now)}
+		return serverStatsRefreshOutcome{read: c.readFromSnapshot(snap, true, now, scope.retirement)}
 	}
 	return serverStatsRefreshOutcome{err: fetchErr}
 }
 
-func (c *serverStatsCache) authorityCurrent(serverID int64, identity serverStatsHostIdentity, epoch uint64) bool {
-	_, ok := c.authorityGeneration(serverID, identity, epoch)
-	return ok
+// authorityRetirement reports the scope's retirement token while the scope
+// still belongs to this worker's identity and ownership epoch. A live
+// measurement carries it so final response selection refuses the response if a
+// retirement happened while the measurement was in flight.
+func (c *serverStatsCache) authorityRetirement(serverID int64, identity serverStatsHostIdentity, epoch uint64) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.scopeMatchesLocked(serverID, identity, epoch) {
+		return 0, false
+	}
+	return c.scopes[serverID].retirement, true
 }
 
 // authorityGeneration reports the scope's current content generation while the
@@ -656,14 +695,15 @@ func (c *serverStatsCache) live(ctx context.Context, serverID int64, identity se
 		return serverStatsLive{}, &serverStatsFetchError{kind: serverStatsFailureCollect, err: err}
 	}
 	defer c.release()
-	if !c.authorityCurrent(serverID, identity, epoch) {
+	retirement, ok := c.authorityRetirement(serverID, identity, epoch)
+	if !ok {
 		return serverStatsLive{}, errServerStatsInvalidated
 	}
 	sample, err := fetch(fetchCtx)
 	if err != nil {
 		return serverStatsLive{}, asServerStatsFetchError(err)
 	}
-	return serverStatsLive{sample: sample, capturedAt: c.now()}, nil
+	return serverStatsLive{sample: sample, capturedAt: c.now(), retirement: retirement}, nil
 }
 
 func (c *serverStatsCache) acquire(ctx context.Context) error {
@@ -677,7 +717,7 @@ func (c *serverStatsCache) acquire(ctx context.Context) error {
 
 func (c *serverStatsCache) release() { <-c.sem }
 
-func (c *serverStatsCache) readFromSnapshot(snapshot *serverStatsSnapshot, stale bool, now time.Time) serverStatsRead {
+func (c *serverStatsCache) readFromSnapshot(snapshot *serverStatsSnapshot, stale bool, now time.Time, retirement uint64) serverStatsRead {
 	age := now.Sub(snapshot.capturedAt)
 	if age < 0 {
 		age = 0
@@ -688,6 +728,7 @@ func (c *serverStatsCache) readFromSnapshot(snapshot *serverStatsSnapshot, stale
 		stale:      stale,
 		age:        age,
 		ttl:        c.ttl,
+		retirement: retirement,
 	}
 }
 

@@ -133,9 +133,12 @@ func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 		if serverStatsTestHook != nil {
 			serverStatsTestHook("response", serverID)
 		}
-		if err == nil && cache.observationCurrent(serverID, observed) {
+		if err == nil && cache.responseCurrent(serverID, observed, live.retirement) {
 			h.writeServerStatsLive(w, live)
 			return
+		}
+		if err == nil {
+			err = errServerStatsInvalidated
 		}
 		h.writeServerStatsError(w, serverID, observed, err)
 		return
@@ -148,7 +151,7 @@ func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
 		h.writeServerStatsError(w, serverID, observed, err)
 		return
 	}
-	if !cache.observationCurrent(serverID, observed) {
+	if !cache.responseCurrent(serverID, observed, read.retirement) {
 		h.writeServerStatsUnavailable(w, http.StatusBadGateway, "stats_failed", "Failed to collect server statistics")
 		return
 	}
