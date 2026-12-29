@@ -2,9 +2,19 @@ package xray
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // TestParseManagedTemplateRefusals pins the strict managed-template recognizer:
@@ -127,7 +137,8 @@ func TestParseManagedTemplateRefusals(t *testing.T) {
 		{name: "outbound protocol wrong", mutate: func(doc map[string]any) { doc["outbounds"].([]any)[0].(map[string]any)["protocol"] = "blackhole" }, want: "freedom outbound"},
 		{name: "outbound tag non-string", mutate: func(doc map[string]any) { doc["outbounds"].([]any)[0].(map[string]any)["tag"] = 1 }, want: "outbounds[0].tag is not a string"},
 		{name: "companion port wrong", mutate: func(doc map[string]any) { inbound(doc, 1)["port"] = 54322 }, want: "inbounds[1].port 54322 is not the managed high-port companion"},
-		{name: "primary uses companion port", mutate: func(doc map[string]any) { inbound(doc, 0)["port"] = managedCompanionPort }, want: "inbounds[0].port 54321 is the managed high-port companion port"},
+		{name: "primary uses companion port", mutate: func(doc map[string]any) { inbound(doc, 0)["port"] = managedCompanionPort }, want: fmt.Sprintf("inbounds[0].port %d is the managed high-port companion port", managedCompanionPort)},
+		{name: "primary uses legacy companion port", mutate: func(doc map[string]any) { inbound(doc, 0)["port"] = legacyManagedCompanionPort }, want: fmt.Sprintf("inbounds[0].port %d is the managed high-port companion port", legacyManagedCompanionPort)},
 		{name: "companion sni differs", mutate: func(doc map[string]any) {
 			reality(doc, 1)["serverNames"] = []any{"other.example.net"}
 			reality(doc, 1)["dest"] = "other.example.net:443"
@@ -176,5 +187,201 @@ func TestParseManagedTemplateRefusals(t *testing.T) {
 				t.Fatalf("parseManagedTemplate error = %v, want %q", err, row.want)
 			}
 		})
+	}
+}
+
+// hostLocalPortRange reads this host's ephemeral local port range, the range
+// the kernel assigns to ordinary outbound sockets.
+func hostLocalPortRange() (int, int, error) {
+	raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		return 0, 0, fmt.Errorf("read /proc/sys/net/ipv4/ip_local_port_range: %w", err)
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) != 2 {
+		return 0, 0, fmt.Errorf("unexpected local port range %q", strings.TrimSpace(string(raw)))
+	}
+	low, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return 0, 0, fmt.Errorf("parse local port range low bound %q: %w", fields[0], err)
+	}
+	high, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("parse local port range high bound %q: %w", fields[1], err)
+	}
+	return low, high, nil
+}
+
+// listenWithReusePort binds a wildcard TCP listener with the socket options
+// Xray applies to every inbound: SO_REUSEADDR and SO_REUSEPORT.
+func listenWithReusePort(address string) (net.Listener, error) {
+	var lc net.ListenConfig
+	lc.Control = func(_, _ string, conn syscall.RawConn) error {
+		var sockErr error
+		if err := conn.Control(func(fd uintptr) {
+			if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+				sockErr = err
+				return
+			}
+			sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+		}); err != nil {
+			return err
+		}
+		return sockErr
+	}
+	return lc.Listen(context.Background(), "tcp4", address)
+}
+
+// TestManagedCompanionPortIsOutsideEphemeralPortRange is the regression for the
+// intermittent hosted Lifecycle E2E VLESS fresh-install bind failure.
+//
+// The companion inbound is rendered on the deployment host, whose ordinary
+// outbound sockets draw their local port from the kernel's ephemeral range
+// (32768-60999 by default on Linux). When such a socket already holds the
+// companion port, Xray's wildcard bind fails with "address already in use" even
+// though it sets SO_REUSEADDR and SO_REUSEPORT, and the container exits before
+// readiness. The managed companion port must lie outside that range; it was
+// 54321, inside it.
+func TestManagedCompanionPortIsOutsideEphemeralPortRange(t *testing.T) {
+	const linuxDefaultEphemeralLow, linuxDefaultEphemeralHigh = 32768, 60999
+	if managedCompanionPort <= 1024 {
+		t.Fatalf("managed companion port %d is a privileged port", managedCompanionPort)
+	}
+	if managedCompanionPort >= linuxDefaultEphemeralLow && managedCompanionPort <= linuxDefaultEphemeralHigh {
+		t.Fatalf("managed companion port %d is inside the kernel's default ephemeral port range %d-%d; an ordinary host socket can own it and Xray's bind fails with address already in use", managedCompanionPort, linuxDefaultEphemeralLow, linuxDefaultEphemeralHigh)
+	}
+	if runtime.GOOS == "linux" {
+		low, high, err := hostLocalPortRange()
+		if err != nil {
+			t.Fatalf("read host local port range: %v", err)
+		}
+		if managedCompanionPort >= low && managedCompanionPort <= high {
+			t.Fatalf("managed companion port %d is inside this host's ephemeral port range %d-%d", managedCompanionPort, low, high)
+		}
+	}
+	key, _, err := GenerateRealityKeypair()
+	if err != nil {
+		t.Fatalf("GenerateRealityKeypair: %v", err)
+	}
+	rendered, err := RenderXrayConfig(443, managedCompanionPort, "example.com", managedRealityDestination("example.com"), key, []string{"0123456789abcdef"}, []XrayClient{})
+	if err != nil {
+		t.Fatalf("RenderXrayConfig: %v", err)
+	}
+	parsed, err := parseManagedTemplate(rendered)
+	if err != nil {
+		t.Fatalf("parseManagedTemplate: %v", err)
+	}
+	if parsed.Inbounds[1].Port != managedCompanionPort {
+		t.Fatalf("rendered companion port = %d, want %d", parsed.Inbounds[1].Port, managedCompanionPort)
+	}
+}
+
+// TestFreshManagedPlanCompanionBindsBesideHostSocketOnLegacyPort drives the
+// fresh-install plan path while an ordinary host listener holds the legacy
+// companion port 54321 without SO_REUSEPORT - the state the deployment host
+// produced when an outbound socket owned that ephemeral port. The plan's own
+// companion port must still bind with Xray's socket options; on the previous
+// managed port (54321) the same bind fails with EADDRINUSE.
+func TestFreshManagedPlanCompanionBindsBesideHostSocketOnLegacyPort(t *testing.T) {
+	legacyAddress := fmt.Sprintf("0.0.0.0:%d", legacyManagedCompanionPort)
+	held, holdErr := net.Listen("tcp4", legacyAddress)
+	holding := holdErr == nil
+	if holding {
+		t.Cleanup(func() { _ = held.Close() })
+	} else if !errors.Is(holdErr, syscall.EADDRINUSE) && !errors.Is(holdErr, unix.EADDRINUSE) {
+		t.Fatalf("occupy legacy companion port %d: %v", legacyManagedCompanionPort, holdErr)
+	} else {
+		t.Logf("legacy companion port %d is already owned by another host socket", legacyManagedCompanionPort)
+	}
+
+	plan, err := admitInstallPlan(existingInstallState{}, installRequest{port: 443, serverName: "example.com"}, nil)
+	if err != nil {
+		t.Fatalf("fresh install plan: %v", err)
+	}
+	parsed, err := parseManagedTemplate(plan.cfgBytes)
+	if err != nil {
+		t.Fatalf("parseManagedTemplate(fresh plan): %v", err)
+	}
+	companionPort := parsed.Inbounds[1].Port
+	if companionPort != managedCompanionPort {
+		t.Fatalf("fresh plan companion port = %d, want %d", companionPort, managedCompanionPort)
+	}
+
+	if holding {
+		// The oracle: the same bind on the legacy port is refused while an
+		// ordinary host socket holds it, so a regression to that port fails the
+		// assertion below.
+		refused, err := listenWithReusePort(legacyAddress)
+		if err == nil {
+			_ = refused.Close()
+			t.Fatalf("legacy companion port %d accepted an Xray-style bind while an ordinary host socket held it; fixture does not reproduce the conflict", legacyManagedCompanionPort)
+		}
+	}
+
+	bound, err := listenWithReusePort(fmt.Sprintf("0.0.0.0:%d", companionPort))
+	if err != nil {
+		t.Fatalf("companion port %d failed an Xray-style bind while the legacy port %d was held: %v", companionPort, legacyManagedCompanionPort, err)
+	}
+	_ = bound.Close()
+}
+
+// TestRetainedLegacyCompanionTemplateIsAcceptedAndMigrated proves a server
+// installed by an earlier release stays updatable: its retained template is
+// recognized, the next render rewrites the companion port to the current one
+// while preserving the primary listener, key, short IDs and clients, and the
+// migrated template then stays byte-identical on an unchanged reinstall.
+func TestRetainedLegacyCompanionTemplateIsAcceptedAndMigrated(t *testing.T) {
+	key, _, err := GenerateRealityKeypair()
+	if err != nil {
+		t.Fatalf("GenerateRealityKeypair: %v", err)
+	}
+	const clientID = "11111111-2222-4333-8444-555555555555"
+	retained, err := RenderXrayConfig(
+		443,
+		legacyManagedCompanionPort,
+		"example.com",
+		managedRealityDestination("example.com"),
+		key,
+		[]string{"0123456789abcdef"},
+		[]XrayClient{{ID: clientID, Email: "alice", Flow: "xtls-rprx-vision"}},
+	)
+	if err != nil {
+		t.Fatalf("RenderXrayConfig(legacy companion): %v", err)
+	}
+	if _, err := parseManagedTemplate(retained); err != nil {
+		t.Fatalf("retained legacy companion template was not recognized: %v", err)
+	}
+
+	plan, err := admitInstallPlan(existingInstallState{exists: true, raw: retained}, installRequest{}, nil)
+	if err != nil {
+		t.Fatalf("admit retained legacy companion template: %v", err)
+	}
+	if bytes.Equal(plan.cfgBytes, retained) {
+		t.Fatal("retained legacy companion template was not migrated to the current companion port")
+	}
+	parsed, err := parseManagedTemplate(plan.cfgBytes)
+	if err != nil {
+		t.Fatalf("parseManagedTemplate(migrated plan): %v", err)
+	}
+	if parsed.Inbounds[0].Port != 443 || parsed.Inbounds[1].Port != managedCompanionPort {
+		t.Fatalf("migrated inbound ports = %d, %d; want 443, %d", parsed.Inbounds[0].Port, parsed.Inbounds[1].Port, managedCompanionPort)
+	}
+	reality := parsed.Inbounds[0].StreamSettings.RealitySettings
+	if reality.PrivateKey != key {
+		t.Fatal("migration changed the REALITY private key")
+	}
+	if !equalStringSlices(reality.ShortIDs, []string{"0123456789abcdef"}) {
+		t.Fatalf("migration changed the short IDs: %v", reality.ShortIDs)
+	}
+	if len(parsed.Inbounds[0].Settings.Clients) != 1 || parsed.Inbounds[0].Settings.Clients[0].ID != clientID {
+		t.Fatalf("migration changed the clients: %+v", parsed.Inbounds[0].Settings.Clients)
+	}
+
+	again, err := admitInstallPlan(existingInstallState{exists: true, raw: plan.cfgBytes}, installRequest{}, nil)
+	if err != nil {
+		t.Fatalf("admit migrated template: %v", err)
+	}
+	if !bytes.Equal(again.cfgBytes, plan.cfgBytes) {
+		t.Fatal("migrated template was rewritten on an unchanged reinstall")
 	}
 }

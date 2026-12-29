@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 
@@ -15,11 +16,30 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
-// managedCompanionPort is the high port RenderXrayConfig gives the managed
-// high-port companion listener. The managed template is recognized as this
-// listener beside the primary listener; a different high port is not the known
-// template.
-const managedCompanionPort = 54321
+// managedCompanionPort is the companion port RenderXrayConfig gives the managed
+// companion listener beside the primary listener. It must stay below the
+// kernel's default ephemeral port range (32768-60999 on Linux): the listener is
+// rendered on a deployment host whose ordinary outbound sockets draw from that
+// range, and a socket already holding the port makes Xray's wildcard bind fail
+// with "address already in use" before readiness can succeed.
+//
+// 54321 sat inside that range, so an ordinary host socket could own the port
+// before the container started; it remains recognized in a retained template so
+// existing installations stay updatable, and the next install migrates them to
+// this port.
+const managedCompanionPort = 24443
+
+// legacyManagedCompanionPort is the companion port earlier releases rendered.
+// It is accepted only so a retained managed template stays recognizable and is
+// rewritten to managedCompanionPort when the configuration is rendered.
+const legacyManagedCompanionPort = 54321
+
+// isManagedCompanionPort reports whether port is a companion listener port this
+// build recognizes, current or legacy: neither may be the primary listener, and
+// a retained template naming the legacy port is migrated on its next install.
+func isManagedCompanionPort(port int) bool {
+	return port == managedCompanionPort || port == legacyManagedCompanionPort
+}
 
 // unsupportedConfigRefusal reports that a retained configuration is not the
 // complete known managed template. It names the unsupported part, states that
@@ -171,7 +191,7 @@ func buildFreshInstallPlan(req installRequest) (installPlan, error) {
 	if serverName == "" {
 		serverName = "gateway.icloud.com"
 	}
-	if portPrimary == managedCompanionPort {
+	if isManagedCompanionPort(portPrimary) {
 		return installPlan{}, unsupportedConfigRefusal(fmt.Sprintf("port %d is the managed high-port companion port, so the managed listener and its companion would collide", portPrimary))
 	}
 	rendered, err := RenderXrayConfig(portPrimary, managedCompanionPort, serverName, managedRealityDestination(serverName), privB64, []string{shortID}, []XrayClient{})
@@ -182,9 +202,11 @@ func buildFreshInstallPlan(req installRequest) (installPlan, error) {
 }
 
 // buildManagedInstallPlan applies the operator's requested retarget to the
-// admitted managed template. Unchanged requests keep the exact retained bytes;
-// a port or SNI change rewrites both listeners from the same managed inputs and
-// preserves both listeners' clients, keys, short IDs and unrelated settings.
+// admitted managed template. Unchanged requests keep the exact retained bytes,
+// except that a retained template still naming the legacy companion port is
+// rendered once with the current port; a port or SNI change rewrites both
+// listeners from the same managed inputs and preserves both listeners' clients,
+// keys, short IDs and unrelated settings.
 func buildManagedInstallPlan(template XrayConfig, retained []byte, req installRequest, server *models.Server) (installPlan, error) {
 	primary := template.Inbounds[0]
 	flow := req.flow
@@ -201,8 +223,10 @@ func buildManagedInstallPlan(template XrayConfig, retained []byte, req installRe
 	}
 	destChanged := applyManagedDestination(&template)
 	flowChanged := applyManagedFlow(&template, req.flow, req.hasFlow)
+	companionMigrated := migrateManagedCompanionPort(&template)
 	cfgBytes := retained
-	if portChanged || sniChanged || destChanged || flowChanged {
+	changes := []bool{portChanged, sniChanged, destChanged, flowChanged, companionMigrated}
+	if slices.Contains(changes, true) {
 		marshaled, err := json.MarshalIndent(template, "", "  ")
 		if err != nil {
 			return installPlan{}, fmt.Errorf("render managed xray config: %w", err)
@@ -210,6 +234,17 @@ func buildManagedInstallPlan(template XrayConfig, retained []byte, req installRe
 		cfgBytes = marshaled
 	}
 	return planFromManagedBytes(cfgBytes, retained, flow)
+}
+
+// migrateManagedCompanionPort rewrites a retained template's legacy companion
+// port to the current managed port, so an installation created by an earlier
+// release leaves the kernel's ephemeral port range on its next install.
+func migrateManagedCompanionPort(template *XrayConfig) bool {
+	if template.Inbounds[1].Port == managedCompanionPort {
+		return false
+	}
+	template.Inbounds[1].Port = managedCompanionPort
+	return true
 }
 
 // applyManagedPort applies an explicitly requested primary listen port while
@@ -222,7 +257,7 @@ func applyManagedPort(template *XrayConfig, req installRequest) (bool, error) {
 	if req.port <= 0 || req.port > 65535 {
 		return false, unsupportedConfigRefusal(fmt.Sprintf("requested port %d is not a listening port", req.port))
 	}
-	if req.port == managedCompanionPort {
+	if isManagedCompanionPort(req.port) {
 		return false, unsupportedConfigRefusal(fmt.Sprintf("requested port %d is the managed high-port companion port", req.port))
 	}
 	template.Inbounds[0].Port = req.port
@@ -714,10 +749,10 @@ func validateManagedPair(primary, companion XrayInbound) error {
 }
 
 func validateCompanionPort(primaryPort, companionPort int) error {
-	if companionPort != managedCompanionPort {
+	if !isManagedCompanionPort(companionPort) {
 		return fmt.Errorf("inbounds[1].port %d is not the managed high-port companion %d", companionPort, managedCompanionPort)
 	}
-	if primaryPort == managedCompanionPort {
+	if isManagedCompanionPort(primaryPort) {
 		return fmt.Errorf("inbounds[0].port %d is the managed high-port companion port", primaryPort)
 	}
 	return nil
