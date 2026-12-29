@@ -330,6 +330,10 @@
                 return false;
             }
             mounted[section] = true;
+            if (section === 'backends') {
+                if (typeof vpnInventoryArrivalBegan === 'function') vpnInventoryArrivalBegan(liveArrival);
+                if (problemInspectGrant && typeof vpnInventoryAdoptProblemGrant === 'function') vpnInventoryAdoptProblemGrant(problemInspectGrant, liveArrival);
+            }
             var started = section === 'backends' ? vpnStartBackends() : vpnStartDiagnostics();
             // The controllers (and, for diagnostics, its sessions stream) have just
             // become available: the Active problems activation owner settles any
@@ -467,13 +471,32 @@
     // The inventory owner learns about succession from the same call.
     var arrivalSeq = 0;
     var liveArrival = 0;
+    // A backend problem Inspect travels inside this document as a typed grant: memory
+    // only, bound to the originating press and arrival, adopted by the inventory
+    // owner. It is a prepared transfer, never a storage slot or a fragment.
+    var problemInspectGrant = null;
+
+    function vpnCurrentArrival() {
+        return liveArrival;
+    }
 
     function vpnBeginArrival(kind) {
         arrivalSeq++;
         liveArrival = arrivalSeq;
+        problemInspectGrant = null;
         if (typeof vpnInventoryArrivalBegan === 'function') vpnInventoryArrivalBegan(liveArrival);
         // A newer arrival supersedes a problem press that has not landed yet.
         if (typeof vpnProblemArrivalBegan === 'function') vpnProblemArrivalBegan(liveArrival);
+        return liveArrival;
+    }
+
+    // A real accepted problem press is an explicit arrival of its own: it supersedes
+    // an older ordinary landing still waiting for modules, while keeping itself.
+    function vpnBeginProblemPressArrival() {
+        arrivalSeq++;
+        liveArrival = arrivalSeq;
+        problemInspectGrant = null;
+        if (typeof vpnInventoryArrivalBegan === 'function') vpnInventoryArrivalBegan(liveArrival);
         return liveArrival;
     }
 
@@ -481,9 +504,51 @@
         return !!id && id === liveArrival;
     }
 
+    // vpnTransferProblemInspect receives a typed grant from the problem owner and
+    // hands it to the inventory section; starting the load is preparation, not a
+    // landing or a published destination.
+    function vpnTransferProblemInspect(grant) {
+        if (!grant || !grant.tunnelId) return false;
+        if (grant.arrival && grant.arrival !== liveArrival) return false;
+        problemInspectGrant = grant;
+        if (mounted.backends && typeof vpnInventoryAdoptProblemGrant === 'function') {
+            if (typeof vpnInventoryArrivalBegan === 'function') vpnInventoryArrivalBegan(liveArrival);
+            vpnInventoryAdoptProblemGrant(grant, liveArrival);
+            if (typeof vpnInventoryReadForInspect === 'function') vpnInventoryReadForInspect();
+            return true;
+        }
+        vpnMountSection('backends');
+        return true;
+    }
+
+    function vpnProblemInspectGrantConsumed(seq) {
+        if (problemInspectGrant && (problemInspectGrant.pressSeq || 0) === (seq || 0)) problemInspectGrant = null;
+    }
+
+    // vpnPublishBackendsHash is the ONE canonical fragment writer for a completed
+    // Backends outcome. It runs after the terminal DOM effect, adds a single entry
+    // only when the address is not canonical, and never moves focus or navigates.
+    function vpnPublishBackendsHash() {
+        if (typeof window === 'undefined' || !window.history || typeof window.history.pushState !== 'function') return false;
+        var loc = vpnLocation();
+        if (!loc) return false;
+        if (loc.hash === '#backends') return true;
+        var url = (loc.pathname || '') + (loc.search || '') + '#backends';
+        try {
+            window.history.pushState(window.history.state, '', url);
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+
     // A document the reader leaves ends its arrival's grants: a page restored from
-    // the Back/Forward cache keeps its JS state, so nothing may resume from it.
+    // the Back/Forward cache keeps its JS state, so nothing may resume from it. The
+    // generation advances even when the lazy inventory owner never loaded.
     function vpnEndArrival() {
+        arrivalSeq++;
+        liveArrival = arrivalSeq;
+        problemInspectGrant = null;
         if (typeof vpnInventoryCancelInspect === 'function') vpnInventoryCancelInspect();
         if (typeof vpnProblemCancelAll === 'function') vpnProblemCancelAll();
     }
@@ -537,14 +602,9 @@
     async function vpnLandOnInspect(arrival) {
         var id = arrival || vpnBeginArrival(LANDING_FRAGMENT);
         var tunnelId = (typeof vpnConsumeBackendHandoff === 'function') ? vpnConsumeBackendHandoff() : null;
-        var press = null;
-        if (tunnelId && typeof window !== 'undefined' && window.vpnProblemHandoffContext) {
-            press = window.vpnProblemHandoffContext;
-            window.vpnProblemHandoffContext = null;
-        }
         await vpnMountSection('backends');
         if (!vpnArrivalCurrent(id)) return null;
-        if (typeof vpnInventoryHoldInspect === 'function') vpnInventoryHoldInspect(id, tunnelId, press);
+        if (typeof vpnInventoryHoldInspect === 'function') vpnInventoryHoldInspect(id, tunnelId, null);
         if (typeof vpnLoadBackends !== 'function') return null;
         await vpnLoadBackends();
         return 'inspect';
@@ -553,7 +613,7 @@
     // vpnLandOnFragment mounts the owning section, then lands on the resolver's
     // canonical target. A section id (the rail's own href) lands on the section
     // heading even though the section element itself is not focusable.
-    async function vpnLandOnFragment(hash, source, press) {
+    async function vpnLandOnFragment(hash, source) {
         var arrival = vpnBeginArrival(LANDING_FRAGMENT);
         if (typeof vpnIsInspectFragment === 'function' && vpnIsInspectFragment(hash)) {
             return vpnLandOnInspect(arrival);
@@ -565,9 +625,6 @@
         // The reader moved on while the section's controllers were loading: the newer
         // arrival owns the position, and this one focuses nothing.
         if (!vpnArrivalCurrent(arrival)) return null;
-        // A problem-originated heading landing stays under the accepted press's authority until it lands here: a newer accepted press, an expired press or an
-        // authoritative status without its condition revokes it immediately before anything scrolls or focuses.
-        if (press && !(typeof vpnProblemPressAuthorises === 'function' && vpnProblemPressAuthorises(press.seq, press.key, press.deadline))) return null;
 
         // Each section's own landing function owns the details only it knows: the
         // configuration reveal and the dialog-opener canonicalisation for Overview,
@@ -851,6 +908,11 @@
         window.vpnConsumeSectionMarker = vpnConsumeSectionMarker;
         window.vpnTickOnce = vpnTickOnce;
         window.vpnLandingLine = vpnLandingLine;
+        window.vpnCurrentArrival = vpnCurrentArrival;
+        window.vpnBeginProblemPressArrival = vpnBeginProblemPressArrival;
+        window.vpnTransferProblemInspect = vpnTransferProblemInspect;
+        window.vpnProblemInspectGrantConsumed = vpnProblemInspectGrantConsumed;
+        window.vpnPublishBackendsHash = vpnPublishBackendsHash;
         // Read by the tests and by the section controllers that need to know whether
         // this document has already mounted their peers.
         window.vpnSectionsMounted = mounted;

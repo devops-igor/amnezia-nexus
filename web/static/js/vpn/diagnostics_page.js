@@ -310,67 +310,51 @@ function vpnIssueConditionLandingReady(intent, row) {
     if (!section || typeof vpnMountSection !== 'function') return true;
     const surface = typeof vpnSectionElementFor === 'function' ? vpnSectionElementFor(section) : null;
     const modules = typeof vpnDeclaredModules === 'function' ? vpnDeclaredModules(surface) : [];
-    return !modules.length || typeof vpnModulesReady !== 'function' || vpnModulesReady(modules);
+    if (modules.length && typeof vpnModulesReady === 'function' && !vpnModulesReady(modules)) return false;
+    return section !== 'backends' || typeof vpnApplyBackendsLanding === 'function';
 }
 
-// vpnIssueConditionLandingRequest starts the deferred controllers a held global
-// condition still needs, and publishes a held fleet heading's canonical fragment
-// once; it never scrolls or focuses.
+// vpnIssueConditionLandingRequest only starts the deferred controllers a held global
+// condition still needs; it never publishes a destination or moves the reader.
 function vpnIssueConditionLandingRequest(intent, row) {
     if (typeof vpnMountSection !== 'function') return;
-    if (vpnIssueConditionLandingSection(intent, row) === 'backends') {
-        vpnAnnounceBackendsFragment('backends');
-        vpnMountSection('backends');
-        return;
-    }
-    vpnMountSection('diagnostics');
+    vpnMountSection(vpnIssueConditionLandingSection(intent, row) === 'backends' ? 'backends' : 'diagnostics');
 }
 
-// vpnAnnounceBackendsFragment writes the canonical inventory fragment once: a held
-// fleet landing publishes it when the operator acts, and the landing that follows
-// writes the same one without stacking a second history entry.
-function vpnAnnounceBackendsFragment(targetId) {
-    const hash = '#' + encodeURIComponent(targetId || 'backends');
-    if (typeof window === 'undefined') return hash;
-    if (window.history && typeof window.history.pushState === 'function' &&
-        (!window.location || window.location.hash !== hash)) {
-        window.history.pushState(window.history.state, '', hash);
-    }
-    return hash;
+// vpnAnnounceBackendsFragment publishes the canonical inventory fragment ONCE, and
+// only after a completed Backends outcome has already moved to its live target.
+function vpnAnnounceBackendsFragment() {
+    return (typeof window !== 'undefined' && typeof window.vpnPublishBackendsHash === 'function')
+        ? window.vpnPublishBackendsHash() : false;
 }
 
-// vpnNavigateToBackends lands on the backend inventory inside this same document.
-// It is a named seam so the handoff can be observed without driving a real
-// navigation: the section is mounted, the landing runs, and the fragment is the
-// canonical one the rail and a bookmark use.
-function vpnNavigateToBackends(targetId, press) {
-    if (typeof window === 'undefined' || !window.history) return;
-    const hash = vpnAnnounceBackendsFragment(targetId);
-    if (typeof window.vpnLandOnFragment === 'function') {
-        window.vpnLandOnFragment(hash, 'click', press || null);
-    }
-}
-
-// vpnFocusBackendIssue hands a backend problem to the backends document. Only the
-// opaque tunnel id travels, in a one-shot slot; the URL carries no payload. The
-// handoff also carries the press it came from - its identity and ORIGINAL expiry -
-// so the inventory cannot act on it once that problem was replaced or the press
-// aged out, and claiming it never renews the lifetime. A backend-category problem
-// with no id goes straight to the inventory heading with no handoff.
+// vpnFocusBackendIssue delivers a backend destination from the claimed press. A
+// typed same-document grant goes to the inventory owner (memory only, no nonce slot
+// or fragment); a fleet heading is a terminal landing only once its modules and the
+// heading consumer are ready and the press is still eligible.
 function vpnFocusBackendIssue(row) {
-    const nonce = row && row.backendId ? vpnStoreBackendHandoff(row.backendId) : null;
     const intent = (typeof vpnProblemDeliveringIntent === 'function') ? vpnProblemDeliveringIntent() : null;
-    if (nonce && typeof window !== 'undefined') {
-        window.vpnProblemHandoffContext = {
-            key: intent && intent.semantic ? intent.semantic : '',
-            deadline: intent && intent.expiresAt ? intent.expiresAt : 0
-        };
+    if (!intent) return false;
+    if (row && row.backendId) {
+        if (typeof window === 'undefined' || typeof window.vpnTransferProblemInspect !== 'function') return false;
+        return window.vpnTransferProblemInspect({
+            tunnelId: String(row.backendId),
+            problemKey: intent.semantic || '',
+            pressSeq: intent.pressSeq || 0,
+            deadline: intent.expiresAt || 0,
+            arrival: intent.arrival || 0,
+            originHref: intent.originHref || ''
+        });
     }
-    // A fleet heading has no entity to hand off: its deferred landing carries the accepted press's authority, so a newer accepted press, an expired press or an authoritative status without the condition can revoke it before it moves the reader.
-    const press = (!nonce && intent) ? { seq: intent.pressSeq || 0, key: intent.semantic || '', deadline: intent.expiresAt || 0 } : null;
-    // The URL carries only a random arrival identity, never an entity id. If
-    // storage is unavailable the heading remains a usable destination.
-    vpnNavigateToBackends(nonce ? 'vpn-inspect-' + nonce : 'backends', press);
+    if (typeof vpnProblemPressEligibility !== 'function' ||
+        vpnProblemPressEligibility(intent.pressSeq, intent.semantic, intent.expiresAt, intent.arrival, intent.originHref) !== 'eligible') return false;
+    if (typeof vpnApplyBackendsLanding !== 'function') return false;
+    const heading = document.getElementById('backends');
+    if (!heading) return false;
+    vpnApplyBackendsLanding('backends');
+    if (!vpnFocusLanded(heading)) return false;
+    vpnAnnounceBackendsFragment();
+    return true;
 }
 
 // vpnFocusGlobalIssue reveals the existing Advanced Diagnostics section that
@@ -400,10 +384,8 @@ function vpnFocusIssueTarget(row) {
     if (row.sessionTarget || row.sessionId || row.connectionId) {
         return vpnFocusSessionIssue(row) ? 'landed' : 'unlanded';
     }
-    if (row.backendId || vpnIssueDestinationHeading(row.category, row.title) === 'backends') {
-        vpnFocusBackendIssue(row);
-        return 'handed-off';
-    }
+    if (row.backendId) return vpnFocusBackendIssue(row) ? 'transferred' : 'unlanded';
+    if (vpnIssueDestinationHeading(row.category, row.title) === 'backends') return vpnFocusBackendIssue(row) ? 'landed' : 'unlanded';
     return vpnFocusGlobalIssue(row) ? 'landed' : 'unlanded';
 }
 
@@ -543,7 +525,6 @@ if (typeof window !== 'undefined') {
     window.vpnIssueConditionLandingReady = vpnIssueConditionLandingReady;
     window.vpnIssueConditionLandingRequest = vpnIssueConditionLandingRequest;
     window.vpnAnnounceBackendsFragment = vpnAnnounceBackendsFragment;
-    window.vpnNavigateToBackends = vpnNavigateToBackends;
     window.vpnApplyDiagnosticsAnchor = vpnApplyDiagnosticsAnchor;
     window.initVpnDiagnosticsListeners = initVpnDiagnosticsListeners;
     // The previous whole-surface loader name is kept as an alias for this

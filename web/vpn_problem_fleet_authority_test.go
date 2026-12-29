@@ -46,6 +46,7 @@ function assertLandedOnce(message) {
     assert.strictEqual(c.focus, 1, message + ': exactly one heading focus (c=' + JSON.stringify(c) + ')');
     assert.strictEqual(c.scroll, 1, message + ': exactly one Backends scroll (c=' + JSON.stringify(c) + ')');
     assert.strictEqual(c.active, 'backends', message + ': focus is the Backends heading (c=' + JSON.stringify(c) + ')');
+    assert.strictEqual(w.location.hash, '#backends', message + ': the completed outcome published the canonical bookmark');
 }
 const matching = {{MATCHING}};
 const clear = {{CLEAR}};
@@ -65,7 +66,7 @@ fleet.dispatchEvent(enter);
 await drain();
 assert(enter.defaultPrevented, 'the real fleet action accepted Enter');
 assert.strictEqual(typeof releaseModule, 'function', 'the accepted press requested the deferred inventory controller');
-assert.strictEqual(w.location.hash, '#backends', 'the press canonicalises to the inventory heading');
+assert.strictEqual(w.location.hash, '', 'the accepted press publishes no destination before it can land');
 assert.strictEqual(w.sessionStorage.getItem('vpn.backend-inspect.tunnel'), null, 'the fleet condition carries no entity handoff');
 assertNoMove('the held press performs no focus or scroll before the controller arrives');
 {{BODY}}

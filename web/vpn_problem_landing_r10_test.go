@@ -85,6 +85,7 @@ assert.strictEqual(button('No healthy backends available'), undefined, 'the auth
 		"CurrentFleetStillLands": `
 assert.strictEqual(d.activeElement.id, 'backends', 'a still-current fleet press lands on the Backends heading once the controller is ready');
 assert(w.isVisible(d.activeElement), 'the landed heading is painted');
+assert.strictEqual(w.location.hash, '#backends', 'the completed landing published the canonical bookmark once');
 assert.strictEqual(w.vpnTestMoves.length, moves + 1, 'the landing scrolled once: ' + JSON.stringify(w.vpnTestMoves));
 assert.strictEqual(w.vpnTestMoves[moves], 'scroll:backends', 'the landing scrolled the Backends heading into view');
 // Same-measure / same-press control: the condition still offers its action and a
@@ -102,10 +103,12 @@ assert.strictEqual(w.vpnTestMoves.length, moves + 2, 'the repeat press scrolled 
 		"NewerP95PressOwnsFocus": `
 assert.strictEqual(d.activeElement.id, 'vpn-traffic-performance-title', 'the newer accepted press keeps focus when the old fleet continuation resumes');
 assert.strictEqual(w.vpnTestMoves.length, moves, 'the revoked fleet landing does not scroll: ' + JSON.stringify(w.vpnTestMoves.slice(moves)));
+assert.strictEqual(w.location.hash, '', 'the revoked fleet landing publishes no destination');
 `,
 		"AuthoritativeClearanceRevokesLanding": `
 assert.strictEqual(d.activeElement, before, 'the cleared fleet press does not land once the controller arrives');
 assert.strictEqual(w.vpnTestMoves.length, moves, 'nor scroll: ' + JSON.stringify(w.vpnTestMoves.slice(moves)));
+assert.strictEqual(w.location.hash, '', 'the cleared fleet press publishes no destination');
 `,
 	}
 
@@ -142,7 +145,7 @@ fleet.dispatchEvent(enter);
 await drain();
 assert(enter.defaultPrevented, 'the real fleet action accepted Enter');
 assert.strictEqual(typeof release, 'function', 'the Enter requested the deferred inventory controller');
-assert.strictEqual(w.location.hash, '#backends', 'the fleet action canonicalises to the inventory heading');
+assert.strictEqual(w.location.hash, '', 'the accepted fleet press publishes no destination before landing');
 assert.strictEqual(w.sessionStorage.getItem('vpn.backend-inspect.tunnel'), null, 'the fleet condition carries no entity handoff');
 assert.strictEqual(w.readsOf('/api/vpn/backends'), 0, 'the held controller has not read the inventory');
 ` + during[mode] + `

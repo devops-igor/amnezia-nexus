@@ -22,22 +22,12 @@ import (
 // control that must stay green so a fix cannot pass by swapping one wrong
 // destination for another.
 
-// navigationBindingPrelude records the handoff destination instead of driving a
-// real navigation, so the decision is observable without leaving the document.
+// navigationBindingPrelude observes that no problem action hands the plain router
+// a token: the destination is delivered by the press/inventory owner in memory.
 const navigationBindingPrelude = `
 assert.strictEqual(typeof w.vpnFocusIssueTarget, 'function',
     'the JSDOM window must bind vpnFocusIssueTarget from the diagnostics controller');
 w.__navDestinations = [];
-// The stub records the FRAGMENT the real seam navigates to. On the merged page the
-// inventory is a section of this document, so the destination is a local hash rather
-// than a path on another document.
-w.vpnNavigateToBackends = function (targetId) {
-    w.__navDestinations.push('#' + targetId);
-    if (targetId.startsWith('vpn-inspect-')) w.history.replaceState(null, '', '#vpn-inspect-' + targetId.slice('vpn-inspect-'.length));
-};
-function lastDestination() {
-    return w.__navDestinations.length ? w.__navDestinations[w.__navDestinations.length - 1] : null;
-}
 `
 
 // runVPNProblemNavigationScript requires the harness to execute, even locally.
@@ -62,95 +52,94 @@ func runVPNProblemNavigationScript(t *testing.T, assertions, wantToken string) {
 	}
 }
 
-// TestVPN955BackendInspectMatchesBackendIdentity proves the handoff carries the
-// backend's TUNNEL id, never its server id. The ids are deliberately distinct: a
-// test using equal ids would pass on the broken comparison.
+// TestVPN955BackendInspectMatchesBackendIdentity proves the typed same-document
+// Inspect grant carries the backend's TUNNEL id, never its server id. The ids are
+// deliberately distinct: a test using equal ids would pass on the broken comparison.
+// Each case drives the real page boot, the native problem action, the inventory
+// read and the live cell outcome with no legacy storage slot or nonce fragment.
 func TestVPN955BackendInspectMatchesBackendIdentity(t *testing.T) {
-	t.Run("DistinctTunnelAndServerIds", func(t *testing.T) {
-		runVPNProblemNavigationScript(t, `
-(() => {
+	bootPrefix := `(async () => {
 const assert = require('assert');
 const d = w.document;
-
-// The diagnostics payload reports backend_id from the session/route tunnel id.
-// These two backends sit on servers 7 and 8, so the two id spaces differ.
-d.getElementById('vpn-advanced-entry').focus();
-assert.strictEqual(d.activeElement.id, 'vpn-advanced-entry', 'focus starts on the diagnostics entry');
-
-w.vpnRenderForwarderHealth({
-    forwarder_available: true,
-    health_assessment: {
-        status: 'CRITICAL',
-        actionable_problems: [{ severity: 'CRITICAL', message: 'Backend unhealthy', backend_id: 43, category: 'backend' }]
-    }
-});
-assert.strictEqual(d.getElementById('vpn-diagnostics').hidden, true, 'diagnostics stayed closed');
-assert.strictEqual(d.activeElement.id, 'vpn-advanced-entry', 'rendering alone must not move focus');
-assert.deepStrictEqual(w.__navDestinations, [], 'rendering alone must not navigate');
-
-const summary = d.getElementById('vpn-fwd-headline-summary');
-const summaryBefore = summary ? summary.textContent : '';
-
-d.getElementById('vpn-fwd-problem-list').children[0].children[1].click();
-
-assert.strictEqual(w.vpnConsumeBackendHandoff(), '43', 'the handoff carries tunnel 43, not server 8');
-assert(lastDestination().startsWith('#vpn-inspect-'), 'and it goes to its identified inventory arrival in this document');
-assert.strictEqual(w.vpnConsumeBackendHandoff(), null, 'the one-shot slot is consumed exactly once');
-assert.strictEqual(d.getElementById('vpn-diagnostics').hidden, true, 'Inspect never opens Advanced Diagnostics');
-if (summary) {
-    assert(!summary.textContent.includes('no longer in the current list'),
-        'the diagnostics page makes no missing statement about a backend it cannot see');
-    assert.strictEqual(summary.textContent, summaryBefore, 'a backend Inspect leaves the headline summary alone');
-}
+async function drain() { for (let i = 0; i < 160; i++) await Promise.resolve(); }
+await w.bootReady();
+`
+	t.Run("DistinctTunnelAndServerIds", func(t *testing.T) {
+		runVPNBootScript(t, JSDOMHarnessOptions{
+			IncludeFakeClock: true, IncludeRealTelemetry: true, IncludeNexusTable: true,
+			PreludeJS: vpnFixturesJS + vpnBootReadyJS,
+		}, bootPrefix+`
+w.vpnRenderForwarderHealth({ forwarder_available: true, health_assessment: {
+    status: 'CRITICAL',
+    actionable_problems: [{ severity: 'CRITICAL', message: 'Backend unhealthy', backend_id: 43, category: 'backend' }]
+} });
+const action = d.getElementById('vpn-fwd-problem-list').children[0].children[1];
+action.click();
+await drain();
+assert.strictEqual(w.vpnConsumeBackendHandoff(), null, 'the problem Inspect writes no legacy one-shot slot');
+assert(!w.location.hash.startsWith('#vpn-inspect-'), 'no transient nonce fragment is published');
+const row = w.backendRow('43');
+assert(row && row.isConnected && w.isVisible(row), 'the inventory painted tunnel 43');
+const cell = row.querySelector('[data-backend-name]');
+assert.strictEqual(d.activeElement, cell, 'focus lands on the live tunnel 43 cell');
+assert.strictEqual(cell.getAttribute('data-backend-name'), '3', 'tunnel 43 belongs to server 3, not server 43');
+assert.strictEqual(w.location.hash, '#backends', 'the completed outcome publishes the canonical bookmark once');
 console.log('VPN955_R7_BACKEND_DISTINCT_IDS_OK');
-})();
-`, "VPN955_R7_BACKEND_DISTINCT_IDS_OK")
+})().catch(e => { console.error(e && e.stack || e); process.exit(1); });`, "VPN955_R7_BACKEND_DISTINCT_IDS_OK")
 	})
 
 	t.Run("EqualTunnelAndServerIdsCarryTheSameId", func(t *testing.T) {
 		// Control: the behaviour that already worked must keep working.
-		runVPNProblemNavigationScript(t, `
-(() => {
-const assert = require('assert');
-const d = w.document;
-w.vpnRenderForwarderHealth({
-    forwarder_available: true,
-    health_assessment: {
-        status: 'CRITICAL',
-        actionable_problems: [{ severity: 'CRITICAL', message: 'Backend unhealthy', backend_id: 9, category: 'backend' }]
-    }
-});
+		runVPNBootScript(t, JSDOMHarnessOptions{
+			IncludeFakeClock: true, IncludeRealTelemetry: true, IncludeNexusTable: true,
+			PreludeJS: vpnFixturesJS + vpnBootReadyJS,
+		}, bootPrefix+`
+const realGet = w.API.get;
+w.API.get = function (ep) {
+    if (ep === '/api/vpn/backends') return Promise.resolve({ backends: [
+        { id: 9, server_id: 9, endpoint: '198.51.100.9:51820', enabled: true, status: 'active', latency_ms: 10, active_connections: 1 }
+    ] });
+    return realGet(ep);
+};
+w.vpnRenderForwarderHealth({ forwarder_available: true, health_assessment: {
+    status: 'CRITICAL',
+    actionable_problems: [{ severity: 'CRITICAL', message: 'Backend unhealthy', backend_id: 9, category: 'backend' }]
+} });
 d.getElementById('vpn-fwd-problem-list').children[0].children[1].click();
-assert.strictEqual(w.vpnConsumeBackendHandoff(), '9', 'a backend whose ids are equal still hands off its id');
-assert(lastDestination().startsWith('#vpn-inspect-'), 'and reaches its identified inventory arrival');
+await drain();
+const row = w.backendRow('9');
+assert(row && row.isConnected && w.isVisible(row), 'a backend whose ids are equal resolves its own row');
+assert.strictEqual(d.activeElement, row.querySelector('[data-backend-name]'), 'focus lands on tunnel 9');
+assert.strictEqual(d.activeElement.getAttribute('data-backend-name'), '9', 'and names server 9');
+assert.strictEqual(w.vpnConsumeBackendHandoff(), null, 'the problem Inspect writes no legacy one-shot slot');
+assert.strictEqual(w.location.hash, '#backends', 'the completed outcome publishes the canonical bookmark once');
 console.log('VPN955_R7_BACKEND_EQUAL_IDS_OK');
-})();
-`, "VPN955_R7_BACKEND_EQUAL_IDS_OK")
+})().catch(e => { console.error(e && e.stack || e); process.exit(1); });`, "VPN955_R7_BACKEND_EQUAL_IDS_OK")
 	})
 
 	t.Run("UnlistedBackendStillHandsOffRatherThanClaimingMissing", func(t *testing.T) {
-		// The diagnostics document cannot know whether the backend exists: it holds no
-		// inventory. It hands the id over and says nothing; the destination reports a
-		// missing row only after its own successful read.
-		runVPNProblemNavigationScript(t, `
-(() => {
-const assert = require('assert');
-const d = w.document;
-w.vpnRenderForwarderHealth({
-    forwarder_available: true,
-    health_assessment: {
-        status: 'CRITICAL',
-        actionable_problems: [{ severity: 'CRITICAL', message: 'Backend unhealthy', backend_id: 999, category: 'backend' }]
-    }
-});
-d.getElementById('vpn-fwd-problem-list').children[0].children[1].click();
-assert.strictEqual(w.vpnConsumeBackendHandoff(), '999', 'the unknown id is handed over for the destination to judge');
+		// The problem side says nothing about whether the backend exists: only the
+		// inventory's own successful read may announce the entity missing.
+		runVPNBootScript(t, JSDOMHarnessOptions{
+			IncludeFakeClock: true, IncludeRealTelemetry: true, IncludeNexusTable: true,
+			PreludeJS: vpnFixturesJS + vpnBootReadyJS,
+		}, bootPrefix+`
+w.vpnRenderForwarderHealth({ forwarder_available: true, health_assessment: {
+    status: 'CRITICAL',
+    actionable_problems: [{ severity: 'CRITICAL', message: 'Backend unhealthy', backend_id: 999, category: 'backend' }]
+} });
 const summary = d.getElementById('vpn-fwd-headline-summary');
-assert(summary && !summary.textContent.includes('no longer in the current list'),
-    'the diagnostics page does not claim a backend is missing');
+const before = summary ? summary.textContent : '';
+d.getElementById('vpn-fwd-problem-list').children[0].children[1].click();
+assert.strictEqual(w.vpnConsumeBackendHandoff(), null, 'the problem Inspect writes no legacy one-shot slot');
+await drain();
+assert(w.backendRow('43') && w.backendRow('43').isConnected, 'the inventory painted its ordinary rows');
+assert.strictEqual(d.activeElement.id, 'backends', 'the successful read proves 999 is absent and lands on the heading');
+assert(d.getElementById('vpn-backends-announcement').textContent.includes('no longer'), 'the inventory announces the missing backend');
+assert.strictEqual(w.location.hash, '#backends', 'the completed missing outcome publishes the canonical bookmark once');
+assert.strictEqual(summary.textContent, before, 'the problem side never made the missing statement');
 console.log('VPN955_R7_BACKEND_ABSENT_OK');
-})();
-`, "VPN955_R7_BACKEND_ABSENT_OK")
+})().catch(e => { console.error(e && e.stack || e); process.exit(1); });`, "VPN955_R7_BACKEND_ABSENT_OK")
 	})
 }
 
@@ -184,8 +173,10 @@ const list = d.getElementById('vpn-fwd-problem-list');
 assert.strictEqual(list.children.length, 1, 'the global condition is listed once');
 assert(list.children[0].textContent.includes('No healthy backends available'), 'and it carries the backend explanation');
 list.children[0].children[1].click();
-assert.strictEqual(lastDestination(), '#backends', 'a backend-scoped global condition lands on the inventory section in this document');
-assert.strictEqual(w.vpnConsumeBackendHandoff(), null, 'with no entity id there is no one-shot handoff to replay');
+assert.strictEqual(w.vpnIssueDestinationHeading('backend'), 'backends', 'a backend-scoped global condition owns the inventory heading');
+assert.strictEqual(w.vpnConsumeBackendHandoff(), null, 'the problem Inspect writes no legacy one-shot slot');
+assert.strictEqual(w.location.hash, '', 'a host without the inventory consumer publishes no destination');
+assert.strictEqual(w.__navDestinations.length, 0, 'and never hands the plain router a problem token');
 
 // 2. A non-backend global engine condition: no entity id, but the condition is
 // reported by the Runtime Details section, so Show details opens Advanced
@@ -205,7 +196,7 @@ list2.children[0].children[1].click();
 assert.strictEqual(panel.hidden, false, 'Show details opens the panel that holds the matching detail');
 assert.strictEqual(entry.getAttribute('aria-expanded'), 'true', 'the owning disclosure reports expanded');
 assert.strictEqual(d.activeElement, runtimeTitle, 'focus lands on the runtime section that reports the condition');
-assert.strictEqual(w.__navDestinations.length, 1, 'a global detail never navigates away from diagnostics');
+assert.strictEqual(w.__navDestinations.length, 0, 'a global detail never navigates away from diagnostics');
 console.log('VPN955_R7_GLOBAL_DESTINATION_OK');
 })();
 `, "VPN955_R7_GLOBAL_DESTINATION_OK")
@@ -446,12 +437,15 @@ assert.strictEqual(d.activeElement, cell, 'Inspect session focuses the affected 
 assert.strictEqual(panel.hidden, true, 'Inspect session must not open Advanced Diagnostics');
 assert.strictEqual(entry.getAttribute('aria-expanded'), 'false');
 
-// 2. Backend Inspect still hands off its tunnel id once and never opens diagnostics.
+// 2. Backend Inspect prepares a typed same-document grant: no storage slot, no
+// fragment and no plain-router token; the terminal outcome is asserted on the live
+// inventory page, not here.
 const backendAction = rowContaining('Backend unhealthy').children[1];
 assert.strictEqual(backendAction.textContent, w._('vpn_issue_inspect'), 'backend keeps the existing label');
 backendAction.click();
-assert.strictEqual(w.vpnConsumeBackendHandoff(), '43', 'the backend handoff still carries tunnel 43');
-assert.strictEqual(w.__navDestinations.length, 1, 'the backend control navigates once');
+assert.strictEqual(w.vpnConsumeBackendHandoff(), null, 'the backend Inspect writes no legacy one-shot slot');
+assert.strictEqual(w.__navDestinations.length, 0, 'the backend control hands no token to the plain router');
+assert.strictEqual(w.location.hash, '', 'and publishes no destination before the terminal effect');
 assert.strictEqual(panel.hidden, true, 'backend Inspect must not open Advanced Diagnostics');
 
 // 3. The global drops row opens the matching detail section.
@@ -461,7 +455,7 @@ dropsAction.click();
 assert.strictEqual(panel.hidden, false, 'the global drops row opens the detail section');
 assert.strictEqual(entry.getAttribute('aria-expanded'), 'true');
 assert.strictEqual(d.activeElement, routingTitle, 'focus lands on the routing and drops heading');
-assert.strictEqual(w.__navDestinations.length, 1, 'the global detail does not add a navigation');
+assert.strictEqual(w.__navDestinations.length, 0, 'the global detail does not add a navigation');
 console.log('VPN1166_MIXED_CONTROLS_OK');
 })();
 `, "VPN1166_MIXED_CONTROLS_OK")

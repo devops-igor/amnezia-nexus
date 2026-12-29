@@ -153,6 +153,13 @@ let vpnInventoryInFlight = null;
 let vpnInventoryReadSeq = 0;
 let vpnInventoryPaintedSeq = 0;
 
+// vpnInventoryLiveArrivalId reads the page boot's live arrival generation when this
+// document has one, so a deferred module can never act on a stale local copy.
+function vpnInventoryLiveArrivalId() {
+    if (typeof window !== 'undefined' && typeof window.vpnCurrentArrival === 'function') return window.vpnCurrentArrival();
+    return vpnLiveArrival;
+}
+
 // vpnInventoryArrivalBegan tells this owner that a new arrival owns the page: the
 // previous arrival's Inspect request belongs to a navigation the reader has left.
 function vpnInventoryArrivalBegan(arrivalId) {
@@ -160,16 +167,45 @@ function vpnInventoryArrivalBegan(arrivalId) {
     if (vpnHeldInspect && vpnHeldInspect.arrival !== arrivalId) vpnHeldInspect = null;
 }
 
-// vpnInventoryHoldInspect adopts the request the Inspect ingress claimed while the
-// fragment still named it, together with the press that issued it.
+// vpnInventoryHoldInspect adopts a legacy Inspect request claimed while the fragment
+// still named it, together with any press context.
 function vpnInventoryHoldInspect(arrivalId, tunnelId, press) {
     if (vpnHeldInspect || !tunnelId) return;
     vpnHeldInspect = {
         tunnelId: String(tunnelId),
-        arrival: arrivalId || vpnLiveArrival,
+        arrival: arrivalId || vpnInventoryLiveArrivalId(),
         problemKey: press && press.key ? press.key : '',
-        deadline: press && press.deadline ? press.deadline : 0
+        pressSeq: press && press.seq ? press.seq : 0,
+        deadline: press && press.deadline ? press.deadline : 0,
+        originHref: press && press.originHref ? press.originHref : ''
     };
+}
+
+// vpnInventoryAdoptProblemGrant accepts a typed same-document grant from the page
+// boot: memory only, bound to the press that issued it and the live arrival.
+function vpnInventoryAdoptProblemGrant(grant, arrivalId) {
+    if (!grant || !grant.tunnelId) return false;
+    const live = vpnInventoryLiveArrivalId();
+    if (grant.arrival && live && grant.arrival !== live) return false;
+    vpnHeldInspect = {
+        tunnelId: String(grant.tunnelId),
+        arrival: live || arrivalId || 0,
+        problemKey: grant.problemKey || '',
+        pressSeq: grant.pressSeq || 0,
+        deadline: grant.deadline || 0,
+        originHref: grant.originHref || ''
+    };
+    return true;
+}
+
+// vpnInventoryReadForInspect makes an eligible read start under the live arrival, or
+// joins a truly equivalent read already in flight for that arrival.
+function vpnInventoryReadForInspect() {
+    if (!vpnHeldInspect) return false;
+    const live = vpnInventoryLiveArrivalId();
+    if (vpnInventoryInFlight && vpnInventoryInFlight.arrival === live) return false;
+    vpnLoadBackends();
+    return true;
 }
 
 // vpnInventoryCancelInspect ends this document's Inspect request for good: the
@@ -178,13 +214,17 @@ function vpnInventoryCancelInspect() {
     vpnHeldInspect = null;
 }
 
-// vpnHoldInspectRequest is the cold/legacy claim: a document that did not come
-// through page.js's ingress takes the arrival's one-shot request off durable storage
-// here, through the SAME helper common.js already owns. The helper returns a tunnel
-// id only when the fragment names that request's nonce, so an unrelated visit
-// discards a stale slot without adopting it.
+// vpnHoldInspectRequest is the cold/legacy claim for an Inspect fragment: a document
+// that did not come through the page's grant takes the one-shot request off durable
+// storage here, through the SAME helper common.js already owns. An ordinary read
+// never touches that slot.
 function vpnHoldInspectRequest(arrivalId) {
     if (vpnHeldInspect) return;
+    const hash = (typeof window !== 'undefined' && window.location) ? String(window.location.hash || '') : '';
+    const inspect = typeof vpnIsInspectFragment === 'function' ? vpnIsInspectFragment(hash) : /^#vpn-inspect-[a-f0-9]{32}$/.test(hash);
+    let stale = false;
+    try { stale = !!(typeof window !== 'undefined' && window.sessionStorage && window.sessionStorage.getItem('vpn.backend-inspect.tunnel') !== null); } catch (_) {}
+    if (!inspect && !stale) return;
     const tunnelId = (typeof vpnConsumeBackendHandoff === 'function') ? vpnConsumeBackendHandoff() : null;
     if (tunnelId) vpnInventoryHoldInspect(arrivalId, tunnelId, null);
 }
@@ -202,8 +242,9 @@ function vpnHoldInspectRequest(arrivalId) {
 // response arrived, pulling the reader out of whichever section page.js had landed
 // them in, and a slow inventory was enough to trigger it.
 function vpnLoadBackends() {
-    vpnHoldInspectRequest(vpnLiveArrival);
-    let read = { seq: ++vpnInventoryReadSeq, arrival: vpnLiveArrival };
+    const live = vpnInventoryLiveArrivalId();
+    vpnHoldInspectRequest(live);
+    let read = { seq: ++vpnInventoryReadSeq, arrival: live };
     read.promise = vpnRunInventoryRead(read).then(function (value) {
         if (vpnInventoryInFlight === read) vpnInventoryInFlight = null;
         return value;
@@ -345,45 +386,53 @@ function vpnBackendFocusLanded(el) {
     return true;
 }
 
+// vpnCompleteHeldInspect retires the held request and its page grant together.
+function vpnCompleteHeldInspect(hold) {
+    if (vpnHeldInspect === hold) vpnHeldInspect = null;
+    if (typeof window !== 'undefined' && typeof window.vpnProblemInspectGrantConsumed === 'function') {
+        window.vpnProblemInspectGrantConsumed((hold && hold.pressSeq) || 0);
+    }
+}
+
 // vpnFinishHeldInspect gives the held Inspect request its ONE terminal outcome, and
-// only while that request and its arrival are still the live ones. A row that is
-// present but could not be revealed or focused is NOT absent: nothing is announced
-// and the request stays pending for a later paint. Only a validated inventory that
-// really lacks the row is the missing-entity outcome.
+// only while that request, its arrival and the committed status are still the live
+// ones. A row that is present but could not be revealed or focused is NOT absent:
+// nothing is announced, the request stays pending, and only a validated inventory
+// that really lacks the row is the missing-entity outcome.
 function vpnFinishHeldInspect(read) {
     const hold = vpnHeldInspect;
     if (!hold) return null;
-    if (read.arrival !== vpnLiveArrival || hold.arrival !== vpnLiveArrival) return null;
-    if (hold.deadline && Date.now() > hold.deadline) {
+    const live = vpnInventoryLiveArrivalId();
+    if (read.arrival !== live || hold.arrival !== live) return null;
+    if (hold.problemKey) {
+        if (typeof vpnProblemPressEligibility !== 'function') return null;
+        const state = vpnProblemPressEligibility(hold.pressSeq, hold.problemKey, hold.deadline, hold.arrival, hold.originHref);
+        if (state === 'hold') return null;
+        if (state === 'cancelled') { vpnCompleteHeldInspect(hold); return null; }
+    } else if (hold.deadline && Date.now() > hold.deadline) {
         vpnHeldInspect = null;
         return null;
     }
-    if (hold.problemKey && typeof vpnProblemBackendHandoffEligibility === 'function') {
-        const state = vpnProblemBackendHandoffEligibility(hold.problemKey, hold.deadline);
-        if (state === 'hold') return null;
-        if (state === 'cancelled') {
-            vpnHeldInspect = null;
-            return null;
-        }
-    }
     const row = vpnFindBackendRowByTunnelId(document.getElementById('vpn-backends-tbody'), hold.tunnelId);
     if (!row) {
-        vpnAnnounceBackends(_('vpn_issue_entity_missing_backend'));
+        const heading = document.getElementById('backends');
+        if (!heading) return null;
         vpnFocusBackendsHeading();
-        vpnHeldInspect = null;
+        if (!vpnBackendFocusLanded(heading)) return null;
+        vpnAnnounceBackends(_('vpn_issue_entity_missing_backend'));
+        vpnCompleteHeldInspect(hold);
+        if (typeof window !== 'undefined' && typeof window.vpnPublishBackendsHash === 'function') window.vpnPublishBackendsHash();
         return 'inspect-missing';
     }
     const tr = vpnRevealBackendRow(row);
     const nameCell = tr ? vpnBackendFocusCell(tr) : null;
-    if (tr && nameCell) {
-        vpnScrollToTarget(nameCell);
-        vpnFocusIfFocusable(nameCell);
-        if (vpnBackendFocusLanded(nameCell)) {
-            vpnHeldInspect = null;
-            return 'inspect';
-        }
-    }
-    return null;
+    if (!tr || !nameCell) return null;
+    vpnScrollToTarget(nameCell);
+    vpnFocusIfFocusable(nameCell);
+    if (!vpnBackendFocusLanded(nameCell)) return null;
+    vpnCompleteHeldInspect(hold);
+    if (typeof window !== 'undefined' && typeof window.vpnPublishBackendsHash === 'function') window.vpnPublishBackendsHash();
+    return 'inspect';
 }
 
 // vpnApplyBackendsLanding positions the reader for a landing page.js ASKED for.
@@ -481,6 +530,8 @@ if (typeof window !== 'undefined') {
     window.vpnAnnounceBackends = vpnAnnounceBackends;
     window.vpnInventoryArrivalBegan = vpnInventoryArrivalBegan;
     window.vpnInventoryHoldInspect = vpnInventoryHoldInspect;
+    window.vpnInventoryAdoptProblemGrant = vpnInventoryAdoptProblemGrant;
+    window.vpnInventoryReadForInspect = vpnInventoryReadForInspect;
     window.vpnInventoryCancelInspect = vpnInventoryCancelInspect;
     window.vpnInventorySupersedeInspect = vpnInventoryCancelInspect;
     window.initVpnBackendsListeners = initVpnBackendsListeners;

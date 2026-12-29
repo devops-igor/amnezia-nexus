@@ -95,7 +95,7 @@ action.dispatchEvent(enter);
 await drain();
 assert(enter.defaultPrevented, 'the real action accepted Enter');
 assert(w.inventoryReads >= 1 && w.inventoryCompleted === 0, 'Inspect started a held inventory read');
-assert.strictEqual(w.location.hash, '#backends', 'the inventory owner claimed the one-shot nonce');
+assert.strictEqual(w.location.hash, '', 'the pending Inspect publishes no destination before its terminal effect');
 assert.strictEqual(announcement.textContent, '', 'the pending read itself does not announce absence');
 assert.deepStrictEqual(backendFocus, [], 'no backend cell can take focus before inventory paints');
 assert(!w.backendRow('43'), 'the tunnel has not been painted');
@@ -247,7 +247,7 @@ p95.click();
 await drain();
 assert.strictEqual(panel.hidden, false, 'the later global press opened its own detail');
 assert.strictEqual(d.activeElement.id, 'vpn-traffic-performance-title', 'and focused its own heading');
-assert.strictEqual(w.location.hash, '#backends', 'the newer acceptance does not move the URL');
+assert.strictEqual(w.location.hash, '', 'the newer acceptance publishes no destination');
 gates.forEach(gate => gate.resolve(w.backendsPayload()));
 await drain();
 assert(w.backendRow('43') && w.backendRow('43').isConnected, 'the inventory still paints its rows');
@@ -386,7 +386,8 @@ func TestVPN1166R9HistoryTraversalIsOneArrival(t *testing.T) {
 			IncludeFakeClock: true, IncludeRealTelemetry: true, IncludeNexusTable: true,
 			PreludeJS: vpn1166R9InventoryPrelude(t, status),
 		}, vpn1166R9BoundaryStart+`
-assert.strictEqual(w.location.hash, '#backends', 'the claim left the canonical fragment');
+assert.strictEqual(w.location.hash, '', 'the transfer left no destination before the terminal effect');
+w.history.replaceState(null, '', '/vpn#backends');
 w.dispatchEvent(new w.Event('popstate'));
 await drain();
 gates.forEach(gate => gate.resolve(w.backendsPayload()));

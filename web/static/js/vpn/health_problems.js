@@ -392,7 +392,10 @@ function vpnRenderProblemState(state) {
 }
 
 // ---- Active problem activation owner ----
-// One accepted press, one terminal outcome: the owner keeps one intent and the latest authoritative status rows under a monotonic token and delivers only after that token's WHOLE fresh health paint. A refused read is UNKNOWN, not removal (it revokes authority, cancels nothing); a usable read stages its exact rows at its outcome and revokes a proven-absent intent there, for good.
+// One accepted press, one terminal outcome: one current operation and the latest
+// authoritative status rows under a monotonic token; delivery waits for that token's
+// WHOLE fresh health paint. A refused read is UNKNOWN, not removal; a usable read
+// stages its exact rows at its outcome and revokes a proven-absent intent there.
 const VPN_PROBLEM_INTENT_LIFETIME_MS = 60000;
 let vpnProblemPending = null;
 let vpnProblemDelivering = null;
@@ -417,8 +420,8 @@ function vpnProblemIntentFor(row) {
     const kind = session ? 'session' : row.connectionId ? 'connection' : row.backendId ? 'backend' : 'condition';
     const id = session ? String(session) : row.connectionId ? String(row.connectionId) : row.backendId ? String(row.backendId) : '';
     const acceptedAt = Date.now();
-    return { kind: kind, id: id, semantic: vpnRowActivationKey(row), acceptedAt: acceptedAt, pressSeq: ++vpnProblemPressSeq,
-        expiresAt: acceptedAt + VPN_PROBLEM_INTENT_LIFETIME_MS, state: 'accepted' };
+    const originHref = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
+    return { kind, id, semantic: vpnRowActivationKey(row), acceptedAt, pressSeq: ++vpnProblemPressSeq, expiresAt: acceptedAt + VPN_PROBLEM_INTENT_LIFETIME_MS, state: 'accepted', originHref, arrival: 0 };
 }
 
 function vpnProblemDestinationReady(intent, row) {
@@ -459,19 +462,14 @@ function vpnProblemCommitStatusPaint(seq, status) {
     return vpnProblemActivationSettle();
 }
 
-// vpnProblemBackendHandoffEligibility answers whether a handed-off backend Inspect may still act: only the exact originating problem in the latest authoritative painted sample authorises it. Unknown or unpainted holds; removal cancels for good.
-function vpnProblemBackendHandoffEligibility(problemKey, deadline) {
+// vpnProblemPressEligibility is the ONE authority a held or transferred press asks before it may act: current unrevoked press, original deadline, live arrival and address, and a COMMITTED painted sample carrying its condition. Unknown/unpainted holds; removal, replacement, expiry, newer press or arrival cancels.
+function vpnProblemPressEligibility(seq, key, deadline, arrival, originHref) {
+    if (!seq || seq !== vpnProblemPressSeq || seq <= vpnProblemPressRevoked) return 'cancelled';
     if (deadline && Date.now() > deadline) return 'cancelled';
-    const a = vpnProblemAuthority;
-    if (a.state !== 'committed' || !a.committedMap) return 'hold';
-    return a.committedMap.has(problemKey) ? 'eligible' : 'cancelled';
-}
-// vpnProblemPressAuthorises reports whether the accepted press behind a deferred fleet landing may still act at the terminal effect: the press must be current, unexpired and unrevoked, and the latest status must be a COMMITTED painted sample that still carries its condition. Unknown/refused status or a staged sample that has not painted authorises nothing.
-function vpnProblemPressAuthorises(seq, key, deadline) {
-    if (!seq || seq !== vpnProblemPressSeq || seq <= vpnProblemPressRevoked) return false;
-    if (deadline && Date.now() > deadline) return false;
-    const a = vpnProblemAuthority;
-    return a.state === 'committed' && !!a.committedMap && a.committedMap.has(key);
+    if (arrival && typeof window !== 'undefined' && typeof window.vpnCurrentArrival === 'function' && window.vpnCurrentArrival() !== arrival) return 'cancelled';
+    if (originHref && typeof window !== 'undefined' && window.location && window.location.href !== originHref) return 'cancelled';
+    if (vpnProblemAuthority.state !== 'committed' || !vpnProblemAuthority.committedMap) return 'hold';
+    return vpnProblemAuthority.committedMap.has(key) ? 'eligible' : 'cancelled';
 }
 
 function vpnProblemActivationSettle() {
@@ -483,6 +481,8 @@ function vpnProblemActivationSettle() {
     if (a.state !== 'committed' || !a.committedMap) return false;
     const row = a.committedMap.get(intent.semantic);
     if (!row) return vpnProblemCancelIntent(intent, 'absent');
+    const eligible = vpnProblemPressEligibility(intent.pressSeq, intent.semantic, intent.expiresAt, intent.arrival, intent.originHref);
+    if (eligible !== 'eligible') return eligible === 'cancelled' ? vpnProblemCancelIntent(intent, 'superseded') : false;
     if (!vpnProblemDestinationReady(intent, row)) {
         if (typeof vpnIssueConditionLandingRequest === 'function') vpnIssueConditionLandingRequest(intent, row);
         return false;
@@ -493,6 +493,7 @@ function vpnProblemActivationSettle() {
     vpnProblemDelivering = intent;
     const outcome = vpnFocusIssueTarget(row);
     vpnProblemDelivering = null;
+    if (outcome === 'transferred') { intent.state = 'transferred'; return false; }
     if (outcome === 'landed' || outcome === 'handed-off' || outcome === true) {
         intent.state = outcome === 'handed-off' ? 'handed-off' : 'delivered';
         return true;
@@ -507,13 +508,13 @@ function vpnProblemActivateRow(row) {
     const semantic = vpnRowActivationKey(row);
     // Only a control in the CURRENT row set may be activated: a detached row is not evidence its condition is still listed.
     if (!vpnProblemRenderedRows || vpnProblemRenderedRows.get(semantic) !== row) return false;
+    // A usable outcome that already proves this condition absent refuses intake, even on a control still on screen before that paint lands.
+    const observed = vpnProblemAuthority.state === 'awaiting-paint' ? vpnProblemAuthority.stagedMap : (vpnProblemAuthority.state === 'committed' ? vpnProblemAuthority.committedMap : null);
+    if (observed && !observed.has(semantic)) return false;
     const intent = vpnProblemIntentFor(row);
+    if (typeof window !== 'undefined' && typeof window.vpnBeginProblemPressArrival === 'function') intent.arrival = window.vpnBeginProblemPressArrival();
     vpnProblemLastPress = { seq: intent.pressSeq, semantic: semantic };
     vpnProblemPending = intent;
-    // A later session/global acceptance ends any inventory handoff this document still holds: the operator moved on.
-    if (!(intent.kind === 'backend' && row.backendId) && typeof vpnInventorySupersedeInspect === 'function') {
-        vpnInventorySupersedeInspect();
-    }
     if (!vpnProblemDestinationReady(intent, row)) {
         // Without the page boot's loader nothing arrives later and an evaluated controller is not fetched again: refuse the press instead.
         if (typeof vpnMountSection !== 'function') return vpnProblemCancelIntent(intent, 'refused');
@@ -983,8 +984,7 @@ if (typeof window !== 'undefined') {
     window.vpnRowActivationKey = vpnRowActivationKey;
     window.vpnProblemStageStatusSample = vpnProblemStageStatusSample;
     window.vpnProblemCommitStatusPaint = vpnProblemCommitStatusPaint;
-    window.vpnProblemBackendHandoffEligibility = vpnProblemBackendHandoffEligibility;
-    window.vpnProblemPressAuthorises = vpnProblemPressAuthorises;
+    window.vpnProblemPressEligibility = vpnProblemPressEligibility;
     window.vpnProblemDeliveringIntent = function () { return vpnProblemDelivering; };
     window.vpnProblemArrivalBegan = vpnProblemArrivalBegan;
     window.vpnProblemCancelAll = function () { vpnProblemPressRevoked = vpnProblemPressSeq; if (vpnProblemPending) vpnProblemCancelIntent(vpnProblemPending, 'left'); };
