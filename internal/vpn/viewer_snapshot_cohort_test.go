@@ -130,7 +130,7 @@ func TestSharedViewerCohortStaysCoherentAcrossCompletedDisconnect(t *testing.T) 
 
 		// Same sample window: the seeded sessions-only observation must not be
 		// joined to the post-disconnect route inventory.
-		status, meta, _, err := svc.SharedStatus(ctx)
+		status, meta, err := svc.SharedStatus(ctx)
 		if err != nil {
 			t.Fatalf("SharedStatus in the seeded window: %v", err)
 		}
@@ -146,7 +146,7 @@ func TestSharedViewerCohortStaysCoherentAcrossCompletedDisconnect(t *testing.T) 
 		if err != nil || len(rows) != 1 {
 			t.Fatalf("SharedSessions seed = %d rows, err %v; want 1 row", len(rows), err)
 		}
-		status, meta, _, err := svc.SharedStatus(ctx)
+		status, meta, err := svc.SharedStatus(ctx)
 		if err != nil {
 			t.Fatalf("SharedStatus: %v", err)
 		}
@@ -156,7 +156,7 @@ func TestSharedViewerCohortStaysCoherentAcrossCompletedDisconnect(t *testing.T) 
 		assertPairedCohort(t, "healthy same-window status", status, 1, 1)
 		assertStatusTableParity(t, "healthy same-window control", svc, status, meta)
 
-		repeat, repeatMeta, _, err := svc.SharedStatus(ctx)
+		repeat, repeatMeta, err := svc.SharedStatus(ctx)
 		if err != nil {
 			t.Fatalf("repeated SharedStatus: %v", err)
 		}
@@ -170,7 +170,7 @@ func TestSharedViewerCohortStaysCoherentAcrossCompletedDisconnect(t *testing.T) 
 		svc, _ := newViewerCohortFixture(t)
 		ctx := t.Context()
 
-		status, meta, _, err := svc.SharedStatus(ctx)
+		status, meta, err := svc.SharedStatus(ctx)
 		if err != nil {
 			t.Fatalf("SharedStatus before disconnect: %v", err)
 		}
@@ -192,7 +192,7 @@ func TestSharedViewerCohortStaysCoherentAcrossCompletedDisconnect(t *testing.T) 
 		}
 		assertPairedCohort(t, "direct status after disconnect", directAfter, 0, 0)
 
-		statusAfter, metaAfter, _, err := svc.SharedStatus(ctx)
+		statusAfter, metaAfter, err := svc.SharedStatus(ctx)
 		if err != nil {
 			t.Fatalf("SharedStatus after disconnect: %v", err)
 		}
@@ -213,7 +213,7 @@ func TestSharedViewerCohortStaysCoherentAcrossCompletedDisconnect(t *testing.T) 
 		}
 
 		clock.Advance(viewerSampleWindow + time.Millisecond)
-		status, meta, _, err := svc.SharedStatus(ctx)
+		status, meta, err := svc.SharedStatus(ctx)
 		if err != nil {
 			t.Fatalf("SharedStatus in the next window: %v", err)
 		}
@@ -252,7 +252,7 @@ func TestSharedViewerCohortStaysCoherentAcrossCompletedDisconnect(t *testing.T) 
 			admitted.PeerPublicKey, admitted.AssignedIP, 1,
 			forwarder.NewReturnPath(func(_, _ string, p []byte) (int, error) { return len(p), nil }))
 
-		status, meta, _, err := svc.SharedStatus(ctx)
+		status, meta, err := svc.SharedStatus(ctx)
 		if err != nil {
 			t.Fatalf("SharedStatus after admission: %v", err)
 		}

@@ -23,24 +23,20 @@ import (
 
 // VPNStatusHandler returns operational metrics for the VPN subsystem.
 //
-// The shared status sample carries a route-pressure observation that is
-// consuming: InspectRoutes advanced the forwarder baseline to produce it. The
-// observation is acknowledged only after the full response body reached a
-// still-viable request, so a canceled request or a failed write keeps it
-// pending for the next viewer instead of dropping an incident nobody received.
+// Route pressure is projected from the forwarder-owned replay window during
+// the status observation; no response outcome retires it. A failed or short
+// write is logged and returns without changing the shared snapshot for later
+// viewers.
 func (h *Handlers) VPNStatusHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	var status *vpn.Status
 	var meta vpn.ViewerSampleMeta
-	var delivery vpn.ViewerStatusDelivery
 	var err error
 
 	if h.vpnSvc != nil {
-		status, meta, delivery, err = h.vpnSvc.SharedStatus(ctx)
+		status, meta, err = h.vpnSvc.SharedStatus(r.Context())
 	}
 
 	if err != nil || status == nil {
-		delivery = vpn.ViewerStatusDelivery{}
 		status = &vpn.Status{
 			SchemaVersion:      vpn.VPNStatusSchemaVersion,
 			ConfiguredEngine:   vpn.ClientAWGEngineUpstream,
@@ -63,22 +59,15 @@ func (h *Handlers) VPNStatusHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if writeErr := writeJSONResponse(w, http.StatusOK, status); writeErr != nil {
-		// The response never reached the viewer: retain the pending observation.
 		// #nosec G706 -- internal server audit log; error carries no request payload.
 		log.Printf("[vpn/handlers] failed to write status response: %v", writeErr)
-		return
-	}
-	// A request canceled after admission is not a delivered response even if
-	// the bytes reached a buffer; retain the observation for a viable reader.
-	if ctx.Err() == nil {
-		delivery.Acknowledge()
 	}
 }
 
 // writeJSONResponse encodes data before touching the response and reports
-// whether the whole encoded body reached the client. Encoding first keeps a
-// marshal failure from producing a partial success response, and the caller
-// acknowledges a shared observation only when this returns nil.
+// whether the whole encoded body reached the writer. Encoding first keeps a
+// marshal failure from producing a partial success response; a short write is
+// reported as io.ErrShortWrite.
 func writeJSONResponse(w http.ResponseWriter, statusCode int, data any) error {
 	var body bytes.Buffer
 	if err := json.NewEncoder(&body).Encode(data); err != nil {

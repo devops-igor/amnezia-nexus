@@ -105,7 +105,7 @@ func (f *Forwarder) AllRouteQueueStats() map[string]RouteQueueStats {
 	f.aggregateQueueMu.Unlock()
 	f.mu.RUnlock()
 
-	now := time.Now()
+	now := f.nowTime()
 	stats := make(map[string]RouteQueueStats, len(raw))
 	for _, item := range raw {
 		p95 := item.latencies.p95()

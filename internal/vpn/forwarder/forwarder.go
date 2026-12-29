@@ -206,6 +206,9 @@ type Forwarder struct {
 	// sessionRoute.sessionID, never inferred from this counter.
 	peerRegs    map[string]uint64 // peerKey -> registrations seen
 	stopTimeout time.Duration
+	// clockFn is nil in production (time.Now); tests install one logical clock
+	// shared with the viewer sample cache.
+	clockFn func() time.Time
 
 	// Policy-based routing and direct egress:
 	pbrEnabled    atomic.Bool

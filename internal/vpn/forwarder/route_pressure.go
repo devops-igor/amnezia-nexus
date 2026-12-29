@@ -18,6 +18,28 @@ import (
 // previous delta is returned unchanged, so both reads of one collection agree.
 const routePressureSampleInterval = 200 * time.Millisecond
 
+// routePressureReplayHorizon bounds how long an accepted window stays visible
+// to the protected admin status observation (build + poll + cache + retry budget).
+const routePressureReplayHorizon = 25 * time.Second
+
+// routePressureReplaySlots bounds retained windows per route: ceil(25s/200ms)+1.
+const routePressureReplaySlots = int(routePressureReplayHorizon/routePressureSampleInterval) + 1
+
+// SetClockForTest installs a logical clock shared with viewer freshness (test-only; nil is time.Now).
+func (f *Forwarder) SetClockForTest(now func() time.Time) {
+	if f == nil {
+		return
+	}
+	f.clockFn = now
+}
+
+func (f *Forwarder) nowTime() time.Time {
+	if f.clockFn != nil {
+		return f.clockFn()
+	}
+	return time.Now()
+}
+
 // routePressureWindow tracks RECENT change in one route's lifetime failure
 // counters, so current pressure can be distinguished from history.
 //
@@ -43,11 +65,20 @@ type routePressureWindow struct {
 	stallsDelta  uint64
 	dropRatePPS  float64
 	elapsedSec   float64
-	// seq counts accepted samples so a caller that defers delivery of an
-	// observation can tell a repeat of a window it already folded from a
-	// window it has never seen. A repeat inside the sampling floor keeps the
-	// previous value; every accepted (or priming) sample advances it.
+	// seq advances per accepted sample; floor repeats keep it and never insert.
 	seq uint64
+	// recent retains accepted nonzero windows for status replay (lazy, mu-guarded).
+	recent []recentPressureWindow
+}
+
+// recentPressureWindow is one accepted nonzero window retained until its horizon.
+type recentPressureWindow struct {
+	sampleSeq  uint64
+	acceptedAt time.Time
+	elapsedSec float64
+	drops      uint64
+	errors     uint64
+	stalls     uint64
 }
 
 // pressureSnapshot is one route's recent-change view of its lifetime counters.
@@ -76,15 +107,25 @@ func (w *routePressureWindow) sample(now time.Time, drops, writeErrors, writeSta
 	return snap
 }
 
-// sampleWithSeq is sample plus the sequence number of the accepted sample the
-// returned deltas belong to: a floor repeat returns the previous sequence
-// unchanged (the same observation again), a new accepted sample advances it.
-// Callers that hold an observation until delivery use the sequence to tell
-// "the same window reported twice" from "a window not yet reported".
+// sampleWithSeq is sample plus the accepted sample's sequence number.
 func (w *routePressureWindow) sampleWithSeq(now time.Time, drops, writeErrors, writeStalls uint64) (pressureSnapshot, uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	snap := w.sampleLocked(now, drops, writeErrors, writeStalls)
+	return snap, w.seq
+}
 
+// sampleWithReplay samples and returns the projected retained-window snapshot,
+// recording the accepted window in the same critical section.
+func (w *routePressureWindow) sampleWithReplay(now time.Time, drops, writeErrors, writeStalls uint64) (pressureSnapshot, uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sampleLocked(now, drops, writeErrors, writeStalls)
+	return w.replayLocked(now), w.seq
+}
+
+// sampleLocked records the counters and returns the delta since the last sample; caller holds w.mu.
+func (w *routePressureWindow) sampleLocked(now time.Time, drops, writeErrors, writeStalls uint64) pressureSnapshot {
 	if !w.primed {
 		w.primed = true
 		w.lastDrops, w.lastErrors, w.lastStalls = drops, writeErrors, writeStalls
@@ -92,7 +133,7 @@ func (w *routePressureWindow) sampleWithSeq(now time.Time, drops, writeErrors, w
 		w.dropsDelta, w.errorsDelta, w.stallsDelta = 0, 0, 0
 		w.dropRatePPS, w.elapsedSec = 0, 0
 		w.seq++
-		return pressureSnapshot{}, w.seq
+		return pressureSnapshot{}
 	}
 
 	if now.Sub(w.lastSampleAt) < routePressureSampleInterval {
@@ -102,7 +143,7 @@ func (w *routePressureWindow) sampleWithSeq(now time.Time, drops, writeErrors, w
 			WriteStallsRecent:    w.stallsDelta,
 			DropRatePPS:          w.dropRatePPS,
 			ElapsedSec:           w.elapsedSec,
-		}, w.seq
+		}
 	}
 
 	elapsedSec := now.Sub(w.lastSampleAt).Seconds()
@@ -131,6 +172,7 @@ func (w *routePressureWindow) sampleWithSeq(now time.Time, drops, writeErrors, w
 	w.dropRatePPS = dropRate
 	w.elapsedSec = elapsedSec
 	w.seq++
+	w.recordRecentLocked(now, w.seq, elapsedSec, w.dropsDelta, w.errorsDelta, w.stallsDelta)
 
 	return pressureSnapshot{
 		QueueFullDropsRecent: w.dropsDelta,
@@ -138,5 +180,64 @@ func (w *routePressureWindow) sampleWithSeq(now time.Time, drops, writeErrors, w
 		WriteStallsRecent:    w.stallsDelta,
 		DropRatePPS:          dropRate,
 		ElapsedSec:           elapsedSec,
-	}, w.seq
+	}
+}
+
+// recordRecentLocked retains one accepted nonzero window; priming and floor
+// repeats never call it. Caller holds w.mu.
+func (w *routePressureWindow) recordRecentLocked(now time.Time, seq uint64, elapsedSec float64, drops, errors, stalls uint64) {
+	if drops == 0 && errors == 0 && stalls == 0 {
+		return
+	}
+	w.pruneRecentLocked(now)
+	if len(w.recent) >= routePressureReplaySlots {
+		copy(w.recent, w.recent[1:])
+		w.recent = w.recent[:len(w.recent)-1]
+	}
+	w.recent = append(w.recent, recentPressureWindow{seq, now, elapsedSec, drops, errors, stalls})
+}
+
+// pruneRecentLocked drops windows with acceptedAt <= asOf - horizon. Caller holds w.mu.
+func (w *routePressureWindow) pruneRecentLocked(asOf time.Time) {
+	cutoff := asOf.Add(-routePressureReplayHorizon)
+	kept := w.recent[:0]
+	for _, rec := range w.recent {
+		if rec.acceptedAt.After(cutoff) {
+			kept = append(kept, rec)
+		}
+	}
+	w.recent = kept
+}
+
+// replayLocked sums visible retained windows (cutoff < acceptedAt <= asOf) once;
+// drop rate spans oldest contributing interval start to latest acceptedAt.
+func (w *routePressureWindow) replayLocked(asOf time.Time) pressureSnapshot {
+	cutoff := asOf.Add(-routePressureReplayHorizon)
+	w.pruneRecentLocked(asOf)
+	var out pressureSnapshot
+	var start, end time.Time
+	for _, rec := range w.recent {
+		if !rec.acceptedAt.After(cutoff) || rec.acceptedAt.After(asOf) {
+			continue
+		}
+		out.QueueFullDropsRecent += rec.drops
+		out.WriteErrorsRecent += rec.errors
+		out.WriteStallsRecent += rec.stalls
+		windowStart := rec.acceptedAt.Add(-time.Duration(rec.elapsedSec * float64(time.Second)))
+		if start.IsZero() || windowStart.Before(start) {
+			start = windowStart
+		}
+		if rec.acceptedAt.After(end) {
+			end = rec.acceptedAt
+		}
+	}
+	if !start.IsZero() {
+		if elapsed := end.Sub(start).Seconds(); elapsed > 0 {
+			out.ElapsedSec = elapsed
+			if out.QueueFullDropsRecent > 0 {
+				out.DropRatePPS = float64(out.QueueFullDropsRecent) / elapsed
+			}
+		}
+	}
+	return out
 }

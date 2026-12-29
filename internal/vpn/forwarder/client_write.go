@@ -341,7 +341,7 @@ func (f *Forwarder) routeQueueStatsLocked(route *sessionRoute) RouteQueueStats {
 	// Sample the per-route recency window AFTER the in-flight stall adjustment
 	// above, so a write that is stalled RIGHT NOW shows up as recent pressure
 	// and not only as a lifetime total (issue #424 round 6, finding 3).
-	recent := route.pressure.sample(time.Now(), route.queueFullDrops.Load(), writes.Errors, writes.Stalls)
+	recent := route.pressure.sample(f.nowTime(), route.queueFullDrops.Load(), writes.Errors, writes.Stalls)
 	return RouteQueueStats{
 		Occupancy:          len(route.clientQueue),
 		Capacity:           cap(route.clientQueue),

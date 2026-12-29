@@ -43,7 +43,7 @@ func BenchmarkViewerSampleStatusShared(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, _, _, err := svc.SharedStatus(ctx); err != nil {
+		if _, _, err := svc.SharedStatus(ctx); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -156,7 +156,7 @@ func BenchmarkViewerSampleStatusP95Shared(b *testing.B) {
 	b.ReportAllocs()
 	before, _ := svc.ViewerSampleBuildCountsForTest()
 	runViewerP95Benchmark(b, 8, func(ctx context.Context) error {
-		_, _, _, err := svc.SharedStatus(ctx)
+		_, _, err := svc.SharedStatus(ctx)
 		return err
 	})
 	after, _ := svc.ViewerSampleBuildCountsForTest()

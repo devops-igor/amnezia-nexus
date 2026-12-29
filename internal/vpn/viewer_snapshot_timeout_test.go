@@ -45,7 +45,7 @@ func TestSharedViewerInitialAcquisitionHonorsRequestTimeout(t *testing.T) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		st, meta, _, err := svc.SharedStatus(ctx)
+		st, meta, err := svc.SharedStatus(ctx)
 		done <- outcome{st, meta, err}
 	}()
 
@@ -67,7 +67,7 @@ func TestSharedViewerInitialAcquisitionHonorsRequestTimeout(t *testing.T) {
 	unlock()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		st, meta, _, err := svc.SharedStatus(ctx)
+		st, meta, err := svc.SharedStatus(ctx)
 		if err == nil {
 			if st == nil || meta.Version == 0 {
 				t.Fatalf("published sample after slow first capture is missing: status=%v meta=%+v", st, meta)
@@ -108,7 +108,7 @@ func TestSharedViewerInitialAcquisitionHonorsEarlierRequestDeadline(t *testing.T
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, _, _, err := svc.SharedStatus(reqCtx)
+		_, _, err := svc.SharedStatus(reqCtx)
 		done <- err
 	}()
 

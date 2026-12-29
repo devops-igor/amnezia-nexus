@@ -115,7 +115,7 @@ func TestSharedStatusSlowEndpointDiscoveryKeepsKnownListenerAndForwarder(t *test
 	defer release()
 
 	start := time.Now()
-	status, meta, _, err := svc.SharedStatus(t.Context())
+	status, meta, err := svc.SharedStatus(t.Context())
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("SharedStatus under slow optional discovery: %v", err)
@@ -178,7 +178,7 @@ func TestSharedStatusSlowEndpointDiscoveryKeepsKnownListenerAndForwarder(t *test
 	// Warm shared control: the next window observes the resolved endpoint while
 	// keeping the local state available.
 	clock.Advance(viewerSampleWindow + time.Second)
-	warm, warmMeta, _, err := svc.SharedStatus(t.Context())
+	warm, warmMeta, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("warm SharedStatus: %v", err)
 	}
@@ -204,7 +204,7 @@ func TestSharedStatusResolvedDiscoveryFailureKeepsKnownStateWithFallback(t *test
 
 	// First bounded sample admits discovery; it reports no endpoint yet while
 	// the answer is unknown.
-	first, _, _, err := svc.SharedStatus(t.Context())
+	first, _, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("cold SharedStatus: %v", err)
 	}
@@ -220,7 +220,7 @@ func TestSharedStatusResolvedDiscoveryFailureKeepsKnownStateWithFallback(t *test
 	// Once detection concluded failure, the next window reports the documented
 	// loopback fallback rather than an invented address, still with local state.
 	clock.Advance(viewerSampleWindow + time.Second)
-	warm, _, _, err := svc.SharedStatus(t.Context())
+	warm, _, err := svc.SharedStatus(t.Context())
 	if err != nil {
 		t.Fatalf("warm SharedStatus after failed discovery: %v", err)
 	}
@@ -260,7 +260,7 @@ func TestSharedStatusConfiguredAndEnvEndpointPrecedenceStayImmediate(t *testing.
 			})
 			_, _, calls := holdPortalHostDetector(t, "203.0.113.7")
 
-			status, _, _, err := svc.SharedStatus(t.Context())
+			status, _, err := svc.SharedStatus(t.Context())
 			if err != nil {
 				t.Fatalf("SharedStatus with explicit endpoint: %v", err)
 			}

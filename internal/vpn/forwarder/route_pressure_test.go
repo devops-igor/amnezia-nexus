@@ -66,6 +66,50 @@ func TestRoutePressureWindowCalculatesDropRateFromElapsedTime(t *testing.T) {
 	}
 }
 
+func TestRoutePressureWindowReplayRingBoundAndHorizon(t *testing.T) {
+	if routePressureReplaySlots != 126 {
+		t.Fatalf("replay slots = %d, want 126", routePressureReplaySlots)
+	}
+	base := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	var w routePressureWindow
+	w.sampleWithReplay(base, 10, 0, 0)
+	w.sampleWithReplay(base.Add(time.Second), 10, 0, 0)
+	if len(w.recent) != 0 {
+		t.Fatalf("priming/quiet windows inserted %d replay records", len(w.recent))
+	}
+	check := func(at time.Time, drops, want uint64) {
+		t.Helper()
+		replay, _ := w.sampleWithReplay(at, drops, 0, 0)
+		if replay.QueueFullDropsRecent != want {
+			t.Fatalf("at %s replay drops = %d, want %d (replay=%+v)", at.Sub(base), replay.QueueFullDropsRecent, want, replay)
+		}
+	}
+	check(base.Add(2*time.Second), 13, 3) // nonzero accepted window
+	if len(w.recent) != 1 {
+		t.Fatalf("retained = %d, want 1", len(w.recent))
+	}
+	check(base.Add(2*time.Second+100*time.Millisecond), 14, 3) // floor repeat
+	check(base.Add(3*time.Second), 15, 5)                      // second nonzero window
+	check(base.Add(2500*time.Millisecond), 15, 3)              // delayed older capture excludes newer
+	if len(w.recent) != 2 {
+		t.Fatalf("retained = %d, want 2", len(w.recent))
+	}
+	replay, _ := w.sampleWithReplay(base.Add(27*time.Second), 15, 0, 0)
+	if replay.QueueFullDropsRecent != 2 || replay.ElapsedSec != 1 || len(w.recent) != 1 {
+		t.Fatalf("after first expiry replay=%+v retained=%d, want 2/1s/1", replay, len(w.recent))
+	}
+	var bounded routePressureWindow
+	bounded.mu.Lock()
+	for i := 0; i < routePressureReplaySlots+20; i++ {
+		bounded.recordRecentLocked(base.Add(time.Duration(i)*time.Millisecond), uint64(i+1), 1, 1, 0, 0)
+	}
+	got, firstSeq := len(bounded.recent), bounded.recent[0].sampleSeq
+	bounded.mu.Unlock()
+	if got != routePressureReplaySlots || firstSeq != 21 {
+		t.Fatalf("bounded ring len/oldest = %d/%d, want %d/21", got, firstSeq, routePressureReplaySlots)
+	}
+}
+
 func TestInspectRoutesPopulatesQueueFullDropRatePPS(t *testing.T) {
 	f, err := NewForwarderWithLimits(nil, "10.100.0.0/16", 10, 100)
 	if err != nil {

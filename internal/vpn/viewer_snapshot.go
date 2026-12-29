@@ -95,11 +95,6 @@ type viewerSample struct {
 	expiresAt  time.Time
 	seed       viewerSampleSeed
 
-	// statusPendingID is the undelivered route-pressure observation id this
-	// sample's status part folded in. Delivering that status clears the
-	// pending observation; abandoning the sample keeps it for the next build.
-	statusPendingID uint64
-
 	status   viewerSamplePart[*Status]
 	sessions viewerSamplePart[[]models.EnrichedVPNSession]
 }
@@ -132,15 +127,6 @@ type viewerSampleCache struct {
 	sample   *viewerSample
 	creating *viewerSampleCreation
 	seq      uint64
-
-	// routePressureMu guards the undelivered route-pressure carry-over. It is
-	// separate from mu so a status build can hold it across InspectRoutes
-	// (Service.mu -> forwarder locks) without blocking sample lookup. Lock
-	// order: routePressureMu -> Service.mu -> forwarder locks. No path holds
-	// Service.mu or mu while taking routePressureMu.
-	routePressureMu sync.Mutex
-	pendingRoutes   *viewerPendingRoutePressure
-	pendingSeq      uint64
 
 	now            func() time.Time
 	window         time.Duration
@@ -195,9 +181,6 @@ func (s *Service) ConfigureViewerSamplesForTest(c ViewerSampleTestControls) {
 	cache.epoch++
 	cache.sample = nil
 	cache.creating = nil
-	cache.routePressureMu.Lock()
-	cache.pendingRoutes = nil
-	cache.routePressureMu.Unlock()
 	cache.now = c.Now
 	cache.window = c.Window
 	cache.requestTimeout = c.RequestTimeout
@@ -284,8 +267,8 @@ func (s *Service) invalidateViewerSamples() {
 // captureViewerSampleSeed snapshots the lifecycle/session inputs shared by the
 // status and sessions parts of one sample. Route pressure is deliberately NOT
 // observed here: InspectRoutes advances the forwarder's per-route recency
-// baseline, so sampling it while creating a sessions-only sample would consume
-// a just-drained route's delta before any status response could report it.
+// baseline, so sampling it while creating a sessions-only sample would sample
+// a just-drained route's window before the status builder observes it.
 // The status builder observes routes itself, once per status response.
 func (s *Service) captureViewerSampleSeed() viewerSampleSeed {
 	s.mu.RLock()
@@ -339,7 +322,8 @@ func (s *Service) observeViewerStatus(expected *viewerSampleSeed) (viewerSampleS
 	}
 	var routes []forwarder.RouteInfo
 	if inputs.forwarder != nil {
-		routes = inputs.forwarder.InspectRoutes()
+		// Protected admin status projection of the forwarder-owned replay window.
+		routes = inputs.forwarder.InspectRoutesForStatus()
 	}
 	return seed, routes, true
 }
@@ -425,7 +409,7 @@ func (s *Service) buildStatusSample(
 // version carrying the observed cohort and the requester retries against it —
 // never serving the old session count/table beside the new route inventory.
 func (s *Service) buildSharedStatusSample(ctx context.Context, sample *viewerSample) (*Status, error) {
-	seed, routes, coherent := s.observeSharedStatusRoutes(sample)
+	seed, routes, coherent := s.observeViewerStatus(&sample.seed)
 	if !coherent {
 		s.replaceStaleViewerSample(sample, seed)
 		return nil, errViewerSampleSuperseded
@@ -444,29 +428,22 @@ func (s *Service) buildSessionsSample(ctx context.Context, seed viewerSampleSeed
 }
 
 // SharedStatus returns the shared versioned status sample for the calling
-// viewer plus the delivery handle for the route-pressure observation it
-// carries. The returned Status is shared and must be treated as read-only.
+// viewer. The returned Status is shared and must be treated as read-only.
 //
-// The route-pressure observation is not acknowledged here. The caller must
-// acknowledge the delivery handle only after the response reaches a viable
-// viewer, so a canceled request or a failed write never discards an
-// observation nobody received (see ViewerStatusDelivery).
-func (s *Service) SharedStatus(ctx context.Context) (*Status, ViewerSampleMeta, ViewerStatusDelivery, error) {
+// Route pressure comes from the forwarder-owned replay window, projected on
+// the status observation; no response outcome acknowledges or retires it.
+func (s *Service) SharedStatus(ctx context.Context) (*Status, ViewerSampleMeta, error) {
 	if s == nil {
-		return nil, ViewerSampleMeta{}, ViewerStatusDelivery{}, errors.New("vpn service not initialized")
+		return nil, ViewerSampleMeta{}, errors.New("vpn service not initialized")
 	}
 	if s.viewerSampleSharingDisabled() {
 		seed, routes, _ := s.observeViewerStatus(nil)
 		status, err := s.buildStatusSample(ctx, seed, routes, resolveKnownClientEndpoint)
-		return status, ViewerSampleMeta{Generation: uint64(seed.generation)}, ViewerStatusDelivery{}, err
+		return status, ViewerSampleMeta{Generation: uint64(seed.generation)}, err
 	}
-	status, meta, sample, err := fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) (*Status, error) {
+	return fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) (*Status, error) {
 		return sample.getStatus(reqCtx, s)
 	})
-	if err != nil {
-		return status, meta, ViewerStatusDelivery{}, err
-	}
-	return status, meta, ViewerStatusDelivery{svc: s, sample: sample}, nil
 }
 
 // SharedSessions returns the shared versioned live-session enrichment for the
@@ -480,21 +457,17 @@ func (s *Service) SharedSessions(ctx context.Context) ([]models.EnrichedVPNSessi
 		sessions, err := s.buildSessionsSample(ctx, seed)
 		return sessions, ViewerSampleMeta{Generation: uint64(seed.generation)}, err
 	}
-	rows, meta, _, err := fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) ([]models.EnrichedVPNSession, error) {
+	return fetchSharedViewerSample(s, ctx, func(reqCtx context.Context, sample *viewerSample) ([]models.EnrichedVPNSession, error) {
 		return sample.getSessions(reqCtx, s)
 	})
-	return rows, meta, err
 }
 
-// fetchSharedViewerSample resolves the shared sample a request reads and
-// returns it alongside the sample that served it. Delivery acknowledgment is
-// deliberately NOT performed here: the pending route-pressure observation is
-// cleared only at the caller's response boundary after the write succeeds.
+// fetchSharedViewerSample resolves the shared sample a request reads.
 func fetchSharedViewerSample[T any](
 	s *Service,
 	ctx context.Context,
 	get func(context.Context, *viewerSample) (T, error),
-) (T, ViewerSampleMeta, *viewerSample, error) {
+) (T, ViewerSampleMeta, error) {
 	var zero T
 	reqCtx, cancel := s.viewerSampleRequestContext(ctx)
 	defer cancel()
@@ -505,22 +478,22 @@ func fetchSharedViewerSample[T any](
 			if errors.Is(err, errViewerSampleSuperseded) && reqCtx.Err() == nil {
 				continue
 			}
-			return zero, ViewerSampleMeta{}, nil, err
+			return zero, ViewerSampleMeta{}, err
 		}
 		value, err := get(reqCtx, sample)
 		meta := s.viewerSampleMeta(sample)
 		lastMeta = meta
 		if s.viewerSampleCurrent(sample) {
 			if err != nil {
-				return zero, meta, nil, err
+				return zero, meta, err
 			}
-			return value, meta, sample, nil
+			return value, meta, nil
 		}
 		if reqCtx.Err() != nil {
-			return zero, meta, nil, reqCtx.Err()
+			return zero, meta, reqCtx.Err()
 		}
 	}
-	return zero, lastMeta, nil, errViewerSampleSuperseded
+	return zero, lastMeta, errViewerSampleSuperseded
 }
 
 func (s *Service) acquireViewerSample(ctx context.Context) (*viewerSample, error) {
@@ -754,9 +727,9 @@ func awaitViewerSamplePart[T any](ctx context.Context, flight *viewerSamplePartF
 // assembly boundary. Both callers pass ONE coherent observation captured under
 // Service.mu (session membership together with the forwarder route inventory),
 // so the status count, routing diagnostics and route pressure all describe the
-// same instant: route pressure is a status-owned consuming observation, and a
-// sessions-only sample must never advance the recency baseline a later status
-// response needs.
+// same instant: route pressure is projected once from the forwarder replay
+// window, and a sessions-only sample never advances the sampling baseline a
+// later status response needs.
 func (s *Service) buildStatusFromSeedWithRoutes(
 	ctx context.Context,
 	seed viewerSampleSeed,

@@ -440,18 +440,24 @@ type RouteInfo struct {
 	Traffic           TrafficSnapshot `json:"traffic"`
 	HasPressure       bool            `json:"has_pressure"`
 
-	// PressureSampleSeq identifies the route-pressure sample window
-	// Stats.QueueFullDropsRecent and the other *Recent fields report: a read
-	// inside the sampling floor repeats the previous window and returns the
-	// same sequence. PressureElapsedSec is that window's length. Both are
-	// out-of-band metadata for callers that hold an observation across
-	// delivery; they are never serialized.
+	// PressureSampleSeq is the reported sample window; PressureElapsedSec is its
+	// length (the projected replay span on the status observation). Not serialized.
 	PressureSampleSeq  uint64  `json:"-"`
 	PressureElapsedSec float64 `json:"-"`
 }
 
-// InspectRoutes returns a point-in-time inventory of all currently registered routes.
+// InspectRoutes returns the current route inventory's latest pressure window.
 func (f *Forwarder) InspectRoutes() []RouteInfo {
+	return f.inspectRoutes(false)
+}
+
+// InspectRoutesForStatus projects retained replay windows for the protected
+// admin status observation; InspectRoutes keeps legacy single-window semantics.
+func (f *Forwarder) InspectRoutesForStatus() []RouteInfo {
+	return f.inspectRoutes(true)
+}
+
+func (f *Forwarder) inspectRoutes(projectReplay bool) []RouteInfo {
 	type rawRoute struct {
 		peerKey          string
 		assignedIP       string
@@ -512,11 +518,17 @@ func (f *Forwarder) InspectRoutes() []RouteInfo {
 	f.aggregateQueueMu.Unlock()
 	f.mu.RUnlock()
 
-	now := time.Now()
+	now := f.nowTime()
 	routes := make([]RouteInfo, 0, len(raw))
 	for _, item := range raw {
 		p95 := item.latencies.p95()
-		recent, pressureSeq := item.route.pressure.sampleWithSeq(now, item.queueFullDrops, item.writes.Errors, item.writes.Stalls)
+		var recent pressureSnapshot
+		var pressureSeq uint64
+		if projectReplay {
+			recent, pressureSeq = item.route.pressure.sampleWithReplay(now, item.queueFullDrops, item.writes.Errors, item.writes.Stalls)
+		} else {
+			recent, pressureSeq = item.route.pressure.sampleWithSeq(now, item.queueFullDrops, item.writes.Errors, item.writes.Stalls)
+		}
 		stats := RouteQueueStats{
 			Occupancy:            item.occupancy,
 			Capacity:             item.capacity,
