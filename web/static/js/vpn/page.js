@@ -330,7 +330,12 @@
                 return false;
             }
             mounted[section] = true;
-            return section === 'backends' ? vpnStartBackends() : vpnStartDiagnostics();
+            var started = section === 'backends' ? vpnStartBackends() : vpnStartDiagnostics();
+            // The controllers (and, for diagnostics, its sessions stream) have just
+            // become available: the Active problems activation owner settles any
+            // accepted intent that was waiting for this destination.
+            if (typeof vpnProblemActivationSettle === 'function') vpnProblemActivationSettle();
+            return started;
         });
         mounting[section] = activation;
         return activation;
@@ -641,6 +646,12 @@
                 ? event.target.closest('[data-action]')
                 : null;
             if (!control) return;
+            // Active problems carry their activation in the health-problems owner
+            // by stable issue identity, and the owner asks for this section's
+            // controllers itself. Replaying the pressed node here would queue a
+            // second activation - one the owner already survives across refresh.
+            var actionName = control.getAttribute ? control.getAttribute('data-action') : null;
+            if (actionName === 'vpn-issue-inspect') return;
             var surface = control.closest ? control.closest('[data-vpn-section]') : null;
             if (!surface || typeof surface.getAttribute !== 'function') return;
             var section = surface.getAttribute('data-vpn-section');

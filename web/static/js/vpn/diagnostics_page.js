@@ -15,6 +15,13 @@
 
 let vpnShowAllRoutes = false;
 
+// vpnSessionsReadState records what the sessions READ has answered, separately
+// from the payload it caches. A row missing from the last payload means a
+// session is genuinely absent only after a successful read: a read still in
+// flight or one that was refused cannot say that. 'idle' is a controller-only
+// host whose page never started a sessions stream.
+var vpnSessionsReadState = 'idle';
+
 function vpnToggleShowAllRoutes() {
     vpnShowAllRoutes = !vpnShowAllRoutes;
     const btn = document.getElementById('vpn-routes-toggle-all-btn');
@@ -31,14 +38,18 @@ function vpnToggleShowAllRoutes() {
 // The payload is cached, not rendered here, so the renderer that runs after it sees
 // the same rows whichever order the boot's reads complete in.
 async function vpnLoadSessions() {
+    vpnSessionsReadState = 'pending';
     try {
         const sessionsData = await API.get('/api/vpn/sessions');
         vpnLastSessions = sessionsData;
         vpnSessionsStale = false;
+        vpnSessionsReadState = 'ok';
     } catch (_) {
         // Failure: keep showing the LAST successful payload and flag the table as
-        // stale instead of faking an empty list.
+        // stale instead of faking an empty list. The read state stays failed so a
+        // refused read is never mistaken for a session being gone.
         vpnSessionsStale = true;
+        vpnSessionsReadState = 'failed';
     }
     return vpnLastSessions;
 }
@@ -50,6 +61,7 @@ function vpnRenderSessionsFromCache() {
     if (typeof renderSessions !== 'function') return false;
     if (vpnLastSessions && Array.isArray(vpnLastSessions.sessions)) {
         renderSessions(vpnLastSessions.sessions);
+        if (typeof vpnProblemActivationSettle === 'function') vpnProblemActivationSettle();
         return true;
     }
     if (typeof vpnRenderSessionsUnavailable === 'function') {
@@ -57,6 +69,7 @@ function vpnRenderSessionsFromCache() {
         // must not leave the table on its loading row.
         vpnRenderSessionsUnavailable();
     }
+    if (typeof vpnProblemActivationSettle === 'function') vpnProblemActivationSettle();
     return false;
 }
 
@@ -440,3 +453,8 @@ if (typeof window !== 'undefined') {
 // requests a module, so the answer is recorded by the module itself rather than
 // by the loader that hopes it arrived.
 if (typeof vpnMarkModule === 'function') vpnMarkModule('diagnostics_page');
+// The controller is now available: an activation accepted while it was loading
+// settles from here, on a microtask so this module finishes evaluating first.
+if (typeof vpnProblemActivationSettle === 'function' && typeof Promise === 'function') {
+    Promise.resolve().then(function () { vpnProblemActivationSettle(); });
+}

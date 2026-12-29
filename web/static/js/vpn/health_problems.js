@@ -364,6 +364,91 @@ function vpnRenderProblemState(state) {
     if (jumpElem) jumpElem.hidden = state !== 'present';
 }
 
+// ---- Active problem activation owner ----
+//
+// One owner carries the operator's accepted activation from the problem row to
+// the detail that answers it. The intent is recorded by STABLE IDENTITY (the
+// issue key plus its destination kind and entity id), never by the pressed
+// button: the ordinary status tick rebuilds the whole list with fresh nodes
+// while the same issue stays active, so a node-scoped continuation would act on
+// a detached button or drop silently.
+//
+// Delivery waits for the chosen destination's real prerequisites - the deferred
+// diagnostics controller, and for session/connection targets the sessions
+// controller plus a settled sessions read - then settles ONCE through the
+// existing reveal function. A target that vanished or changed identity is
+// dropped without activating anything.
+let vpnProblemActivationRows = new Map();
+let vpnProblemActivationPending = null;
+
+function vpnProblemIntentFor(row) {
+    const kind = row.sessionId ? 'session' : row.connectionId ? 'connection'
+        : row.backendId ? 'backend' : 'condition';
+    const id = kind === 'session' ? String(row.sessionId)
+        : kind === 'connection' ? String(row.connectionId)
+        : kind === 'backend' ? String(row.backendId) : '';
+    return { kind: kind, id: id, origin: String(row.key || ''), state: 'accepted' };
+}
+
+function vpnProblemIntentKey(intent) {
+    return intent.origin + '\u0000' + intent.kind + '\u0000' + intent.id;
+}
+
+function vpnProblemDestinationReady(intent) {
+    if (typeof vpnFocusIssueTarget !== 'function') return false;
+    if (intent.kind !== 'session' && intent.kind !== 'connection') return true;
+    if (typeof vpnModuleRegistered === 'function' && !vpnModuleRegistered('sessions')) return false;
+    if (typeof vpnSessionsReadState === 'undefined') return false;
+    if (vpnSessionsReadState === 'ok') return true;
+    // 'idle' is a controller-only host that runs no sessions stream; on the page
+    // boot a read is on its way, and a pending or refused read is not an answer.
+    return vpnSessionsReadState === 'idle' && typeof vpnMountSection !== 'function';
+}
+
+function vpnProblemActivationSettle() {
+    const intent = vpnProblemActivationPending;
+    if (!intent) return false;
+    const row = vpnProblemActivationRows.get(vpnProblemIntentKey(intent));
+    if (!row) {
+        intent.state = 'dropped';
+        vpnProblemActivationPending = null;
+        return false;
+    }
+    if (!vpnProblemDestinationReady(intent)) return false;
+    intent.state = 'settled';
+    vpnProblemActivationPending = null;
+    vpnFocusIssueTarget(row);
+    return true;
+}
+
+function vpnProblemActivationRowsChanged(rows) {
+    const next = new Map();
+    for (let i = 0; i < rows.length; i++) {
+        next.set(vpnProblemIntentKey(vpnProblemIntentFor(rows[i])), rows[i]);
+    }
+    vpnProblemActivationRows = next;
+    vpnProblemActivationSettle();
+}
+
+function vpnProblemActivateRow(row) {
+    if (!row) return false;
+    const intent = vpnProblemIntentFor(row);
+    vpnProblemActivationRows.set(vpnProblemIntentKey(intent), row);
+    if (!vpnProblemDestinationReady(intent)) {
+        // Without the page boot's loader nothing will arrive later, and an
+        // already evaluated controller is not fetched again: refuse the press
+        // rather than hold an intent nothing can deliver.
+        if (typeof vpnMountSection !== 'function') return false;
+        if (typeof vpnModuleRegistered === 'function' && vpnModuleRegistered('diagnostics_page') &&
+            typeof vpnFocusIssueTarget !== 'function') return false;
+        vpnProblemActivationPending = intent;
+        vpnMountSection('diagnostics');
+        return true;
+    }
+    vpnProblemActivationPending = intent;
+    return vpnProblemActivationSettle();
+}
+
 // vpnRenderActiveProblemsCards renders the problem rows and returns the number of
 // rows. It never changes the Advanced Diagnostics open state: a new problem is
 // surfaced here, not by expanding technical telemetry.
@@ -374,7 +459,10 @@ function vpnRenderActiveProblemsCards(status, context) {
 
     vpnRenderProblemState(vpnProblemState(status));
 
-    if (!problemListElem) return rows.length;
+    if (!problemListElem) {
+        vpnProblemActivationRowsChanged(rows);
+        return rows.length;
+    }
 
     if (rows.length === 0) {
         problemListElem.textContent = '';
@@ -382,6 +470,7 @@ function vpnRenderActiveProblemsCards(status, context) {
         vpnLastActiveProblemKeys = new Set();
         if (typeof window !== 'undefined') window.vpnLastActiveProblemKeys = vpnLastActiveProblemKeys;
         vpnAnnounceProblems([]);
+        vpnProblemActivationRowsChanged([]);
         return 0;
     }
 
@@ -449,40 +538,21 @@ function vpnRenderActiveProblemsCards(status, context) {
         // event dispatcher can invoke exactly the code a click runs.
         //
         // The detail this action reveals belongs to the deferred diagnostics
-        // controller, and the row can paint before that module arrives. So the
-        // handler asks whether the controller is present BEFORE it does anything:
-        // a symbol that has not loaded is never called, and a key is never
-        // cancelled unless something can deliver it. While the controller is
-        // pending, a click is left to the page boot's click/replay path (which
-        // mounts the section and replays the press once the module is ready), and
-        // a key is handed to that same path as the button's own click, so early
-        // Enter, Space and click all produce exactly one activation on arrival.
-        // Enter and Space are handled here because not every host (JSDOM) turns a
-        // native button key into a click.
-        const activateIssueAction = (function(captured) {
-            return function(event) {
-                if (typeof vpnFocusIssueTarget === 'function') {
-                    if (event && typeof event.preventDefault === 'function') event.preventDefault();
-                    vpnFocusIssueTarget(captured);
-                    return;
-                }
-                // Only a key needs translating; a click is already on the boot's
-                // replay path and re-dispatching it here would queue it twice.
-                if (!event || event.type !== 'keydown') return;
-                // With no mount/replay path there is nothing to queue the key for,
-                // so leave the native activation alone instead of consuming it.
-                if (typeof vpnMountSection !== 'function') return;
-                if (typeof action.click !== 'function') return;
-                if (typeof event.preventDefault === 'function') event.preventDefault();
-                action.click();
-            };
-        })(row);
+        // controller, and the row can paint - and be replaced by an ordinary
+        // status refresh - before that module arrives. The press is therefore
+        // handed to the one activation owner, which records it by the row's
+        // stable identity and delivers it once the destination is ready. Only an
+        // accepted key is cancelled; Enter and Space are handled here because
+        // not every host (JSDOM) turns a native button key into a click.
+        const activateIssueAction = function(event) {
+            const isKey = !!event && event.type === 'keydown';
+            if (isKey && event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return;
+            const accepted = vpnProblemActivateRow(row);
+            if (accepted && isKey && typeof event.preventDefault === 'function') event.preventDefault();
+        };
         action._vpnIssueAction = activateIssueAction;
         action.addEventListener('click', activateIssueAction);
-        action.addEventListener('keydown', function(event) {
-            if (!event || (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar')) return;
-            activateIssueAction(event);
-        });
+        action.addEventListener('keydown', activateIssueAction);
         li.appendChild(action);
 
         problemListElem.appendChild(li);
@@ -496,6 +566,7 @@ function vpnRenderActiveProblemsCards(status, context) {
         window.vpnLastActiveProblemCount = rows.length;
     }
     vpnAnnounceProblems(rows);
+    vpnProblemActivationRowsChanged(rows);
     return rows.length;
 }
 
