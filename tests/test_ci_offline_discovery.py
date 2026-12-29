@@ -25,10 +25,9 @@ SCRIPTS = REPO_ROOT / "scripts"
 
 # Suites deliberately not wired to a workflow. An entry here is a recorded gap,
 # not a permission: each one must name the issue that tracks closing it.
-EXCUSED: dict[str, str] = {
-    # Requires mypy, which no workflow installs yet; wiring tracked in #1177.
-    "test_python_baseline_gates.py": "needs mypy, not installed in CI (#1177)",
-}
+# Empty: the baseline gate controls are wired to the Python Baseline Gates job
+# in ci.yml, so nothing is excused.
+EXCUSED: dict[str, str] = {}
 
 _TEST_PATH_RE = re.compile(r"tests/(?:e2e/)?test_[\w*.]+\.py")
 # A comment is not a test selection. Strip from the first unquoted-looking '#'
