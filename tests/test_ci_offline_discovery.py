@@ -17,9 +17,13 @@ import fnmatch
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
-from tests.test_ci_python_baseline_gates import (
+# The wiring oracle is a stdlib-only module on purpose: this module is imported
+# by scripts/check_e2e_surface_selection.py before any package is installed, so
+# nothing imported from here may reach a third-party import at module load.
+from tests.ci_wiring_contract import (
     WORKFLOW_MUTATIONS,
     wiring_violations,
     workflow_text,
@@ -379,3 +383,48 @@ def test_the_python_baseline_wiring_guard_rejects_a_weakened_workflow() -> None:
         assert weakened != intact, f"mutation did not apply: {mutation}"
         problems = wiring_violations(weakened)
         assert any(expected in problem for problem in problems), f"{mutation} missed: {problems}"
+
+
+# ── The stdlib-only gate path stays importable without pytest ───────
+# scripts/check_e2e_surface_selection.py imports this module in a browser-job
+# step that runs before any package is installed, so neither this module nor
+# the wiring oracle it imports may reach a third-party import at load time.
+
+_PYTEST_BLOCKED_PROBE = """\
+import importlib.util
+import pathlib
+import sys
+
+
+class _BlockPytest:
+    def find_spec(self, name, path=None, target=None):
+        if name == "pytest" or name.startswith("pytest."):
+            raise ImportError(f"{name} is unavailable on the stdlib-only gate path")
+        return None
+
+
+sys.meta_path.insert(0, _BlockPytest())
+sys.path.insert(0, str(pathlib.Path.cwd()))
+import tests.test_ci_offline_discovery  # noqa: F401
+
+gate_path = pathlib.Path("scripts/check_e2e_surface_selection.py").resolve()
+spec = importlib.util.spec_from_file_location("surface_selection_gate", gate_path)
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+assert "pytest" not in sys.modules, "pytest was imported on the stdlib-only gate path"
+"""
+
+
+def test_the_stdlib_only_gate_path_imports_without_pytest() -> None:
+    """A pytest import here broke the browser job before pytest was installed."""
+    result = subprocess.run(
+        [sys.executable, "-c", _PYTEST_BLOCKED_PROBE],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        "the discovery module or the surface-selection gate needs a package that "
+        f"is not installed at that point:\n{result.stderr}"
+    )
