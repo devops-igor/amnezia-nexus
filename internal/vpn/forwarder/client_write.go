@@ -6,6 +6,8 @@ import (
 	"log"
 	"sort"
 	"time"
+
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
 // ErrRetirementTimeout is returned when waiting for in-flight writes to complete exceeds the deadline.
@@ -213,6 +215,13 @@ func (route *sessionRoute) waitForWriteContext(ctx context.Context) error {
 // that selected a device before retirement but reaches admission afterward is
 // rejected. If retirement races an admitted write, retirement waits outside
 // f.mu; once it returns, this generation can no longer call dev.Write.
+//
+// A reply larger than the client portal MTU is written as the IPv4/TCP pieces
+// the shared segmenter built for it (issue #1178), so each piece reaches the
+// portal at or below its MTU gate and the reply is delivered instead of being
+// refused at the client ingress hop. Admission already refuses every oversized
+// reply the segmenter cannot split safely; the refusal guard here is defensive
+// and books the oversized tally of the producer that owned the route.
 func (f *Forwarder) writeClientPacket(route *sessionRoute, dev packetWriter, packet []byte, evidence *flowStats) {
 	route.writeMu.Lock()
 	defer route.writeMu.Unlock()
@@ -222,6 +231,52 @@ func (f *Forwarder) writeClientPacket(route *sessionRoute, dev packetWriter, pac
 		evidence.recordReturnRefused(FlowReturnPathClosed)
 		return
 	}
+	pieces, splitErr := segmentReturnTCPForPortal(packet, virtualtun.DefaultMTU)
+	if splitErr != nil {
+		f.recordOversizedReturn(&f.oversizedBackendReturns, len(packet))
+		evidence.recordReturnRefused(FlowReturnOversized)
+		return
+	}
+	if pieces == nil {
+		written, err := f.writeClientPiece(route, dev, packet)
+		if err != nil {
+			f.logClientWriteError(route, err)
+		}
+		// The client writer's own result: a completed handoff, a refusal or a cut frame. This
+		// is the last observation the reply produces, and it is not application success.
+		evidence.recordReturnDelivered(written, len(packet), err)
+		return
+	}
+	// The reply was split into portal-MTU pieces. Each piece is one real write
+	// to the client writer; the frame's evidence records a single outcome over
+	// all of them, so one reply still counts as one matched/admitted return.
+	written, total, err := f.writeClientPieces(route, dev, pieces)
+	if err != nil {
+		f.logClientWriteError(route, err)
+	}
+	evidence.recordReturnDelivered(written, total, err)
+}
+
+// writeClientPieces writes every piece of one split reply through the client
+// writer. Remaining pieces are still attempted after a failure because they
+// belong to a byte stream the client can acknowledge; the first failure and the
+// total bytes actually written are what the frame's outcome reports.
+func (f *Forwarder) writeClientPieces(route *sessionRoute, dev packetWriter, pieces [][]byte) (written, total int, firstErr error) {
+	for _, piece := range pieces {
+		total += len(piece)
+		n, err := f.writeClientPiece(route, dev, piece)
+		written += n
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return written, total, firstErr
+}
+
+// writeClientPiece performs one dev.Write and records its outcome in the
+// forwarder and route write telemetry. A reply split into portal-MTU pieces is
+// written one piece per call, so every real write is measured on its own.
+func (f *Forwarder) writeClientPiece(route *sessionRoute, dev packetWriter, packet []byte) (int, error) {
 	started := time.Now()
 	f.writeMetricsMu.Lock()
 	f.writeMetrics.Count++
@@ -253,17 +308,18 @@ func (f *Forwarder) writeClientPacket(route *sessionRoute, dev packetWriter, pac
 		route.writeMetrics.Errors++
 	}
 	f.writeMetricsMu.Unlock()
-	if err != nil {
-		now := time.Now().Unix()
-		if f.writeErrLogUntil.Load() <= now {
-			f.writeErrLogUntil.Store(now + 1)
-			log.Printf("[vpn/forwarder] return-path device write error (throttled 1/s): peer=%s session=%s: %v",
-				route.peerKey, route.sessionID, err)
-		}
+	return written, err
+}
+
+// logClientWriteError logs a return-path device write failure at most once per
+// second, so a stalled or closed device cannot flood the log.
+func (f *Forwarder) logClientWriteError(route *sessionRoute, err error) {
+	now := time.Now().Unix()
+	if f.writeErrLogUntil.Load() <= now {
+		f.writeErrLogUntil.Store(now + 1)
+		log.Printf("[vpn/forwarder] return-path device write error (throttled 1/s): peer=%s session=%s: %v",
+			route.peerKey, route.sessionID, err)
 	}
-	// The client writer's own result: a completed handoff, a refusal or a cut frame. This
-	// is the last observation the reply produces, and it is not application success.
-	evidence.recordReturnDelivered(written, len(packet), err)
 }
 
 // routeQueueStatsLocked attributes queue loss and write stalls to the same
@@ -328,7 +384,14 @@ func (f *Forwarder) DeliverDirectWANReply(peerKey, sessionID string, generation 
 	}
 
 	pktLen := int64(len(packet))
-	if pktLen > MaxClientQueuePacketBytes {
+	if pktLen > virtualtun.DefaultMTU {
+		// A direct WAN reply larger than the client portal MTU cannot be
+		// delivered whole, and HandleWANReply has already split the TCP shapes
+		// the segmenter can split safely. A frame reaching this admission gate
+		// above the portal MTU is therefore one the segmenter refused: book it
+		// as an oversized return against the direct WAN producer instead of
+		// offering it to the portal, where it would be counted as an
+		// injection-path failure (issue #1178).
 		f.recordOversizedReturn(&f.oversizedDirectReturns, len(packet))
 		return ErrPacketTooLarge
 	}

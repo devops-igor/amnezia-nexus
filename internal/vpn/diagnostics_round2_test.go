@@ -1,6 +1,7 @@
 package vpn
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -180,11 +181,14 @@ func TestOutboundVirtualTUNDropsCountedOnceInClientBucket(t *testing.T) {
 	}
 }
 
-// Blocker 3: the mix explicitly requested by the review. One real non-TUN
-// injection failure (an oversized packet, which loses the packet without ever
-// touching an inbound drop bucket) alongside inbound VirtualTUN drops that have
-// no injection error at all (shutdown drain). Every loss must be counted
-// exactly once, and the non-TUN injection error must survive.
+// Blocker 3: the mix explicitly requested by the review, updated for issue
+// #1178's corrected classification. One oversized reply is refused by the
+// portal MTU gate and booked as an oversized return (return_packet_too_large,
+// portal partition) rather than as an injection failure; the real non-TUN
+// injection failure is the closed portal (ErrClosed), which loses the packet
+// without touching an inbound drop bucket. Inbound VirtualTUN drops with no
+// injection error at all come from the shutdown drain. Every loss must be
+// counted exactly once and the non-TUN injection error must survive.
 func TestInjectionAndInboundTUNDropsAreDisjoint(t *testing.T) {
 	svc, _, engine, resolver, _ := newSingleOwnerFixture(t)
 	// The shutdown drain below only produces an inbound drop while the packet
@@ -199,15 +203,14 @@ func TestInjectionAndInboundTUNDropsAreDisjoint(t *testing.T) {
 		PeerPublicKey: "ps-peer", IP: netip.MustParseAddr("10.100.0.1"), ConnectionID: "c", UserID: "u",
 	})
 
-	// One real non-TUN injection failure: an oversized packet is rejected by
-	// the device as an external drop, with no inbound bucket entry and no
-	// queue-full ownership, so it must survive as a non-TUN injection error.
+	// One oversized reply: the portal MTU gate refuses it, and the engine books
+	// it as a portal-partition oversized return, not an injection error.
 	oversized := buildTestIPv4Packet(net.ParseIP("1.1.1.1"), net.ParseIP("10.100.0.1"), mtu+64)
 	if _, err := engine.writeReturnPacket("ps-peer", "10.100.0.1", oversized); err == nil {
 		t.Fatalf("expected the oversized injection to be rejected")
 	}
-	if got := engine.ReturnStats().InjectionTunDrops; got != 0 {
-		t.Fatalf("precondition: an oversized packet must not be owned by the inbound bucket, got %d", got)
+	if got := engine.ReturnStats().InjectionErrors; got != 0 {
+		t.Fatalf("precondition: oversized refusal counted as an injection error: %d", got)
 	}
 
 	// Inbound drops with no injection error at all: queue a packet, then Close
@@ -220,9 +223,23 @@ func TestInjectionAndInboundTUNDropsAreDisjoint(t *testing.T) {
 		t.Fatalf("portal.Close: %v", err)
 	}
 
+	// One real non-TUN injection failure: the portal is closed, so a normal
+	// packet is refused with ErrClosed after the oversized path above already
+	// showed that a size refusal is no longer taken for one.
+	if _, err := engine.writeReturnPacket("ps-peer", "10.100.0.1",
+		buildTestIPv4Packet(net.ParseIP("1.1.1.1"), net.ParseIP("10.100.0.1"), 40)); !errors.Is(err, virtualtun.ErrClosed) {
+		t.Fatalf("closed-portal injection: got %v, want ErrClosed", err)
+	}
+
 	stats := engine.ReturnStats()
 	if stats.InjectionErrors != 1 {
 		t.Fatalf("precondition: expected 1 injection error, got %d", stats.InjectionErrors)
+	}
+	if stats.InjectionTunDrops != 0 {
+		t.Fatalf("precondition: the closed-portal error must not be owned by the inbound bucket, got %d", stats.InjectionTunDrops)
+	}
+	if stats.OversizedReturns != 1 {
+		t.Fatalf("precondition: expected 1 portal oversized refusal, got %d", stats.OversizedReturns)
 	}
 	if stats.TUN.InboundDrops < 1 {
 		t.Fatalf("precondition: expected the shutdown drain to count as an inbound drop")
@@ -239,6 +256,12 @@ func TestInjectionAndInboundTUNDropsAreDisjoint(t *testing.T) {
 		t.Errorf("ReturnInjectionErrors: expected the non-TUN failure to survive as 1, got %d",
 			d.ReturnInjectionErrors)
 	}
+	// The oversized reply is published as an oversized return attributed to the
+	// portal hop that refused it, never as an injection error.
+	if d.ReturnPacketTooLarge != 1 || d.ReturnPacketTooLargePortal != 1 || d.ReturnPacketTooLargePortalMaxBytes != uint64(len(oversized)) {
+		t.Errorf("oversized return accounting: aggregate=%d portal=%d max=%d, want 1/1/%d",
+			d.ReturnPacketTooLarge, d.ReturnPacketTooLargePortal, d.ReturnPacketTooLargePortalMaxBytes, len(oversized))
+	}
 	if d.ReturnVirtualTUNDrops != stats.TUN.InboundDrops {
 		t.Errorf("ReturnVirtualTUNDrops: expected %d, got %d",
 			stats.TUN.InboundDrops, d.ReturnVirtualTUNDrops)
@@ -248,12 +271,12 @@ func TestInjectionAndInboundTUNDropsAreDisjoint(t *testing.T) {
 	}
 
 	// Each individual loss is counted exactly once.
-	wantReturn := uint64(1) + d.ReturnVirtualTUNDrops
+	wantReturn := uint64(1) + d.ReturnPacketTooLarge + d.ReturnVirtualTUNDrops
 	if d.ReturnTotalDrops != wantReturn {
 		t.Errorf("ReturnTotalDrops: expected %d, got %d", wantReturn, d.ReturnTotalDrops)
 	}
 	categories := uint64(d.ReturnMalformed + d.ReturnUnmapped + d.ReturnMismatch +
-		d.ReturnInjectionErrors + d.ReturnVirtualTUNDrops)
+		d.ReturnInjectionErrors + d.ReturnVirtualTUNDrops + d.ReturnPacketTooLarge)
 	if categories != d.ReturnTotalDrops {
 		t.Errorf("return categories sum to %d but ReturnTotalDrops is %d", categories, d.ReturnTotalDrops)
 	}

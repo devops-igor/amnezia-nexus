@@ -58,7 +58,7 @@ func TestDropCategoriesSplitOversizedReturnsByProducer(t *testing.T) {
 	}
 
 	// The split partitions the aggregate loss, so it must never be added to it.
-	if got := drops.ReturnPacketTooLargeBackend + drops.ReturnPacketTooLargeDirect; got != drops.ReturnPacketTooLarge {
+	if got := drops.ReturnPacketTooLargeBackend + drops.ReturnPacketTooLargeDirect + drops.ReturnPacketTooLargePortal; got != drops.ReturnPacketTooLarge {
 		t.Fatalf("split total = %d, aggregate = %d: produced counters drifted", got, drops.ReturnPacketTooLarge)
 	}
 	if drops.ReturnTotalDrops != 2 || drops.TotalDrops != 2 {
@@ -73,7 +73,9 @@ func TestDropCategoriesSplitOversizedReturnsByProducer(t *testing.T) {
 	for reason, rate := range drops.ReasonRates {
 		rateSum += rate
 		if reason == "return_packet_too_large_backend" || reason == "return_packet_too_large_direct" ||
-			reason == "return_packet_too_large_backend_max_bytes" || reason == "return_packet_too_large_direct_max_bytes" {
+			reason == "return_packet_too_large_portal" ||
+			reason == "return_packet_too_large_backend_max_bytes" || reason == "return_packet_too_large_direct_max_bytes" ||
+			reason == "return_packet_too_large_portal_max_bytes" {
 			t.Fatalf("split key %q leaked into the loss-reason rates", reason)
 		}
 	}
@@ -96,8 +98,10 @@ func TestDropCategoriesSplitOversizedReturnsByProducer(t *testing.T) {
 		"return_packet_too_large":                   2,
 		"return_packet_too_large_backend":           1,
 		"return_packet_too_large_direct":            1,
+		"return_packet_too_large_portal":            0,
 		"return_packet_too_large_backend_max_bytes": 2040,
 		"return_packet_too_large_direct_max_bytes":  4096,
+		"return_packet_too_large_portal_max_bytes":  0,
 	} {
 		got, ok := decoded.DropCategories[key]
 		if !ok {
@@ -113,8 +117,10 @@ func TestDropCategoriesSplitOversizedReturnsByProducer(t *testing.T) {
 	for key := range map[string]struct{}{
 		"return_packet_too_large_backend":           {},
 		"return_packet_too_large_direct":            {},
+		"return_packet_too_large_portal":            {},
 		"return_packet_too_large_backend_max_bytes": {},
 		"return_packet_too_large_direct_max_bytes":  {},
+		"return_packet_too_large_portal_max_bytes":  {},
 	} {
 		if _, isNumber := decoded.DropCategories[key].(float64); !isNumber {
 			t.Fatalf("drop_categories.%s is not a bounded number: %v", key, decoded.DropCategories[key])
