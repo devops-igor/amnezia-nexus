@@ -232,25 +232,24 @@ func TestCaddyIntegration_NativeUpstreamBidirectionalEgress(t *testing.T) {
 	}()
 
 	// 2. Launch Caddy forward_proxy server
-	caddyProxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	caddyProxyPort, err := allocateCaddyPort(ephemeralCaddyPortCandidate, caddyPortAllocAttempts)
 	if err != nil {
 		t.Fatalf("failed to allocate caddy proxy port: %v", err)
 	}
-	caddyProxyPort := caddyProxyLn.Addr().(*net.TCPAddr).Port
-	_ = caddyProxyLn.Close()
 
-	caddyHTTPRedirectLn, err := net.Listen("tcp", "127.0.0.1:0")
+	caddyHTTPPort, err := allocateCaddyPort(ephemeralCaddyPortCandidate, caddyPortAllocAttempts, caddyProxyPort)
 	if err != nil {
 		t.Fatalf("failed to allocate caddy http redirect port: %v", err)
 	}
-	caddyHTTPPort := caddyHTTPRedirectLn.Addr().(*net.TCPAddr).Port
-	_ = caddyHTTPRedirectLn.Close()
 
 	caddyfilePath := filepath.Join(tmpDir, "Caddyfile")
 	caddyfileContent := fmt.Sprintf(`{
     admin off
     auto_https disable_redirects
     http_port %d
+    servers {
+        protocols h1 h2
+    }
 }
 127.0.0.1:%d {
     tls %s %s
@@ -269,33 +268,11 @@ func TestCaddyIntegration_NativeUpstreamBidirectionalEgress(t *testing.T) {
 		t.Fatalf("write Caddyfile: %v", err)
 	}
 
-	caddyCtx, caddyCancel := context.WithCancel(context.Background())
-	defer caddyCancel()
-	caddyCmd := exec.CommandContext(caddyCtx, caddyBin, "run", "--config", caddyfilePath, "--adapter", "caddyfile")
-	caddyCmd.Stdout = io.Discard
-	caddyCmd.Stderr = io.Discard
-	if err := caddyCmd.Start(); err != nil {
-		t.Fatalf("start caddy: %v", err)
-	}
-	t.Cleanup(func() {
-		caddyCancel()
-		_ = caddyCmd.Wait()
-	})
-
 	// Wait for Caddy to be ready
-	caddyReady := false
+	caddyProc := startCaddyProcess(t, caddyBin, caddyfilePath)
 	caddyAddr := fmt.Sprintf("127.0.0.1:%d", caddyProxyPort)
-	for i := 0; i < 40; i++ {
-		time.Sleep(50 * time.Millisecond)
-		conn, err := net.DialTimeout("tcp", caddyAddr, 100*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			caddyReady = true
-			break
-		}
-	}
-	if !caddyReady {
-		t.Fatalf("caddy did not become ready on %s", caddyAddr)
+	if err := waitForTCPReady(caddyAddr, caddyReadyTimeout, caddyReadyPollInterval, caddyReadyDialTimeout, caddyProc); err != nil {
+		t.Fatalf("%v", err)
 	}
 
 	// 3. Start native naive daemon pointing to Caddy
@@ -430,25 +407,24 @@ func TestCaddyIntegration_H3Enabled_FallbackToHTTPS(t *testing.T) {
 	}()
 
 	// 2. Launch Caddy forward_proxy server
-	caddyProxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	caddyProxyPort, err := allocateCaddyPort(ephemeralCaddyPortCandidate, caddyPortAllocAttempts)
 	if err != nil {
 		t.Fatalf("failed to allocate caddy proxy port: %v", err)
 	}
-	caddyProxyPort := caddyProxyLn.Addr().(*net.TCPAddr).Port
-	_ = caddyProxyLn.Close()
 
-	caddyHTTPRedirectLn, err := net.Listen("tcp", "127.0.0.1:0")
+	caddyHTTPPort, err := allocateCaddyPort(ephemeralCaddyPortCandidate, caddyPortAllocAttempts, caddyProxyPort)
 	if err != nil {
 		t.Fatalf("failed to allocate caddy http redirect port: %v", err)
 	}
-	caddyHTTPPort := caddyHTTPRedirectLn.Addr().(*net.TCPAddr).Port
-	_ = caddyHTTPRedirectLn.Close()
 
 	caddyfilePath := filepath.Join(tmpDir, "Caddyfile")
 	caddyfileContent := fmt.Sprintf(`{
     admin off
     auto_https disable_redirects
     http_port %d
+    servers {
+        protocols h1 h2
+    }
 }
 127.0.0.1:%d {
     tls %s %s
@@ -467,32 +443,10 @@ func TestCaddyIntegration_H3Enabled_FallbackToHTTPS(t *testing.T) {
 		t.Fatalf("write Caddyfile: %v", err)
 	}
 
-	caddyCtx, caddyCancel := context.WithCancel(context.Background())
-	defer caddyCancel()
-	caddyCmd := exec.CommandContext(caddyCtx, caddyBin, "run", "--config", caddyfilePath, "--adapter", "caddyfile")
-	caddyCmd.Stdout = io.Discard
-	caddyCmd.Stderr = io.Discard
-	if err := caddyCmd.Start(); err != nil {
-		t.Fatalf("start caddy: %v", err)
-	}
-	t.Cleanup(func() {
-		caddyCancel()
-		_ = caddyCmd.Wait()
-	})
-
-	caddyReady := false
+	caddyProc := startCaddyProcess(t, caddyBin, caddyfilePath)
 	caddyAddr := fmt.Sprintf("127.0.0.1:%d", caddyProxyPort)
-	for i := 0; i < 40; i++ {
-		time.Sleep(50 * time.Millisecond)
-		conn, err := net.DialTimeout("tcp", caddyAddr, 100*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			caddyReady = true
-			break
-		}
-	}
-	if !caddyReady {
-		t.Fatalf("caddy did not become ready on %s", caddyAddr)
+	if err := waitForTCPReady(caddyAddr, caddyReadyTimeout, caddyReadyPollInterval, caddyReadyDialTimeout, caddyProc); err != nil {
+		t.Fatalf("%v", err)
 	}
 
 	// Test: EnableH3 is true, but server is an H2 Caddy backend (H3Supported is false by default)
