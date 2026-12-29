@@ -293,16 +293,59 @@ function vpnIssueDestinationHeading(category, message) {
     return 'vpn-troubleshooting-title';
 }
 
+// vpnIssueConditionLandingSection names the deferred section a global condition's
+// heading sits behind: only the Backends inventory declares controllers, so only
+// that destination waits on the page boot's modules. Everything else lands in the
+// static Advanced Diagnostics markup.
+function vpnIssueConditionLandingSection(intent, row) {
+    if (!intent || intent.kind !== 'condition' || !row) return '';
+    return vpnIssueDestinationHeading(row.category, row.title) === 'backends' ? 'backends' : '';
+}
+
+// vpnIssueConditionLandingReady reports whether that section's declared modules are
+// all evaluated, using the same declaration and registry the page boot waits on; a
+// host without the boot has no deferred controller to await.
+function vpnIssueConditionLandingReady(intent, row) {
+    const section = vpnIssueConditionLandingSection(intent, row);
+    if (!section || typeof vpnMountSection !== 'function') return true;
+    const surface = typeof vpnSectionElementFor === 'function' ? vpnSectionElementFor(section) : null;
+    const modules = typeof vpnDeclaredModules === 'function' ? vpnDeclaredModules(surface) : [];
+    return !modules.length || typeof vpnModulesReady !== 'function' || vpnModulesReady(modules);
+}
+
+// vpnIssueConditionLandingRequest starts the deferred controllers a held global
+// condition still needs, and publishes a held fleet heading's canonical fragment
+// once; it never scrolls or focuses.
+function vpnIssueConditionLandingRequest(intent, row) {
+    if (typeof vpnMountSection !== 'function') return;
+    if (vpnIssueConditionLandingSection(intent, row) === 'backends') {
+        vpnAnnounceBackendsFragment('backends');
+        vpnMountSection('backends');
+        return;
+    }
+    vpnMountSection('diagnostics');
+}
+
+// vpnAnnounceBackendsFragment writes the canonical inventory fragment once: a held
+// fleet landing publishes it when the operator acts, and the landing that follows
+// writes the same one without stacking a second history entry.
+function vpnAnnounceBackendsFragment(targetId) {
+    const hash = '#' + encodeURIComponent(targetId || 'backends');
+    if (typeof window === 'undefined') return hash;
+    if (window.history && typeof window.history.pushState === 'function' &&
+        (!window.location || window.location.hash !== hash)) {
+        window.history.pushState(window.history.state, '', hash);
+    }
+    return hash;
+}
+
 // vpnNavigateToBackends lands on the backend inventory inside this same document.
 // It is a named seam so the handoff can be observed without driving a real
 // navigation: the section is mounted, the landing runs, and the fragment is the
 // canonical one the rail and a bookmark use.
 function vpnNavigateToBackends(targetId, press) {
-    const hash = '#' + encodeURIComponent(targetId || 'backends');
     if (typeof window === 'undefined' || !window.history) return;
-    if (typeof window.history.pushState === 'function') {
-        window.history.pushState(window.history.state, '', hash);
-    }
+    const hash = vpnAnnounceBackendsFragment(targetId);
     if (typeof window.vpnLandOnFragment === 'function') {
         window.vpnLandOnFragment(hash, 'click', press || null);
     }
@@ -496,6 +539,10 @@ if (typeof window !== 'undefined') {
     window.vpnRevealSessionRow = vpnRevealSessionRow;
     window.vpnFocusIssueTarget = vpnFocusIssueTarget;
     window.vpnIssueDestinationHeading = vpnIssueDestinationHeading;
+    window.vpnIssueConditionLandingSection = vpnIssueConditionLandingSection;
+    window.vpnIssueConditionLandingReady = vpnIssueConditionLandingReady;
+    window.vpnIssueConditionLandingRequest = vpnIssueConditionLandingRequest;
+    window.vpnAnnounceBackendsFragment = vpnAnnounceBackendsFragment;
     window.vpnNavigateToBackends = vpnNavigateToBackends;
     window.vpnApplyDiagnosticsAnchor = vpnApplyDiagnosticsAnchor;
     window.initVpnDiagnosticsListeners = initVpnDiagnosticsListeners;

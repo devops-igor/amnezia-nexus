@@ -399,9 +399,8 @@ let vpnProblemDelivering = null;
 let vpnProblemRenderedRows = new Map();
 let vpnProblemLocalPaintSeq = 0, vpnProblemPressSeq = 0, vpnProblemPressRevoked = 0, vpnProblemLastPress = null;
 let vpnProblemAuthority = {
-    state: 'unknown',          // unknown | awaiting-paint | committed
-    stagedSeq: 0, stagedSample: null, stagedRows: null, stagedMap: null,
-    committedSeq: 0, committedSample: null, committedMap: null
+    state: 'unknown', // unknown | awaiting-paint | committed
+    stagedSeq: 0, stagedSample: null, stagedRows: null, stagedMap: null, committedSeq: 0, committedSample: null, committedMap: null
 };
 
 // vpnRowActivationKey is the namespaced identity of one rendered row: measurement | scope kind | scope id. An entity id alone is not an identity.
@@ -422,20 +421,21 @@ function vpnProblemIntentFor(row) {
         expiresAt: acceptedAt + VPN_PROBLEM_INTENT_LIFETIME_MS, state: 'accepted' };
 }
 
-function vpnProblemDestinationReady(intent) {
+function vpnProblemDestinationReady(intent, row) {
     if (typeof vpnFocusIssueTarget !== 'function') return false;
-    if (intent.kind !== 'session' && intent.kind !== 'connection') return true;
+    if (intent.kind !== 'session' && intent.kind !== 'connection') return typeof vpnIssueConditionLandingReady !== 'function' || vpnIssueConditionLandingReady(intent, row);
     if (typeof vpnModuleRegistered === 'function' && !vpnModuleRegistered('sessions')) return false;
     // Only a CURRENT successful painted sessions read answers for the table; a pending, refused or unusable read leaves a display cache, not authority.
     return typeof vpnSessionsPaintedCurrent === 'function' && vpnSessionsPaintedCurrent();
 }
-
 function vpnProblemCancelIntent(intent, state) {
     intent.state = state;
     if (vpnProblemPending === intent) vpnProblemPending = null;
     return false;
 }
 
+// vpnProblemArrivalBegan ends a held intent when the page boot begins a newer arrival: the reader navigated, so the press may not land afterwards.
+function vpnProblemArrivalBegan() { if (vpnProblemPending) vpnProblemCancelIntent(vpnProblemPending, 'superseded'); }
 // vpnProblemStageStatusSample takes one status read's outcome, BEFORE the independent configuration request: a refusal revokes authority and cancels nothing, a usable sample stages its exact rows for that token and revokes an intent the row set proves absent.
 function vpnProblemStageStatusSample(seq, status) {
     const a = vpnProblemAuthority;
@@ -466,13 +466,12 @@ function vpnProblemBackendHandoffEligibility(problemKey, deadline) {
     if (a.state !== 'committed' || !a.committedMap) return 'hold';
     return a.committedMap.has(problemKey) ? 'eligible' : 'cancelled';
 }
-// vpnProblemPressAuthorises reports whether the accepted press behind a deferred problem landing may still act: a newer or expired press, or an authoritative status without its condition (a staged sample included), revokes it; unknown status holds.
+// vpnProblemPressAuthorises reports whether the accepted press behind a deferred fleet landing may still act at the terminal effect: the press must be current, unexpired and unrevoked, and the latest status must be a COMMITTED painted sample that still carries its condition. Unknown/refused status or a staged sample that has not painted authorises nothing.
 function vpnProblemPressAuthorises(seq, key, deadline) {
     if (!seq || seq !== vpnProblemPressSeq || seq <= vpnProblemPressRevoked) return false;
     if (deadline && Date.now() > deadline) return false;
     const a = vpnProblemAuthority;
-    const map = a.state === 'committed' ? a.committedMap : (a.state === 'awaiting-paint' ? a.stagedMap : null);
-    return !map || map.has(key);
+    return a.state === 'committed' && !!a.committedMap && a.committedMap.has(key);
 }
 
 function vpnProblemActivationSettle() {
@@ -484,7 +483,10 @@ function vpnProblemActivationSettle() {
     if (a.state !== 'committed' || !a.committedMap) return false;
     const row = a.committedMap.get(intent.semantic);
     if (!row) return vpnProblemCancelIntent(intent, 'absent');
-    if (!vpnProblemDestinationReady(intent)) return false;
+    if (!vpnProblemDestinationReady(intent, row)) {
+        if (typeof vpnIssueConditionLandingRequest === 'function') vpnIssueConditionLandingRequest(intent, row);
+        return false;
+    }
     // Claim the attempt before delivering: a duplicate or re-entrant notification cannot start a second one, and only a real landed focus (or a completed handoff) is terminal - a present row whose focus did not land keeps the intent.
     intent.state = 'claimed';
     vpnProblemPending = null;
@@ -512,12 +514,12 @@ function vpnProblemActivateRow(row) {
     if (!(intent.kind === 'backend' && row.backendId) && typeof vpnInventorySupersedeInspect === 'function') {
         vpnInventorySupersedeInspect();
     }
-    if (!vpnProblemDestinationReady(intent)) {
+    if (!vpnProblemDestinationReady(intent, row)) {
         // Without the page boot's loader nothing arrives later and an evaluated controller is not fetched again: refuse the press instead.
         if (typeof vpnMountSection !== 'function') return vpnProblemCancelIntent(intent, 'refused');
         if (typeof vpnModuleRegistered === 'function' && vpnModuleRegistered('diagnostics_page') &&
             typeof vpnFocusIssueTarget !== 'function') return vpnProblemCancelIntent(intent, 'refused');
-        vpnMountSection('diagnostics');
+        if (typeof vpnIssueConditionLandingRequest === 'function') vpnIssueConditionLandingRequest(intent, row); else vpnMountSection('diagnostics');
         return true;
     }
     vpnProblemActivationSettle();
@@ -984,6 +986,7 @@ if (typeof window !== 'undefined') {
     window.vpnProblemBackendHandoffEligibility = vpnProblemBackendHandoffEligibility;
     window.vpnProblemPressAuthorises = vpnProblemPressAuthorises;
     window.vpnProblemDeliveringIntent = function () { return vpnProblemDelivering; };
+    window.vpnProblemArrivalBegan = vpnProblemArrivalBegan;
     window.vpnProblemCancelAll = function () { vpnProblemPressRevoked = vpnProblemPressSeq; if (vpnProblemPending) vpnProblemCancelIntent(vpnProblemPending, 'left'); };
     window.vpnIssueSeverityLabel = vpnIssueSeverityLabel;
     window.vpnAnnounceProblems = vpnAnnounceProblems;

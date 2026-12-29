@@ -472,6 +472,8 @@
         arrivalSeq++;
         liveArrival = arrivalSeq;
         if (typeof vpnInventoryArrivalBegan === 'function') vpnInventoryArrivalBegan(liveArrival);
+        // A newer arrival supersedes a problem press that has not landed yet.
+        if (typeof vpnProblemArrivalBegan === 'function') vpnProblemArrivalBegan(liveArrival);
         return liveArrival;
     }
 
