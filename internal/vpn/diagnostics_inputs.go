@@ -117,6 +117,14 @@ func (inputs diagnosticsInputs) collectDropCategories() DropCategoryBreakdown {
 		returnOversized = inputs.forwarder.DropsPacketTooLarge()
 		oversizedReturns = inputs.forwarder.OversizedReturnStats()
 	}
+	// The client portal's MTU gate is the third refusing layer of an oversized
+	// return, reported by the ingress engine: the forwarder refuses every
+	// oversized reply it can attribute before the portal sees it, and the
+	// portal hop covers what reaches the device above its configured MTU. Both
+	// are oversized returns (return_packet_too_large), never injection errors.
+	portalOversized := retStats.OversizedReturns
+	portalOversizedMax := retStats.OversizedMaxBytes
+	returnOversized += portalOversized
 	fwdClientNoBackend += routerNoBackend
 
 	// Upstream -> Nexus: VirtualTUN.Write feeds the OUTBOUND queue. The upstream
@@ -194,8 +202,10 @@ func (inputs diagnosticsInputs) collectDropCategories() DropCategoryBreakdown {
 
 		ReturnPacketTooLargeBackend:         oversizedReturns.BackendCount,
 		ReturnPacketTooLargeDirect:          oversizedReturns.DirectCount,
+		ReturnPacketTooLargePortal:          portalOversized,
 		ReturnPacketTooLargeBackendMaxBytes: oversizedReturns.BackendMaxBytes,
 		ReturnPacketTooLargeDirectMaxBytes:  oversizedReturns.DirectMaxBytes,
+		ReturnPacketTooLargePortalMaxBytes:  portalOversizedMax,
 
 		ReturnBackendDeviceQueueFull: deviceDrops.ReturnQueueFull,
 		ReturnBackendDeviceShutdown:  deviceDrops.ReturnShutdown,

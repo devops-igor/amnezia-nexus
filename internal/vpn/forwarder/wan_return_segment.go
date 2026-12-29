@@ -186,6 +186,30 @@ func validateWANTCPOptions(options []byte) error {
 	return nil
 }
 
+// segmentReturnTCPForPortal splits one return reply larger than the client
+// portal MTU into IPv4/TCP pieces no longer than maxLen bytes. It returns
+// (nil, nil) when the reply already fits, so the common path stays one write.
+//
+// A reply larger than maxLen that the shared segmenter cannot split safely
+// (UDP, non-TCP, unsupported TCP option or flag shape, oversized piece count)
+// yields ErrWANReplyNotSegmentable: the caller must book that refusal as an
+// oversized return against the producer that offered the reply and must not
+// hand the frame to the client portal, where the portal MTU gate would refuse
+// it as an injection-path error instead.
+func segmentReturnTCPForPortal(packet []byte, maxLen int) ([][]byte, error) {
+	if len(packet) <= maxLen {
+		return nil, nil
+	}
+	segments, err := segmentWANReplyTCP(packet, maxLen)
+	if err != nil {
+		return nil, err
+	}
+	if len(segments) <= 1 {
+		return nil, ErrWANReplyNotSegmentable
+	}
+	return segments, nil
+}
+
 // segmentWANReplyTCP splits one inbound IPv4/TCP packet into packets no longer
 // than maxLen bytes, and returns a single unchanged packet when it already fits.
 //

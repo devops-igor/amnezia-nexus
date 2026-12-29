@@ -251,6 +251,7 @@ SAVED_JOBS = {
     },
 }
 
+
 # The width of the card a saved-approval row is measured in. Half the Settings grid
 # content box: the hosting card was one of two tracks while it lived in Settings, and the
 # row's reflow contract is about that narrow column. Derived from the tokens rather than
@@ -416,22 +417,21 @@ def test_saved_jobs_fit_a_phone_viewport(authenticated_page: Page, base_url: str
         row = _row(got, order_id)
         assert row["identity"]["left"] >= -0.5, (order_id, row)
         assert row["identity"]["right"] <= 390.5, (
-            f"{order_id}: the order identity runs past the viewport", row
+            f"{order_id}: the order identity runs past the viewport",
+            row,
         )
-        assert row["badge"]["left"] >= -0.5, (
-            f"{order_id}: the state badge starts off-screen", row
-        )
-        assert row["badge"]["right"] <= 390.5, (
-            f"{order_id}: the state badge ends off-screen", row
-        )
+        assert row["badge"]["left"] >= -0.5, (f"{order_id}: the state badge starts off-screen", row)
+        assert row["badge"]["right"] <= 390.5, (f"{order_id}: the state badge ends off-screen", row)
         # One frame: the row carries the identity, the state and any action inside the
         # viewport once the list is on screen.
         assert row["row"]["top"] >= 0 and row["row"]["bottom"] <= 844, (
-            f"{order_id}: the row does not fit one phone frame", row
+            f"{order_id}: the row does not fit one phone frame",
+            row,
         )
         if row["button"] is not None:
             assert row["button"]["left"] >= -0.5 and row["button"]["right"] <= 390.5, (
-                f"{order_id}: the action is not in the same frame as the state", row
+                f"{order_id}: the action is not in the same frame as the state",
+                row,
             )
 
     # The state the row must still make readable is the one that ends it, and it offers
@@ -466,19 +466,24 @@ def test_saved_job_control_row_fits_its_row_at_desktop_width(
     assert narrow < 600, narrow
     row = _row(got, "ord_986_present")
     assert abs(row["row"]["width"] - narrow) <= 1, (
-        f"the row is {row['row']['width']}px wide, want the imposed {narrow}px narrow card", row
+        f"the row is {row['row']['width']}px wide, want the imposed {narrow}px narrow card",
+        row,
     )
     assert row["state"]["right"] <= row["row"]["right"] + 0.5, (
-        "the state and action group runs past the row's right edge", row
+        "the state and action group runs past the row's right edge",
+        row,
     )
     assert row["badgeLines"] == 1, (
-        f"the state badge wraps to {row['badgeLines']} lines instead of one", row
+        f"the state badge wraps to {row['badgeLines']} lines instead of one",
+        row,
     )
     assert row["buttonClipped"] is False, (
-        "the action's label is clipped by a button narrower than its content", row
+        "the action's label is clipped by a button narrower than its content",
+        row,
     )
     assert row["button"]["height"] <= row["row"]["height"], (
-        "the action is taller than the row that holds it", row
+        "the action is taller than the row that holds it",
+        row,
     )
 
 
@@ -556,9 +561,10 @@ def test_deleted_badge_ink_meets_aa_on_both_surfaces(
     finally:
         style.evaluate("el => el.remove()")
 
-    assert not failures, (
-        f"the Deleted badge is below {contrast.AA_TEXT}:1 in the {theme} theme: "
-        + "; ".join(failures)
+    assert (
+        not failures
+    ), f"the Deleted badge is below {contrast.AA_TEXT}:1 in the {theme} theme: " + "; ".join(
+        failures
     )
 
 

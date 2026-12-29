@@ -45,7 +45,7 @@ def _literal_image_references(text: str) -> list[str]:
 # A tree in the shape the repository ships: the module path, the pinned
 # versions, the image repository and revision as literals, and the base image
 # derived from them.
-_VERSION_GO = '''package version
+_VERSION_GO = """package version
 
 const (
 \tAWGGoModulePath = "github.com/amnezia-vpn/amneziawg-go/v3"
@@ -60,7 +60,7 @@ const (
 
 {PinnedAWGBaseImage}
 )
-'''
+"""
 
 _DERIVED_IMAGE = (
     'PinnedAWGBaseImage = DefaultDockerRepo + ":" + PinnedAWGGoVersion'

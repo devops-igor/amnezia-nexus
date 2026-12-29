@@ -92,14 +92,18 @@ def test_govulncheck_cannot_ignore_its_exit_status() -> None:
     recipe = _recipe("govulncheck")
 
     assert recipe, "govulncheck has no recipe"
-    assert not recipe[0].lstrip().startswith("-"), (
-        "govulncheck is prefixed with '-', so make ignores vulnerabilities"
-    )
+    assert (
+        not recipe[0].lstrip().startswith("-")
+    ), "govulncheck is prefixed with '-', so make ignores vulnerabilities"
 
 
 def test_check_verifies_formatting_without_rewriting_the_tree() -> None:
     """`check` must not depend on `fmt`, which modifies files."""
-    line = next(l for l in MAKEFILE.read_text(encoding="utf-8").splitlines() if l.startswith("check:"))
+    line = next(
+        line
+        for line in MAKEFILE.read_text(encoding="utf-8").splitlines()
+        if line.startswith("check:")
+    )
 
     dependencies = line.split(":", 1)[1].split()
     assert "fmt-check" in dependencies

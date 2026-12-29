@@ -33,6 +33,10 @@ func addIngressLosses(a, b ingressLossTotals) ingressLossTotals {
 	a.returns.OwnershipMismatchDrops += b.returns.OwnershipMismatchDrops
 	a.returns.InjectionErrors += b.returns.InjectionErrors
 	a.returns.InjectionTunDrops += b.returns.InjectionTunDrops
+	a.returns.OversizedReturns += b.returns.OversizedReturns
+	if b.returns.OversizedMaxBytes > a.returns.OversizedMaxBytes {
+		a.returns.OversizedMaxBytes = b.returns.OversizedMaxBytes
+	}
 	a.returns.TUN.InboundDrops += b.returns.TUN.InboundDrops
 	a.returns.TUN.OutboundDrops += b.returns.TUN.OutboundDrops
 	return a
@@ -53,6 +57,10 @@ func ingressLossDelta(after, before ingressLossTotals) ingressLossTotals {
 	after.returns.OwnershipMismatchDrops -= before.returns.OwnershipMismatchDrops
 	after.returns.InjectionErrors -= before.returns.InjectionErrors
 	after.returns.InjectionTunDrops -= before.returns.InjectionTunDrops
+	after.returns.OversizedReturns -= before.returns.OversizedReturns
+	// OversizedMaxBytes is a high-water mark, not a counter, so it cannot be
+	// subtracted: the delta carries the final value and addIngressLosses keeps
+	// the maximum of what was already retained and what the shutdown observed.
 	after.returns.TUN.InboundDrops -= before.returns.TUN.InboundDrops
 	after.returns.TUN.OutboundDrops -= before.returns.TUN.OutboundDrops
 	return after

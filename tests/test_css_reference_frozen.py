@@ -96,9 +96,9 @@ def test_reference_is_the_original_505_bytes() -> None:
 
 def test_reference_has_no_settings_surface_rule() -> None:
     leaked = css_surface.classes_in(_fixture_text()) & css_surface.SURFACE_CLASSES
-    assert not leaked, (
-        f"new surface classes were copied into the frozen reference: {sorted(leaked)}"
-    )
+    assert (
+        not leaked
+    ), f"new surface classes were copied into the frozen reference: {sorted(leaked)}"
 
 
 def test_exemption_is_exactly_the_difference_from_the_reference() -> None:
@@ -118,7 +118,9 @@ def test_settings_sheet_holds_only_surface_rules_and_named_overrides() -> None:
 def test_what_the_differential_compares_has_no_unexplained_class() -> None:
     compared = css_surface.legacy_view(_sheets())
     assert "settings" not in compared
-    extra = css_surface.classes_in("\n".join(compared.values())) - css_surface.classes_in(_fixture_text())
+    extra = css_surface.classes_in("\n".join(compared.values())) - css_surface.classes_in(
+        _fixture_text()
+    )
     assert not extra, f"classes compared against a reference that never had them: {sorted(extra)}"
 
 
@@ -209,7 +211,9 @@ def test_a_wrong_settings_value_is_never_compared_with_a_copy_of_itself() -> Non
     """The earlier circularity: a wrong Settings value must not have a twin in the reference."""
     sheets = _sheets()
     mutated = dict(sheets)
-    mutated["settings"], count = re.subn(r"gap: var\(--space-lg\)", "gap: 73px", sheets["settings"], count=1)
+    mutated["settings"], count = re.subn(
+        r"gap: var\(--space-lg\)", "gap: 73px", sheets["settings"], count=1
+    )
     assert count == 1
     view = css_surface.legacy_view(mutated)
     assert "settings" not in view  # not part of the legacy comparison at all

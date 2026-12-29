@@ -29,14 +29,24 @@ NAIVE_ABSENT = {"container_running": False, "container_state": "absent"}
 UNKNOWN_MARKER = {"status_unknown": True}
 
 # One row per real contract shape the four managers produce; None is an omitted entry.
-_EXISTS_SHAPES = {"awg": (AWG_RUNNING, AWG_STOPPED, AWG_ABSENT), "telemt": (TELEMT_RUNNING, TELEMT_STOPPED, TELEMT_ABSENT)}
-_STATE_SHAPES = {"vless": (VLESS_RUNNING, VLESS_STOPPED, VLESS_ABSENT), "naive": (NAIVE_RUNNING, NAIVE_STOPPED, NAIVE_ABSENT)}
+_EXISTS_SHAPES = {
+    "awg": (AWG_RUNNING, AWG_STOPPED, AWG_ABSENT),
+    "telemt": (TELEMT_RUNNING, TELEMT_STOPPED, TELEMT_ABSENT),
+}
+_STATE_SHAPES = {
+    "vless": (VLESS_RUNNING, VLESS_STOPPED, VLESS_ABSENT),
+    "naive": (NAIVE_RUNNING, NAIVE_STOPPED, NAIVE_ABSENT),
+}
 STATE_MATRIX = [
     (proto, entry, state)
     for group in (_EXISTS_SHAPES, _STATE_SHAPES)
     for proto, entries in group.items()
     for entry, state in zip(entries, ("running", "stopped", "absent"))
-] + [(proto, entry, "unknown") for proto in protocol_state.PROTOCOLS for entry in (UNKNOWN_MARKER, None)]
+] + [
+    (proto, entry, "unknown")
+    for proto in protocol_state.PROTOCOLS
+    for entry in (UNKNOWN_MARKER, None)
+]
 
 
 def _check_state_matrix(classify: Callable[[Any, str], str]) -> None:
@@ -59,19 +69,49 @@ def test_state_matrix_covers_every_protocol_and_state() -> None:
     [
         pytest.param({}, "unknown", id="empty-entry"),
         pytest.param({"status_unknown": True}, "unknown", id="unknown-marker"),
-        pytest.param({"status_unknown": True, "container_exists": False}, "unknown", id="marker-wins"),
-        pytest.param({"container_exists": False, "container_running": True}, "unknown", id="exists-contradiction"),
+        pytest.param(
+            {"status_unknown": True, "container_exists": False}, "unknown", id="marker-wins"
+        ),
+        pytest.param(
+            {"container_exists": False, "container_running": True},
+            "unknown",
+            id="exists-contradiction",
+        ),
         pytest.param({"container_exists": True}, "unknown", id="exists-without-running"),
-        pytest.param({"container_exists": "yes", "container_running": False}, "unknown", id="non-bool-exists"),
+        pytest.param(
+            {"container_exists": "yes", "container_running": False}, "unknown", id="non-bool-exists"
+        ),
         pytest.param({"container_running": False}, "unknown", id="running-only"),
-        pytest.param({"container_state": "running", "container_running": False}, "unknown", id="state-contradiction"),
-        pytest.param({"container_state": "stopped", "container_running": True}, "unknown", id="running-contradiction"),
-        pytest.param({"container_state": "gone", "container_running": False}, "unknown", id="unknown-state-word"),
-        pytest.param({"container_state": "absent", "container_running": False, "container_exists": True}, "unknown", id="exists-state-contradiction"),
-        pytest.param({"container_state": "stopped", "container_running": False, "container_exists": True}, "stopped", id="consistent-exists"),
+        pytest.param(
+            {"container_state": "running", "container_running": False},
+            "unknown",
+            id="state-contradiction",
+        ),
+        pytest.param(
+            {"container_state": "stopped", "container_running": True},
+            "unknown",
+            id="running-contradiction",
+        ),
+        pytest.param(
+            {"container_state": "gone", "container_running": False},
+            "unknown",
+            id="unknown-state-word",
+        ),
+        pytest.param(
+            {"container_state": "absent", "container_running": False, "container_exists": True},
+            "unknown",
+            id="exists-state-contradiction",
+        ),
+        pytest.param(
+            {"container_state": "stopped", "container_running": False, "container_exists": True},
+            "stopped",
+            id="consistent-exists",
+        ),
     ],
 )
-def test_unmeasured_and_contradictory_payloads_are_unknown(entry: Dict[str, Any], expected: str) -> None:
+def test_unmeasured_and_contradictory_payloads_are_unknown(
+    entry: Dict[str, Any], expected: str
+) -> None:
     assert protocol_state.protocol_state({"telemt": dict(entry)}, "telemt") == expected
 
 
@@ -87,7 +127,10 @@ def test_omitted_protocol_and_healthy_sibling_are_not_absence() -> None:
 
 def test_summary_keeps_only_the_closed_state_fields() -> None:
     entry = dict(TELEMT_RUNNING, port="443", clients_count=2, psk="secret")
-    assert protocol_state.protocol_summary({"telemt": entry}, "telemt") == {"container_exists": True, "container_running": True}
+    assert protocol_state.protocol_summary({"telemt": entry}, "telemt") == {
+        "container_exists": True,
+        "container_running": True,
+    }
     assert protocol_state.protocol_summary({}, "telemt") == {}
 
 
@@ -133,10 +176,22 @@ def _check_key_rule(reader: Callable[[str], List[str]]) -> None:
         ("single", INTERFACE + _peer(PEER_A), [PEER_A]),
         ("duplicate-sections", INTERFACE + _peer(PEER_A) + _peer(PEER_A), [PEER_A, PEER_A]),
         ("neighbour-kept", INTERFACE + _peer(PEER_A) + _peer(PEER_B), [PEER_A, PEER_B]),
-        ("last-assignment-wins", INTERFACE + "\n[Peer]\nPublicKey = " + PEER_A + "\nPublicKey = " + PEER_B + "\n", [PEER_B]),
-        ("commented-directive", INTERFACE + "\n[Peer]\n# PublicKey = " + PEER_B + "\nPublicKey = " + PEER_A + "\n", [PEER_A]),
+        (
+            "last-assignment-wins",
+            INTERFACE + "\n[Peer]\nPublicKey = " + PEER_A + "\nPublicKey = " + PEER_B + "\n",
+            [PEER_B],
+        ),
+        (
+            "commented-directive",
+            INTERFACE + "\n[Peer]\n# PublicKey = " + PEER_B + "\nPublicKey = " + PEER_A + "\n",
+            [PEER_A],
+        ),
         ("inline-comment", INTERFACE + _peer(PEER_A + " # office link"), [PEER_A]),
-        ("annotated-header", INTERFACE + "\n[Peer] # office link\nPublicKey = " + PEER_A + "\n", [PEER_A]),
+        (
+            "annotated-header",
+            INTERFACE + "\n[Peer] # office link\nPublicKey = " + PEER_A + "\n",
+            [PEER_A],
+        ),
         ("lowercase-directive", INTERFACE + "\n[peer]\npublickey = " + PEER_A + "\n", [PEER_A]),
         ("padded-key", INTERFACE + "\n[Peer]\nPublicKey = " + SPACED_PEER_A + "\n", [PEER_A]),
     ]
@@ -162,7 +217,9 @@ _MALFORMED_PUBLIC_KEY_CASES = [
     pytest.param("PublicKey = \t   \n", "empty PublicKey assignment", id="whitespace-only-final"),
     pytest.param(f"PublicKey = {PEER_A};\n", "invalid PublicKey value", id="semicolon-after-key"),
     pytest.param("PublicKey = not-a-key\n", "invalid PublicKey value", id="short-malformed-key"),
-    pytest.param("PublicKey = " + "B" * 43 + "=\n", "invalid PublicKey value", id="noncanonical-padding-bits"),
+    pytest.param(
+        "PublicKey = " + "B" * 43 + "=\n", "invalid PublicKey value", id="noncanonical-padding-bits"
+    ),
 ]
 
 
@@ -201,7 +258,9 @@ def test_semicolon_is_not_a_comment_in_the_pinned_grammar() -> None:
 
 def test_key_grammar_refusals() -> None:
     with pytest.raises(ValueError, match="refusing to interpret configuration section"):
-        protocol_state.effective_peer_keys(INTERFACE + _peer(PEER_A) + "\n[Group]\nPublicKey = " + PEER_B + "\n")
+        protocol_state.effective_peer_keys(
+            INTERFACE + _peer(PEER_A) + "\n[Group]\nPublicKey = " + PEER_B + "\n"
+        )
     with pytest.raises(ValueError, match="has no PublicKey"):
         protocol_state.effective_peer_keys(INTERFACE + "\n[Peer]\nAllowedIPs = 10.100.0.9/32\n")
     text = INTERFACE + _peer(PEER_A)
@@ -234,7 +293,7 @@ def _permissive_reader(config_text: str) -> List[str]:
         cleaned = line.split("#", 1)[0]
         cleaned = "".join(ch for ch in cleaned if ch not in " \t\r\n\v\f")
         if cleaned.lower().startswith("publickey="):
-            value = cleaned[len("publickey="):]
+            value = cleaned[len("publickey=") :]
             if value:
                 keys.append(value)
     return keys

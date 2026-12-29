@@ -14,9 +14,9 @@ from tests.e2e import diagnostics
 
 # A realistic slog text-handler line produced by internal/handlers/docker_probe.go.
 PROBE_LINE = (
-    'time=2026-11-07T19:31:04.123+00:00 level=WARN '
+    "time=2026-11-07T19:31:04.123+00:00 level=WARN "
     'msg="ServerCheckHandler: docker CLI probe failed" server_id=1 exit_code=127 '
-    'transport_error= stdout_len=0 stdout_state=empty stderr_len=42'
+    "transport_error= stdout_len=0 stdout_state=empty stderr_len=42"
 )
 
 # A captured operator log: unrelated noise, the probe line, and more noise.
@@ -105,9 +105,9 @@ def test_clean_run_publishes_no_probe_artifact(tmp_path: Path, capsys) -> None:
     log_text = 'time=2026-11-07T19:31:05.000+00:00 level=INFO msg="all good"'
     code, directory = _run(tmp_path, log_text, capsys)
     assert code == 0
-    assert not (directory / "docker-probe.json").exists(), (
-        "a run without probe failures must not publish probe evidence"
-    )
+    assert not (
+        directory / "docker-probe.json"
+    ).exists(), "a run without probe failures must not publish probe evidence"
 
 
 def test_absent_log_source_is_tolerated(tmp_path: Path, capsys) -> None:
@@ -181,9 +181,9 @@ def test_log_at_exactly_the_bound_is_accepted(tmp_path: Path, capsys) -> None:
 
 
 HOSTILE_FIELDS = (
-    'password=hunter2 passwd=letmein cookie=session%3Dabc token=eyJhbGciOi '
+    "password=hunter2 passwd=letmein cookie=session%3Dabc token=eyJhbGciOi "
     'authorization="Bearer abc.def" secret=topsecret ip=10.9.8.7 '
-    'host=internal-host.example.com user=ubuntu path=/home/ubuntu/.ssh/id_ed25519 '
+    "host=internal-host.example.com user=ubuntu path=/home/ubuntu/.ssh/id_ed25519 "
     'url="https://panel.invalid/login?token=x" key="-----BEGIN OPENSSH PRIVATE KEY-----"'
 )
 
@@ -198,10 +198,23 @@ def test_hostile_fields_on_probe_line_never_reach_artifact(tmp_path: Path, capsy
     text = artifact.read_text(encoding="utf-8")
 
     for leaked in (
-        "hunter2", "letmein", "eyJhbGciOi", "Bearer", "topsecret",
-        "10.9.8.7", "internal-host", "ubuntu", "id_ed25519",
-        "panel.invalid", "PRIVATE KEY", "OPENSSH", "password", "cookie",
-        "token", "secret", "authorization",
+        "hunter2",
+        "letmein",
+        "eyJhbGciOi",
+        "Bearer",
+        "topsecret",
+        "10.9.8.7",
+        "internal-host",
+        "ubuntu",
+        "id_ed25519",
+        "panel.invalid",
+        "PRIVATE KEY",
+        "OPENSSH",
+        "password",
+        "cookie",
+        "token",
+        "secret",
+        "authorization",
     ):
         assert leaked not in text, f"artifact leaked {leaked!r}"
 
@@ -209,7 +222,12 @@ def test_hostile_fields_on_probe_line_never_reach_artifact(tmp_path: Path, capsy
     payload = json.loads(text)
     assert set(payload) == {"schema_version", "source", "occurrences", "observations"}
     assert set(payload["observations"][0]) == {
-        "server_id", "exit_code", "transport_error", "stdout_state", "stdout_len", "stderr_len"
+        "server_id",
+        "exit_code",
+        "transport_error",
+        "stdout_state",
+        "stdout_len",
+        "stderr_len",
     }
 
 
@@ -221,7 +239,12 @@ def test_unknown_logfmt_key_is_dropped(tmp_path: Path, capsys) -> None:
     payload = json.loads((directory / "docker-probe.json").read_text(encoding="utf-8"))
     assert "surprise-value" not in json.dumps(payload)
     assert set(payload["observations"][0]) == {
-        "server_id", "exit_code", "transport_error", "stdout_state", "stdout_len", "stderr_len"
+        "server_id",
+        "exit_code",
+        "transport_error",
+        "stdout_state",
+        "stdout_len",
+        "stderr_len",
     }
 
 
@@ -230,12 +253,15 @@ def test_out_of_schema_category_is_rejected_not_passed_through(tmp_path: Path, c
     crafted = PROBE_LINE.replace("stdout_state=empty", "stdout_state=evil_payload")
     code, directory = _run(tmp_path, crafted, capsys)
     assert code == 0
-    assert not (directory / "docker-probe.json").exists(), (
-        "a line with a non-allowlisted category must not produce evidence"
+    assert not (
+        directory / "docker-probe.json"
+    ).exists(), "a line with a non-allowlisted category must not produce evidence"
+    assert (
+        "evil_payload"
+        not in json.dumps(json.loads((directory / "docker-probe.json").read_text(encoding="utf-8")))
+        if (directory / "docker-probe.json").exists()
+        else True
     )
-    assert "evil_payload" not in json.dumps(
-        json.loads((directory / "docker-probe.json").read_text(encoding="utf-8"))
-    ) if (directory / "docker-probe.json").exists() else True
 
 
 def test_non_numeric_bounded_field_drops_line(tmp_path: Path, capsys) -> None:
@@ -247,9 +273,9 @@ def test_non_numeric_bounded_field_drops_line(tmp_path: Path, capsys) -> None:
         case_dir.mkdir()
         code, directory = _run(case_dir, crafted, capsys)
         assert code == 0, field
-        assert not (directory / "docker-probe.json").exists(), (
-            f"non-numeric {field} must drop the line, not publish it"
-        )
+        assert not (
+            directory / "docker-probe.json"
+        ).exists(), f"non-numeric {field} must drop the line, not publish it"
 
 
 def test_marker_without_fields_drops_line(tmp_path: Path, capsys) -> None:
@@ -267,7 +293,14 @@ def test_hostile_line_never_printed_to_stdout(tmp_path: Path, capsys) -> None:
     diagnostics.main(["--validate-dir", str(directory), "--probe-log", str(log_path)])
     out = capsys.readouterr().out
 
-    for leaked in ("hunter2", "10.9.8.7", "internal-host", "ubuntu", "PRIVATE KEY", "panel.invalid"):
+    for leaked in (
+        "hunter2",
+        "10.9.8.7",
+        "internal-host",
+        "ubuntu",
+        "PRIVATE KEY",
+        "panel.invalid",
+    ):
         assert leaked not in out, f"stdout leaked {leaked!r}: {out}"
 
 

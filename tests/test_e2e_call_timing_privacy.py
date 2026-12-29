@@ -21,7 +21,7 @@ SECRET_ORDER_ID = "987654321"
 
 def timing_line(**overrides: str | None) -> str:
     """Build one logfmt timing line as the panel would emit it."""
-    fields = {
+    fields: dict[str, str | None] = {
         "time": "2026-11-08T05:00:00Z",
         "level": "INFO",
         "msg": "gigahost_call",
@@ -199,7 +199,9 @@ def test_cli_collects_timing_from_an_operator_log(tmp_path: Path):
 def test_cli_tolerates_a_missing_log(tmp_path: Path):
     out_dir = tmp_path / "diagnostics"
     missing = tmp_path / "absent.log"
-    assert diagnostics.main(["--validate-dir", str(out_dir), "--call-timing-log", str(missing)]) == 0
+    assert (
+        diagnostics.main(["--validate-dir", str(out_dir), "--call-timing-log", str(missing)]) == 0
+    )
     assert not (out_dir / "provider-call-timing.json").exists()
 
 

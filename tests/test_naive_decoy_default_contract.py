@@ -59,9 +59,9 @@ def template_selected_decoy(template_html: str) -> str:
     parser = _DecoySelectParser()
     parser.feed(template_html)
     selected = [option["value"] for option in parser.options if option["selected"]]
-    assert len(selected) == 1, (
-        f"#{SELECT_ID} must pre-select exactly one decoy template, found {selected!r}"
-    )
+    assert (
+        len(selected) == 1
+    ), f"#{SELECT_ID} must pre-select exactly one decoy template, found {selected!r}"
     value = selected[0]
     assert isinstance(value, str) and value, f"#{SELECT_ID} selected option has no value"
     return value

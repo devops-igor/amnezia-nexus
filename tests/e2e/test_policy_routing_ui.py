@@ -310,7 +310,9 @@ def test_policy_section_and_api_are_admin_only(
     user_id = created["body"].get("user_id")
     assert user_id, f"user creation returned no id: {created}"
 
-    context = admin_page.context.browser.new_context()
+    browser = admin_page.context.browser
+    assert browser is not None, "the admin page has no browser"
+    context = browser.new_context()
     try:
         support_page = context.new_page()
         _login_as(support_page, base_url, username, password)
@@ -347,8 +349,7 @@ def test_policy_section_and_api_are_admin_only(
 
 def _answers(page: Page) -> dict[str, str]:
     """Return the rendered state of each readout by its answer element id."""
-    return page.evaluate(
-        """() => {
+    return page.evaluate("""() => {
             const ids = ['policyStatusAnswer', 'policyInventoryAnswer',
                          'policyCdnAnswer', 'policySyncErrorAnswer'];
             const out = {};
@@ -358,14 +359,11 @@ def _answers(page: Page) -> dict[str, str]:
                 out[id] = node ? node.getAttribute('data-state') + '|' + headline.textContent.trim() : 'missing';
             }
             return out;
-        }"""
-    )
+        }""")
 
 
 @pytest.mark.e2e
-def test_policy_readouts_answer_all_four_questions(
-    authenticated_page: Page, base_url: str
-) -> None:
+def test_policy_readouts_answer_all_four_questions(authenticated_page: Page, base_url: str) -> None:
     """Each readout reaches a real answer, and none of them is still loading.
 
     The deployment is panel-only, so what matters here is that the answer is
@@ -382,25 +380,29 @@ def test_policy_readouts_answer_all_four_questions(
         state, headline = rendered.split("|", 1)
         assert state != "loading", f"{answer_id} is still showing its loading state: {headline!r}"
         assert headline, f"{answer_id} renders an empty answer"
-        assert "Loading" not in headline, f"{answer_id} still shows a loading sentence: {headline!r}"
+        assert (
+            "Loading" not in headline
+        ), f"{answer_id} still shows a loading sentence: {headline!r}"
 
     # P1 answers from the runtime flag, and this deployment reports the policy as
     # off: a management-only build reports no runtime at all, which has its own
     # answer. Either way it must not claim the saved switch as the runtime.
     status_state, status_headline = answers["policyStatusAnswer"].split("|", 1)
     if "status" in stored:
-        assert status_headline == "Off", f"a disabled runtime must read Off, got {status_headline!r}"
+        assert (
+            status_headline == "Off"
+        ), f"a disabled runtime must read Off, got {status_headline!r}"
     else:
-        assert status_headline == "Status unavailable", (
-            f"without a runtime snapshot the answer must say so, got {status_headline!r}"
-        )
+        assert (
+            status_headline == "Status unavailable"
+        ), f"without a runtime snapshot the answer must say so, got {status_headline!r}"
     assert status_state in ("info", "warning")
 
     # P4 reports the absence of a sync error as its own answer.
     sync_state, sync_headline = answers["policySyncErrorAnswer"].split("|", 1)
-    assert sync_headline == "No sync error reported", (
-        f"an untouched deployment reports no sync error, got {sync_headline!r}"
-    )
+    assert (
+        sync_headline == "No sync error reported"
+    ), f"an untouched deployment reports no sync error, got {sync_headline!r}"
     assert sync_state in ("info", "success")
 
     # An action the state does not offer must be absent from the layout, not only
@@ -440,9 +442,13 @@ def test_policy_cdn_disclosure_lists_every_excluded_network(
     rendered = page.locator("#policyCdnEntries li").all_inner_texts()
     for index, entry in enumerate(entries):
         if entry.get("provider"):
-            assert entry["provider"] in rendered[index], f"entry {index} lost its provider: {rendered[index]!r}"
+            assert (
+                entry["provider"] in rendered[index]
+            ), f"entry {index} lost its provider: {rendered[index]!r}"
         if entry.get("asn"):
-            assert f"AS{entry['asn']}" in rendered[index], f"entry {index} lost its ASN: {rendered[index]!r}"
+            assert (
+                f"AS{entry['asn']}" in rendered[index]
+            ), f"entry {index} lost its ASN: {rendered[index]!r}"
 
     expect(page.locator("#policyCdnAnswerHeadline")).to_have_text(
         f"{len(entries)} networks excluded from direct routing"
@@ -458,7 +464,12 @@ def test_policy_traffic_counters_are_not_fetched_or_rendered(
     page = authenticated_page
     _open_settings(page, base_url)
 
-    for removed in ("#policyProxyBytes", "#policyDirectBytes", "#policyProxyDrops", "#policyDirectDrops"):
+    for removed in (
+        "#policyProxyBytes",
+        "#policyDirectBytes",
+        "#policyProxyDrops",
+        "#policyDirectDrops",
+    ):
         assert page.locator(removed).count() == 0, f"the section still renders {removed}"
 
     requested: list[str] = []
@@ -473,9 +484,7 @@ def test_policy_traffic_counters_are_not_fetched_or_rendered(
 
 
 @pytest.mark.e2e
-def test_policy_in_page_action_moves_focus(
-    authenticated_page: Page, base_url: str
-) -> None:
+def test_policy_in_page_action_moves_focus(authenticated_page: Page, base_url: str) -> None:
     """An in-page action moves focus to its target heading, not only the URL.
 
     A fragment link alone leaves a keyboard operator where they were in browsers
@@ -508,14 +517,21 @@ def test_policy_readouts_layout_and_state(
     _open_settings(page, base_url)
     page.evaluate("t => document.documentElement.setAttribute('data-theme', t)", theme)
 
-    for panel in ("policyPanelStatus", "policyPanelInventory", "policyPanelCdn", "policyPanelSyncError"):
+    for panel in (
+        "policyPanelStatus",
+        "policyPanelInventory",
+        "policyPanelCdn",
+        "policyPanelSyncError",
+    ):
         expect(page.locator(f"#{panel}")).to_be_visible()
 
     answers = _answers(page)
     for answer_id, rendered in answers.items():
         state, headline = rendered.split("|", 1)
         assert state != "loading", f"{width}px/{theme}: {answer_id} never left its loading state"
-        assert headline and "Loading" not in headline, f"{width}px/{theme}: {answer_id} = {headline!r}"
+        assert (
+            headline and "Loading" not in headline
+        ), f"{width}px/{theme}: {answer_id} = {headline!r}"
 
     overflow = page.evaluate(
         "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
@@ -527,13 +543,13 @@ def test_policy_readouts_layout_and_state(
     summary = page.locator("#policyCdnNetworksDetails > summary")
     summary.focus()
     page.keyboard.press("Enter")
-    assert page.locator("#policyCdnNetworksDetails").evaluate("el => el.open"), (
-        f"{width}px/{theme}: Enter did not open the excluded-network disclosure"
-    )
+    assert page.locator("#policyCdnNetworksDetails").evaluate(
+        "el => el.open"
+    ), f"{width}px/{theme}: Enter did not open the excluded-network disclosure"
     page.keyboard.press("Enter")
-    assert not page.locator("#policyCdnNetworksDetails").evaluate("el => el.open"), (
-        f"{width}px/{theme}: a second Enter did not close the disclosure again"
-    )
+    assert not page.locator("#policyCdnNetworksDetails").evaluate(
+        "el => el.open"
+    ), f"{width}px/{theme}: a second Enter did not close the disclosure again"
 
 
 # ── R3: action fit, target size and the RTL marker ───────────────────
@@ -654,9 +670,9 @@ def test_policy_readout_actions_fit_a_phone_width(
         }""",
         ACTION_IDS,
     )
-    assert bounds["overflow"] <= 1, (
-        f"{lang} at 390 px scrolls {bounds['overflow']} px past the viewport"
-    )
+    assert (
+        bounds["overflow"] <= 1
+    ), f"{lang} at 390 px scrolls {bounds['overflow']} px past the viewport"
     assert not bounds["bad"], f"{lang} at 390 px: " + "; ".join(bounds["bad"])
 
 
@@ -666,9 +682,9 @@ def test_policy_retry_meets_the_target(authenticated_page: Page, base_url: str) 
     page = authenticated_page
     page.set_viewport_size({"width": 390, "height": 900})
     _open_settings_with_failure(page, base_url, "en")
-    assert page.locator("#policySyncNowBtn").evaluate("el => el.tagName") == "BUTTON", (
-        "the retry must keep its button semantics"
-    )
+    assert (
+        page.locator("#policySyncNowBtn").evaluate("el => el.tagName") == "BUTTON"
+    ), "the retry must keep its button semantics"
     height = page.evaluate(
         "() => document.getElementById('policySyncNowBtn').getBoundingClientRect().height"
     )
@@ -684,8 +700,7 @@ def test_policy_retry_does_not_move_under_reduced_motion(
     page.emulate_media(reduced_motion="reduce")
     page.set_viewport_size({"width": 390, "height": 900})
     _open_settings_with_failure(page, base_url, "en")
-    measured = page.evaluate(
-        """() => {
+    measured = page.evaluate("""() => {
             const el = document.getElementById('policySyncNowBtn');
             return {
                 reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
@@ -693,15 +708,15 @@ def test_policy_retry_does_not_move_under_reduced_motion(
                     .map(v => parseFloat(v) * (v.trim().endsWith('ms') ? 1 : 1000)),
                 transform: getComputedStyle(el).transform
             };
-        }"""
-    )
+        }""")
     assert measured["reduced"], "the reduced-motion preference was not in effect"
-    assert all(value == 0 for value in measured["durations"]), (
-        f"the retry still transitions under reduced motion: {measured['durations']}"
-    )
-    assert measured["transform"] in ("none", "matrix(1, 0, 0, 1, 0, 0)"), (
-        f"the retry is transformed at rest: {measured['transform']}"
-    )
+    assert all(
+        value == 0 for value in measured["durations"]
+    ), f"the retry still transitions under reduced motion: {measured['durations']}"
+    assert measured["transform"] in (
+        "none",
+        "matrix(1, 0, 0, 1, 0, 0)",
+    ), f"the retry is transformed at rest: {measured['transform']}"
 
 
 @pytest.mark.e2e
@@ -714,8 +729,7 @@ def test_policy_disclosure_marker_points_down_and_up_in_rtl(
 
     def marker(lang: str) -> dict:
         _open_settings_with_failure(page, base_url, lang)
-        return page.evaluate(
-            """() => {
+        return page.evaluate("""() => {
                 const details = document.getElementById('policyCdnNetworksDetails');
                 const summary = details.querySelector('summary');
                 const read = () => getComputedStyle(summary, '::after').transform;
@@ -736,8 +750,7 @@ def test_policy_disclosure_marker_points_down_and_up_in_rtl(
                     bottom: marker.borderBottomWidth,
                     markerStart: parseFloat(marker.marginInlineStart) || 0
                 };
-            }"""
-        )
+            }""")
 
     ltr = marker("en")
     rtl = marker("fa")
@@ -749,18 +762,16 @@ def test_policy_disclosure_marker_points_down_and_up_in_rtl(
             f"does not point down (right={markers['right']}, left={markers['left']}, "
             f"bottom={markers['bottom']})"
         )
-        assert markers["left"] == "0px", (
-            f"the {name} marker draws its left border, so the chevron is mirrored"
-        )
-    assert rtl["closed"] == ltr["closed"], (
-        "the closed marker is drawn differently in RTL, so it points sideways"
-    )
-    assert rtl["open"] == ltr["open"], (
-        "the open marker is drawn differently in RTL, so it points sideways"
-    )
-    assert rtl["markerStart"] > 0, (
-        "the marker is not pushed to the inline end in RTL"
-    )
+        assert (
+            markers["left"] == "0px"
+        ), f"the {name} marker draws its left border, so the chevron is mirrored"
+    assert (
+        rtl["closed"] == ltr["closed"]
+    ), "the closed marker is drawn differently in RTL, so it points sideways"
+    assert (
+        rtl["open"] == ltr["open"]
+    ), "the open marker is drawn differently in RTL, so it points sideways"
+    assert rtl["markerStart"] > 0, "the marker is not pushed to the inline end in RTL"
 
 
 def _ratio(a: str, b: str) -> float:
@@ -769,8 +780,10 @@ def _ratio(a: str, b: str) -> float:
 
 def _rgb(value: str) -> str:
     """`rgb(r, g, b)` from a computed style, as the contrast helper's hex form."""
-    numbers = [int(part) for part in value.replace("rgba(", "").replace("rgb(", "")
-               .replace(")", "").split(",")[:3]]
+    numbers = [
+        int(part)
+        for part in value.replace("rgba(", "").replace("rgb(", "").replace(")", "").split(",")[:3]
+    ]
     return "#%02x%02x%02x" % tuple(numbers)
 
 
@@ -798,7 +811,11 @@ def test_policy_readout_action_hover_meets_the_text_floor(
     page.set_viewport_size({"width": 390, "height": 900})
     _open_settings_with_failure(page, base_url, lang)
 
-    for action in ("policyStatusActionError", "policyInventoryActionOverride", "policyCdnActionDiagnosis"):
+    for action in (
+        "policyStatusActionError",
+        "policyInventoryActionOverride",
+        "policyCdnActionDiagnosis",
+    ):
         selector = f"#{action}"
         if not page.locator(selector).is_visible():
             continue
@@ -813,7 +830,10 @@ def test_policy_readout_action_hover_meets_the_text_floor(
         )
         ink = _rgb(painted["color"])
         fill = _rgb(painted["background"])
-        for surface_name, surface in (("hover fill", fill), ("hover fill + overlay", _lifted(fill))):
+        for surface_name, surface in (
+            ("hover fill", fill),
+            ("hover fill + overlay", _lifted(fill)),
+        ):
             got = _ratio(ink, surface)
             assert got >= 4.5, (
                 f"{lang} at 390 px: {action} on its {surface_name} measures {got:.2f}:1 "

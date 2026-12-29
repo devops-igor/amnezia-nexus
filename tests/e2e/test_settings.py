@@ -1,7 +1,5 @@
 """E2E tests for settings page and API."""
 
-import re
-
 import pytest
 from playwright.sync_api import Page
 
@@ -521,7 +519,9 @@ def test_settings_button_height_scale_uses_the_spacing_tokens(
 
 def _restore_settings(page: Page, csrf_token: str, original: dict) -> None:
     """Put the sections a test changed back, through the unchanged save endpoint."""
-    body = {key: original.get(key, {}) for key in ("appearance", "captcha", "ssl", "limits", "telegram")}
+    body = {
+        key: original.get(key, {}) for key in ("appearance", "captcha", "ssl", "limits", "telegram")
+    }
     api_post(page, "/api/settings/save", body, csrf_token)
 
 
@@ -546,7 +546,11 @@ def test_settings_every_staged_card_commits_from_inside_itself(
     assert page.locator("#saveBtn").count() == 0
     assert page.locator(".settings-actions").count() == 0
     cards = [
-        "appearanceCard", "sslCard", "captchaCard", "limitsCard", "telegramCard",
+        "appearanceCard",
+        "sslCard",
+        "captchaCard",
+        "limitsCard",
+        "telegramCard",
         "notificationsCard",
     ]
     labels = set()
@@ -753,7 +757,9 @@ def test_settings_two_tabs_do_not_undo_each_others_security_saves(
         page_b.locator("#max_connections_per_user").fill("23")
         _commit(page_b, "limitsCard")
         mid = api_get(page_b, "/api/settings")
-        assert mid["captcha"]["enabled"] is True, "tab B's captcha save was acknowledged but is not stored"
+        assert (
+            mid["captcha"]["enabled"] is True
+        ), "tab B's captcha save was acknowledged but is not stored"
 
         held[0].continue_()
         page_a.unroute("**/api/settings/save", hold_appearance)
@@ -766,7 +772,9 @@ def test_settings_two_tabs_do_not_undo_each_others_security_saves(
         stored = api_get(page_b, "/api/settings")
         assert stored["appearance"]["title"] == "Tab A Title", "tab A's own change was lost"
         assert stored["captcha"]["enabled"] is True, "tab A undid the captcha tab B saved"
-        assert stored["limits"]["max_connections_per_user"] == 23, "tab A undid the limits tab B saved"
+        assert (
+            stored["limits"]["max_connections_per_user"] == 23
+        ), "tab A undid the limits tab B saved"
     finally:
         page_b.close()
         _restore_settings(page_a, csrf_token, original)
@@ -791,7 +799,9 @@ FOCUS_CONTROLS = [
     # take the shared :focus-visible ring, not a button rule.
     ("a.settings-subnav-link", "a.settings-subnav-link"),
 ]
-NO_TRANSITIONS = "*, *::before, *::after { transition: none !important; animation: none !important; }"
+NO_TRANSITIONS = (
+    "*, *::before, *::after { transition: none !important; animation: none !important; }"
+)
 FOCUS_PROBE = """([focusSel, outlineSel]) => {
   const target = document.querySelector(focusSel);
   target.focus();
@@ -838,13 +848,11 @@ def test_focused_control_has_a_visible_outline(
         # and a disabled control cannot take focus. Stage one change the way the
         # change event reports it (no pointer, so :focus-visible keeps following
         # keyboard rules), then press a key as _open_settings does.
-        page.evaluate(
-            """() => {
+        page.evaluate("""() => {
                 const box = document.getElementById('notifications_enabled');
                 box.checked = !box.checked;
                 box.dispatchEvent(new Event('change', {bubbles: true}));
-            }"""
-        )
+            }""")
         page.wait_for_function("!document.getElementById('notificationSaveBtn').disabled")
         page.keyboard.press("Tab")
     got = page.evaluate(FOCUS_PROBE, [focus_sel, outline_sel])
@@ -915,9 +923,9 @@ def test_settings_late_save_does_not_take_focus_and_restores_lost_focus(
                 # rest of the task and moves focus to the body right after, so wait
                 # one tick before looking. Either state must end inside the card.
                 page.wait_for_timeout(100)
-                assert page.evaluate("document.activeElement === document.body"), (
-                    "the browser should have dropped focus when Save became disabled"
-                )
+                assert page.evaluate(
+                    "document.activeElement === document.body"
+                ), "the browser should have dropped focus when Save became disabled"
             held[0].continue_()
             page.unroute("**/api/settings/save")
             page.wait_for_function(
@@ -928,18 +936,23 @@ def test_settings_late_save_does_not_take_focus_and_restores_lost_focus(
                 "({id: document.activeElement.id, inLimits: !!document.activeElement.closest('#limitsCard')})"
             )
             if moves_away:
-                assert where["id"] == "app_title", f"a late completion took focus from the operator: {where}"
-                assert "-typed-meanwhile" in page.locator("#app_title").input_value(), (
-                    "what the operator typed while the save was held must still be there"
-                )
+                assert (
+                    where["id"] == "app_title"
+                ), f"a late completion took focus from the operator: {where}"
+                assert (
+                    "-typed-meanwhile" in page.locator("#app_title").input_value()
+                ), "what the operator typed while the save was held must still be there"
             else:
-                assert where["inLimits"], f"focus the operation lost was not restored to the card: {where}"
+                assert where[
+                    "inLimits"
+                ], f"focus the operation lost was not restored to the card: {where}"
     finally:
         api_post(
             page,
             "/api/settings/save",
-            {k: original.get(k, {}) for k in ("appearance", "captcha", "ssl", "limits", "telegram")},
+            {
+                k: original.get(k, {})
+                for k in ("appearance", "captcha", "ssl", "limits", "telegram")
+            },
             csrf_token,
         )
-
-

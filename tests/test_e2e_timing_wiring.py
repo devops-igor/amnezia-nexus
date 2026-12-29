@@ -37,9 +37,9 @@ def test_panel_reads_the_documented_timing_variable():
     handler = PANEL_HANDLER.read_text(encoding="utf-8")
     assert "GIGAHOST_CALL_TIMING" in handler
     assert "timingEnabled()" in handler, "the flag must be read through one gate"
-    assert "gigahost.CallTimingMarker" in handler, (
-        "the gate must attach the sink that emits the collector's marker"
-    )
+    assert (
+        "gigahost.CallTimingMarker" in handler
+    ), "the gate must attach the sink that emits the collector's marker"
 
 
 def test_dev_workflow_passes_the_flag_into_the_container():
@@ -109,9 +109,9 @@ def test_collector_marker_matches_the_go_marker():
     assert go_match, "the Go marker constant must exist"
     marker = go_match.group(1)
     py_text = COLLECTOR.read_text(encoding="utf-8")
-    assert f"CALL_TIMING_MARKER = \"msg={marker}\"" in py_text, (
-        f"collector marker must match the Go marker {marker!r}"
-    )
+    assert (
+        f'CALL_TIMING_MARKER = "msg={marker}"' in py_text
+    ), f"collector marker must match the Go marker {marker!r}"
 
 
 def test_collector_closed_sets_match_the_go_outcome_classes():
