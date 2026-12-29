@@ -14,6 +14,7 @@ from urllib.parse import urljoin
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from playwright.sync_api import Page
 
+
 def api_get(page: Page, url: str, timeout: Optional[float] = None) -> Any:
     """Make a GET request via Playwright's request API (bypasses CSP).
 

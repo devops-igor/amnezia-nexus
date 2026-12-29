@@ -91,7 +91,7 @@ class Run(NamedTuple):
 
 def stub(command: str, body: str) -> str:
     """Bash function shadowing ``command``; records each call's argv in $MARKS."""
-    record = "  printf '%s %s\\n' '" + command + "' \"$*\" >> \"$MARKS\""
+    record = "  printf '%s %s\\n' '" + command + '\' "$*" >> "$MARKS"'
     body_lines = ["  " + line for line in body.splitlines()]
     return "\n".join(["function " + command + " {", record, *body_lines, "}", "", ""])
 
@@ -108,11 +108,9 @@ UNUSABLE_LOADER = "return 126"
 # A green go test run: every selected test passed, no skip.
 GREEN_RESULTS = "\n".join(f"--- PASS: {name} (0.14s)" for name in CONSUMER_TESTS) + "\nPASS"
 # One test skipped, the rest passing: the case the guard exists to catch.
-SKIPPED_RESULTS = (
-    GREEN_RESULTS.replace(
-        f"--- PASS: {CONSUMER_TESTS[0]} (0.14s)",
-        f"--- SKIP: {CONSUMER_TESTS[0]} (0.00s)",
-    )
+SKIPPED_RESULTS = GREEN_RESULTS.replace(
+    f"--- PASS: {CONSUMER_TESTS[0]} (0.14s)",
+    f"--- SKIP: {CONSUMER_TESTS[0]} (0.00s)",
 )
 # A real assertion failure.
 FAILING_RESULTS = GREEN_RESULTS.replace(
@@ -171,8 +169,11 @@ def run_block(
         timeout=120,
         check=False,
     )
-    return Run(result.returncode, marks.read_text(encoding="utf-8").splitlines(),
-               result.stdout + result.stderr)
+    return Run(
+        result.returncode,
+        marks.read_text(encoding="utf-8").splitlines(),
+        result.stdout + result.stderr,
+    )
 
 
 def test_both_steps_exist_and_precede_the_coverage_upload():
@@ -200,7 +201,7 @@ def test_steps_keep_the_bounded_execution_settings():
 
 def executable_lines(block: str) -> str:
     """The block without comments: a token in a comment is not a command."""
-    return "\n".join(l for l in block.splitlines() if not l.lstrip().startswith("#"))
+    return "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))
 
 
 def test_no_escape_hatch_can_hide_a_missing_dependency():

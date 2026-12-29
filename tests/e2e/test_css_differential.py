@@ -4,6 +4,7 @@ Contract specification for Issue #505 to verify zero cascade mutation between
 monolithic style.css and the modular bundle across all templates, dynamic class
 combinations, viewports, and themes in headless Chromium.
 """
+
 import glob
 import os
 import re
@@ -20,20 +21,17 @@ pytestmark = pytest.mark.e2e
 VIEWPORTS = [
     (1280, 800),  # Desktop standard
     (1024, 768),  # Landscape tablet
-    (900, 800),   # Desktop narrow / nav breakpoint
+    (900, 800),  # Desktop narrow / nav breakpoint
     (768, 1024),  # Tablet portrait breakpoint
     (767, 1024),  # Mobile breakpoint upper boundary
-    (700, 900),   # Compact tablet
-    (480, 854),   # Mobile small
+    (700, 900),  # Compact tablet
+    (480, 854),  # Mobile small
 ]
 
 THEMES = ["dark", "light"]
 
 NEUTRALIZER = (
-    "*, *::before, *::after { "
-    "transition: none !important; "
-    "animation: none !important; "
-    "}"
+    "*, *::before, *::after { " "transition: none !important; " "animation: none !important; " "}"
 )
 
 
@@ -102,9 +100,7 @@ class StylesheetLinkParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() != "link":
             return
-        attr_dict = {
-            k.lower(): (v.strip() if isinstance(v, str) else "") for k, v in attrs
-        }
+        attr_dict = {k.lower(): (v.strip() if isinstance(v, str) else "") for k, v in attrs}
         if attr_dict.get("rel", "").lower() != "stylesheet":
             return
         if "disabled" in attr_dict:
@@ -126,9 +122,7 @@ def extract_base_template_stylesheets(repo_root: Path) -> list[str]:
     """
     base_file = repo_root / "web" / "templates" / "base.html"
     base_html = base_file.read_text(encoding="utf-8")
-    clean_html = css_surface.resolve_asset_actions(
-        re.sub(r"<!--[\s\S]*?-->", "", base_html)
-    )
+    clean_html = css_surface.resolve_asset_actions(re.sub(r"<!--[\s\S]*?-->", "", base_html))
     parser = StylesheetLinkParser()
     parser.feed(clean_html)
     assert parser.stylesheets, "Failed to extract stylesheet links from base.html"
@@ -173,9 +167,7 @@ def build_test_pages(repo_root: Path) -> dict:
                 class_lists.add(cl)
 
     # Dynamic toast variants constructed programmatically in client JS (showToast)
-    class_lists.update(
-        f"toast toast-{t}" for t in ("success", "error", "warning", "info")
-    )
+    class_lists.update(f"toast toast-{t}" for t in ("success", "error", "warning", "info"))
 
     # Table sorting states toggled via classList.add() in client JS (sortable tables)
     class_lists.update(["sort-active sort-asc", "sort-active sort-desc"])
@@ -228,14 +220,11 @@ def test_css_computed_style_differential(repo_root: Path):
     # the elements the Settings templates render. The new classes are checked
     # against token-derived expectations in tests/e2e/test_settings.py.
     sheets = {
-        name[: -len(".css")]: (css_dir / name).read_text(encoding="utf-8")
-        for name in modular_names
+        name[: -len(".css")]: (css_dir / name).read_text(encoding="utf-8") for name in modular_names
     }
     legacy = css_surface.legacy_view(sheets)
     modular_modules = [
-        legacy[name[: -len(".css")]]
-        for name in modular_names
-        if name[: -len(".css")] in legacy
+        legacy[name[: -len(".css")]] for name in modular_names if name[: -len(".css")] in legacy
     ]
 
     pages = build_test_pages(repo_root)
@@ -278,20 +267,19 @@ def test_css_computed_style_differential(repo_root: Path):
 
                     assert comparison["baselineCount"] == comparison["modularCount"]
                     for element in comparison["differences"]:
-                        diffs.append({
-                            "page": page_name,
-                            "viewport": f"{width}x{height}",
-                            "theme": theme,
-                            "element": element,
-                        })
+                        diffs.append(
+                            {
+                                "page": page_name,
+                                "viewport": f"{width}x{height}",
+                                "theme": theme,
+                                "element": element,
+                            }
+                        )
         browser.close()
 
     if diffs:
         sample = "\n".join(
-            f"  [{d['page']}] {d['viewport']} ({d['theme']}): {d['element']}"
-            for d in diffs[:20]
+            f"  [{d['page']}] {d['viewport']} ({d['theme']}): {d['element']}" for d in diffs[:20]
         )
-        assert len(diffs) == 0, (
-            f"Detected {len(diffs)} computed style differences:\n{sample}"
-        )
+        assert len(diffs) == 0, f"Detected {len(diffs)} computed style differences:\n{sample}"
     assert len(diffs) == 0

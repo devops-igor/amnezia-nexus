@@ -9,6 +9,7 @@ anything that fails validation.
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -72,7 +73,7 @@ class FakePage:
 
     def __init__(self, url: str = "") -> None:
         self.url = url
-        self.listeners = []
+        self.listeners: list[Any] = []
         self.main_frame = FakeFrame(url)
         self.context = self
         self.browser = self
@@ -426,7 +427,7 @@ def test_attach_tolerates_listener_api_drift() -> None:
 
         def __init__(self) -> None:
             self.url = "https://panel.invalid/setup"
-            self.listeners = []
+            self.listeners: list[Any] = []
             self.main_frame = FakeFrame(self.url)
 
         @property

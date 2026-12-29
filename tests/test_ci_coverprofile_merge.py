@@ -103,13 +103,13 @@ def test_aggregate_names_every_shard_profile_explicitly() -> None:
     for shard in range(1, SHARD_COUNT + 1):
         expected = f"coverage-shards/coverage-shard-{shard}/coverage-shard-{shard}.out"
         assert expected in text, f"aggregate does not require shard {shard} coverage"
-    assert "coverage-shards/*" not in text, (
-        "the aggregate must not discover coverage with a wildcard"
-    )
+    assert (
+        "coverage-shards/*" not in text
+    ), "the aggregate must not discover coverage with a wildcard"
 
 
 def test_shard_upload_fails_when_no_profile_is_produced() -> None:
     text = CI_WORKFLOW.read_text(encoding="utf-8")
-    assert "if-no-files-found: error" in text, (
-        "a shard that produces no coverage must fail its upload, not upload nothing"
-    )
+    assert (
+        "if-no-files-found: error" in text
+    ), "a shard that produces no coverage must fail its upload, not upload nothing"

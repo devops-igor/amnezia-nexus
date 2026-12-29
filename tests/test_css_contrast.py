@@ -431,9 +431,7 @@ def answer_surface(tokens: dict[str, str], state: str, backdrop: str) -> str:
 def test_policy_readout_style_names_tokens_and_no_literal_colour() -> None:
     """Every colour in the readout style is a token, so the palette stays authoritative."""
     css = policy_style()
-    literals = re.findall(
-        r"(?<![\w-])(#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\))", css
-    )
+    literals = re.findall(r"(?<![\w-])(#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\))", css)
     assert not literals, f"the readout style paints literal colours: {sorted(set(literals))}"
     # Focus is the shared rule's job. A local outline is how the previous revision
     # replaced a compliant focus ring with a translucent border token.
@@ -461,9 +459,9 @@ def test_policy_readout_disclosure_shows_an_open_closed_state() -> None:
             f"the readout style sets up a transition ({match.group(1).strip()!r}); movement "
             "must not be introduced for readers who asked for reduced motion"
         )
-    assert "animation" not in css and "@keyframes" not in css, (
-        "the readout style declares an animation"
-    )
+    assert (
+        "animation" not in css and "@keyframes" not in css
+    ), "the readout style declares an animation"
 
 
 @pytest.mark.parametrize("theme", THEMES)
@@ -498,12 +496,15 @@ def test_policy_answer_text_meets_aa_on_its_inset(theme: str, state: str, backdr
 def test_policy_disclosure_and_fact_ink_meet_aa_on_the_panel(theme: str, backdrop: str) -> None:
     tokens = contrast.theme_tokens(theme)
     bg = surface(tokens, backdrop)
-    for selector in ("#policyRoutingCard .policy-disclosure-summary", "#policyRoutingCard .policy-raw"):
+    for selector in (
+        "#policyRoutingCard .policy-disclosure-summary",
+        "#policyRoutingCard .policy-raw",
+    ):
         name = token_name(policy_color(selector))
         got = contrast.ratio(contrast.resolve(name, tokens), bg)
-        assert got >= contrast.AA_TEXT, (
-            f"{selector} uses --{name} on --{backdrop} in the {theme} theme: {got:.2f}:1"
-        )
+        assert (
+            got >= contrast.AA_TEXT
+        ), f"{selector} uses --{name} on --{backdrop} in the {theme} theme: {got:.2f}:1"
 
 
 @pytest.mark.parametrize("theme", THEMES)
@@ -553,9 +554,9 @@ def test_policy_action_label_meets_aa_on_the_shared_button(theme: str, state: st
     )
     # And the action really is that button, not a look-alike.
     markup = POLICY_TEMPLATE.read_text(encoding="utf-8")
-    assert 'class="btn btn-secondary policy-answer-action"' in markup, (
-        "the readout actions no longer use the shared secondary button treatment"
-    )
+    assert (
+        'class="btn btn-secondary policy-answer-action"' in markup
+    ), "the readout actions no longer use the shared secondary button treatment"
 
 
 @pytest.mark.parametrize("theme", THEMES)
@@ -588,13 +589,13 @@ def test_policy_readout_actions_wrap_inside_their_column() -> None:
         "the readout action inherits the shared button's nowrap, so a long localized "
         "label cannot fit the column a phone gives it"
     )
-    assert "overflow-wrap: anywhere" in body, (
-        "a long unbreakable translated word would still push the control out"
-    )
+    assert (
+        "overflow-wrap: anywhere" in body
+    ), "a long unbreakable translated word would still push the control out"
     assert "max-width: 100%" in body, "the action is not bounded by its container"
-    assert "overflow: hidden" not in body, (
-        "the action hides its overflow instead of wrapping: the label would be cut"
-    )
+    assert (
+        "overflow: hidden" not in body
+    ), "the action hides its overflow instead of wrapping: the label would be cut"
     # The retry is a real button in the same panel, so it has to carry the same class.
     markup = POLICY_TEMPLATE.read_text(encoding="utf-8")
     assert re.search(
@@ -612,8 +613,7 @@ def test_policy_readout_actions_do_not_move() -> None:
         assert "transform: none" in body, f"{selector} keeps the shared button's lift"
     base = rule_body(css, "#policyRoutingCard .policy-answer-action")
     assert "transition: none" in base, (
-        "the action keeps a transition, so it moves for a reader who asked for "
-        "reduced motion"
+        "the action keeps a transition, so it moves for a reader who asked for " "reduced motion"
     )
 
 
@@ -622,16 +622,13 @@ def test_policy_disclosure_marker_is_direction_independent() -> None:
     css = policy_style()
     body = rule_body(css, "#policyRoutingCard .policy-disclosure-summary::after")
     assert "border-right:" in body and "border-bottom:" in body, (
-        "the marker's border pair is not the physical pair that points down in both "
-        "directions"
+        "the marker's border pair is not the physical pair that points down in both " "directions"
     )
     assert "border-inline-end" not in body and "border-block-end" not in body, (
         "a logical border mirrors in RTL while the rotation does not, so the marker "
         "points sideways there"
     )
-    assert "margin-inline-start: auto" in body, (
-        "the marker is not placed at the inline end"
-    )
+    assert "margin-inline-start: auto" in body, "the marker is not placed at the inline end"
     assert not re.search(r'\[dir="rtl"\][^{]*policy-disclosure-summary::after', css), (
         "the marker needs a direction-specific override again: its shape should not "
         "depend on the writing direction"

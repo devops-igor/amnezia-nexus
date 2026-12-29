@@ -56,14 +56,14 @@ def test_every_package_is_assigned_exactly_once() -> None:
     expected = set(module.go_packages())
 
     assert len(whole) == len(set(whole)), "a package is assigned to more than one shard"
-    assert HANDLER_PACKAGE not in whole, (
-        "internal/handlers must run as its own test groups, not as one whole-package invocation"
-    )
+    assert (
+        HANDLER_PACKAGE not in whole
+    ), "internal/handlers must run as its own test groups, not as one whole-package invocation"
     groups = module.handler_groups()
     handler_groups = sorted(unit.group for unit in units if unit.package == HANDLER_PACKAGE)
-    assert handler_groups == list(range(1, len(groups) + 1)), (
-        "every internal/handlers test group must be assigned to exactly one shard"
-    )
+    assert handler_groups == list(
+        range(1, len(groups) + 1)
+    ), "every internal/handlers test group must be assigned to exactly one shard"
     missing = sorted(expected - set(whole) - {HANDLER_PACKAGE})
     assert not missing, f"packages assigned to no shard: {missing}"
     unexpected = sorted(set(whole) - expected)
@@ -101,26 +101,26 @@ def test_handler_group_regex_selects_exactly_its_own_tests() -> None:
         # regex metacharacter would silently change what -run selects.
         assert re.fullmatch(r"Test[A-Za-z0-9_]+", name), f"handler test name needs escaping: {name}"
     for pattern in patterns:
-        assert len(pattern.pattern) < MAX_GROUP_REGEX_CHARS, (
-            "the group -run regex would exceed a practical execve argument size"
-        )
+        assert (
+            len(pattern.pattern) < MAX_GROUP_REGEX_CHARS
+        ), "the group -run regex would exceed a practical execve argument size"
     for name in names:
         matched = [index + 1 for index, pattern in enumerate(patterns) if pattern.fullmatch(name)]
         assert len(matched) == 1, f"{name} matches handler groups {matched}, not exactly one"
     absent = "TestNotAnActualHandlerTestForShardGuard"
     assert absent not in names
-    assert not any(pattern.fullmatch(absent) for pattern in patterns), (
-        "a test that does not exist must not match a group -run regex"
-    )
+    assert not any(
+        pattern.fullmatch(absent) for pattern in patterns
+    ), "a test that does not exist must not match a group -run regex"
 
 
 def test_every_shard_runs_one_handler_group_and_some_packages() -> None:
     """Each shard owns one handler group, so its two phases are bounded alike."""
     module, buckets = _shards()
     group_weights = module.handler_group_weights()
-    assert len(group_weights) == SHARD_COUNT, (
-        "the handler split is sized to the shard count so every shard carries one group"
-    )
+    assert (
+        len(group_weights) == SHARD_COUNT
+    ), "the handler split is sized to the shard count so every shard carries one group"
     for shard, bucket in enumerate(buckets, start=1):
         groups = [unit.group for unit in bucket if unit.group is not None]
         assert groups == [shard], f"shard {shard} would run handler groups {groups}"
@@ -138,9 +138,11 @@ def test_shards_are_balanced_by_measured_weight() -> None:
     group_weights = module.handler_group_weights()
     loads = [
         sum(
-            weights.get(unit.package, module.DEFAULT_WEIGHT)
-            if unit.group is None
-            else group_weights[unit.group - 1]
+            (
+                weights.get(unit.package, module.DEFAULT_WEIGHT)
+                if unit.group is None
+                else group_weights[unit.group - 1]
+            )
             for unit in bucket
         )
         for bucket in buckets
@@ -162,9 +164,9 @@ def test_weights_only_reference_known_packages() -> None:
 
 def test_weights_are_measured_not_guessed() -> None:
     data = json.loads(WEIGHTS_FILE.read_text(encoding="utf-8"))
-    assert "note" in data and "Measured" in data["note"], (
-        "the weights file must record which run and step it was measured from"
-    )
+    assert (
+        "note" in data and "Measured" in data["note"]
+    ), "the weights file must record which run and step it was measured from"
     assert data["weights"], "the weights file must not be empty"
 
 
@@ -180,18 +182,18 @@ def test_handler_group_weights_record_the_measured_package_total() -> None:
         f"handler group weights {group_weights} do not sum to the measured "
         f"{HANDLER_PACKAGE} total {weights[HANDLER_PACKAGE]}"
     )
-    assert max(group_weights) / min(group_weights) <= 1.25, (
-        f"handler group weights are unbalanced: {group_weights}"
-    )
+    assert (
+        max(group_weights) / min(group_weights) <= 1.25
+    ), f"handler group weights are unbalanced: {group_weights}"
 
 
 def test_enumeration_uses_the_workflow_build_tags() -> None:
     """The split enumerates test files with the same build tags the race step compiles."""
     module = _load_module()
     text = CI_WORKFLOW.read_text(encoding="utf-8")
-    assert f"GOFLAGS: -tags={module.GO_BUILD_TAGS}" in text, (
-        "the shard enumeration must use the build tags the workflow compiles with"
-    )
+    assert (
+        f"GOFLAGS: -tags={module.GO_BUILD_TAGS}" in text
+    ), "the shard enumeration must use the build tags the workflow compiles with"
 
 
 def test_package_phase_skip_list_does_not_name_handler_tests() -> None:
@@ -215,25 +217,25 @@ def test_workflow_runs_the_shard_assignment() -> None:
         "hand-written list that can drift from go list"
     )
     assert f"--shards {SHARD_COUNT}" in text
-    assert "--handler-groups" in text, (
-        "the workflow must ask the shard script which internal/handlers groups this shard owns"
-    )
-    assert "--handler-group-regex" in text, (
-        "the workflow must derive each handler group's -run pattern from the shard script"
-    )
+    assert (
+        "--handler-groups" in text
+    ), "the workflow must ask the shard script which internal/handlers groups this shard owns"
+    assert (
+        "--handler-group-regex" in text
+    ), "the workflow must derive each handler group's -run pattern from the shard script"
     assert "--validate-handler-selection" in text, (
         "the workflow must validate the emitted handler selectors against Go's race-built "
         "registration before running a shard"
     )
-    assert '-run "$regex"' in text and "./internal/handlers" in text, (
-        "each handler group must run as its own go test invocation on internal/handlers"
-    )
-    assert text.count("go test -race -cover -count=1 -timeout=20m") == 2, (
-        "both the package phase and the handler group phase must run with -race and the 20m cap"
-    )
-    assert "scripts/merge_coverprofiles.py" in text, (
-        "the shard must merge its per-invocation profiles into the profile the aggregate consumes"
-    )
+    assert (
+        '-run "$regex"' in text and "./internal/handlers" in text
+    ), "each handler group must run as its own go test invocation on internal/handlers"
+    assert (
+        text.count("go test -race -cover -count=1 -timeout=20m") == 2
+    ), "both the package phase and the handler group phase must run with -race and the 20m cap"
+    assert (
+        "scripts/merge_coverprofiles.py" in text
+    ), "the shard must merge its per-invocation profiles into the profile the aggregate consumes"
 
 
 def test_shard_gate_steps_run_even_when_the_race_step_fails() -> None:
@@ -259,12 +261,12 @@ def test_shard_gate_steps_run_even_when_the_race_step_fails() -> None:
         assert start != -1, f"gate step not found: {name}"
         end = text.find("\n      - name:", start + len(marker))
         block = text[start : end if end != -1 else len(text)]
-        assert "if: always() && matrix.shard == 3" in block, (
-            f"{name} must run with always() so a race failure cannot suppress it"
-        )
-    assert "if: matrix.shard == 3" not in text, (
-        "a shard-3 step still has the bare condition and would be skipped on failure"
-    )
+        assert (
+            "if: always() && matrix.shard == 3" in block
+        ), f"{name} must run with always() so a race failure cannot suppress it"
+    assert (
+        "if: matrix.shard == 3" not in text
+    ), "a shard-3 step still has the bare condition and would be skipped on failure"
 
 
 def test_handler_selection_validates_against_go_race_registration(capsys) -> None:
@@ -372,9 +374,9 @@ def test_workflow_validates_handler_selection_before_running_tests() -> None:
     assert validate_at != -1, "the race step must validate the handler selection"
     package_run_at = block.find("go test -race -cover -count=1 -timeout=20m")
     assert package_run_at != -1, "the race step must still run the package phase"
-    assert validate_at < package_run_at, (
-        "validation must fail the shard before any partial test run starts"
-    )
+    assert (
+        validate_at < package_run_at
+    ), "validation must fail the shard before any partial test run starts"
 
 
 _FIXTURE_TESTS = {
@@ -383,7 +385,7 @@ _FIXTURE_TESTS = {
 import "testing"
 
 func TestAlpha(t *testing.T) {
-	t.Run("sub", func(t *testing.T) {})
+    t.Run("sub", func(t *testing.T) {})
 }
 func TestBeta(t *testing.T) {}
 func TestGamma(t *testing.T) {}
@@ -395,7 +397,7 @@ package handlers
 import "testing"
 
 func TestRaceOnlyRegression(t *testing.T) {
-	t.Fatal("race-only regression sentinel")
+    t.Fatal("race-only regression sentinel")
 }
 """,
     "race_off_test.go": """//go:build !race
@@ -411,7 +413,7 @@ func TestUnracedOnly(t *testing.T) {}
 import stdtesting "testing"
 
 func TestAliasRegression(t *stdtesting.T) {
-	t.Fatal("aliased-signature sentinel")
+    t.Fatal("aliased-signature sentinel")
 }
 """,
 }
@@ -462,9 +464,7 @@ def _load_script_module(path: Path, name: str):
 def test_race_and_aliased_handler_tests_are_selected_exactly_once(tmp_path: Path) -> None:
     cwd = _make_handler_fixture(tmp_path)
     script = cwd / "scripts" / SHARD_SCRIPT.name
-    registered = sorted(
-        name for name in _go_list_fixture(cwd, ".") if name.startswith("Test")
-    )
+    registered = sorted(name for name in _go_list_fixture(cwd, ".") if name.startswith("Test"))
     assert registered == [
         "TestAliasRegression",
         "TestAlpha",
@@ -474,9 +474,7 @@ def test_race_and_aliased_handler_tests_are_selected_exactly_once(tmp_path: Path
     ]
     assert "TestUnracedOnly" not in _go_list_fixture(cwd, ".")
 
-    validation = _run_fixture(
-        [sys.executable, str(script), "--validate-handler-selection"], cwd
-    )
+    validation = _run_fixture([sys.executable, str(script), "--validate-handler-selection"], cwd)
     assert validation.returncode == 0, validation.stderr
     assert "5 registered tests" in validation.stdout
 
@@ -592,9 +590,7 @@ def test_unsupported_handler_test_kind_fails_validation_explicitly(tmp_path: Pat
         encoding="utf-8",
     )
     script = cwd / "scripts" / SHARD_SCRIPT.name
-    result = _run_fixture(
-        [sys.executable, str(script), "--validate-handler-selection"], cwd
-    )
+    result = _run_fixture([sys.executable, str(script), "--validate-handler-selection"], cwd)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "unsupported test kind" in result.stderr
     assert "Example" in result.stderr

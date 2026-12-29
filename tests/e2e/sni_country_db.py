@@ -53,11 +53,7 @@ def _valid_country(country: str) -> bool:
 
 
 def _valid_snapshot(snapshot: str) -> bool:
-    return (
-        len(snapshot) == 6
-        and snapshot.isdigit()
-        and 1 <= int(snapshot[4:]) <= 12
-    )
+    return len(snapshot) == 6 and snapshot.isdigit() and 1 <= int(snapshot[4:]) <= 12
 
 
 def _parse_entries(raw_entries: List[str]) -> List[tuple[str, int]]:
@@ -169,9 +165,7 @@ def _owned_source_prefix(country: str, source_prefix: Optional[str]) -> str:
         return f"{CATALOG_SOURCE_PREFIX}/{country}/"
     trimmed = source_prefix.strip()
     if not trimmed.startswith(("http://", "https://")) or not trimmed.endswith("/"):
-        raise FixtureSeedError(
-            f"source_prefix {source_prefix!r} is not an http(s) base URL prefix"
-        )
+        raise FixtureSeedError(f"source_prefix {source_prefix!r} is not an http(s) base URL prefix")
     return trimmed
 
 
@@ -210,9 +204,11 @@ def remove(
                 placeholders = ",".join("?" for _ in server_ids)
                 for table in SERVER_TABLES:
                     removed_servers[table] = conn.execute(
-                        f"DELETE FROM {table} WHERE server_id IN ({placeholders})"
-                        if table != "servers"
-                        else f"DELETE FROM {table} WHERE id IN ({placeholders})",
+                        (
+                            f"DELETE FROM {table} WHERE server_id IN ({placeholders})"
+                            if table != "servers"
+                            else f"DELETE FROM {table} WHERE id IN ({placeholders})"
+                        ),
                         server_ids,
                     ).rowcount
         remaining = conn.execute(

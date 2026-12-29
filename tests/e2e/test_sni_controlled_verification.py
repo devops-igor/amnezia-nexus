@@ -465,43 +465,87 @@ def test_ui_selection_and_manual_value_preservation_live(
     page.on("request", record)
     scanned_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     snapshot = {
-        "month": "202611", "stale": False, "freshness_known": True,
+        "month": "202611",
+        "stale": False,
+        "freshness_known": True,
         "source_url": "https://example.invalid/data/country/us/202611.csv.gz",
-        "imported_at": "2026-11-05T00:00:00Z", "attribution": "Chrome UX Report",
+        "imported_at": "2026-11-05T00:00:00Z",
+        "attribution": "Chrome UX Report",
     }
     ok_hosts = (fixture.OK_HOST, fixture.MOVED_HOST)
     results: List[Dict[str, Any]] = [
         {
-            "domain": host, "resolved_ips": [fixture.OK_ADDRESS], "status": "ok", "rtt_ms": 12,
-            "country": "US", "asn": 714, "negotiation_measured": True, "tls13": True,
-            "x25519": True, "alpn": "h2", "alpn_h2": True, "compatibility": "compatible",
-            "engine_profile": "legacy", "cert_chain_bytes": 1200, "sample_count": 1, "recommended": True,
+            "domain": host,
+            "resolved_ips": [fixture.OK_ADDRESS],
+            "status": "ok",
+            "rtt_ms": 12,
+            "country": "US",
+            "asn": 714,
+            "negotiation_measured": True,
+            "tls13": True,
+            "x25519": True,
+            "alpn": "h2",
+            "alpn_h2": True,
+            "compatibility": "compatible",
+            "engine_profile": "legacy",
+            "cert_chain_bytes": 1200,
+            "sample_count": 1,
+            "recommended": True,
         }
         for host in ok_hosts
     ] + [
         {
-            "domain": fixture.DEAD_HOST, "status": "tls_failed", "compatibility": "transport_failure",
-            "recommended": False, "sample_count": 1, "reason": "tcp dial failed",
+            "domain": fixture.DEAD_HOST,
+            "status": "tls_failed",
+            "compatibility": "transport_failure",
+            "recommended": False,
+            "sample_count": 1,
+            "reason": "tcp dial failed",
         }
     ]
     workflow_body = {
-        "server_name": "e2e-sni-verification", "server_host": "172.17.0.1",
-        "host_fingerprint": "SHA256:e2e-sni-fixture", "country": "us", "snapshot": snapshot,
-        "refresh_enabled": True, "candidates": [], "count": 0, "total": 0, "limit": 50,
-        "authorized": [], "global_authorized_count": 0, "scan_eligible": False,
+        "server_name": "e2e-sni-verification",
+        "server_host": "172.17.0.1",
+        "host_fingerprint": "SHA256:e2e-sni-fixture",
+        "country": "us",
+        "snapshot": snapshot,
+        "refresh_enabled": True,
+        "candidates": [],
+        "count": 0,
+        "total": 0,
+        "limit": 50,
+        "authorized": [],
+        "global_authorized_count": 0,
+        "scan_eligible": False,
     }
     hosts = [row["domain"] for row in results]
     batch_body = {
-        "server_name": "e2e-sni-verification", "run_id": "e2e-auto-run-1", "country": "us", "snapshot": snapshot,
-        "snapshot_refreshed": False, "blocked": False,
-        "batch": hosts, "attempted": sorted(hosts),
-        "batch_size": 10, "max_batches": 10, "max_candidates": 100,
-        "remaining": 0, "exhausted": True, "recommended": list(ok_hosts),
-        "failures": [{"hostname": fixture.DEAD_HOST, "reason": "unreachable", "detail": "tcp dial failed"}],
+        "server_name": "e2e-sni-verification",
+        "run_id": "e2e-auto-run-1",
+        "country": "us",
+        "snapshot": snapshot,
+        "snapshot_refreshed": False,
+        "blocked": False,
+        "batch": hosts,
+        "attempted": sorted(hosts),
+        "batch_size": 10,
+        "max_batches": 10,
+        "max_candidates": 100,
+        "remaining": 0,
+        "exhausted": True,
+        "recommended": list(ok_hosts),
+        "failures": [
+            {"hostname": fixture.DEAD_HOST, "reason": "unreachable", "detail": "tcp dial failed"}
+        ],
         "report": {
-            "outcome": "partial", "scope": "deployment_host_native", "engine_profile": "legacy",
-            "scanned_at": scanned_at, "server_ip": "172.17.0.1", "server_country": "US",
-            "server_asn": 714, "results": results,
+            "outcome": "partial",
+            "scope": "deployment_host_native",
+            "engine_profile": "legacy",
+            "scanned_at": scanned_at,
+            "server_ip": "172.17.0.1",
+            "server_country": "US",
+            "server_asn": 714,
+            "results": results,
         },
     }
 
@@ -752,13 +796,14 @@ def test_fixture_records_refuse_answers_off_the_local_set() -> None:
     """Only the local literals and the one negative control may be answered."""
     default = fixture.default_records()
     assert fixture.validate_records(default) == default
-    for bad in (
+    cases: List[Dict[str, List[str]]] = [
         {fixture.OK_HOST: ["8.8.8.8"]},
         {fixture.DEAD_HOST: [fixture.REFUSED_ADDRESS]},
         {fixture.REFUSED_HOST: ["198.51.100.10"]},
         {"host.example.com": [fixture.OK_ADDRESS]},
         {fixture.OK_HOST: []},
-    ):
+    ]
+    for bad in cases:
         with pytest.raises(ValueError):
             fixture.validate_records(bad)
     flipped = {**default, fixture.MOVED_HOST: [fixture.DEAD_ADDRESS]}

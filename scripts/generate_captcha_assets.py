@@ -5,7 +5,6 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 import math
 import random
 
-
 ASSETS = Path(__file__).resolve().parent.parent / "internal" / "captcha" / "assets"
 ASSETS.mkdir(parents=True, exist_ok=True)
 
@@ -27,18 +26,35 @@ def background(index: int) -> None:
         for x in range(300):
             t = (y / 160 + 0.15 * math.sin(x / 65 + index)) * 0.8
             grain = rng.randrange(-6, 7)
-            pixels[x, y] = tuple(max(0, min(255, round(a * (1 - t) + b * t + grain))) for a, b in zip(top, bottom))
+            pixels[x, y] = tuple(
+                max(0, min(255, round(a * (1 - t) + b * t + grain))) for a, b in zip(top, bottom)
+            )
     d = ImageDraw.Draw(im, "RGBA")
     for _ in range(18):
         x, y = rng.randrange(300), rng.randrange(160)
         r = rng.randrange(12, 75)
         tint = (*accent, rng.randrange(22, 66))
         if index % 3 == 0:
-            d.arc((x - r, y - r, x + r, y + r), rng.randrange(360), rng.randrange(360, 720), fill=tint, width=rng.randrange(1, 3))
+            d.arc(
+                (x - r, y - r, x + r, y + r),
+                rng.randrange(360),
+                rng.randrange(360, 720),
+                fill=tint,
+                width=rng.randrange(1, 3),
+            )
         elif index % 3 == 1:
-            d.line([(x - r, y + r // 3), (x, y - r // 3), (x + r, y + r // 3)], fill=tint, width=rng.randrange(1, 3))
+            d.line(
+                [(x - r, y + r // 3), (x, y - r // 3), (x + r, y + r // 3)],
+                fill=tint,
+                width=rng.randrange(1, 3),
+            )
         else:
-            d.rounded_rectangle((x - r // 2, y - r // 2, x + r // 2, y + r // 2), radius=r // 5, outline=tint, width=2)
+            d.rounded_rectangle(
+                (x - r // 2, y - r // 2, x + r // 2, y + r // 2),
+                radius=r // 5,
+                outline=tint,
+                width=2,
+            )
     for _ in range(100):
         x, y = rng.randrange(300), rng.randrange(160)
         d.point((x, y), fill=(*accent, rng.randrange(40, 125)))
@@ -49,10 +65,13 @@ def tile() -> None:
     scale = 3
     m = Image.new("L", (64 * scale, 64 * scale))
     d = ImageDraw.Draw(m)
+
     def box(coords, fill):
         d.rectangle(tuple(c * scale for c in coords), fill=fill)
+
     def circle(coords, fill):
         d.ellipse(tuple(c * scale for c in coords), fill=fill)
+
     box((8, 7, 55, 56), 255)
     circle((25, 0, 40, 17), 255)
     circle((49, 26, 63, 41), 255)

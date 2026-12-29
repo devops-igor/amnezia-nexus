@@ -8,12 +8,12 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional
 
-import scripts.architecture_health as ah
-from scripts.architecture_health.constants import (
+import scripts.architecture_health_lib as ah
+from scripts.architecture_health_lib.constants import (
     DEFAULT_CEILING_LINES,
     DEFAULT_WARNING_LINES,
 )
-from scripts.architecture_health.pull_request import (
+from scripts.architecture_health_lib.pull_request import (
     PrSizeGateError,
     evaluate_pull_request,
     load_pull_request_context,

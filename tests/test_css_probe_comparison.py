@@ -21,8 +21,7 @@ def test_css_probe_comparison_in_node():
         for statement in tree.body
         if isinstance(statement, ast.Assign)
         for target in statement.targets
-        if isinstance(target, ast.Name)
-        and target.id in {"PROBE_SCRIPT", "COMPARE_SCRIPT"}
+        if isinstance(target, ast.Name) and target.id in {"PROBE_SCRIPT", "COMPARE_SCRIPT"}
     }
     harness = r"""
 const assert = require('node:assert/strict');

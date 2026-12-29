@@ -19,7 +19,13 @@ def _set_qualification(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _fake_version() -> Dict[str, Any]:
-    return {"cli_path": "x", "cli_referent": "y", "cli_sha256": "z", "cli_size": 1, "cli_version": "v"}
+    return {
+        "cli_path": "x",
+        "cli_referent": "y",
+        "cli_sha256": "z",
+        "cli_size": 1,
+        "cli_version": "v",
+    }
 
 
 def _patch_check(monkeypatch: pytest.MonkeyPatch, check: Any) -> None:
@@ -30,14 +36,32 @@ def _patch_post(monkeypatch: pytest.MonkeyPatch, post: Any) -> None:
     monkeypatch.setattr(protocol_fixtures, "api_post", post)
 
 
-def test_ensure_telemt_present_reuses_running_and_skips_install(monkeypatch: pytest.MonkeyPatch) -> None:
+def _recording_post(calls: List[Any]) -> Any:
+    """Return a fake api_post that records each call and answers 200."""
+
+    def post(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        calls.append(args)
+        return {"status": 200, "body": {}}
+
+    return post
+
+
+def test_ensure_telemt_present_reuses_running_and_skips_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _set_qualification(monkeypatch)
     calls: List[Any] = []
-    _patch_check(monkeypatch, lambda *a: {"connection": "ok", "protocols": {"telemt": dict(TELEMT_RUNNING)}})
-    _patch_post(monkeypatch, lambda *a, **k: calls.append(a) or {"status": 200, "body": {}})
+    _patch_check(
+        monkeypatch, lambda *a: {"connection": "ok", "protocols": {"telemt": dict(TELEMT_RUNNING)}}
+    )
+    _patch_post(monkeypatch, _recording_post(calls))
     monkeypatch.setattr(protocol_fixtures, "telemt_version_evidence", _fake_version)
     record = protocol_fixtures.ensure_telemt_present(object(), "http://panel", "csrf", 1)
-    assert (record["reused"], record["state_before"], record["state_after"]) == (True, "running", "running")
+    assert (record["reused"], record["state_before"], record["state_after"]) == (
+        True,
+        "running",
+        "running",
+    )
     assert (record["install_status"], calls) == (None, [])
 
 
@@ -54,7 +78,7 @@ def test_ensure_telemt_present_refuses_unusable_states(
     _set_qualification(monkeypatch)
     calls: List[Any] = []
     _patch_check(monkeypatch, lambda *a: {"connection": "ok", "protocols": {"telemt": dict(entry)}})
-    _patch_post(monkeypatch, lambda *a, **k: calls.append(a) or {"status": 200, "body": {}})
+    _patch_post(monkeypatch, _recording_post(calls))
     monkeypatch.setattr(protocol_fixtures, "CHECK_POLL_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(protocol_fixtures, "CHECK_POLL_TIMEOUT_SECONDS", 0.01)
     with pytest.raises(pytest.fail.Exception, match=message):
@@ -62,13 +86,19 @@ def test_ensure_telemt_present_refuses_unusable_states(
     assert calls == []
 
 
-def test_ensure_telemt_present_installs_absent_telemt_and_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ensure_telemt_present_installs_absent_telemt_and_polls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _set_qualification(monkeypatch)
     states = iter([TELEMT_ABSENT, TELEMT_ABSENT, TELEMT_RUNNING])
     posts: List[Dict[str, Any]] = []
-    _patch_check(monkeypatch, lambda *a: {"connection": "ok", "protocols": {"telemt": dict(next(states))}})
+    _patch_check(
+        monkeypatch, lambda *a: {"connection": "ok", "protocols": {"telemt": dict(next(states))}}
+    )
 
-    def fake_post(page: Any, url: str, data: Dict[str, Any], token: str, timeout: Optional[float] = None) -> Dict[str, Any]:
+    def fake_post(
+        page: Any, url: str, data: Dict[str, Any], token: str, timeout: Optional[float] = None
+    ) -> Dict[str, Any]:
         posts.append({"url": url, "data": data, "token": token, "timeout": timeout})
         return {"status": 200, "body": {"status": "ok", "protocol": "telemt"}}
 
@@ -77,16 +107,24 @@ def test_ensure_telemt_present_installs_absent_telemt_and_polls(monkeypatch: pyt
     monkeypatch.setattr(protocol_fixtures, "CHECK_POLL_TIMEOUT_SECONDS", 5.0)
     monkeypatch.setattr(protocol_fixtures, "telemt_version_evidence", _fake_version)
     record = protocol_fixtures.ensure_telemt_present(object(), "http://panel/", "csrf", 1)
-    assert (record["reused"], record["install_status"], record["state_after"]) == (False, 200, "running")
-    assert posts == [{
-        "url": "http://panel/api/servers/1/install",
-        "data": {"protocol": "telemt", "port": "443"},
-        "token": "csrf",
-        "timeout": protocol_fixtures.INSTALL_TIMEOUT_MS,
-    }]
+    assert (record["reused"], record["install_status"], record["state_after"]) == (
+        False,
+        200,
+        "running",
+    )
+    assert posts == [
+        {
+            "url": "http://panel/api/servers/1/install",
+            "data": {"protocol": "telemt", "port": "443"},
+            "token": "csrf",
+            "timeout": protocol_fixtures.INSTALL_TIMEOUT_MS,
+        }
+    ]
 
 
-def test_ensure_telemt_present_fails_closed_when_telemt_never_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ensure_telemt_present_fails_closed_when_telemt_never_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _set_qualification(monkeypatch)
     checks = {"n": 0}
 
@@ -103,9 +141,13 @@ def test_ensure_telemt_present_fails_closed_when_telemt_never_runs(monkeypatch: 
         protocol_fixtures.ensure_telemt_present(object(), "http://panel", "csrf", 1)
 
 
-def test_ensure_telemt_present_fails_closed_on_install_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ensure_telemt_present_fails_closed_on_install_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _set_qualification(monkeypatch)
-    _patch_check(monkeypatch, lambda *a: {"connection": "ok", "protocols": {"telemt": dict(TELEMT_ABSENT)}})
+    _patch_check(
+        monkeypatch, lambda *a: {"connection": "ok", "protocols": {"telemt": dict(TELEMT_ABSENT)}}
+    )
     _patch_post(monkeypatch, lambda *a, **k: {"status": 500, "body": {"error": "install_failed"}})
     with pytest.raises(pytest.fail.Exception, match="panel telemt install answered 500"):
         protocol_fixtures.ensure_telemt_present(object(), "http://panel", "csrf", 1)
