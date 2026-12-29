@@ -596,3 +596,182 @@ func TestVPNStatusHandlerRoutePressureReplay(t *testing.T) {
 		t.Run(arm.name, arm.run)
 	}
 }
+
+// pauseHandlerHandoff blocks the first route-pressure observation at the
+// forwarder's common handoff: after its guarded raw row was copied and the
+// raw guards released, before the row is applied to the route's pressure
+// ledger. It never blocks inside a lock, and the clock stays non-blocking.
+func pauseHandlerHandoff(t *testing.T, f *handlerPressureFixture) (reached <-chan struct{}, release func()) {
+	t.Helper()
+	entered, opened := make(chan struct{}), make(chan struct{})
+	var armed atomic.Bool
+	var once sync.Once
+	armed.Store(true)
+	f.fwd.SetRouteObservationHookForTest(func(string, uint64) {
+		if !armed.Swap(false) {
+			return
+		}
+		close(entered)
+		<-opened
+	})
+	release = func() { once.Do(func() { close(opened) }) }
+	t.Cleanup(func() { release(); f.fwd.SetRouteObservationHookForTest(nil) })
+	return entered, release
+}
+
+func waitHandlerHandoff(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// TestVPNStatusHandlerRoutePressureObservationOrder forces the two R8
+// counterexamples through the real handlers: an older observation is paused
+// after its guarded raw copy, a newer observation accepts one real drop, and
+// the older one resumes. The older read must never publish a mixed
+// lifetime/recent pair (never 1/2 after one drop, never 0/1) and the retained
+// replay window stays exactly once.
+func TestVPNStatusHandlerRoutePressureObservationOrder(t *testing.T) {
+	t.Run("older_health_paused_at_zero_then_admin", func(t *testing.T) {
+		f := newHandlerPressureFixture(t)
+		f.clock.Advance(handlerPressureStep)
+		statusSampled := make(chan struct{})
+		var sampledOnce sync.Once
+		// StatusHook fires after the shared admin observation sampled its
+		// routes; health (GetStatus) never runs it. Waiting for the whole HTTP
+		// response would block the later problem-onset writer behind the
+		// paused health reader's Service.mu.RLock.
+		f.configure(func(context.Context) error { sampledOnce.Do(func() { close(statusSampled) }); return nil })
+		entered, release := pauseHandlerHandoff(t, f)
+
+		health, healthDone := httptest.NewRecorder(), make(chan struct{})
+		go func() {
+			defer close(healthDone)
+			f.h.HealthHandler(health, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+		}()
+		t.Cleanup(func() { release(); <-healthDone })
+		waitHandlerHandoff(t, entered, "health observation at raw lifetime zero")
+
+		f.injectDrop(t)
+		admin, adminDone := httptest.NewRecorder(), make(chan struct{})
+		go func() {
+			defer close(adminDone)
+			f.h.VPNStatusHandler(admin, httptest.NewRequest(http.MethodGet, "/api/vpn/status", nil))
+		}()
+		t.Cleanup(func() { release(); <-adminDone })
+		waitHandlerHandoff(t, statusSampled, "admin accepted the one-drop window")
+
+		f.clock.Advance(handlerPressureStep)
+		release()
+		<-adminDone
+		<-healthDone
+		if health.Code != http.StatusOK || admin.Code != http.StatusOK {
+			t.Fatalf("HTTP statuses health=%d admin=%d", health.Code, admin.Code)
+		}
+		first := admin.Header().Get("X-VPN-Sample-Version")
+		lifetime, recent := decodeHandlerStatus(t, admin)
+		assertHandlerPressure(t, lifetime, recent, 1, 1)
+
+		f.clock.Advance(handlerPressureCacheTTL + handlerPressureStep)
+		st, next := f.replayStatus(t, "/api/vpn/status")
+		if first == "" || next == "" || next == first {
+			t.Fatalf("not independent new-version samples: first=%q next=%q", first, next)
+		}
+		if len(st.AllRoutes) != 1 {
+			t.Fatalf("expected the same live route: %+v", st.AllRoutes)
+		}
+		assertReplayPressure(t, &st, 1, 1, 1)
+	})
+
+	t.Run("older_admin_paused_at_zero_then_legacy", func(t *testing.T) {
+		f := newHandlerPressureFixture(t)
+		f.clock.Advance(handlerPressureStep)
+		entered, release := pauseHandlerHandoff(t, f)
+
+		admin, adminDone := httptest.NewRecorder(), make(chan struct{})
+		go func() {
+			defer close(adminDone)
+			f.h.VPNStatusHandler(admin, httptest.NewRequest(http.MethodGet, "/api/vpn/status", nil))
+		}()
+		t.Cleanup(func() { release(); <-adminDone })
+		waitHandlerHandoff(t, entered, "admin observation at raw lifetime zero")
+
+		f.injectDrop(t)
+		legacy := f.fwd.InspectRoutes()
+		if len(legacy) != 1 || legacy[0].Stats.QueueFullDrops != 1 || legacy[0].Stats.QueueFullDropsRecent != 1 {
+			t.Fatalf("competing legacy observation did not accept one drop: %+v", legacy)
+		}
+		f.clock.Advance(time.Millisecond)
+		release()
+		<-adminDone
+		old := admin.Header().Get("X-VPN-Sample-Version")
+		if admin.Code != http.StatusOK || old == "" {
+			t.Fatalf("admin HTTP status=%d version=%q", admin.Code, old)
+		}
+		lifetime, recent := decodeHandlerStatus(t, admin)
+		if (lifetime != 0 || recent != 0) && (lifetime != 1 || recent != 1) {
+			t.Fatalf("impossible older DTO lifetime/recent=%d/%d (never 0/1)", lifetime, recent)
+		}
+		if lifetime != 1 || recent != 1 {
+			t.Fatalf("forced schedule = %d/%d, want the coherent recapture 1/1", lifetime, recent)
+		}
+		if next := f.next(t, 1, 1, 1); next == "" || next == old {
+			t.Fatalf("not independent new-version samples: old=%q next=%q", old, next)
+		}
+	})
+}
+
+// TestHealthProjectionSelectorLegacyRecordsForAdminReplay pins the projection
+// placement: public health and internal GetStatus keep the legacy
+// latest-window answer and still record the accepted window into the shared
+// ledger, while the protected status paths (including sharing disabled) project
+// the retained replay window. The public HealthResponse shape is unchanged.
+func TestHealthProjectionSelectorLegacyRecordsForAdminReplay(t *testing.T) {
+	f := newHandlerPressureFixture(t)
+	f.triggerDrop(t)
+
+	rec := httptest.NewRecorder()
+	f.h.HealthHandler(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health HTTP status = %d", rec.Code)
+	}
+	var shape map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &shape); err != nil {
+		t.Fatalf("decode health body: %v (%s)", err, rec.Body.String())
+	}
+	for _, forbidden := range []string{"all_routes", "problem_routes", "forwarder_route_queues"} {
+		if _, present := shape[forbidden]; present {
+			t.Fatalf("public health response gained %q: %s", forbidden, rec.Body.String())
+		}
+	}
+	var healthResp HealthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &healthResp); err != nil || healthResp.Status != "ok" {
+		t.Fatalf("public HealthResponse = %+v err=%v", healthResp, err)
+	}
+
+	// A later quiet legacy read through the internal GetStatus DTO sees only
+	// the latest window: the drop is lifetime history, not current pressure.
+	f.clock.Advance(handlerPressureStep)
+	st, err := f.h.vpnSvc.GetStatus(context.Background())
+	if err != nil {
+		t.Fatalf("GetStatus: %v", err)
+	}
+	if len(st.AllRoutes) != 1 || st.AllRoutes[0].Drops != 1 || st.AllRoutes[0].QueueFullDropsRecent != 0 {
+		t.Fatalf("internal legacy health routes = %+v, want lifetime 1 recent 0", st.AllRoutes)
+	}
+
+	// The protected admin path still projects the window the health read
+	// recorded, and the sharing-disabled protected path selects replay too.
+	shared, version := f.replayStatus(t, "/api/vpn/status")
+	if version == "" {
+		t.Fatal("protected status missing sample version")
+	}
+	assertReplayPressure(t, &shared, 1, 1, 1)
+
+	f.h.vpnSvc.SetViewerSampleSharingEnabledForTest(false)
+	unshared, _ := f.replayStatus(t, "/api/vpn/status")
+	assertReplayPressure(t, &unshared, 1, 1, 1)
+}

@@ -322,46 +322,6 @@ func (f *Forwarder) logClientWriteError(route *sessionRoute, err error) {
 	}
 }
 
-// routeQueueStatsLocked attributes queue loss and write stalls to the same
-// route generation. The caller holds f.mu and aggregateQueueMu.
-func (f *Forwarder) routeQueueStatsLocked(route *sessionRoute) RouteQueueStats {
-	f.writeMetricsMu.Lock()
-	writes := route.writeMetrics
-	if started, ok := f.writesInFlight[route]; ok {
-		writes.InFlight = 1
-		writes.OldestInFlight = time.Since(started)
-		if writes.OldestInFlight >= DeviceWriteStallThreshold {
-			writes.Stalls++
-		}
-	}
-	latencies := route.writeLatencies
-	f.writeMetricsMu.Unlock()
-
-	p95 := latencies.p95()
-	// Sample the per-route recency window AFTER the in-flight stall adjustment
-	// above, so a write that is stalled RIGHT NOW shows up as recent pressure
-	// and not only as a lifetime total (issue #424 round 6, finding 3).
-	recent := route.pressure.sample(f.nowTime(), route.queueFullDrops.Load(), writes.Errors, writes.Stalls)
-	return RouteQueueStats{
-		Occupancy:          len(route.clientQueue),
-		Capacity:           cap(route.clientQueue),
-		HighWater:          int(route.queueHighWater.Load()), // #nosec G115 -- bounded by channel capacity.
-		QueueFullDrops:     route.queueFullDrops.Load(),
-		WriteCount:         writes.Count,
-		WriteErrors:        writes.Errors,
-		WriteStalls:        writes.Stalls,
-		WritesInFlight:     writes.InFlight,
-		OldestWriteMS:      writes.OldestInFlight.Milliseconds(),
-		MaxWriteDurationMS: writes.MaxDuration.Milliseconds(),
-		P95WriteMS:         p95.Milliseconds(),
-		P95WriteSamples:    latencies.count,
-
-		QueueFullDropsRecent: recent.QueueFullDropsRecent,
-		WriteErrorsRecent:    recent.WriteErrorsRecent,
-		WriteStallsRecent:    recent.WriteStallsRecent,
-	}
-}
-
 // reconcileQueueOccupancyLocked updates aggregate occupancy in O(1). Managed
 // enqueue/dequeue/drain operations call it under aggregateQueueMu. Reading the
 // channel length also reconciles legacy direct drains of this route; aggregate

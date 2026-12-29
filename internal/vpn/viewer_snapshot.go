@@ -295,6 +295,20 @@ func (s *Service) viewerSampleSeedLocked(inputs diagnosticsInputs) viewerSampleS
 	return seed
 }
 
+// viewerRouteProjection selects how a status observation projects the
+// forwarder's per-route pressure ledger. The public health / legacy GetStatus
+// view reports the latest accepted window only; the protected admin status
+// paths project the forwarder-owned 25 s replay window. Both record into the
+// same baseline, so a legacy read still captures an accepted window for a
+// later replay. The selector is explicit per call site: a nil expected seed
+// does not imply either projection.
+type viewerRouteProjection uint8
+
+const (
+	viewerRouteProjectionLegacy viewerRouteProjection = iota
+	viewerRouteProjectionReplay
+)
+
 // observeViewerStatus takes the ONE coherent observation a status response is
 // assembled from: lifecycle/session inputs and the forwarder route inventory
 // are read together under Service.mu, so a membership transition that removes
@@ -311,7 +325,7 @@ func (s *Service) viewerSampleSeedLocked(inputs diagnosticsInputs) viewerSampleS
 //
 // Route inspection happens exactly once per coherent status observation, which
 // is why sessions-only seed capture never calls this.
-func (s *Service) observeViewerStatus(expected *viewerSampleSeed) (viewerSampleSeed, []forwarder.RouteInfo, bool) {
+func (s *Service) observeViewerStatus(expected *viewerSampleSeed, projection viewerRouteProjection) (viewerSampleSeed, []forwarder.RouteInfo, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	inputs := s.diagnosticsInputsLocked()
@@ -322,8 +336,13 @@ func (s *Service) observeViewerStatus(expected *viewerSampleSeed) (viewerSampleS
 	}
 	var routes []forwarder.RouteInfo
 	if inputs.forwarder != nil {
-		// Protected admin status projection of the forwarder-owned replay window.
-		routes = inputs.forwarder.InspectRoutesForStatus()
+		// Legacy keeps the latest accepted window (public health / GetStatus);
+		// replay projects the retained status window for protected admin paths.
+		if projection == viewerRouteProjectionReplay {
+			routes = inputs.forwarder.InspectRoutesForStatus()
+		} else {
+			routes = inputs.forwarder.InspectRoutes()
+		}
 	}
 	return seed, routes, true
 }
@@ -409,7 +428,7 @@ func (s *Service) buildStatusSample(
 // version carrying the observed cohort and the requester retries against it —
 // never serving the old session count/table beside the new route inventory.
 func (s *Service) buildSharedStatusSample(ctx context.Context, sample *viewerSample) (*Status, error) {
-	seed, routes, coherent := s.observeViewerStatus(&sample.seed)
+	seed, routes, coherent := s.observeViewerStatus(&sample.seed, viewerRouteProjectionReplay)
 	if !coherent {
 		s.replaceStaleViewerSample(sample, seed)
 		return nil, errViewerSampleSuperseded
@@ -437,7 +456,9 @@ func (s *Service) SharedStatus(ctx context.Context) (*Status, ViewerSampleMeta, 
 		return nil, ViewerSampleMeta{}, errors.New("vpn service not initialized")
 	}
 	if s.viewerSampleSharingDisabled() {
-		seed, routes, _ := s.observeViewerStatus(nil)
+		// Sharing disabled still selects the protected replay projection
+		// explicitly; a nil expected seed is not what decides it.
+		seed, routes, _ := s.observeViewerStatus(nil, viewerRouteProjectionReplay)
 		status, err := s.buildStatusSample(ctx, seed, routes, resolveKnownClientEndpoint)
 		return status, ViewerSampleMeta{Generation: uint64(seed.generation)}, err
 	}

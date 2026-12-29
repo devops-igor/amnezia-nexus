@@ -642,7 +642,9 @@ func (s *Service) ReturnRouteOwner() string {
 // configured/environment/cached/detected resolution may wait for
 // public-address discovery.
 func (s *Service) GetStatus(ctx context.Context) (*Status, error) {
-	seed, routes, _ := s.observeViewerStatus(nil)
+	// Legacy single-window projection: public health reads this path and keeps
+	// its latest-window answer while still recording into the shared ledger.
+	seed, routes, _ := s.observeViewerStatus(nil, viewerRouteProjectionLegacy)
 	return s.buildStatusFromSeedWithRoutes(ctx, seed, routes, resolveClientEndpointInternal)
 }
 

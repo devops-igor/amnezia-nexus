@@ -48,85 +48,35 @@ type RouteQueueStats struct {
 // RouteQueueStats returns a point-in-time snapshot of one peer's downstream
 // queue, including its high-water mark and queue-full drops.
 func (f *Forwarder) RouteQueueStats(peerKey string) (RouteQueueStats, bool) {
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	f.aggregateQueueMu.Lock()
-	defer f.aggregateQueueMu.Unlock()
-	route, ok := f.routesByPeer[peerKey]
-	if !ok || route == nil {
+	raw, ok := f.capturePeerRoute(peerKey)
+	if !ok {
 		return RouteQueueStats{}, false
 	}
-	return f.routeQueueStatsLocked(route), true
+	observed, ok := f.observeRoute(raw, false)
+	if !ok {
+		return RouteQueueStats{}, false
+	}
+	row := observed.raw
+	return row.queueStats(observed.pressure, row.latencies.p95()), true
 }
 
 // AllRouteQueueStats returns point-in-time snapshots for all active peers.
 func (f *Forwarder) AllRouteQueueStats() map[string]RouteQueueStats {
-	type rawItem struct {
-		peerKey        string
-		route          *sessionRoute
-		writes         DeviceWriteTelemetry
-		latencies      routeLatencyReservoir
-		occupancy      int
-		capacity       int
-		highWater      int
-		queueFullDrops uint64
-	}
-
-	f.mu.RLock()
-	f.aggregateQueueMu.Lock()
-	f.writeMetricsMu.Lock()
-
-	raw := make([]rawItem, 0, len(f.routesByPeer))
-	for peerKey, route := range f.routesByPeer {
-		if route == nil {
-			continue
-		}
-		writes := route.writeMetrics
-		if started, ok := f.writesInFlight[route]; ok {
-			writes.InFlight = 1
-			writes.OldestInFlight = time.Since(started)
-			if writes.OldestInFlight >= DeviceWriteStallThreshold {
-				writes.Stalls++
-			}
-		}
-		raw = append(raw, rawItem{
-			peerKey:        peerKey,
-			route:          route,
-			writes:         writes,
-			latencies:      route.writeLatencies,
-			occupancy:      len(route.clientQueue),
-			capacity:       cap(route.clientQueue),
-			highWater:      int(route.queueHighWater.Load()), // #nosec G115 -- bounded by channel capacity.
-			queueFullDrops: route.queueFullDrops.Load(),
-		})
-	}
-
-	f.writeMetricsMu.Unlock()
-	f.aggregateQueueMu.Unlock()
-	f.mu.RUnlock()
-
-	now := f.nowTime()
+	epoch, raw := f.captureRoutes()
 	stats := make(map[string]RouteQueueStats, len(raw))
 	for _, item := range raw {
-		p95 := item.latencies.p95()
-		recent := item.route.pressure.sample(now, item.queueFullDrops, item.writes.Errors, item.writes.Stalls)
-		stats[item.peerKey] = RouteQueueStats{
-			Occupancy:            item.occupancy,
-			Capacity:             item.capacity,
-			HighWater:            item.highWater,
-			QueueFullDrops:       item.queueFullDrops,
-			WriteCount:           item.writes.Count,
-			WriteErrors:          item.writes.Errors,
-			WriteStalls:          item.writes.Stalls,
-			WritesInFlight:       item.writes.InFlight,
-			OldestWriteMS:        item.writes.OldestInFlight.Milliseconds(),
-			MaxWriteDurationMS:   item.writes.MaxDuration.Milliseconds(),
-			P95WriteMS:           p95.Milliseconds(),
-			P95WriteSamples:      item.latencies.count,
-			QueueFullDropsRecent: recent.QueueFullDropsRecent,
-			WriteErrorsRecent:    recent.WriteErrorsRecent,
-			WriteStallsRecent:    recent.WriteStallsRecent,
+		observed, ok := f.observeRoute(item, false)
+		if !ok {
+			if f.currentGeneration() != epoch {
+				return map[string]RouteQueueStats{}
+			}
+			continue
 		}
+		row := observed.raw
+		stats[row.peerKey] = row.queueStats(observed.pressure, row.latencies.p95())
+	}
+	if f.currentGeneration() != epoch {
+		return map[string]RouteQueueStats{}
 	}
 	return stats
 }
