@@ -19,6 +19,13 @@ the workflow triggers must target ``main`` for pull requests and pushes. The
 triggers are walked as a YAML mapping by indentation, not searched for event
 names.
 
+The guarded step's effective environment is joined from the workflow, job and
+step ``env`` mappings with GitHub precedence. pytest prepends ``PYTEST_ADDOPTS``
+before argv and reads other ``PYTEST_*`` variables itself, so any effective
+pytest-affecting variable is refused, as are the indirect channels (a
+``$GITHUB_ENV`` write anywhere in the job, shell variable expansion in the
+pytest command, or a pytest variable assigned inside the step).
+
 This module is the oracle and its mutation fixtures, and it imports nothing
 outside the standard library. ``scripts/check_e2e_surface_selection.py``
 imports ``tests/test_ci_offline_discovery.py`` on a gate path that runs before
@@ -94,6 +101,20 @@ SELECTION_FILTER_PREFIXES = (
 )
 ALLOWED_PYTEST_OPTION = "-p"
 ALLOWED_PYTEST_VALUE = "no:cacheprovider"
+
+# pytest reads these from the process environment before argv is parsed:
+# PYTEST_ADDOPTS prepends options, PYTEST_PLUGINS loads plugin modules and
+# PYTEST_DISABLE_PLUGIN_AUTOLOAD can drop autoloaded ones. PYTHONPATH can shadow
+# the modules pytest imports while collecting.
+PYTEST_ENV_PREFIX = "PYTEST_"
+PYTEST_AFFECTING_ENV = frozenset({"PYTHONPATH"})
+# Shell builtins/commands that can change the pytest step's own environment
+# (for example sourcing a file that exports PYTEST_ADDOPTS).
+SHELL_ENV_COMMANDS = frozenset({"export", "unset", "source", ".", "set", "declare"})
+# Channels that inject environment into the job's later steps.
+JOB_ENV_CHANNELS = ("GITHUB_ENV", "::set-env")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_ASSIGNMENT_RE = re.compile(r"(?:^|[\s;&|])([A-Za-z_][A-Za-z0-9_]*)=")
 
 # The exact pytest invocation this contract guards, as it appears in ci.yml.
 BASELINE_PYTEST_COMMAND = (
@@ -295,14 +316,19 @@ def installs_test_prerequisites(line: str) -> bool:
     )
 
 
-def contract_violations(block: str) -> list[str]:
-    """Everything wrong with a candidate job block; empty means it holds."""
+def contract_violations(block: str, workflow_env: dict[str, str] | None = None) -> list[str]:
+    """Everything wrong with a candidate job block; empty means it holds.
+
+    ``workflow_env`` carries the workflow-level ``env`` mapping, which the job
+    block alone cannot show; ``wiring_violations`` always supplies it.
+    """
     problems: list[str] = []
     lines = logical_lines(block)
     for command in GATE_COMMANDS:
         if f"run: {command}" not in lines:
             problems.append(f"gate command missing: {command}")
     problems.extend(pytest_selection_violations(block, BASELINE_SUITES))
+    problems.extend(_block_env_violations(block, workflow_env or {}))
     code = "\n".join(lines)
     for token in ESCAPE_HATCHES:
         if token in code:
@@ -434,20 +460,232 @@ def trigger_violations(text: str) -> list[str]:
     return problems
 
 
+def _is_pytest_affecting_env(name: str) -> bool:
+    upper = name.upper()
+    return upper.startswith(PYTEST_ENV_PREFIX) or upper in PYTEST_AFFECTING_ENV
+
+
+def _unquote_scalar(raw: str) -> str | None:
+    """A plain YAML scalar value; None for syntax this oracle cannot read."""
+    if raw == "":
+        return ""
+    if raw[0] in "{[|>&*!":
+        return None
+    if raw[0] in "'\"":
+        if len(raw) < 2 or raw[-1] != raw[0]:
+            return None
+        inner = raw[1:-1]
+        if raw[0] == "'":
+            return inner.replace("''", "'")
+        return inner.replace('\\"', '"').replace("\\\\", "\\")
+    return raw
+
+
+def _env_mapping(lines: list[str], index: int, key_indent: int) -> dict[str, str] | None:
+    """The block mapping under an ``env:`` line, or None when unreadable.
+
+    Flow mappings, block scalars and tags are refused rather than guessed at:
+    an environment this oracle cannot read is one it cannot prove harmless.
+    Keys are upper-cased because the guard names environment variables.
+    """
+    header = lines[index]
+    if _indent(header) != key_indent or not header.strip().startswith("env:"):
+        return None
+    if header.strip()[len("env:") :].strip():
+        return None
+    mapping: dict[str, str] = {}
+    for line in lines[index + 1 :]:
+        if _indent(line) <= key_indent:
+            break
+        stripped = line.strip()
+        if ":" not in stripped:
+            return None
+        name, raw = stripped.split(":", 1)
+        name = name.strip()
+        if not _ENV_NAME_RE.match(name):
+            return None
+        value = _unquote_scalar(raw.strip())
+        if value is None:
+            return None
+        mapping[name.upper()] = value
+    return mapping
+
+
+def _workflow_env(text: str) -> tuple[dict[str, str], list[str]]:
+    """The workflow-level ``env`` mapping, plus any parse problem."""
+    lines = _yaml_lines(text)
+    for index, line in enumerate(lines):
+        if _indent(line) == 0 and line.strip().startswith("env:"):
+            parsed = _env_mapping(lines, index, 0)
+            if parsed is None:
+                return {}, ["workflow env mapping could not be parsed as a plain mapping"]
+            return parsed, []
+    return {}, []
+
+
+def _job_step_blocks(block: str) -> list[list[str]] | None:
+    """The job's step blocks, each re-indented so its properties align."""
+    lines = _yaml_lines(block)
+    if not lines:
+        return None
+    property_indent = _indent(lines[0]) + 2
+    steps_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if _indent(line) == property_indent and line.strip() == "steps:"
+        ),
+        None,
+    )
+    if steps_index is None:
+        return None
+    steps: list[list[str]] = []
+    item_indent: int | None = None
+    current: list[str] | None = None
+    for line in lines[steps_index + 1 :]:
+        if _indent(line) <= property_indent:
+            break
+        stripped = line.strip()
+        if stripped == "-" or stripped.startswith("- "):
+            if item_indent is None:
+                item_indent = _indent(line)
+            if _indent(line) == item_indent:
+                content = stripped[1:].lstrip()
+                current = [" " * (item_indent + 2) + content]
+                steps.append(current)
+                continue
+        if current is None:
+            return None
+        current.append(line)
+    return steps
+
+
+def _step_run_and_env(
+    step_lines: list[str],
+) -> tuple[list[str], dict[str, str] | None, bool]:
+    """One step's run texts, its env mapping, and whether that env was unreadable."""
+    prop_indent = _indent(step_lines[0])
+    runs: list[str] = []
+    env: dict[str, str] | None = None
+    env_unreadable = False
+    index = 0
+    while index < len(step_lines):
+        line = step_lines[index]
+        if _indent(line) != prop_indent:
+            index += 1
+            continue
+        stripped = line.strip()
+        if stripped.startswith("run:"):
+            inline = stripped[len("run:") :].strip()
+            if inline and inline not in ("|", "|-", "|+", ">", ">-", ">+"):
+                runs.append(inline)
+                index += 1
+                continue
+            body: list[str] = []
+            index += 1
+            while index < len(step_lines) and _indent(step_lines[index]) > prop_indent:
+                body.append(step_lines[index].strip())
+                index += 1
+            runs.append("\n".join(body))
+            continue
+        if stripped.startswith("env:"):
+            parsed = _env_mapping(step_lines, index, prop_indent)
+            if parsed is None:
+                env_unreadable = True
+            else:
+                env = parsed
+            index += 1
+            continue
+        index += 1
+    return runs, env, env_unreadable
+
+
+def _block_env_violations(block: str, workflow_env: dict[str, str]) -> list[str]:
+    """Environment channels that reach this job's pytest steps.
+
+    Effective env is ``workflow < job < step`` per GitHub's precedence, so a
+    lower layer is still refused unless a higher layer clears it. A write to
+    ``$GITHUB_ENV`` in any step of the job reaches later steps and is outside
+    that mapping, so the job may not use the step-file channel at all.
+    """
+    problems: list[str] = []
+    lines = _yaml_lines(block)
+    for line in lines:
+        if any(channel in line for channel in JOB_ENV_CHANNELS):
+            problems.append("job writes environment through a step file channel: " + line.strip())
+
+    property_indent = _indent(lines[0]) + 2 if lines else 0
+    job_env: dict[str, str] = {}
+    for index, line in enumerate(lines):
+        if _indent(line) == property_indent and line.strip().startswith("env:"):
+            parsed = _env_mapping(lines, index, property_indent)
+            if parsed is None:
+                problems.append("job env mapping could not be parsed as a plain mapping")
+            else:
+                job_env = parsed
+            break
+
+    steps = _job_step_blocks(block)
+    if steps is None:
+        problems.append("job steps could not be parsed to read their environment")
+        return problems
+
+    for step_lines in steps:
+        runs, step_env, env_unreadable = _step_run_and_env(step_lines)
+        invocations = [found for run in runs for found in _pytest_invocations(run)]
+        if not invocations:
+            continue
+        if env_unreadable:
+            problems.append("pytest step env mapping could not be parsed as a plain mapping")
+        effective = {**workflow_env, **job_env, **(step_env or {})}
+        for name, value in sorted(effective.items()):
+            if not value.strip():
+                continue
+            if _is_pytest_affecting_env(name):
+                problems.append(
+                    f"pytest environment can change collection or selection: {name}={value}"
+                )
+        for run in runs:
+            for segment in shell_segments(run):
+                tokens = _segment_tokens(segment)
+                if _runs_pytest(tokens):
+                    if "$" in segment or "`" in segment:
+                        problems.append("pytest command expands shell variables: " + segment)
+                    continue
+                command = _resolved_command(tokens)
+                if command and command[0] in SHELL_ENV_COMMANDS:
+                    problems.append(
+                        "pytest step runs a shell command that changes its environment: " + segment
+                    )
+            for match in _ENV_ASSIGNMENT_RE.finditer(run):
+                if _is_pytest_affecting_env(match.group(1)):
+                    problems.append(
+                        "pytest step assigns a pytest environment variable: "
+                        + match.group(0).strip()
+                    )
+    return problems
+
+
 def independent_lane_violations(text: str) -> list[str]:
     """The separately scheduled offline job must run this wiring guard itself.
 
     ``tests/test_ci_offline_discovery.py`` is selected by that job and calls
-    ``wiring_violations``, so the guarded step cannot deselect the guard.
+    ``wiring_violations``, so the guarded step cannot deselect the guard. Its
+    pytest step environment is held to the same contract as the baseline job.
     """
     block = job_block_from_text(text, INDEPENDENT_LANE_JOB_ID)
-    return pytest_selection_violations(block, (INDEPENDENT_LANE_GUARD_SUITE,))
+    problems = pytest_selection_violations(block, (INDEPENDENT_LANE_GUARD_SUITE,))
+    workflow_env, _ = _workflow_env(text)
+    problems.extend(_block_env_violations(block, workflow_env))
+    return problems
 
 
 def wiring_violations(text: str) -> list[str]:
     """Everything wrong with a candidate workflow text; empty means it holds."""
     problems = trigger_violations(text)
-    problems.extend(contract_violations(job_block_from_text(text)))
+    workflow_env, env_problems = _workflow_env(text)
+    problems.extend(env_problems)
+    problems.extend(contract_violations(job_block_from_text(text), workflow_env))
     problems.extend(independent_lane_violations(text))
     return problems
 
@@ -532,6 +770,22 @@ def _replace_once(needle: str, replacement: str):
     return weaken
 
 
+def _baseline_step_env(*entries: str):
+    """Add an ``env`` mapping to the guarded baseline pytest step."""
+
+    def weaken(text: str) -> str:
+        anchor = "      - name: Run the Python baseline gate controls\n        run: |\n"
+        assert text.count(anchor) == 1, "mutation anchor is not unique"
+        mapping = "".join(f"          {entry}\n" for entry in entries)
+        replacement = (
+            "      - name: Run the Python baseline gate controls\n"
+            "        env:\n" + mapping + "        run: |\n"
+        )
+        return text.replace(anchor, replacement, 1)
+
+    return weaken
+
+
 WORKFLOW_MUTATIONS = {
     "M01 --collect-only added to the baseline pytest step": (
         _weaken_baseline_pytest(
@@ -611,4 +865,93 @@ WORKFLOW_MUTATIONS = {
         _weaken_baseline_pytest(BASELINE_PYTEST_COMMAND + " ; true"),
         "escape hatch present: ; true",
     ),
+    "M11 step-level PYTEST_ADDOPTS --collect-only": (
+        _baseline_step_env("PYTEST_ADDOPTS: --collect-only"),
+        "pytest environment can change collection or selection",
+    ),
+    "M12 step-level PYTEST_ADDOPTS -k deselects the controls": (
+        _baseline_step_env("PYTEST_ADDOPTS: \"-k 'not test_python_baseline_gates'\""),
+        "pytest environment can change collection or selection",
+    ),
+    "M13 job-level PYTEST_ADDOPTS on the baseline job": (
+        _replace_once(
+            "  python-baseline-gates:\n"
+            "    name: Python Baseline Gates\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 10\n"
+            "    steps:\n",
+            "  python-baseline-gates:\n"
+            "    name: Python Baseline Gates\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 10\n"
+            "    env:\n"
+            "      PYTEST_ADDOPTS: --collect-only\n"
+            "    steps:\n",
+        ),
+        "pytest environment can change collection or selection",
+    ),
+    "M14 workflow-level PYTEST_ADDOPTS --collect-only": (
+        _replace_once(
+            "env:\n  GOFLAGS: -tags=with_utls\n",
+            "env:\n  GOFLAGS: -tags=with_utls\n  PYTEST_ADDOPTS: --collect-only\n",
+        ),
+        "pytest environment can change collection or selection",
+    ),
+    "M15 earlier step writes PYTEST_ADDOPTS to GITHUB_ENV": (
+        _replace_once(
+            "      - name: Run the Python baseline gate controls\n",
+            "      - name: Prepare pytest environment\n"
+            '        run: echo "PYTEST_ADDOPTS=--collect-only" >> "$GITHUB_ENV"\n'
+            "\n"
+            "      - name: Run the Python baseline gate controls\n",
+        ),
+        "job writes environment through a step file channel",
+    ),
+    "M16 guarded step expands $PYTEST_ADDOPTS in the command": (
+        _weaken_baseline_pytest(
+            BASELINE_PYTEST_COMMAND.replace(
+                "pytest -p no:cacheprovider",
+                "pytest -p no:cacheprovider $PYTEST_ADDOPTS",
+                1,
+            )
+        ),
+        "pytest command expands shell variables",
+    ),
+    "M17 step-level PYTEST_DISABLE_PLUGIN_AUTOLOAD": (
+        _baseline_step_env("PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'"),
+        "pytest environment can change collection or selection",
+    ),
+    "M18 guarded step exports PYTEST_ADDOPTS before pytest": (
+        _weaken_baseline_pytest(
+            "export PYTEST_ADDOPTS=--collect-only\n" "            " + BASELINE_PYTEST_COMMAND
+        ),
+        "pytest step assigns a pytest environment variable",
+    ),
+    "M19 independent lane job-level PYTEST_ADDOPTS": (
+        _replace_once(
+            "  diagnostics-privacy:\n"
+            "    name: Offline Diagnostics Privacy Gate\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 10\n",
+            "  diagnostics-privacy:\n"
+            "    name: Offline Diagnostics Privacy Gate\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 10\n"
+            "    env:\n"
+            "      PYTEST_ADDOPTS: --collect-only\n",
+        ),
+        "pytest environment can change collection or selection",
+    ),
+    "M20 guarded step sources an env file before pytest": (
+        _weaken_baseline_pytest("source ./env.sh\n" "            " + BASELINE_PYTEST_COMMAND),
+        "shell command that changes its environment",
+    ),
+}
+
+
+# Workflow changes that touch the guarded step but leave it wired: these must
+# still be accepted, so the environment guard cannot pass by rejecting
+# everything.
+ACCEPTED_WORKFLOW_MUTATIONS = {
+    "safe step env PYTHONUNBUFFERED": _baseline_step_env("PYTHONUNBUFFERED: '1'"),
 }

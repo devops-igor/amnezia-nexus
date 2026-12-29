@@ -36,6 +36,7 @@ from __future__ import annotations
 import pytest
 
 from tests.ci_wiring_contract import (
+    ACCEPTED_WORKFLOW_MUTATIONS,
     BROWSER_JOB_ID,
     CI_WORKFLOW,
     JOB_ID,
@@ -120,3 +121,13 @@ def test_a_weakened_workflow_fails_the_wiring_guard(mutation: str):
     assert weakened != intact, "mutation did not apply"
     problems = wiring_violations(weakened)
     assert any(expected in problem for problem in problems), f"{mutation} missed: {problems}"
+
+
+@pytest.mark.parametrize("mutation", sorted(ACCEPTED_WORKFLOW_MUTATIONS))
+def test_a_safe_workflow_environment_change_still_passes(mutation: str):
+    change = ACCEPTED_WORKFLOW_MUTATIONS[mutation]
+    intact = workflow_text()
+    candidate = change(intact)
+    assert candidate != intact, "mutation did not apply"
+    problems = wiring_violations(candidate)
+    assert problems == [], f"{mutation} rejected: {problems}"

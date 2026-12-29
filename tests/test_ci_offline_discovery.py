@@ -24,6 +24,7 @@ from pathlib import Path
 # by scripts/check_e2e_surface_selection.py before any package is installed, so
 # nothing imported from here may reach a third-party import at module load.
 from tests.ci_wiring_contract import (
+    ACCEPTED_WORKFLOW_MUTATIONS,
     WORKFLOW_MUTATIONS,
     wiring_violations,
     workflow_text,
@@ -383,6 +384,16 @@ def test_the_python_baseline_wiring_guard_rejects_a_weakened_workflow() -> None:
         assert weakened != intact, f"mutation did not apply: {mutation}"
         problems = wiring_violations(weakened)
         assert any(expected in problem for problem in problems), f"{mutation} missed: {problems}"
+
+
+def test_the_python_baseline_wiring_guard_accepts_a_safe_step_environment() -> None:
+    """An unrelated env key on the guarded step must not turn the guard into a veto."""
+    intact = workflow_text()
+    for mutation, change in sorted(ACCEPTED_WORKFLOW_MUTATIONS.items()):
+        candidate = change(intact)
+        assert candidate != intact, f"mutation did not apply: {mutation}"
+        problems = wiring_violations(candidate)
+        assert problems == [], f"{mutation} rejected: {problems}"
 
 
 # ── The stdlib-only gate path stays importable without pytest ───────
