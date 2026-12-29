@@ -24,10 +24,11 @@ from pathlib import Path
 # by scripts/check_e2e_surface_selection.py before any package is installed, so
 # nothing imported from here may reach a third-party import at module load.
 from tests.ci_wiring_contract import (
-    ACCEPTED_WORKFLOW_MUTATIONS,
+    CI_WORKFLOW,
     WORKFLOW_MUTATIONS,
-    wiring_violations,
-    workflow_text,
+    approved_layout_violations,
+    fingerprint_violations,
+    workflow_fingerprint_violations,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -363,37 +364,30 @@ jobs:
     assert harness_selections_from_text(executed) == {"tests/e2e/test_auth.py"}
 
 
-# ── The baseline-gate wiring oracle runs in this lane too ───────────
+# ── The baseline-gate wiring guard runs in this lane too ────────────
 # tests/test_ci_python_baseline_gates.py is selected by the python-baseline-gates
 # job whose pytest step it guards: a filter there (--collect-only, -k) could
 # silence the guard by not collecting its tests. This module is selected by the
 # separately scheduled offline privacy job, which that step cannot deselect, so
-# the same wiring oracle is exercised from here as well.
+# the same reviewed whole-file fingerprint check and approved-layout assertions
+# are exercised from here as well.
 
 
 def test_the_python_baseline_wiring_guard_accepts_the_shipped_workflow() -> None:
-    assert wiring_violations(workflow_text()) == []
+    assert workflow_fingerprint_violations() == []
+    assert approved_layout_violations(CI_WORKFLOW.read_bytes()) == []
 
 
 def test_the_python_baseline_wiring_guard_rejects_a_weakened_workflow() -> None:
-    """Candidate workflow texts stay in memory; the checkout is never written."""
-    intact = workflow_text()
-    assert wiring_violations(intact) == []
-    for mutation, (weaken, expected) in sorted(WORKFLOW_MUTATIONS.items()):
-        weakened = weaken(intact)
-        assert weakened != intact, f"mutation did not apply: {mutation}"
-        problems = wiring_violations(weakened)
-        assert any(expected in problem for problem in problems), f"{mutation} missed: {problems}"
-
-
-def test_the_python_baseline_wiring_guard_accepts_a_safe_step_environment() -> None:
-    """An unrelated env key on the guarded step must not turn the guard into a veto."""
-    intact = workflow_text()
-    for mutation, change in sorted(ACCEPTED_WORKFLOW_MUTATIONS.items()):
-        candidate = change(intact)
+    """Candidate workflow bytes stay in memory; the checkout is never written."""
+    intact = CI_WORKFLOW.read_bytes()
+    assert workflow_fingerprint_violations() == []
+    for mutation, mutate in sorted(WORKFLOW_MUTATIONS.items()):
+        candidate = mutate(intact)
         assert candidate != intact, f"mutation did not apply: {mutation}"
-        problems = wiring_violations(candidate)
-        assert problems == [], f"{mutation} rejected: {problems}"
+        problems = fingerprint_violations(candidate)
+        assert len(problems) == 1, f"{mutation}: {problems}"
+        assert "SHA-256 fingerprint mismatch" in problems[0], f"{mutation}: {problems}"
 
 
 # ── The stdlib-only gate path stays importable without pytest ───────
@@ -438,4 +432,41 @@ def test_the_stdlib_only_gate_path_imports_without_pytest() -> None:
     assert result.returncode == 0, (
         "the discovery module or the surface-selection gate needs a package that "
         f"is not installed at that point:\n{result.stderr}"
+    )
+
+
+_PREINSTALL_BYTE_CHECK_PROBE = """\
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path.cwd()))
+from tests.ci_wiring_contract import (  # noqa: E402
+    CI_WORKFLOW,
+    approved_layout_violations,
+    fingerprint_violations,
+    workflow_fingerprint_violations,
+)
+
+problems = workflow_fingerprint_violations()
+layout = approved_layout_violations(CI_WORKFLOW.read_bytes())
+if problems or layout:
+    raise SystemExit(f"pre-install byte check failed: {problems} {layout}")
+if len(fingerprint_violations(b"drift")) != 1:
+    raise SystemExit("pre-install byte check did not reject drifted bytes")
+assert "pytest" not in sys.modules, "pytest was imported on the pre-install byte-check path"
+"""
+
+
+def test_the_preinstall_byte_check_runs_without_site_packages() -> None:
+    """The reviewed byte check reads the workflow before any package is installed."""
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", _PREINSTALL_BYTE_CHECK_PROBE],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        "the workflow byte check needs a package that is not installed before the "
+        f"install step:\n{result.stderr}"
     )
