@@ -139,7 +139,7 @@ func RenderXrayConfig(
 		portPrimary = 443
 	}
 	if portHigh <= 0 {
-		portHigh = managedCompanionPort
+		portHigh = managedCompanionPortFor(portPrimary)
 	}
 	if sni == "" {
 		sni = "gateway.icloud.com"
