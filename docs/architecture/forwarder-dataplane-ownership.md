@@ -36,7 +36,7 @@ The `Forwarder` struct owns global routing tables, backend queues, synchronizati
 | `totalTxPackets` | `atomic.Uint64` | Cumulative lifetime throughput packets backend to client | `sync/atomic` operations | Not reset on `Start()`; incremented on successful client enqueue |
 | `dropsQueueFull` | `atomic.Uint64` | Return packets dropped due to full client route queue | `sync/atomic` operations | Reset on `Start()`; incremented in `RouteBackendToClient` |
 | `dropsNoRoute` | `atomic.Uint64` | Return packets dropped due to unmapped VIP or backend mismatch | `sync/atomic` operations | Reset on `Start()`; incremented in `RouteBackendToClient` |
-| `dropsPacketTooLarge` | `atomic.Uint64` | Return packets dropped exceeding `MaxClientQueuePacketBytes` | `sync/atomic` operations | Reset on `Start()`; incremented only by `recordOversizedReturn` (both return producers) |
+| `dropsPacketTooLarge` | `atomic.Uint64` | Return packets a producer refused because they cannot be delivered at the portal MTU (unsegmentable, or above the queue budget) | `sync/atomic` operations | Reset on `Start()`; incremented only by `recordOversizedReturn` (both return producers) |
 | `oversizedBackendReturns` | `oversizedReturnTally` | Oversized rejections of replies arriving from a backend tunnel, with the largest refused payload size in bytes | `sync/atomic` operations | Reset on `Start()`; incremented with `dropsPacketTooLarge` from `RouteBackendToClient` |
 | `oversizedDirectReturns` | `oversizedReturnTally` | Oversized rejections of replies arriving from direct WAN egress, with the largest refused payload size in bytes | `sync/atomic` operations | Reset on `Start()`; incremented with `dropsPacketTooLarge` from `DeliverDirectWANReply` |
 | `dropsTotal` | `atomic.Uint64` | Monotonic total of all return-path packet drops | `sync/atomic` operations | Reset on `Start()`; incremented on every return drop event |
@@ -48,9 +48,9 @@ The `Forwarder` struct owns global routing tables, backend queues, synchronizati
 | `returnRejectClassifier`| `func(ReturnRejectReason)`| Hook receiving return-path drop classifications | `Forwarder.mu.Lock` (write), `Forwarder.mu.RLock` (snapshot) | Registered via `SetReturnRejectClassifier`; invoked outside locks |
 | `writeErrLogUntil` | `atomic.Int64` | Wall-clock Unix timestamp throttling device write error logs | Atomic Load/Store | Updated in `writeClientPacket` on `dev.Write` failure (independent Load/Store) |
 | `writeMetricsMu` | `sync.Mutex` | Protects aggregate device write timings and reservoirs | `writeMetricsMu.Lock` | Initialized at struct allocation |
-| `writeMetrics` | `DeviceWriteTelemetry` | Aggregate device write latency and stall statistics | `Forwarder.writeMetricsMu` | Updated in `writeClientPacket` and read in `DeviceWriteSnapshot` |
-| `writeHistogram` | `writeDurationHistogram` | Histogram binning completed client device write latencies | `Forwarder.writeMetricsMu` | Updated in `writeClientPacket`; exported via `WriteDurationMetrics` |
-| `writeLatencies` | `latencyReservoir` | Fixed-size ring buffer for aggregate p50/p95/p99 calculation | `Forwarder.writeMetricsMu` | Updated in `writeClientPacket` |
+| `writeMetrics` | `DeviceWriteTelemetry` | Aggregate device write latency and stall statistics | `Forwarder.writeMetricsMu` | Updated in `writeClientPiece` and read in `DeviceWriteSnapshot` |
+| `writeHistogram` | `writeDurationHistogram` | Histogram binning completed client device write latencies | `Forwarder.writeMetricsMu` | Updated in `writeClientPiece`; exported via `WriteDurationMetrics` |
+| `writeLatencies` | `latencyReservoir` | Fixed-size ring buffer for aggregate p50/p95/p99 calculation | `Forwarder.writeMetricsMu` | Updated in `writeClientPiece` |
 | `writesInFlight` | `map[*sessionRoute]time.Time`| Active admitted device writes awaiting completion | `Forwarder.writeMetricsMu` | Inserted before `dev.Write`; deleted after write returns |
 | `rateTracker` | `*RateTracker` | Current throughput, packet rate, and EWMA tracker | `RateTracker.mu` | Primed on constructor/`Start()`; sampled on `Rates()` |
 | `historyRateTracker` | `*RateTracker` | Long-term history throughput tracker | `RateTracker.mu` | Primed on constructor/`Start()`; sampled on `HistoryRates()` |
@@ -108,8 +108,8 @@ from the presence of a queue:
 
 ### 2.1.2 Oversized Return Attribution (`oversizedBackendReturns`, `oversizedDirectReturns`)
 
-Two producers can refuse a return reply for exceeding
-`MaxClientQueuePacketBytes`: the proxy/backend return path
+Two producers refuse a return reply that cannot be delivered to the client at
+the portal's plaintext boundary: the proxy/backend return path
 (`RouteBackendToClient`) and the direct WAN return path
 (`DeliverDirectWANReply`). Both book through one helper,
 `recordOversizedReturn`, which advances the aggregate `dropsPacketTooLarge` and
@@ -117,20 +117,40 @@ Two producers can refuse a return reply for exceeding
 sum of the two tallies by construction, and neither producer can drift from it
 by editing a call site.
 
+- **Portal MTU is the deliverable bound (issue #1178).** `MaxClientQueuePacketBytes`
+  is the client-queue memory budget, not the largest packet a client can receive:
+  the client portal's plaintext MTU is `virtualtun.DefaultMTU`. A reply larger
+  than that MTU that is IPv4/TCP and whose shape the shared segmenter supports is
+  split into portal-MTU pieces by the client writer (backend path) or by
+  `HandleWANReply` (direct path) and delivered. A reply above the portal MTU
+  that the segmenter cannot split safely (UDP, non-TCP, unsupported TCP option
+  or flag shape, or a frame above the queue budget) is refused whole and booked
+  against its producer. A normal 1421..1500-byte TCP reply is therefore no
+  longer offered to the portal and refused there as an injection failure, and
+  the extra-fragment overhead stays bounded: because the queue budget caps an
+  admitted reply at 1500 bytes and the portal MTU is 1420, an admitted split
+  reply produces at most two pieces.
+- **The portal MTU gate is a third refusing layer.** A reply that reaches the
+  portal above its configured MTU is refused by the device; the ingress engine
+  books that as an oversized return too (`return_packet_too_large_portal`), never
+  as `return_injection_errors`. The portal hop cannot tell which producer offered
+  the reply, so it is its own partition member rather than being charged to
+  backend or direct.
 - **Bounded metadata.** Each tally is a count plus the largest refused payload
   size in bytes since the last reset. No payload, address, peer key, session
   identifier or per-flow entry is stored or logged: attribution costs two
   fixed-width numbers per producer no matter how much traffic is dropped.
 - **Descriptive, not diagnostic.** A zero count means that producer refused
-  nothing; a maximum size says only that some reply exceeded the queue bound.
-  Neither number identifies a flow, a cause (aggregation, offload or a
-  mis-sized sender) or a throughput effect, and neither may be read as
-  recovery or as a verdict on the original impairment.
+  nothing; a maximum size says only that some reply exceeded the deliverable
+  bound. Neither number identifies a flow, a cause (aggregation, offload or a
+  mis-sized sender) or a throughput effect, and neither may be read as recovery
+  or as a verdict on the original impairment.
 - **Published as a partition.** `DropCategoryBreakdown` exposes the split as
-  `return_packet_too_large_backend` / `return_packet_too_large_direct` with
-  their `_max_bytes` companions. They are excluded from `return_total_drops`,
-  `total_drops` and the loss-reason rate map, because they are a split of
-  `return_packet_too_large`, not additional loss.
+  `return_packet_too_large_backend` / `return_packet_too_large_direct` /
+  `return_packet_too_large_portal` with their `_max_bytes` companions. They are
+  excluded from `return_total_drops`, `total_drops` and the loss-reason rate
+  map, because they are a split of `return_packet_too_large`, not additional
+  loss.
 - **Lifecycle.** Reset together with the other drop counters in
   `resetDropCounters`, i.e. on every `Start()`. A post-restart window never
   reports a pre-restart maximum.
@@ -447,10 +467,11 @@ The `sessionRoute` struct encapsulates per-peer state, downstream packet queues,
 7. **Device Write & Retirement Fence**:
    - In `writeClientPacket`, acquires `route.writeMu`.
    - Verifies `!route.retired.Load()`. If retired, the packet is discarded immediately.
+   - A reply larger than the portal MTU that the shared segmenter can split is written as portal-MTU pieces (issue #1178): each piece is one `writeClientPiece` call with its own in-flight entry and telemetry, and a frame the segmenter cannot split is booked as an oversized backend return instead of being offered to the portal.
    - Records start time in `f.writesInFlight[route]`.
    - Executes `dev.Write(packet)` (which runs `routeWriter.Write` -> `ReturnPath.Write`).
    - Updates latency reservoirs, histograms, stall counters, and deletes in-flight entry.
-   - Releases `route.writeMu`. Packet slice becomes eligible for GC.
+   - Releases `route.writeMu`. Packet slice becomes eligible for GC. A split reply's flow evidence records one outcome for the frame across all its pieces.
 
 ---
 
