@@ -318,10 +318,11 @@ const (
 //
 // expected is the seed of the shared sample being built, or nil for a direct
 // status read. A shared sample whose seeded session cohort no longer matches the
-// observed membership is reported as not coherent without inspecting the
-// forwarder at all: route inspection consumes the pressure recency baseline, so
-// a superseded attempt must not advance it. Callers replace the stale sample
-// with the observed cohort instead of joining old sessions to new routes.
+// observed membership and backend placement is reported as not coherent without
+// inspecting the forwarder at all: route inspection consumes the pressure
+// recency baseline, so a superseded attempt must not advance it. Callers
+// replace the stale sample with the observed cohort instead of joining old
+// sessions to new routes.
 //
 // Route inspection happens exactly once per coherent status observation, which
 // is why sessions-only seed capture never calls this.
@@ -348,17 +349,34 @@ func (s *Service) observeViewerStatus(expected *viewerSampleSeed, projection vie
 }
 
 // sameViewerSessionCohort reports whether two session snapshots describe the
-// same live membership. Per-session telemetry (LastSeen, byte counters, ...)
-// moves without a membership transition, so identity is compared per
-// (session, peer, assigned address) tuple rather than by whole struct equality.
+// same live membership and backend placement. A completed session migration
+// keeps the session id, peer key and assigned address and moves only the
+// backend tunnel, so the backend assignment is part of the cohort identity: a
+// sample seeded before the migration is retired instead of serving the old
+// backend assignment beside routes and pool counters already on the new one.
+// Per-session telemetry (LastSeen, byte counters, ...) moves without a
+// membership or placement transition, so identity is compared per
+// (session, peer, assigned address, backend tunnel) tuple rather than by whole
+// struct equality.
 func sameViewerSessionCohort(a, b []Session) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	identity := func(sess Session) string {
-		return sess.ID + "\x00" + sess.PeerPublicKey + "\x00" + sess.AssignedIP
+	type cohortIdentity struct {
+		id         string
+		peerKey    string
+		assignedIP string
+		backend    int64
 	}
-	counts := make(map[string]int, len(a))
+	identity := func(sess Session) cohortIdentity {
+		return cohortIdentity{
+			id:         sess.ID,
+			peerKey:    sess.PeerPublicKey,
+			assignedIP: sess.AssignedIP,
+			backend:    sess.BackendTunnelID,
+		}
+	}
+	counts := make(map[cohortIdentity]int, len(a))
 	for _, sess := range a {
 		counts[identity(sess)]++
 	}
@@ -423,10 +441,11 @@ func (s *Service) buildStatusSample(
 // buildSharedStatusSample builds the status part of a shared viewer sample. The
 // response must describe one coherent cohort: session membership and route
 // inventory come from the same locked observation. When the observation's
-// cohort no longer matches the sample's seed (a completed disconnect, admission
-// or revoke inside the sample window), the sample is retired in favor of a new
-// version carrying the observed cohort and the requester retries against it —
-// never serving the old session count/table beside the new route inventory.
+// cohort no longer matches the sample's seed (a completed disconnect, admission,
+// revoke or session backend migration inside the sample window), the sample is
+// retired in favor of a new version carrying the observed cohort and the
+// requester retries against it — never serving the old session count/table
+// beside the new route inventory or backend assignment.
 func (s *Service) buildSharedStatusSample(ctx context.Context, sample *viewerSample) (*Status, error) {
 	seed, routes, coherent := s.observeViewerStatus(&sample.seed, viewerRouteProjectionReplay)
 	if !coherent {
