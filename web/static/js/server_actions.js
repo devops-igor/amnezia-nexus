@@ -209,7 +209,7 @@ function openInstallModal(proto) {
         portLabel.textContent = _('port') + ' (TCP)';
         portInput.value = '443';
         portInput.disabled = false;
-        portHint.textContent = 'Port 443 TCP (REALITY) + 54321 (Vision)';
+        portHint.textContent = 'Port 443 TCP (REALITY) + 24443 (Vision)';
         if (vlessOpts) vlessOpts.style.display = 'block';
     } else if (proto === 'naive') {
         portLabel.textContent = _('port') + ' (TCP)';
