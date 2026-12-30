@@ -108,18 +108,24 @@ func TestDeleteBackendRemovesTunnelAndRow(t *testing.T) {
 	oldTun := lbTunnel(t, svc, db, 911, "awg911", "pub911", "priv911", "10.9.9.111:51820")
 	newTun := lbTunnel(t, svc, db, 912, "awg912", "pub912", "priv912", "10.9.9.112:51820")
 
-	// A live connected session routed to the backend under delete: after
+	// A connected vpn_sessions row routed to the backend under delete: after
 	// DeleteBackend it must have been reassigned, never left orphaned on the
 	// deleted tunnel ID.
-	sess, err := svc.sessionMgr.CreateSession(ctx, uID, "peer-del-1", "10.201.0.9", oldTun.ID, "")
-	if err != nil {
-		t.Fatalf("setup: CreateSession failed: %v", err)
+	seed := &models.VPNSession{
+		UserID:          uID,
+		BackendTunnelID: oldTun.ID,
+		PeerPublicKey:   "peer-del-1",
+		AssignedIP:      "10.201.0.9",
+		Status:          "connected",
+	}
+	if err := db.CreateVPNSession(ctx, seed); err != nil {
+		t.Fatalf("setup: CreateVPNSession failed: %v", err)
 	}
 
 	// Live forwarder route + sticky affinity + pool counter, mirroring the
 	// DisableBackend regression test: DeleteBackend must move all of them.
 	svc.pool.IncrementConnections(oldTun.ID)
-	svc.forwarder.RegisterSession(sess.ID, "conn-del-1", "peer-del-1", "10.201.0.9", oldTun.ID)
+	svc.forwarder.RegisterSession("sess-del-1", "conn-del-1", "peer-del-1", "10.201.0.9", oldTun.ID)
 	svc.forwarder.StartPumps(ctx)
 	defer svc.forwarder.StopPumps()
 	svc.stickyMgr.AssignPeerAffinity("peer-del-1", oldTun.ID)

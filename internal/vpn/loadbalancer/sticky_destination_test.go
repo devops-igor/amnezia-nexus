@@ -13,7 +13,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
@@ -29,8 +28,7 @@ func (m *markStore) GetActiveVPNSessions(ctx context.Context) ([]models.VPNSessi
 	return nil, nil
 }
 
-func (m *markStore) CommitPeerAffinityDestination(ctx context.Context, dest database.MigrationDestination, publish func()) error {
-	m.events = append(m.events, "commit")
+func (m *markStore) CommitVPNSessionDestination(ctx context.Context, targetID int64, s *models.VPNSession, publish func()) error {
 	publish()
 	return nil
 }
@@ -95,14 +93,11 @@ func TestRevalidateDestinations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sm := NewStickySessionManager(tc.store, nil, CapacityConfig{MaxTotalPeers: 10, MaxPeersPerBackend: 10})
 
-			got, absent, ok := sm.revalidateDestinations(context.Background(), destinationCandidates())
+			got, ok := sm.revalidateDestinations(context.Background(), destinationCandidates())
 			if ok != tc.wantOK {
 				t.Fatalf("known = %v, want %v", ok, tc.wantOK)
 			}
 			if !tc.wantOK {
-				if absent != nil {
-					t.Fatalf("unknown answer reported an absence set: %v", absent)
-				}
 				return
 			}
 			if len(got) != len(tc.wantIDs) {
@@ -111,11 +106,6 @@ func TestRevalidateDestinations(t *testing.T) {
 			for i := range tc.wantIDs {
 				if got[i].ID != tc.wantIDs[i] {
 					t.Fatalf("candidate[%d] = tunnel %d, want %d (order must be preserved)", i, got[i].ID, tc.wantIDs[i])
-				}
-			}
-			for _, id := range tc.store.ids {
-				if !absent.Contains(id) {
-					t.Fatalf("absence set %v lost marked server %d", absent, id)
 				}
 			}
 			// The question is asked exactly once per decision, not once per candidate.
@@ -131,7 +121,7 @@ func TestRevalidateDestinations(t *testing.T) {
 func TestRevalidateDestinationsWithoutAStore(t *testing.T) {
 	sm := NewStickySessionManager(nil, nil, CapacityConfig{})
 
-	got, _, ok := sm.revalidateDestinations(context.Background(), destinationCandidates())
+	got, ok := sm.revalidateDestinations(context.Background(), destinationCandidates())
 	if !ok {
 		t.Fatal("a manager without a store reported unknown; there is nothing that could be marked")
 	}
@@ -146,7 +136,7 @@ func TestRevalidateDestinationsWithInjectedFailure(t *testing.T) {
 	sm := NewStickySessionManager(store, nil, CapacityConfig{})
 	sm.SetAbsentReadFailureForTest(errors.New("injected"))
 
-	got, _, ok := sm.revalidateDestinations(context.Background(), destinationCandidates())
+	got, ok := sm.revalidateDestinations(context.Background(), destinationCandidates())
 	if ok {
 		t.Fatal("an injected failure was reported as a known answer")
 	}
@@ -165,7 +155,7 @@ func TestCandidateSnapshotHookRunsBeforeTheReread(t *testing.T) {
 	sm := NewStickySessionManager(store, nil, CapacityConfig{})
 	sm.SetCandidateSnapshotHookForTest(func() { store.events = append(store.events, "hook") })
 
-	if _, _, ok := sm.revalidateDestinations(context.Background(), destinationCandidates()); !ok {
+	if _, ok := sm.revalidateDestinations(context.Background(), destinationCandidates()); !ok {
 		t.Fatal("a healthy store reported unknown")
 	}
 	sm.SetCandidateSnapshotHookForTest(nil)

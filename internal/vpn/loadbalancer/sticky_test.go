@@ -99,7 +99,6 @@ func TestStickySessionManager(t *testing.T) {
 		PrivateKey:    "priv1",
 		Endpoint:      "1.1.1.1:51820",
 		Status:        "active",
-		Enabled:       true,
 	})
 	t2ID, _ := db.CreateBackendTunnel(ctx, &models.BackendTunnel{
 		ServerID:      sID,
@@ -108,7 +107,6 @@ func TestStickySessionManager(t *testing.T) {
 		PrivateKey:    "priv2",
 		Endpoint:      "1.1.1.1:51821",
 		Status:        "active",
-		Enabled:       true,
 	})
 	uID, _ := db.CreateUser(ctx, &models.User{Username: "failover_user"})
 
@@ -125,10 +123,10 @@ func TestStickySessionManager(t *testing.T) {
 	sticky.AssignPeerAffinity("peer-failover-1", t1ID)
 
 	healthyPool := []*models.BackendTunnel{
-		{ID: t2ID, ServerID: sID, Enabled: true, Status: "active", ActiveConnections: 0},
+		{ID: t2ID, Enabled: true, Status: "active", ActiveConnections: 0},
 	}
 
-	failover, err := sticky.HandleFailover(ctx, t1ID, healthyPool, FailoverHooks{CommitTransfer: fixtureCommitter(sticky, db)})
+	failover, err := sticky.HandleFailover(ctx, t1ID, healthyPool)
 	if err != nil {
 		t.Fatalf("HandleFailover failed: %v", err)
 	}
@@ -139,17 +137,25 @@ func TestStickySessionManager(t *testing.T) {
 		t.Errorf("expected no skipped peers, got %+v", failover.Skipped)
 	}
 	migrated := failover.Migrations
-	// HandleFailover emits connected transfer receipts in a deterministic order
-	// (sorted by peer key). Only peer-failover-1 has a connected row: peer-a is
-	// an idle hint, which moves to the destination without a migration receipt.
-	if len(migrated) != 1 {
-		t.Fatalf("expected 1 connected migration receipt (peer-failover-1), got %d: %+v", len(migrated), migrated)
+	// HandleFailover emits records in a deterministic order (sorted by peer
+	// key): callers iterate the full set to redirect forwarder routes, so
+	// order itself carries no signal - but a stable order makes failover
+	// observable and repeatable. Two peers were affinitized to t1ID here:
+	// peer-a (moved to t1 in step 5) and peer-failover-1. Both must migrate
+	// to t2 (the only healthy tunnel in the pool). Find each record by peer
+	// key rather than asserting an index.
+	if len(migrated) != 2 {
+		t.Fatalf("expected 2 migrations (peer-a, peer-failover-1), got %d: %+v", len(migrated), migrated)
 	}
-	if m := migrated[0]; m.PeerPublicKey != "peer-failover-1" || m.NewBackendTunnelID != t2ID {
-		t.Errorf("expected migration peer-failover-1 -> %d, got %+v", t2ID, m)
+	byPeer := make(map[string]FailoverMigration, len(migrated))
+	for _, m := range migrated {
+		byPeer[m.PeerPublicKey] = m
 	}
-	if got, ok := sticky.GetPeerAffinity("peer-a"); !ok || got != t2ID {
-		t.Errorf("expected idle hint peer-a -> %d, got %d/%t", t2ID, got, ok)
+	if m, ok := byPeer["peer-failover-1"]; !ok || m.NewBackendTunnelID != t2ID {
+		t.Errorf("expected migration peer-failover-1 -> %d, got %+v (all: %+v)", t2ID, m, migrated)
+	}
+	if m, ok := byPeer["peer-a"]; !ok || m.NewBackendTunnelID != t2ID {
+		t.Errorf("expected migration peer-a -> %d, got %+v (all: %+v)", t2ID, m, migrated)
 	}
 	if !sort.SliceIsSorted(migrated, func(i, j int) bool { return migrated[i].PeerPublicKey < migrated[j].PeerPublicKey }) {
 		t.Errorf("migration records not sorted by peer key: %+v", migrated)
@@ -162,7 +168,7 @@ func TestStickySessionManager(t *testing.T) {
 	}
 
 	// HandleFailover when no healthy backends exist
-	if _, err := sticky.HandleFailover(ctx, t2ID, nil, FailoverHooks{}); err != ErrNoActiveBackends {
+	if _, err := sticky.HandleFailover(ctx, t2ID, nil); err != ErrNoActiveBackends {
 		t.Errorf("expected ErrNoActiveBackends when no healthy tunnels for failover, got %v", err)
 	}
 }
@@ -354,17 +360,6 @@ func TestStickySessionManager_Failover_ExpiredAffinityNotRevived(t *testing.T) {
 	db := setupTestDB(t)
 	ctx := context.Background()
 
-	// Real durable rows: the source hint and the alternative destination.
-	sID, _ := db.CreateServer(ctx, &models.Server{Name: "Host", Host: "1.1.1.1"})
-	srcID, _ := db.CreateBackendTunnel(ctx, &models.BackendTunnel{
-		ServerID: sID, InterfaceName: "awg-be-1", PublicKey: "pub1", PrivateKey: "priv1",
-		Endpoint: "1.1.1.1:51820", Status: "active", Enabled: true,
-	})
-	t2ID, _ := db.CreateBackendTunnel(ctx, &models.BackendTunnel{
-		ServerID: sID, InterfaceName: "awg-be-2", PublicKey: "pub2", PrivateKey: "priv2",
-		Endpoint: "1.1.1.1:51821", Status: "active", Enabled: true,
-	})
-
 	ttl := 10 * time.Minute
 	caps := CapacityConfig{
 		MaxTotalPeers:      100,
@@ -378,31 +373,30 @@ func TestStickySessionManager_Failover_ExpiredAffinityNotRevived(t *testing.T) {
 	currTime := t0
 	sm.SetNowFunc(func() time.Time { return currTime })
 
-	// Tunnel source and the healthy alternative
-	t2 := &models.BackendTunnel{ID: t2ID, ServerID: sID, Protocol: models.ProtocolAWG, Enabled: true, Status: "active", ActiveConnections: 0}
+	// Tunnel 1 and Tunnel 2
+	t2 := &models.BackendTunnel{ID: 2, Enabled: true, Status: "active", ActiveConnections: 0}
 
-	// Assign user-1 and peer-1 to the source tunnel at t0
-	sm.AssignAffinity("user-1", srcID)
-	sm.AssignPeerAffinity("peer-1", srcID)
+	// Assign user-1 and peer-1 to tunnel 1 at t0
+	sm.AssignAffinity("user-1", 1)
+	sm.AssignPeerAffinity("peer-1", 1)
 
 	// Also assign an active peer-2 at t0 + 8m
 	currTime = t0.Add(8 * time.Minute)
-	sm.AssignAffinity("user-2", srcID)
-	sm.AssignPeerAffinity("peer-2", srcID)
+	sm.AssignAffinity("user-2", 1)
+	sm.AssignPeerAffinity("peer-2", 1)
 
 	// Advance time to t0 + 15m (user-1/peer-1 expired: 15m > 10m TTL, but user-2/peer-2 active: 7m < 10m TTL)
 	currTime = t0.Add(15 * time.Minute)
 
-	// Degrade the source tunnel and trigger failover to tunnel 2
-	res, err := sm.HandleFailover(ctx, srcID, []*models.BackendTunnel{t2}, FailoverHooks{})
+	// Degrade tunnel 1 and trigger failover to tunnel 2
+	res, err := sm.HandleFailover(ctx, 1, []*models.BackendTunnel{t2})
 	if err != nil {
 		t.Fatalf("HandleFailover failed: %v", err)
 	}
 
-	// Peer-2 is an idle hint: the hint moves to tunnel 2 without an active
-	// migration receipt.
-	if len(res.Migrations) != 0 {
-		t.Errorf("hint-only failover produced active migration receipts: %+v", res.Migrations)
+	// Peer-2 should be migrated to tunnel 2
+	if len(res.Migrations) != 1 || res.Migrations[0].PeerPublicKey != "peer-2" || res.Migrations[0].NewBackendTunnelID != 2 {
+		t.Errorf("expected peer-2 to be migrated to tunnel 2, got %+v", res.Migrations)
 	}
 
 	// Peer-1 must NOT have been migrated, and its expired affinity must be purged
@@ -414,8 +408,8 @@ func TestStickySessionManager_Failover_ExpiredAffinityNotRevived(t *testing.T) {
 	}
 
 	// Peer-2's affinity must be active on tunnel 2
-	if tid, ok := sm.GetPeerAffinity("peer-2"); !ok || tid != t2ID {
-		t.Errorf("expected active peer-2 to have affinity to tunnel %d, got tid=%d (ok=%v)", t2ID, tid, ok)
+	if tid, ok := sm.GetPeerAffinity("peer-2"); !ok || tid != 2 {
+		t.Errorf("expected active peer-2 to have affinity to tunnel 2, got tid=%d (ok=%v)", tid, ok)
 	}
 }
 
@@ -601,7 +595,7 @@ func TestStickySessionManager_HandshakeBlocked_FailoverPreserved(t *testing.T) {
 	sm.AssignAffinity("user-1", 1)
 
 	// Calling HandleFailover on a handshake_blocked backend MUST NOT evict sessions
-	res, err := sm.HandleFailover(ctx, 1, tunnels, FailoverHooks{}, models.ProtocolAWG)
+	res, err := sm.HandleFailover(ctx, 1, tunnels, models.ProtocolAWG)
 	if err != nil {
 		t.Fatalf("unexpected error from HandleFailover: %v", err)
 	}
@@ -616,15 +610,14 @@ func TestStickySessionManager_HandshakeBlocked_FailoverPreserved(t *testing.T) {
 		t.Errorf("expected user-1 affinity to stay on tunnel 1, got (%d, %v)", aff, ok)
 	}
 
-	// Now mark tunnel 1 as disabled and verify failover moves the idle hint to
-	// active tunnel 2, with no active migration receipt.
+	// Now mark tunnel 1 as disabled and verify failover DOES migrate sessions to active tunnel 2
 	t1.Status = models.TunnelStatusDisabled
-	resDisabled, err := sm.HandleFailover(ctx, 1, tunnels, FailoverHooks{}, models.ProtocolAWG)
+	resDisabled, err := sm.HandleFailover(ctx, 1, tunnels, models.ProtocolAWG)
 	if err != nil {
 		t.Fatalf("unexpected error on disabled failover: %v", err)
 	}
-	if len(resDisabled.Migrations) != 0 {
-		t.Errorf("hint-only failover produced active receipts: %+v", resDisabled.Migrations)
+	if len(resDisabled.Migrations) != 1 || resDisabled.Migrations[0].NewBackendTunnelID != 2 {
+		t.Errorf("expected session to migrate to tunnel 2, got %+v", resDisabled.Migrations)
 	}
 	if aff, ok := sm.GetPeerAffinity("peer-1"); !ok || aff != 2 {
 		t.Errorf("expected peer-1 affinity to migrate to tunnel 2, got (%d, %v)", aff, ok)

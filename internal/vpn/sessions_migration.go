@@ -15,10 +15,8 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/session"
 )
 
-// SetPreCommitMigrationHookForTest sets a test hook called under s.mu in
-// commitSessionMigration after the live identity snapshot was captured and
-// before the session, pool and database commit owners are pinned
-// (issue #289 rework).
+// SetPreCommitMigrationHookForTest sets a test hook called under s.mu in MigrateSession
+// immediately before committing connection counters to the target tunnel (issue #289 rework).
 func (s *Service) SetPreCommitMigrationHookForTest(fn func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -151,6 +149,11 @@ func (s *Service) MigrateSession(ctx context.Context, sessionID string, targetTu
 		}
 	}
 
+	// The test seam may mutate pool state or cancel the request; run it before
+	// pinning the owners, then validate the captured target generation at commit.
+	if s.preCommitMigrationHookForTest != nil {
+		s.preCommitMigrationHookForTest()
+	}
 	if err := s.commitSessionMigration(ctx, sess, targetTunnelID, expectedVersion); err != nil {
 		return err
 	}

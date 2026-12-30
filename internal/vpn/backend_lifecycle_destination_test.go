@@ -18,11 +18,16 @@ func (b destinationBoundaryBalancer) SelectBackend(ctx context.Context, req *loa
 	return b.LoadBalancer.SelectBackend(ctx, req)
 }
 
-// TestAdminFailoverCommitsOnlyEligibleDestinations pins the destination refusal
-// path of an administrative failover. The absence mark is committed at each
-// real ordering point: before the operation, at selection, or at the shared
-// migration commit boundary after selection; the refused destination must never
-// receive the session and the eligible alternative receives exactly one move.
+type destinationBoundaryStore struct {
+	loadbalancer.StickyStore
+	before func()
+}
+
+func (s destinationBoundaryStore) CommitVPNSessionDestination(ctx context.Context, targetID int64, row *models.VPNSession, publish func()) error {
+	s.before()
+	return s.StickyStore.CommitVPNSessionDestination(ctx, targetID, row, publish)
+}
+
 func TestAdminFailoverCommitsOnlyEligibleDestinations(t *testing.T) {
 	for _, timing := range []string{"unmarked", "before_operation", "before_selector", "before_write"} {
 		t.Run(timing, func(t *testing.T) {
@@ -34,21 +39,21 @@ func TestAdminFailoverCommitsOnlyEligibleDestinations(t *testing.T) {
 					marked = true
 				}
 			}
+			store := destinationBoundaryStore{StickyStore: f.svc.db, before: func() {}}
 			balancer := destinationBoundaryBalancer{LoadBalancer: f.svc.balancer, before: func() {}}
 			if timing == "before_selector" {
 				balancer.before = mark
 			}
 			if timing == "before_write" {
-				f.svc.SetPreCommitMigrationHookForTest(func() {
+				store.before = func() {
 					mark()
 					f.assertRoutedTo(t, f.source, f.first, f.second)
 					if got, ok := f.svc.stickyMgr.GetPeerAffinity(f.peer.peerKey); !ok || got != f.source.ID {
 						t.Errorf("affinity published before durable acceptance: %d/%t", got, ok)
 					}
-				})
-				t.Cleanup(func() { f.svc.SetPreCommitMigrationHookForTest(nil) })
+				}
 			}
-			f.svc.stickyMgr = loadbalancer.NewStickySessionManager(f.svc.db, balancer, loadbalancer.CapacityConfig{})
+			f.svc.stickyMgr = loadbalancer.NewStickySessionManager(store, balancer, loadbalancer.CapacityConfig{})
 			f.svc.stickyMgr.AssignPeerAffinity(f.peer.peerKey, f.source.ID)
 			if timing == "before_operation" {
 				mark()
@@ -78,17 +83,13 @@ func TestAdminFailoverCommitsOnlyEligibleDestinations(t *testing.T) {
 	}
 }
 
-// TestAdminFailoverReportsExhaustedDestinationsWithoutPublishing pins that a
-// confirmed-absent fleet leaves every placement authority on the source and
-// reports the single stranded peer as skipped.
 func TestAdminFailoverReportsExhaustedDestinationsWithoutPublishing(t *testing.T) {
 	f := newFailoverFixture(t)
-	f.svc.SetPreCommitMigrationHookForTest(func() {
+	store := destinationBoundaryStore{StickyStore: f.svc.db, before: func() {
 		f.markAbsent(t, f.first)
 		f.markAbsent(t, f.second)
-	})
-	t.Cleanup(func() { f.svc.SetPreCommitMigrationHookForTest(nil) })
-	f.svc.stickyMgr = loadbalancer.NewStickySessionManager(f.svc.db, f.svc.balancer, loadbalancer.CapacityConfig{})
+	}}
+	f.svc.stickyMgr = loadbalancer.NewStickySessionManager(store, f.svc.balancer, loadbalancer.CapacityConfig{})
 	f.svc.stickyMgr.AssignPeerAffinity(f.peer.peerKey, f.source.ID)
 	if err := f.svc.DisableBackend(t.Context(), f.source.ServerID); err != nil {
 		t.Fatal(err)

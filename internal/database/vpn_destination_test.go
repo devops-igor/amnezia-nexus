@@ -6,46 +6,43 @@ import (
 	"time"
 )
 
-func targetDestination(f *moveFixture) MigrationDestination {
-	return MigrationDestination{TunnelID: f.targetID, ServerID: f.targetSrv}
-}
-
-func execSQL(t *testing.T, f *moveFixture, query string, args ...any) {
-	t.Helper()
-	if _, err := f.db.sqlDB.ExecContext(t.Context(), query, args...); err != nil {
-		t.Fatalf("exec %q: %v", query, err)
-	}
-}
-
-func TestCommitPeerAffinityDestinationRefusesBeforePublication(t *testing.T) {
+func TestCommitVPNSessionDestinationRefusesBeforePublication(t *testing.T) {
 	f := newMoveFixture(t)
+	row := f.session(t)
+	row.BackendTunnelID = f.targetID
 	f.markTargetAbsent(t)
 	published := false
-	err := f.db.CommitPeerAffinityDestination(t.Context(), targetDestination(f), func() { published = true })
+	err := f.db.CommitVPNSessionDestination(t.Context(), f.targetID, row, func() { published = true })
 	if !errors.Is(err, ErrDestinationProviderAbsent) || published {
 		t.Fatalf("marked destination: error=%v published=%t", err, published)
 	}
 	if got := f.session(t); got.BackendTunnelID != f.sourceID {
-		t.Fatalf("refused affinity move changed durable backend to %d", got.BackendTunnelID)
+		t.Fatalf("refused move changed durable backend to %d", got.BackendTunnelID)
 	}
 	f.clearTargetAbsent(t)
-	if err := f.db.CommitPeerAffinityDestination(t.Context(), targetDestination(f), func() { published = true }); err != nil || !published {
+	if err := f.db.CommitVPNSessionDestination(t.Context(), f.targetID, row, func() { published = true }); err != nil || !published {
 		t.Fatalf("cleared destination: error=%v published=%t", err, published)
 	}
-	if got := f.session(t); got.BackendTunnelID != f.sourceID {
-		t.Fatal("affinity-only destination rewrote a durable session")
+	if got := f.session(t); got.BackendTunnelID != f.targetID {
+		t.Fatalf("accepted move did not persist: %d", got.BackendTunnelID)
 	}
 }
 
-func TestCommitPeerAffinityDestinationSerializesPublicationWithInventory(t *testing.T) {
+func TestCommitVPNSessionDestinationSerializesPublicationWithInventory(t *testing.T) {
 	f := newMoveFixture(t)
+	row := f.session(t)
+	row.BackendTunnelID = f.targetID
 	writerDone := make(chan error, 1)
-	err := f.db.CommitPeerAffinityDestination(t.Context(), targetDestination(f), func() {
+	err := f.db.CommitVPNSessionDestination(t.Context(), f.targetID, row, func() {
 		// Holding exactly the inventory writer's lock proves the ordering
 		// without relying on scheduling a competing writer within a delay.
 		if f.db.writeMu.TryLock() {
 			f.db.writeMu.Unlock()
 			t.Error("publication is not serialized with inventory writes")
+		}
+		var persisted int64
+		if err := f.db.sqlDB.QueryRowContext(t.Context(), "SELECT backend_tunnel_id FROM vpn_sessions WHERE id = ?", row.ID).Scan(&persisted); err != nil || persisted != f.targetID {
+			t.Errorf("publication preceded durable assignment: backend=%d error=%v", persisted, err)
 		}
 		go func() {
 			writerDone <- f.db.SetServerProviderAbsence(t.Context(), f.targetSrv, time.Now().UTC(), "fixture-account")
@@ -57,120 +54,46 @@ func TestCommitPeerAffinityDestinationSerializesPublicationWithInventory(t *test
 	if err := <-writerDone; err != nil {
 		t.Fatal(err)
 	}
-	if got := f.session(t); got.BackendTunnelID != f.sourceID {
-		t.Fatal("affinity-only destination changed the durable session")
+	if got := f.session(t); got.BackendTunnelID != f.targetID {
+		t.Fatal("a later mark invalidated the accepted placement")
 	}
 }
 
-// The administrative destination policy requires the expected durable row and
-// server to exist, be enabled and active, and be unmarked. Each ineligibility is
-// a typed pre-publication refusal; an unreadable store is unknown instead.
-func TestCommitPeerAffinityDestinationAdministrativePolicy(t *testing.T) {
-	cases := []struct {
-		name     string
-		mutate   func(t *testing.T, f *moveFixture)
-		refused  bool // ErrDestinationRefused expected
-		unknown  bool // any non-refusal error expected
-		absent   bool // ErrDestinationProviderAbsent expected
-		wantCall bool
-	}{
-		{
-			name:     "eligible destination publishes",
-			mutate:   func(*testing.T, *moveFixture) {},
-			wantCall: true,
-		},
-		{
-			name: "missing durable row refuses",
-			mutate: func(t *testing.T, f *moveFixture) {
-				execSQL(t, f, "DELETE FROM backend_tunnels WHERE id = ?", f.targetID)
-			},
-			refused: true,
-		},
-		{
-			name: "disabled durable row refuses",
-			mutate: func(t *testing.T, f *moveFixture) {
-				execSQL(t, f, "UPDATE backend_tunnels SET enabled = 0 WHERE id = ?", f.targetID)
-			},
-			refused: true,
-		},
-		{
-			name: "non-active durable row refuses",
-			mutate: func(t *testing.T, f *moveFixture) {
-				execSQL(t, f, "UPDATE backend_tunnels SET status = 'degraded' WHERE id = ?", f.targetID)
-			},
-			refused: true,
-		},
-		{
-			name:    "provider absence stays recognizable",
-			mutate:  func(t *testing.T, f *moveFixture) { f.markTargetAbsent(t) },
-			absent:  true,
-			refused: false,
-		},
-		{
-			name: "changed server refuses",
-			mutate: func(t *testing.T, f *moveFixture) {
-				execSQL(t, f, "UPDATE backend_tunnels SET server_id = ? WHERE id = ?", f.sourceSrv, f.targetID)
-			},
-			refused: true,
-		},
-		{
-			name: "unreadable store is unknown",
-			mutate: func(t *testing.T, f *moveFixture) {
-				if _, err := f.db.sqlDB.ExecContext(t.Context(), "ALTER TABLE servers RENAME COLUMN provider_absent_at TO unavailable_observation"); err != nil {
-					t.Fatal(err)
-				}
-			},
-			unknown: true,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newMoveFixture(t)
-			tc.mutate(t, f)
-			published := false
-			err := f.db.CommitPeerAffinityDestination(t.Context(), targetDestination(f), func() { published = true })
-			if tc.wantCall {
-				if err != nil || !published {
-					t.Fatalf("eligible destination: error=%v published=%t", err, published)
-				}
-				return
-			}
-			if published {
-				t.Fatal("ineligible destination published a hint")
-			}
-			if tc.absent && !errors.Is(err, ErrDestinationProviderAbsent) {
-				t.Fatalf("error=%v, want ErrDestinationProviderAbsent", err)
-			}
-			if tc.refused && !errors.Is(err, ErrDestinationRefused) {
-				t.Fatalf("error=%v, want ErrDestinationRefused", err)
-			}
-			if tc.unknown && (err == nil || errors.Is(err, ErrDestinationRefused) || errors.Is(err, ErrDestinationProviderAbsent)) {
-				t.Fatalf("error=%v, want an unknown read error", err)
-			}
-			if got := f.session(t); got.BackendTunnelID != f.sourceID {
-				t.Fatalf("refused affinity move changed durable backend to %d", got.BackendTunnelID)
-			}
-		})
-	}
-}
-
-func TestCommitPeerAffinityDestinationErrorsNeverPublish(t *testing.T) {
-	for _, mode := range []string{"read_failure", "affinity_only_marked"} {
+func TestCommitVPNSessionDestinationErrorsNeverPublish(t *testing.T) {
+	for _, mode := range []string{"mismatch", "write_failure", "read_failure", "affinity_only_marked"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newMoveFixture(t)
+			row := f.session(t)
+			row.BackendTunnelID = f.targetID
 			switch mode {
+			case "mismatch":
+				row.BackendTunnelID = f.sourceID
+			case "write_failure":
+				row.UserID = "missing-user"
 			case "read_failure":
 				if _, err := f.db.sqlDB.ExecContext(t.Context(), "ALTER TABLE servers RENAME COLUMN provider_absent_at TO unavailable_observation"); err != nil {
 					t.Fatal(err)
 				}
 			case "affinity_only_marked":
 				f.markTargetAbsent(t)
+				row = nil
 			}
 			published := false
-			err := f.db.CommitPeerAffinityDestination(t.Context(), targetDestination(f), func() { published = true })
+			err := f.db.CommitVPNSessionDestination(t.Context(), f.targetID, row, func() { published = true })
 			if err == nil || published {
 				t.Fatalf("error=%v published=%t", err, published)
 			}
 		})
+	}
+}
+
+func TestCommitVPNSessionDestinationWithoutARow(t *testing.T) {
+	f := newMoveFixture(t)
+	published := false
+	if err := f.db.CommitVPNSessionDestination(t.Context(), f.targetID, nil, func() { published = true }); err != nil || !published {
+		t.Fatalf("affinity-only destination: error=%v published=%t", err, published)
+	}
+	if got := f.session(t); got.BackendTunnelID != f.sourceID {
+		t.Fatal("affinity-only move rewrote a durable session")
 	}
 }
