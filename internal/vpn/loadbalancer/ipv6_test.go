@@ -192,7 +192,7 @@ func TestLoadBalancer_IPv6_DegradationAndFailover(t *testing.T) {
 	tunIPv6.Status = "degraded"
 
 	// Available pool now reflects degraded status for tunIPv6
-	res, err := sm.HandleFailover(ctx, tunIPv6.ID, activePool, models.ProtocolNaive)
+	res, err := sm.HandleFailover(ctx, tunIPv6.ID, activePool, FailoverHooks{}, models.ProtocolNaive)
 	if err != nil {
 		t.Fatalf("HandleFailover failed on IPv6 degradation: %v", err)
 	}
@@ -220,7 +220,7 @@ func TestLoadBalancer_IPv6_DegradationAndFailover(t *testing.T) {
 
 	// 3. Complete degradation of all Naive backends returns ErrNoActiveBackends
 	tunIPv4Healthy.Status = "degraded"
-	_, err = sm.HandleFailover(ctx, tunIPv4Healthy.ID, activePool, models.ProtocolNaive)
+	_, err = sm.HandleFailover(ctx, tunIPv4Healthy.ID, activePool, FailoverHooks{}, models.ProtocolNaive)
 	if err != ErrNoActiveBackends {
 		t.Fatalf("expected ErrNoActiveBackends when all Naive backends degrade, got: %v", err)
 	}
@@ -247,7 +247,7 @@ func TestLoadBalancer_IPv6_DegradationAndFailover(t *testing.T) {
 		tunIPv6.ActiveConnections = 2
 		sm.AssignPeerAffinity("peer-naive-ipv4", tunIPv4Healthy.ID)
 
-		res, err := sm.HandleFailover(ctx, tunIPv4Healthy.ID, activePool, models.ProtocolNaive)
+		res, err := sm.HandleFailover(ctx, tunIPv4Healthy.ID, activePool, FailoverHooks{}, models.ProtocolNaive)
 		if err != nil {
 			t.Fatalf("HandleFailover on IPv4 degradation failed: %v", err)
 		}

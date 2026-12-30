@@ -28,7 +28,7 @@ func (m *markStore) GetActiveVPNSessions(ctx context.Context) ([]models.VPNSessi
 	return nil, nil
 }
 
-func (m *markStore) CommitVPNSessionDestination(ctx context.Context, targetID int64, s *models.VPNSession, publish func()) error {
+func (m *markStore) CommitPeerAffinityDestination(ctx context.Context, targetID int64, publish func()) error {
 	publish()
 	return nil
 }

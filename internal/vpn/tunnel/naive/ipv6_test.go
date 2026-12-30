@@ -778,7 +778,7 @@ func TestDataplane_IPv4Client_To_LB_IPv6NaiveBackend_RoundTripAndFailover(t *tes
 
 	// Scenario Part B: Selected IPv6 backend is marked unhealthy -> failover to alternate healthy Naive backend
 	tunIPv6.Status = "degraded"
-	failoverRes, err := sm.HandleFailover(ctx, tunIPv6.ID, availablePool, models.ProtocolNaive)
+	failoverRes, err := sm.HandleFailover(ctx, tunIPv6.ID, availablePool, loadbalancer.FailoverHooks{}, models.ProtocolNaive)
 	if err != nil {
 		t.Fatalf("HandleFailover on IPv6 degradation failed: %v", err)
 	}

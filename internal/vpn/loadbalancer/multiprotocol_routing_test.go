@@ -82,7 +82,7 @@ func TestStickySessionManager_HandleFailover_EmptyListCacheGuard(t *testing.T) {
 
 	// HandleFailover for VLESS degraded tunnel MUST return ErrNoActiveBackends
 	// and MUST NOT fall back to the cached AWG tunnel!
-	res, err := sm.HandleFailover(ctx, 10, availablePool, models.ProtocolVLESS)
+	res, err := sm.HandleFailover(ctx, 10, availablePool, FailoverHooks{}, models.ProtocolVLESS)
 	if err != ErrNoActiveBackends {
 		t.Fatalf("expected ErrNoActiveBackends on empty same-family candidate list, got err=%v res=%+v", err, res)
 	}
@@ -108,7 +108,7 @@ func TestStickySessionManager_HandleFailover_SameFamilyIsolation(t *testing.T) {
 
 	// Peer 1 on degraded AWG tunnel 1
 	sm.AssignPeerAffinity("peer-awg", awgDegraded.ID)
-	resAWG, err := sm.HandleFailover(ctx, awgDegraded.ID, allAvailable, models.ProtocolAWG)
+	resAWG, err := sm.HandleFailover(ctx, awgDegraded.ID, allAvailable, FailoverHooks{}, models.ProtocolAWG)
 	if err != nil {
 		t.Fatalf("HandleFailover AWG failed: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestStickySessionManager_HandleFailover_SameFamilyIsolation(t *testing.T) {
 
 	// Peer 2 on degraded VLESS tunnel 10
 	sm.AssignPeerAffinity("peer-vless", vlessDegraded.ID)
-	resVLESS, err := sm.HandleFailover(ctx, vlessDegraded.ID, allAvailable, models.ProtocolVLESS)
+	resVLESS, err := sm.HandleFailover(ctx, vlessDegraded.ID, allAvailable, FailoverHooks{}, models.ProtocolVLESS)
 	if err != nil {
 		t.Fatalf("HandleFailover VLESS failed: %v", err)
 	}

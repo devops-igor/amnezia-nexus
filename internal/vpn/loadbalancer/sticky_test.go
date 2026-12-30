@@ -126,7 +126,7 @@ func TestStickySessionManager(t *testing.T) {
 		{ID: t2ID, Enabled: true, Status: "active", ActiveConnections: 0},
 	}
 
-	failover, err := sticky.HandleFailover(ctx, t1ID, healthyPool)
+	failover, err := sticky.HandleFailover(ctx, t1ID, healthyPool, FailoverHooks{CommitTransfer: fixtureCommitter(sticky, db)})
 	if err != nil {
 		t.Fatalf("HandleFailover failed: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestStickySessionManager(t *testing.T) {
 	}
 
 	// HandleFailover when no healthy backends exist
-	if _, err := sticky.HandleFailover(ctx, t2ID, nil); err != ErrNoActiveBackends {
+	if _, err := sticky.HandleFailover(ctx, t2ID, nil, FailoverHooks{}); err != ErrNoActiveBackends {
 		t.Errorf("expected ErrNoActiveBackends when no healthy tunnels for failover, got %v", err)
 	}
 }
@@ -389,7 +389,7 @@ func TestStickySessionManager_Failover_ExpiredAffinityNotRevived(t *testing.T) {
 	currTime = t0.Add(15 * time.Minute)
 
 	// Degrade tunnel 1 and trigger failover to tunnel 2
-	res, err := sm.HandleFailover(ctx, 1, []*models.BackendTunnel{t2})
+	res, err := sm.HandleFailover(ctx, 1, []*models.BackendTunnel{t2}, FailoverHooks{})
 	if err != nil {
 		t.Fatalf("HandleFailover failed: %v", err)
 	}
@@ -595,7 +595,7 @@ func TestStickySessionManager_HandshakeBlocked_FailoverPreserved(t *testing.T) {
 	sm.AssignAffinity("user-1", 1)
 
 	// Calling HandleFailover on a handshake_blocked backend MUST NOT evict sessions
-	res, err := sm.HandleFailover(ctx, 1, tunnels, models.ProtocolAWG)
+	res, err := sm.HandleFailover(ctx, 1, tunnels, FailoverHooks{}, models.ProtocolAWG)
 	if err != nil {
 		t.Fatalf("unexpected error from HandleFailover: %v", err)
 	}
@@ -612,7 +612,7 @@ func TestStickySessionManager_HandshakeBlocked_FailoverPreserved(t *testing.T) {
 
 	// Now mark tunnel 1 as disabled and verify failover DOES migrate sessions to active tunnel 2
 	t1.Status = models.TunnelStatusDisabled
-	resDisabled, err := sm.HandleFailover(ctx, 1, tunnels, models.ProtocolAWG)
+	resDisabled, err := sm.HandleFailover(ctx, 1, tunnels, FailoverHooks{}, models.ProtocolAWG)
 	if err != nil {
 		t.Fatalf("unexpected error on disabled failover: %v", err)
 	}

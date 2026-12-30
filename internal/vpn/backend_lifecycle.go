@@ -142,109 +142,87 @@ func (s *Service) disableBackendLocked(ctx context.Context, serverID int64, prov
 		delete(s.backendDeviceEndpoints, tunnel.ID)
 	}
 
-	// Trigger failover for active sessions on this backend
-	if s.stickyMgr != nil {
-		// A backend the provider has deleted is not a failover destination: its
-		// "active" status is only the last health sample, and moving sessions there
-		// would strand them again.
-		activeTunnels := withoutProviderAbsent(s.pool.GetActiveTunnels(), providerAbsent)
-		// Issue #85: HandleFailover returns a result with successful
-		// migrations AND explicitly reported skipped peers — every peer left
-		// on the disabled backend is logged here so stranding is visible.
-		var routeErrors []error
-		failover, err := s.stickyMgr.HandleFailoverAndPublish(ctx, tunnel.ID, activeTunnels, func(m loadbalancer.FailoverMigration) {
-			if s.forwarder != nil {
-				if err := s.forwarder.UpdateSessionBackend(m.PeerPublicKey, m.NewBackendTunnelID); err != nil {
-					routeErrors = append(routeErrors, fmt.Errorf("peer %s -> backend %d: %w", m.PeerPublicKey, m.NewBackendTunnelID, err))
-				}
-			}
-		}, tunnel.Protocol)
-		logFailoverRouteErrors(routeErrors)
-		if err != nil {
-			log.Printf("[vpn] failover for backend %d found no healthy target: %v", serverID, err)
-		}
-		if failover != nil {
-			for _, sk := range failover.Skipped {
-				log.Printf("[vpn] failover for backend %d: peer %s (user %s) NOT migrated: %s", serverID, sk.PeerPublicKey, sk.UserID, sk.Reason)
-			}
-		}
-		// Redirect live traffic: the detached backend's device is closed, so
-		// any session still routed to it would silently drop packets. The
-		// sticky maps alone do not move the forwarder's per-session route.
-		var migrations []loadbalancer.FailoverMigration
-		if failover != nil {
-			migrations = failover.Migrations
-		}
-		for _, m := range migrations {
-			// Route publication already occurred inside the destination gate.
-			// Counter persistence must stay outside the database write lock.
-			// Move the connection count with the session: the pool counter
-			// tracks currently-connected peers per backend and feeds
-			// least-connections and capacity filtering.
-			s.pool.DecrementConnections(tunnel.ID)
-			s.pool.IncrementConnections(m.NewBackendTunnelID)
-			// The accepted destination is committed durably and routed
-			// already; publish it to the live session authority as well so
-			// the shared status/sessions sample observes one placement.
-			s.publishFailoverSessionPlacement(tunnel.ID, m)
-		}
-		if len(migrations) > 0 && s.sessionMgr != nil {
-			s.sessionMgr.BumpLifecycleVersion()
-		}
-		// Report only outcomes that moved or stranded sessions. A manual
-		// disable with no pinned sessions is routine and must stay quiet.
-		if failover != nil && (len(failover.Migrations) > 0 || len(failover.Skipped) > 0) {
-			decision := "success"
-			if len(failover.Skipped) > 0 {
-				decision = "partial"
-			}
-			s.notifyFailoverOutcome(models.FailoverOutcome{
-				SourceTunnelID: tunnel.ID,
-				SourceServerID: tunnel.ServerID,
-				Protocol:       tunnel.Protocol,
-				Decision:       decision,
-				Migrated:       len(failover.Migrations),
-				Stranded:       len(failover.Skipped),
-				StateVersion:   tunnel.StateVersion,
-				Manual:         true,
-			})
-		}
-	}
+	// Trigger failover for active sessions on this backend. A backend the
+	// provider has deleted is not a failover destination: its "active" status
+	// is only the last health sample, and moving sessions there would strand
+	// them again.
+	s.failoverDisabledBackendLocked(ctx, tunnel, serverID, withoutProviderAbsent(s.pool.GetActiveTunnels(), providerAbsent))
 
 	return nil
 }
 
-// logFailoverRouteErrors runs after destination publication has released the
-// inventory writer lock, keeping log I/O outside the memory-only callback.
-func logFailoverRouteErrors(errs []error) {
-	for _, err := range errs {
-		log.Printf("[vpn] failover route redirect: %v", err)
+// failoverDisabledBackendLocked runs destination planning and the guarded
+// connected-session commit for a disabled backend. The caller holds Service.mu.
+func (s *Service) failoverDisabledBackendLocked(ctx context.Context, tunnel *models.BackendTunnel, serverID int64, activeTunnels []*models.BackendTunnel) {
+	if s.stickyMgr == nil {
+		return
 	}
+	// Connected sessions move only through the guarded migration commit owned
+	// by this service; the sticky planner keeps destination selection and
+	// provider-refusal fallback. Peers with a live session are never treated
+	// as idle affinity hints.
+	failover, err := s.stickyMgr.HandleFailover(ctx, tunnel.ID, activeTunnels, loadbalancer.FailoverHooks{
+		CommitTransfer: func(ctx context.Context, transfer loadbalancer.FailoverTransfer) error {
+			return s.commitAdminFailoverTransfer(ctx, transfer)
+		},
+		LivePeers: s.liveSessionPeersLocked(),
+	}, tunnel.Protocol)
+	if err != nil {
+		log.Printf("[vpn] failover for backend %d found no healthy target: %v", serverID, err)
+	}
+	if failover == nil {
+		return
+	}
+	// Issue #85: HandleFailover returns a result with successful
+	// migrations AND explicitly reported skipped peers — every peer left
+	// on the disabled backend is logged here so stranding is visible.
+	for _, sk := range failover.Skipped {
+		log.Printf("[vpn] failover for backend %d: peer %s (user %s) NOT migrated: %s", serverID, sk.PeerPublicKey, sk.UserID, sk.Reason)
+	}
+	s.notifyFailoverIfAny(tunnel, failover)
 }
 
-// publishFailoverSessionPlacement publishes an accepted administrative
-// failover destination to the live session authority used by the shared
-// status/sessions sample and its enrichment. The live record moves under the
-// same identity guards as an explicit migration: only the connected live
-// session still on the disabled source is published. A missing manager, an
-// absent peer, or a record that was replaced, closed or already moved is
-// skipped and logged rather than clobbered.
-func (s *Service) publishFailoverSessionPlacement(sourceTunnelID int64, m loadbalancer.FailoverMigration) {
-	if s.sessionMgr == nil {
+// notifyFailoverIfAny reports only outcomes that moved or stranded sessions. A
+// manual disable with no pinned sessions is routine and must stay quiet.
+func (s *Service) notifyFailoverIfAny(tunnel *models.BackendTunnel, failover *loadbalancer.FailoverResult) {
+	if len(failover.Migrations) == 0 && len(failover.Skipped) == 0 {
 		return
 	}
-	live, ok := s.sessionMgr.GetSessionSnapshotByPeer(m.PeerPublicKey)
-	if !ok || live.Status != "connected" || live.BackendTunnelID != sourceTunnelID {
-		log.Printf("[vpn] failover placement publish skipped for peer %s: no matching connected live session on source backend %d", m.PeerPublicKey, sourceTunnelID)
-		return
+	decision := "success"
+	if len(failover.Skipped) > 0 {
+		decision = "partial"
 	}
-	err := s.sessionMgr.CommitBackendMigration(live, m.NewBackendTunnelID, func(publish func()) error {
-		publish()
-		return nil
+	s.notifyFailoverOutcome(models.FailoverOutcome{
+		SourceTunnelID: tunnel.ID,
+		SourceServerID: tunnel.ServerID,
+		Protocol:       tunnel.Protocol,
+		Decision:       decision,
+		Migrated:       len(failover.Migrations),
+		Stranded:       len(failover.Skipped),
+		StateVersion:   tunnel.StateVersion,
+		Manual:         true,
 	})
-	if err != nil {
-		log.Printf("[vpn] failover placement publish skipped for peer %s -> backend %d: %v", m.PeerPublicKey, m.NewBackendTunnelID, err)
+}
+
+// liveSessionPeersLocked returns the peers that hold a live session at the
+// start of an administrative failover. The caller holds Service.mu; the
+// session-manager snapshot is taken before destination planning, so a peer with
+// a live session is never mistaken for an idle affinity hint.
+func (s *Service) liveSessionPeersLocked() map[string]bool {
+	if s.sessionMgr == nil {
+		return nil
 	}
+	live := s.sessionMgr.ListActiveSessionsSnapshot()
+	if len(live) == 0 {
+		return nil
+	}
+	peers := make(map[string]bool, len(live))
+	for i := range live {
+		if live[i].PeerPublicKey != "" {
+			peers[live[i].PeerPublicKey] = true
+		}
+	}
+	return peers
 }
 
 func (s *Service) resolveNewBackendEndpoint(ctx context.Context, serverID int64, currentEndpoint, newHost string) (string, error) {

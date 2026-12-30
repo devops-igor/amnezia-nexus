@@ -41,6 +41,7 @@ import (
 var placementEffects = map[string]bool{
 	"MigrateSession":                  true, // live migration (route + session + counters)
 	"commitSessionMigration":          true, // owner-pinned connected-row publication
+	"commitAdminFailoverTransfer":     true, // administrative connected-session transfer handoff
 	"migrateHealthSession":            true, // finite health destination attempts
 	"CommitVPNSessionMigration":       true, // inventory-serialized connected-row commit
 	"UpdateVPNSessionBackendTunnel":   true, // durable repoint, no migration service
@@ -132,7 +133,7 @@ func TestEverySessionPlacementReachesTheDestinationGate(t *testing.T) {
 		"orchestrator:(*Orchestrator).migrateDegradedTunnelSessions",
 		"vpn:(*Service).MigrateSession",
 		"vpn:(*Service).ensureBackendSessionForIngress",
-		"vpn:(*Service).disableBackendLocked",
+		"vpn:(*Service).failoverDisabledBackendLocked",
 		"vpn:(*Service).migrateSessionsToHealthy",
 	} {
 		if !seen[required] {
