@@ -134,6 +134,9 @@ suites = [
   # explicit target selection and VLESS install against a real deployment.
   "tests/e2e/test_sni_country_workflow.py",
   "tests/e2e/test_sni_controlled_verification.py",
+  # The AWG peer lifecycle suite drives this page's connection toggles against
+  # the real AWG container and live interface, including failure/retry paths.
+  "tests/e2e/test_awg_peer_lifecycle.py",
 ]
 
 [[surface]]

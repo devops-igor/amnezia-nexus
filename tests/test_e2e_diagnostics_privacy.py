@@ -8,12 +8,23 @@ anything that fails validation.
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from tests.e2e import diagnostics
+from tests.e2e_awg_report_privacy import (  # noqa: F401 — keep the existing offline gate selection
+    scratch_suite,
+    test_abort_is_constant,
+    test_canary_policy,
+    test_exact_positive_helper_results,
+    test_prerequisite_outcomes,
+    test_refuses_before_setup,
+    test_refuses_unprotected_report_paths,
+    test_shipped_item_report,
+)
 
 SECRET_PASSWORD = "Synthetic-Pa55word-marker"
 SECRET_COOKIE = "sessionid-synthetic-cookie-marker"
@@ -73,7 +84,7 @@ class FakePage:
 
     def __init__(self, url: str = "") -> None:
         self.url = url
-        self.listeners: list[Any] = []
+        self.listeners: list[tuple[str, Callable[..., Any]]] = []
         self.main_frame = FakeFrame(url)
         self.context = self
         self.browser = self
@@ -81,7 +92,7 @@ class FakePage:
         self.name = "chromium"
         self.version = "141.0.7390.37"
 
-    def on(self, event: str, handler) -> None:
+    def on(self, event: str, handler: Callable[..., Any]) -> None:
         """Register a synthetic listener."""
         self.listeners.append((event, handler))
 
@@ -427,14 +438,14 @@ def test_attach_tolerates_listener_api_drift() -> None:
 
         def __init__(self) -> None:
             self.url = "https://panel.invalid/setup"
-            self.listeners: list[Any] = []
+            self.listeners: list[tuple[str, Callable[..., Any]]] = []
             self.main_frame = FakeFrame(self.url)
 
         @property
         def context(self):
             raise RuntimeError("no context")
 
-        def on(self, event: str, handler) -> None:
+        def on(self, event: str, handler: Callable[..., Any]) -> None:
             """Register a synthetic listener."""
             self.listeners.append((event, handler))
 

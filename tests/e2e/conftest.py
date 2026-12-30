@@ -63,6 +63,8 @@ def pytest_runtest_makereport(item: pytest.Item, call):
         if recorder is not None:
             payload = diagnostics.build_payload(item.nodeid, recorder)
             diagnostics.write_failure_artifact(diagnostics.diagnostics_dir(), payload)
+        if log_privacy.is_protected_item(item):
+            return
         page_obj = funcargs.get("page") or funcargs.get("authenticated_page")
         if page_obj and not page_obj.is_closed():
             screenshot_dir = os.path.join(os.path.dirname(__file__), "screenshots")
