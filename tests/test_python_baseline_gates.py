@@ -83,12 +83,14 @@ def _effective_sources(verbose_log: str) -> dict[str, str]:
     return sources
 
 
-def _run_probe(tmp_path: Path, name: str, source: str) -> subprocess.CompletedProcess[str]:
+def _run_probe(
+    tmp_path: Path, name: str, source: str, *flags: str
+) -> subprocess.CompletedProcess[str]:
     probe_dir = tmp_path / name
     probe_dir.mkdir(parents=True, exist_ok=True)
     probe = probe_dir / f"{name}.py"
     probe.write_text(source, encoding="utf-8")
-    return _run_mypy(tmp_path / f"{name}-cache", str(probe))
+    return _run_mypy(tmp_path / f"{name}-cache", *flags, str(probe))
 
 
 def test_root_mypy_covers_every_tracked_python_source(tmp_path: Path) -> None:
@@ -151,3 +153,32 @@ def test_missing_import_exception_is_limited_to_pillow(tmp_path: Path) -> None:
         'from PIL import Image\n\nImage.new("RGB", (1, 1))\n',
     )
     assert pil_result.returncode == 0, pil_result.stdout + pil_result.stderr
+
+
+def test_missing_import_exception_does_not_excuse_playwright(tmp_path: Path) -> None:
+    """The job installs playwright instead of excusing its missing types.
+
+    ``--no-site-packages`` hides the installed playwright, so the probe sees the
+    import as missing exactly as the CI job did before it installed the
+    repository's test prerequisites. A playwright module override or a global
+    ``ignore_missing_imports`` would turn this into a pass while the whole
+    ``tests/e2e/**`` tree went unchecked; PIL stays the only excused module.
+    """
+    playwright_result = _run_probe(
+        tmp_path,
+        "playwright_not_excused",
+        "from playwright.sync_api import Page\n\n\ndef use_page(page: Page) -> None:\n    pass\n",
+        "--no-site-packages",
+    )
+    combined = playwright_result.stdout + playwright_result.stderr
+    assert playwright_result.returncode != 0, combined
+    assert "playwright.sync_api" in combined
+    assert "[import-not-found]" in combined
+
+    pillow_result = _run_probe(
+        tmp_path,
+        "pillow_still_allowed",
+        'from PIL import Image\n\nImage.new("RGB", (1, 1))\n',
+        "--no-site-packages",
+    )
+    assert pillow_result.returncode == 0, pillow_result.stdout + pillow_result.stderr
