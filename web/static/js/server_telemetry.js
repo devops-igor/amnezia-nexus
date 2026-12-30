@@ -13,6 +13,24 @@ let connectionsTableInstance = null;
 // cannot be narrowed to the protocols the selector happens to offer.
 const SELECTOR_PROTOCOLS = ['awg', 'telemt', 'vless', 'naive'];
 
+let serverStatsViewGen = 0;
+
+function serverStatsUnavailableHtml() {
+    return `<span class="stat-pill" title="${_('vpn_diag_peer_sync_unavailable')}"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-alert-triangle"></use></svg> ${_('vpn_diag_peer_sync_unavailable')}</span>`;
+}
+
+// After a committed host change this page clears the previous host's pills to
+// the explicit unavailable state and advances the view counter, so a late
+// success or failure from the superseded poll cannot paint the old host.
+function resetServerStatsView() {
+    serverStatsViewGen++;
+    const el = document.getElementById('serverStats');
+    if (el) {
+        el.style.display = '';
+        el.innerHTML = serverStatsUnavailableHtml();
+    }
+}
+
 // protocolsMeasuredUnknown returns every protocol in a check response whose
 // measurement did not answer, in response order. It reads the whole response,
 // so one aggregate can be derived from every measurement the operator asked for
@@ -24,8 +42,10 @@ function protocolsMeasuredUnknown(protocols) {
 
 // ========== Server Stats ==========
 async function loadServerStats() {
+    const viewGen = serverStatsViewGen;
     try {
         const stats = await API.post(`/api/servers/${SERVER_ID}/stats`, null, { silent: true });
+        if (viewGen !== serverStatsViewGen) return;
         const el = document.getElementById('serverStats');
         // A server the provider's inventory no longer lists is not measured. The
         // panel refuses the SSH session and says so, so nothing here may render a
@@ -39,12 +59,19 @@ async function loadServerStats() {
             }
             return stats;
         }
-        if (!stats || typeof stats !== 'object' || stats.error || Object.keys(stats).length === 0 || (stats.ram_total === 0 && stats.disk_total === 0)) {
-            throw new Error(stats && stats.error ? stats.error : 'Empty or invalid server stats');
+        if (!stats || typeof stats !== 'object' || stats.error || stats.status === 'unavailable' || Object.keys(stats).length === 0 || (stats.ram_total === 0 && stats.disk_total === 0)) {
+            throw new Error(stats && (stats.error || stats.detail) ? (stats.error || stats.detail) : 'Empty or invalid server stats');
         }
+        // A stale answer carries a retained sample because its refresh failed.
+        // Keep the sample visible but label it, so an old measurement is never
+        // presented as a fresh one.
+        const stalePill = stats.stale === true
+            ? `<span class="stat-pill" title="${UI.escapeHtml(stats.measured_at || '')}">${_('sni_catalog_freshness_stale')}</span>`
+            : '';
         if (el) {
             el.style.display = '';
             el.innerHTML = `
+            ${stalePill}
             <span class="stat-pill" title="CPU"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-activity"></use></svg> CPU: ${stats.cpu || 0}%</span>
             <span class="stat-pill" title="RAM: ${UI.formatBytes(stats.ram_used)} / ${UI.formatBytes(stats.ram_total)}"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-server"></use></svg> RAM: ${stats.ram_percent || 0}%</span>
             <span class="stat-pill" title="Disk: ${UI.formatBytes(stats.disk_used)} / ${UI.formatBytes(stats.disk_total)}"><svg class="icon" style="width:12px;height:12px;"><use href="#icon-server"></use></svg> Disk: ${stats.disk_percent || 0}%</span>
@@ -53,7 +80,16 @@ async function loadServerStats() {
         }
         return stats;
     } catch (err) {
+        if (viewGen !== serverStatsViewGen) return;
         console.warn('Stats load failed:', err);
+        // A failed refresh must not leave the last measurement on screen as if
+        // it were current. Replace it with an explicit unavailable state; the
+        // existing translated word is reused so no locale bundle grows.
+        const el = document.getElementById('serverStats');
+        if (el) {
+            el.style.display = '';
+            el.innerHTML = serverStatsUnavailableHtml();
+        }
         throw err;
     }
 }

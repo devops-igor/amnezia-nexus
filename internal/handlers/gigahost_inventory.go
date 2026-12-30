@@ -455,6 +455,8 @@ func (h *Handlers) writeProviderAbsence(ctx context.Context, row providerBackedS
 		// The row already states what the provider says; nothing to write.
 		return nil
 	}
+	finishAuthority := h.beginServerStatsAuthorityChange(row.serverID)
+	defer finishAuthority()
 	absentAt := now
 	if present {
 		absentAt = time.Time{}

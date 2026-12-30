@@ -177,6 +177,9 @@ func (h *Handlers) DeleteServerHandler(w http.ResponseWriter, r *http.Request) {
 		defer h.vpnSvc.ClearServerDeletedTombstone(serverID)
 	}
 
+	finishAuthority := h.beginServerStatsAuthorityChange(serverID)
+	defer finishAuthority()
+
 	if h.sshPool != nil {
 		h.sshPool.Remove(serverID)
 	}
@@ -270,14 +273,21 @@ func (h *Handlers) UpdateServerHostHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	hostChanged := server.Host != req.Host
+	finish := func() {}
+	if hostChanged {
+		finish = h.beginServerStatsAuthorityChange(serverID)
+	}
 	if err := h.db.UpdateServer(ctx, serverID, map[string]any{"host": req.Host}); err != nil {
+		finish()
 		h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to update server host")
 		return
 	}
 
-	if h.sshPool != nil && server.Host != req.Host {
+	if hostChanged && h.sshPool != nil {
 		h.sshPool.Remove(serverID)
 	}
+	finish()
 
 	if h.vpnSvc != nil {
 		if err := h.vpnSvc.UpdateBackendServerHost(ctx, serverID, req.Host); err != nil {
@@ -310,12 +320,15 @@ func (h *Handlers) UpdateServerHostHandler(w http.ResponseWriter, r *http.Reques
 			}
 
 			if tunnelRestored {
-				if rbErr := h.db.UpdateServer(rollbackCtx, serverID, map[string]any{"host": server.Host}); rbErr != nil {
+				finishRollback := h.beginServerStatsAuthorityChange(serverID)
+				rbErr := h.db.UpdateServer(rollbackCtx, serverID, map[string]any{"host": server.Host})
+				if rbErr != nil {
 					slog.Error("failed to rollback server host after VPN failure", "server_id", serverID, "err", rbErr)
 				}
 				if h.sshPool != nil && server.Host != req.Host {
 					h.sshPool.Remove(serverID)
 				}
+				finishRollback()
 			} else {
 				slog.Error("CRITICAL: VPN backend rollback failed; refusing to restore server host in database to prevent split-brain state",
 					"server_id", serverID,
@@ -446,76 +459,6 @@ func (h *Handlers) ClearServerHandler(w http.ResponseWriter, r *http.Request) {
 
 	h.audit(r, "server.clear", map[string]any{"server_id": serverID, "name": server.Name})
 	h.JSONOK(w)
-}
-
-// ServerStatsHandler collects telemetry and resource utilization from the remote host.
-func (h *Handlers) ServerStatsHandler(w http.ResponseWriter, r *http.Request) {
-	serverID, err := parseServerID(r)
-	if err != nil {
-		h.JSONError(w, http.StatusBadRequest, "invalid_parameter", "Invalid server_id")
-		return
-	}
-
-	ctx := r.Context()
-	server, err := h.db.GetServer(ctx, serverID)
-	if err != nil || server == nil {
-		h.JSONError(w, http.StatusNotFound, "not_found", "Server not found")
-		return
-	}
-
-	// A server the provider's inventory no longer lists is not measured: no SSH
-	// session is opened, and the answer says so instead of reporting zeros that
-	// would read as a real sample of a healthy or a dead host. The page renders
-	// this as "not checked", and the row's stored status is untouched.
-	if server.ProviderAbsent() {
-		h.serverNotMeasured(w)
-		return
-	}
-
-	client, err := h.GetSSHClient(ctx, server)
-	if errors.Is(err, ssh.ErrProviderAbsent) {
-		h.serverNotMeasured(w)
-		return
-	}
-	if err != nil {
-		h.JSONError(w, http.StatusBadRequest, "connection_failed", "SSH connection failed")
-		return
-	}
-
-	combinedCmd := "echo '===CPU==='; " +
-		"top -bn1 | grep 'Cpu(s)' | awk '{print $2}' | cut -d'%' -f1 2>/dev/null || " +
-		"awk '{u=$2+$4; t=$2+$4+$5; if(NR==1){pu=u;pt=t} else printf \"%.1f\", (u-pu)/(t-pt)*100}' <(grep 'cpu ' /proc/stat) <(sleep 0.5 && grep 'cpu ' /proc/stat) 2>/dev/null; " +
-		"echo ''; " +
-		"echo '===RAM==='; " +
-		"free -b | awk 'NR==2{printf \"%d %d\", $3, $2}'; " +
-		"echo ''; " +
-		"echo '===DISK==='; " +
-		"df -B1 / | awk 'NR==2{printf \"%d %d\", $3, $2}'; " +
-		"echo ''; " +
-		"echo '===NET==='; " +
-		"DEV=$(ip route | awk '/default/ {print $5}' | head -1); " +
-		"cat /proc/net/dev | awk -v dev=\"$DEV:\" '$1==dev{printf \"%d %d\", $2, $10}'; " +
-		"echo ''; " +
-		"echo '===UPTIME==='; " +
-		"uptime -p 2>/dev/null || uptime"
-
-	out, _, code, err := client.RunCommand(ctx, combinedCmd)
-	if errors.Is(err, ssh.ErrProviderAbsent) {
-		h.serverNotMeasured(w)
-		return
-	}
-	if err != nil || code != 0 {
-		h.JSONError(w, http.StatusBadGateway, "stats_failed", "Failed to collect server statistics")
-		return
-	}
-
-	stats, err := parseCombinedStats(out)
-	if err != nil {
-		h.JSONError(w, http.StatusBadGateway, "stats_failed", "Malformed server statistics output")
-		return
-	}
-
-	h.JSON(w, http.StatusOK, stats)
 }
 
 // ServerCheckHandler checks connectivity and Docker protocol status on the server.
