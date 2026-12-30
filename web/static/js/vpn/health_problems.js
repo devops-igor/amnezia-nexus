@@ -404,19 +404,17 @@ let vpnProblemAuthority = {
     stagedSeq: 0, stagedSample: null, stagedRows: null, stagedMap: null, committedSeq: 0, committedSample: null, committedMap: null
 };
 
-// vpnRowActivationKey is the namespaced identity of one rendered row: measurement | scope kind | scope id. An entity id alone is not an identity.
+// vpnRowActivationKey is the namespaced identity of one rendered row: measurement | scope kind | scope id. An entity id alone is not an identity; the namespace comes only from the row's EXPLICIT problem ids, never from the delivery-time session lookup (sessionTarget), so a sessions paint cannot re-key an unchanged problem.
 function vpnRowActivationKey(row) {
-    const session = row.sessionTarget || row.sessionId;
-    if (session) return (row.conditionKind || '') + '|session|' + session;
+    if (row.sessionId) return (row.conditionKind || '') + '|session|' + row.sessionId;
     if (row.connectionId) return (row.conditionKind || '') + '|connection|' + row.connectionId;
     if (row.backendId) return (row.conditionKind || '') + '|tunnel|' + row.backendId;
     return (row.conditionKind || '') + '|global|' + (row.scope || '');
 }
 
 function vpnProblemIntentFor(row) {
-    const session = row.sessionTarget || row.sessionId;
-    const kind = session ? 'session' : row.connectionId ? 'connection' : row.backendId ? 'backend' : 'condition';
-    const id = session ? String(session) : row.connectionId ? String(row.connectionId) : row.backendId ? String(row.backendId) : '';
+    const kind = row.sessionId ? 'session' : row.connectionId ? 'connection' : row.backendId ? 'backend' : 'condition';
+    const id = row.sessionId ? String(row.sessionId) : row.connectionId ? String(row.connectionId) : row.backendId ? String(row.backendId) : '';
     const acceptedAt = Date.now();
     const originHref = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
     return { kind, id, semantic: vpnRowActivationKey(row), acceptedAt, pressSeq: ++vpnProblemPressSeq, expiresAt: acceptedAt + VPN_PROBLEM_INTENT_LIFETIME_MS, state: 'accepted', originHref, arrival: 0 };
