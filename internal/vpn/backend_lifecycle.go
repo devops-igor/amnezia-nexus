@@ -183,6 +183,10 @@ func (s *Service) disableBackendLocked(ctx context.Context, serverID int64, prov
 			// least-connections and capacity filtering.
 			s.pool.DecrementConnections(tunnel.ID)
 			s.pool.IncrementConnections(m.NewBackendTunnelID)
+			// The accepted destination is committed durably and routed
+			// already; publish it to the live session authority as well so
+			// the shared status/sessions sample observes one placement.
+			s.publishFailoverSessionPlacement(tunnel.ID, m)
 		}
 		if len(migrations) > 0 && s.sessionMgr != nil {
 			s.sessionMgr.BumpLifecycleVersion()
@@ -215,6 +219,31 @@ func (s *Service) disableBackendLocked(ctx context.Context, serverID int64, prov
 func logFailoverRouteErrors(errs []error) {
 	for _, err := range errs {
 		log.Printf("[vpn] failover route redirect: %v", err)
+	}
+}
+
+// publishFailoverSessionPlacement publishes an accepted administrative
+// failover destination to the live session authority used by the shared
+// status/sessions sample and its enrichment. The live record moves under the
+// same identity guards as an explicit migration: only the connected live
+// session still on the disabled source is published. A missing manager, an
+// absent peer, or a record that was replaced, closed or already moved is
+// skipped and logged rather than clobbered.
+func (s *Service) publishFailoverSessionPlacement(sourceTunnelID int64, m loadbalancer.FailoverMigration) {
+	if s.sessionMgr == nil {
+		return
+	}
+	live, ok := s.sessionMgr.GetSessionSnapshotByPeer(m.PeerPublicKey)
+	if !ok || live.Status != "connected" || live.BackendTunnelID != sourceTunnelID {
+		log.Printf("[vpn] failover placement publish skipped for peer %s: no matching connected live session on source backend %d", m.PeerPublicKey, sourceTunnelID)
+		return
+	}
+	err := s.sessionMgr.CommitBackendMigration(live, m.NewBackendTunnelID, func(publish func()) error {
+		publish()
+		return nil
+	})
+	if err != nil {
+		log.Printf("[vpn] failover placement publish skipped for peer %s -> backend %d: %v", m.PeerPublicKey, m.NewBackendTunnelID, err)
 	}
 }
 
