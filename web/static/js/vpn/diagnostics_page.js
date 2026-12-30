@@ -219,11 +219,21 @@ function vpnRevealSessionRow(sessionId) {
 //
 // The missing-entity explanation is reported only when a session the cache names
 // is genuinely not in the polled data. A session the problems-only filter excluded
-// exists in the data, so it is revealed instead; a connection-only row is resolved
-// to its session when the cache names exactly one, and otherwise keeps the existing
+// exists in the data, so it is revealed instead. A row that names its own session id
+// keeps it; a connection-only row resolves its session from the CURRENT sessions
+// response at delivery time (not the row's press-time snapshot, which predates the
+// inventory whenever it painted after the row was built): a unique current match
+// resolves, and an ambiguous or missing one stays unresolved and keeps the existing
 // named fallback (readiness already required a successful painted sessions read).
 function vpnFocusSessionIssue(row) {
-    const wanted = String(row.sessionTarget || row.sessionId || row.connectionId || '');
+    let wanted = String(row.sessionId || '');
+    if (!wanted && row.connectionId) {
+        const resolved = (typeof vpnResolveConnectionSession === 'function')
+            ? vpnResolveConnectionSession(row.connectionId)
+            : row.sessionTarget;
+        wanted = String(resolved || row.connectionId);
+    }
+    if (!wanted) wanted = String(row.sessionTarget || '');
     if (!wanted) return false;
     const tr = vpnRevealSessionRow(wanted);
     if (!tr) {
