@@ -131,6 +131,10 @@ type Handlers struct {
 	// an entry still being present.
 	catalogCacheOnce  sync.Once
 	catalogCacheState *gigahostCatalogCache
+	// Passive server-stats cache, one retained sample per server row with a
+	// bounded freshness window and shared refreshes; see server_stats_cache.go.
+	statsCacheOnce  sync.Once
+	statsCacheState *serverStatsCache
 	// sniCatalogImporter downloads and parses one CrUX country snapshot for
 	// the manual catalog refresh. It is constructed with the production
 	// upstream defaults; tests replace it with a fixture server.

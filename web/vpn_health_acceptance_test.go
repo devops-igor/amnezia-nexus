@@ -314,48 +314,42 @@ console.log('VPN955_02_FOCUS_OK');
 	})
 
 	t.Run("BackendActionHandsOffToInventory", func(t *testing.T) {
-		// The backend inventory is its own document. A backend Inspect therefore
-		// carries the tunnel id across and leaves focus where it was; the row-level
-		// focus is asserted on the backends document.
-		fixture := NewVPNTestFixtureForPage(t, "vpn_diagnostics")
-		nodePath := fixture.RequireJSDOM()
-		script := fixture.BuildJSDOMHarness(JSDOMHarnessOptions{ExtraJS: `
-(async () => {
+		// On the merged page a backend Inspect stays in this document: the typed
+		// grant reaches the inventory owner and its validated paint focuses the live
+		// row cell, with no legacy storage slot, no nonce fragment and no diagnostics
+		// expansion.
+		runVPNBootScript(t, JSDOMHarnessOptions{
+			IncludeFakeClock: true, IncludeRealTelemetry: true, IncludeNexusTable: true,
+			PreludeJS: vpnFixturesJS + vpnBootReadyJS,
+		}, `(async () => {
 const assert = require('assert');
 const d = w.document;
-w.__navDestinations = [];
-w.vpnNavigateToBackends = function (targetId) { w.__navDestinations.push('/vpn/backends#' + targetId); };
-
+async function drain() { for (let i = 0; i < 160; i++) await Promise.resolve(); }
+await w.bootReady();
 d.getElementById('vpn-advanced-entry').focus();
 assert.strictEqual(d.activeElement.id, 'vpn-advanced-entry', 'focus starts on the diagnostics entry');
-
 w.vpnRenderForwarderHealth({
     forwarder_available: true,
     health_assessment: {
         status: 'CRITICAL',
-        actionable_problems: [{ severity: 'CRITICAL', message: 'Backend unhealthy', backend_id: 7, category: 'backend' }]
+        actionable_problems: [{ severity: 'CRITICAL', message: 'Backend unhealthy', backend_id: 43, category: 'backend' }]
     }
 });
 assert.strictEqual(d.getElementById('vpn-diagnostics').hidden, true, 'diagnostics stayed closed');
 assert.strictEqual(d.activeElement.id, 'vpn-advanced-entry', 'rendering alone must not move focus');
-
 d.getElementById('vpn-fwd-problem-list').children[0].children[1].click();
-assert.strictEqual(w.__navDestinations.length, 1, 'Inspect navigates exactly once');
-assert.match(w.__navDestinations[0], /^\/vpn\/backends#vpn-inspect-[A-Za-z0-9_-]+$/, 'the URL carries only the opaque arrival nonce');
-w.history.replaceState(null, '', w.__navDestinations[0]);
-assert.strictEqual(w.vpnConsumeBackendHandoff(), '7', 'the matching arrival carries the backend tunnel id');
-assert.strictEqual(d.activeElement.id, 'vpn-advanced-entry', 'focus stays on the diagnostics entry');
+assert.strictEqual(w.vpnConsumeBackendHandoff(), null, 'the problem Inspect writes no legacy one-shot slot');
+await drain();
+const row = w.backendRow('43');
+assert(row && row.isConnected && w.isVisible(row), 'the inventory owner painted the named tunnel row');
+const cell = row.querySelector('[data-backend-name]');
+assert.strictEqual(cell.getAttribute('data-backend-name'), '3', 'tunnel 43 belongs to server 3');
+assert.strictEqual(d.activeElement, cell, 'the completed outcome focuses the live tunnel cell');
+assert(!w.location.hash.startsWith('#vpn-inspect-'), 'no transient nonce fragment is published');
+assert.strictEqual(w.location.hash, '#backends', 'the completed outcome publishes the canonical bookmark once');
 assert.strictEqual(d.getElementById('vpn-diagnostics').hidden, true, 'inspect must NOT open diagnostics');
 console.log('VPN955_02_BACKEND_FOCUS_OK');
-})().catch(e => { console.error(e); process.exit(1); });
-`})
-		out, err := execNodeScript(nodePath, script)
-		if err != nil {
-			t.Fatalf("backend focus acceptance failed: %v\nOutput:\n%s", err, string(out))
-		}
-		if !strings.Contains(string(out), "VPN955_02_BACKEND_FOCUS_OK") {
-			t.Fatalf("backend focus acceptance did not report its token\nOutput:\n%s", string(out))
-		}
+})().catch(e => { console.error(e && e.stack || e); process.exit(1); });`, "VPN955_02_BACKEND_FOCUS_OK")
 	})
 }
 

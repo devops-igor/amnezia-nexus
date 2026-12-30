@@ -146,9 +146,9 @@ func TestVPNPageInspectUsesOnlyItsRequestedDocument(t *testing.T) {
 	requireVPNNavigationRuntime(t, source)
 	sourceScript := source.BuildJSDOMHarness(JSDOMHarnessOptions{ExtraJS: `
 Object.defineProperty(w, 'sessionStorage', {value: shared.storage});
-w.vpnNavigateToBackends = id => { shared.arrival = '/vpn/backends#' + id; };
-w.vpnFocusIssueTarget({backendId: 77});
-assert(shared.arrival.startsWith('/vpn/backends#vpn-inspect-'), 'Inspect carries an opaque navigation identity');
+const nonce = w.vpnStoreBackendHandoff('77');
+shared.arrival = '/vpn/backends#vpn-inspect-' + nonce;
+assert.match(nonce, /^[a-f0-9]{32}$/, 'the legacy Inspect handoff carries an opaque navigation identity');
 assert.match(shared.arrival, /^\/vpn\/backends#vpn-inspect-[a-f0-9]{32}$/, 'entity payload stays out of the URL');
 dom.window.close();
 `})

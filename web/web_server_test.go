@@ -381,20 +381,14 @@ const d = w.document;
     const prevStatsHtml = d.getElementById('serverStats').innerHTML;
     assert(prevStatsHtml.length > 0, 'serverStats must have content after successful stats call');
 
-    // Failed poll: stats error must reject and leave DOM unchanged (Finding H1 & L2)
+    // Failed poll: reject and show explicit unavailable state, not old numbers.
     failUrls.add('/stats');
     let statsErrorCaught = false;
-    const prevStatsDisplay = d.getElementById('serverStats').style.display;
-    try {
-        await w.loadServerStats();
-    } catch (err) {
-        statsErrorCaught = true;
-    } finally {
-        failUrls.delete('/stats');
-    }
+    try { await w.loadServerStats(); } catch (err) { statsErrorCaught = true; } finally { failUrls.delete('/stats'); }
+    const unavailableStatsHtml = d.getElementById('serverStats').innerHTML;
     assert(statsErrorCaught, 'loadServerStats must reject when API call fails');
-    assert.strictEqual(d.getElementById('serverStats').innerHTML, prevStatsHtml, 'serverStats DOM content must remain unchanged on stats error');
-    assert.strictEqual(d.getElementById('serverStats').style.display, prevStatsDisplay, 'serverStats display style must remain unchanged on stats error');
+    assert(unavailableStatsHtml.includes('T:vpn_diag_peer_sync_unavailable') && !/CPU:|RAM:|Disk:/.test(unavailableStatsHtml), 'failed refresh must render unavailable instead of stale numbers: ' + unavailableStatsHtml);
+    assert.strictEqual(d.getElementById('serverStats').style.display, '', 'unavailable state must stay visible');
 
     const reachResult = await w.updateReachability();
     assert(reachResult && reachResult.reachable === true, 'updateReachability must return reachability payload');
