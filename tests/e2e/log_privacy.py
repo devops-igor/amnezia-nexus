@@ -19,10 +19,16 @@ repository.
 
 from __future__ import annotations
 
+import os
 import re
-from typing import Any, List, Optional
+import warnings
+from collections.abc import Generator
+from pathlib import Path
+from typing import Any, List, Literal, Optional
 
 import pytest
+
+from tests.e2e.awg_report import AWGFailure, Finding, Operation, Reason
 
 REDACTED = "<redacted>"
 
@@ -334,13 +340,246 @@ def _withhold(report: Any, excinfo: Optional[Any]) -> None:
         raise _Unscrubbable("report rejects whole-detail replacement")
 
 
-# ── pytest plugin entry point ─────────────────────────────────────────
+# ── Card B: project a new report, rather than scrub a rendered one ─────
+
+_AWG_MARKER = "awg_report_private"
+_AWG_MODULE = "test_awg_peer_lifecycle.py"
+_AWG_ITEM = "test_awg_peer_lifecycle"
+_AWG_IDENTITIES = pytest.StashKey[tuple[str, tuple[str, int, str]]]()
+_POLICY_REFUSAL = "AWG privacy policy: unsupported test configuration"
+_POLICY_ABORT = "AWG privacy policy: protected report aborted; detail withheld"
 
 
-@pytest.hookimpl(hookwrapper=True, tryfirst=True)
-def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
-    """Redact the report before any pytest reporter renders it."""
+def pytest_configure(config: pytest.Config) -> None:
+    """Register the item-scoped protection marker."""
+    config.addinivalue_line("markers", f"{_AWG_MARKER}: project an allowlisted AWG report")
+
+
+def is_protected_item(item: pytest.Item) -> bool:
+    """Whether the item was enrolled before fixture execution."""
+    return _AWG_IDENTITIES in item.stash
+
+
+def _check_options(item: pytest.Item) -> None:
+    config = item.config
+    if (
+        config.getoption("capture", None) != "fd"
+        or any(
+            config.getoption(name, False)
+            for name in (
+                "usepdb",
+                "trace",
+                "debug",
+                "fulltrace",
+                "setuponly",
+                "setupshow",
+                "setupplan",
+                "runxfail",
+                "log_cli_level",
+                "log_file",
+                "playwright_debug",
+                "numprocesses",
+            )
+        )
+        or (
+            config.pluginmanager.hasplugin("logging")
+            and any(config.getini(name) for name in ("log_cli", "log_file"))
+        )
+        or any(
+            config.getoption(name, "off") != "off" for name in ("tracing", "screenshot", "video")
+        )
+        or any(os.environ.get(name) for name in ("PYTEST_DEBUG", "PWDEBUG", "DEBUG"))
+        # The stock faulthandler's hook takes no CallInfo and only cancels
+        # its timer. Do not admit interactive hooks that can render exceptions.
+        or any(
+            hook.argnames or hook.kwargnames
+            for hook in item.ihook.pytest_exception_interact.get_hookimpls()
+        )
+        or item.get_closest_marker("xfail") is not None
+        # Unlike record_property, these fixtures write straight into JUnit.
+        or {"record_xml_attribute", "record_testsuite_property"}.intersection(
+            getattr(item, "fixturenames", ())
+        )
+    ):
+        raise pytest.UsageError(_POLICY_REFUSAL)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Bind the shipped item and validate all selected protected identities."""
+    lifecycle_path = Path(__file__).with_name(_AWG_MODULE).resolve()
+    for item in session.items:
+        marked = item.get_closest_marker(_AWG_MARKER) is not None
+        if (
+            item.path.name == _AWG_MODULE
+            and item.path.resolve() == lifecycle_path
+            and (getattr(item, "originalname", None) != _AWG_ITEM or not marked)
+        ):
+            raise pytest.UsageError(_POLICY_REFUSAL)
+        if not marked:
+            continue
+        _check_options(item)
+        path, line, name = item.location
+        # No generated/non-browser IDs become report data. The offline fixtures
+        # use source-defined function names and no parameters.
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_./-]+", path)
+            or not re.fullmatch(
+                r"test_[a-zA-Z0-9_]+(?:\[(?:chromium|firefox|webkit)[0-9]{0,3}\])?", name
+            )
+            or item.nodeid != f"{path}::{name}"
+        ):
+            raise pytest.UsageError(_POLICY_REFUSAL)
+        item.stash[_AWG_IDENTITIES] = (item.nodeid, (path, line or 0, name))
+
+
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_runtest_protocol(
+    item: pytest.Item, nextitem: pytest.Item | None
+) -> Generator[None, object, object]:
+    """Isolate item warnings before the stock warnings wrapper notifies reporters."""
+    if not is_protected_item(item):
+        return (yield)
+    with warnings.catch_warnings(record=True):
+        try:
+            return (yield)
+        except BaseException:
+            # An abort in makereport (or a raw pytest exit/interrupt) unwinds the
+            # stock runner before its normal teardown. Run the existing teardown
+            # hook under FD capture, not sessionfinish's uncaptured cleanup.
+            try:
+                item.ihook.pytest_runtest_teardown(item=item, nextitem=None)
+            except BaseException:
+                pass  # The run is already failing; no raw cleanup detail escapes.
+    pytest.exit(_POLICY_ABORT, returncode=pytest.ExitCode.INTERNAL_ERROR)
+
+
+# Every observation has an exact type and a reason-specific bound. No str/repr
+# on caller objects, exceptions, or fields selected by the caller.
+_STATUS = (0, 999)
+_EXIT = (-255, 255)
+_COUNT = (0, 2**31 - 1)
+_OBSERVATIONS = {
+    Reason.DECODE: (_COUNT,),
+    Reason.COMMAND_EXIT: (_EXIT,),
+    Reason.SAVED_EXITS: (_EXIT, _EXIT),
+    Reason.INTERFACE_COUNT: (_COUNT,),
+    Reason.HTTP_STATUS: (_STATUS, _STATUS),
+    Reason.HTTP_REFUSAL: (_STATUS,),
+    Reason.DIRECTION: (None, None),  # exact bool, not an int or a string
+    Reason.NON_BOOLEAN_DIRECTION: (None,),
+    Reason.COUNT: (_COUNT, _COUNT),
+    Reason.MATCHES: (_COUNT, _COUNT),
+}
+_CLEANUP_STEPS = frozenset(
+    {
+        Operation.RESTORE,
+        Operation.CHECK_QUICK,
+        Operation.CHECK_AWG,
+        Operation.ENABLE,
+        Operation.DELETE,
+        Operation.AFTER_DELETE,
+    }
+)
+
+
+def _finding_text(finding: Finding, phase: str, fallback: str) -> str:
+    if (
+        type(finding) is not Finding
+        or type(finding.operation) is not Operation
+        or type(finding.reason) is not Reason
+        or (finding.cleanup_step is not None and type(finding.cleanup_step) is not Operation)
+        or finding.cleanup_step is not None
+        and finding.cleanup_step not in _CLEANUP_STEPS
+        or type(finding.values) is not tuple
+    ):
+        return fallback
+    schema = _OBSERVATIONS.get(finding.reason, ())
+    if len(finding.values) != len(schema):
+        return fallback
+    for value, bounds in zip(finding.values, schema):
+        if bounds is None:
+            if type(value) is not bool:
+                return fallback
+        elif type(value) is not int or not bounds[0] <= value <= bounds[1]:
+            return fallback
+    operation = phase if finding.operation is Operation.PRIMARY else finding.operation.value
+    label = f"AWG {operation}"
+    if finding.cleanup_step is not None:
+        step = finding.cleanup_step.value
+        label = f"AWG cleanup {step}"
+        if finding.operation is not finding.cleanup_step:
+            label += f" ({operation})"
+    return f"{label}: {finding.reason.value.format(*finding.values)}"
+
+
+def _failure_text(exc: BaseException, phase: str) -> str:
+    fallback = f"AWG {phase}: unexpected failure; detail withheld"
+    # Exact type matters: a dependency or subclass cannot supply a renderer.
+    if type(exc) is not AWGFailure:
+        return fallback
+    findings = exc.findings
+    if type(findings) is not tuple or not 1 <= len(findings) <= 7:
+        return fallback
+    return "\n".join(_finding_text(finding, phase, fallback) for finding in findings)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> pytest.TestReport | None:
+    """Return a fresh stock report without invoking stock traceback construction."""
+    if not is_protected_item(item):
+        return None
+    try:
+        return _build_protected_report(item, call)
+    except BaseException:
+        # Wrappers (including old-style get_result wrappers) must not even
+        # see the exception from failed construction. Abort after its handler
+        # exits, so the protected call is not attached as implicit context.
+        pass
+    pytest.exit(_POLICY_ABORT, returncode=pytest.ExitCode.INTERNAL_ERROR)
+
+
+def _build_protected_report(item: pytest.Item, call: pytest.CallInfo[None]) -> pytest.TestReport:
+    nodeid, location = item.stash[_AWG_IDENTITIES]
+    excinfo = call.excinfo
+    phase = call.when
+    if phase == "collect":
+        pytest.exit(_POLICY_ABORT, returncode=pytest.ExitCode.INTERNAL_ERROR)
+    outcome: Literal["passed", "failed", "skipped"] = "passed"
+    reason: str | tuple[str, int, str] | None = None
+    if item.get_closest_marker("xfail") is not None or (
+        excinfo is not None and excinfo.errisinstance(pytest.xfail.Exception)
+    ):
+        pytest.exit(_POLICY_ABORT, returncode=pytest.ExitCode.INTERNAL_ERROR)
+    if excinfo is not None:
+        if excinfo.errisinstance(pytest.skip.Exception):
+            outcome = "skipped"
+            reason = (location[0], location[1] + 1, "Skipped: AWG prerequisite unavailable")
+        else:
+            outcome = "failed"
+            reason = _failure_text(excinfo.value, phase)
+    return pytest.TestReport(
+        nodeid,
+        location,
+        {},
+        outcome,
+        reason,
+        phase,
+        duration=call.duration,
+        start=call.start,
+        stop=call.stop,
+    )
+
+
+@pytest.hookimpl(specname="pytest_runtest_makereport", hookwrapper=True, tryfirst=True)
+def pytest_scrub_generic_report(
+    item: pytest.Item, call: pytest.CallInfo[None]
+) -> Generator[None, Any, None]:
+    """Keep the established authentication scrubber on unclassified reports only."""
     outcome = yield
-    report = outcome.get_result()
-    if hasattr(report, "longrepr") and hasattr(report, "sections"):
-        scrub_report(report, getattr(call, "excinfo", None))
+    if not is_protected_item(item):
+        report = outcome.get_result()
+        if hasattr(report, "longrepr") and hasattr(report, "sections"):
+            scrub_report(report, getattr(call, "excinfo", None))

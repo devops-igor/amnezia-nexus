@@ -102,12 +102,17 @@ paths = [
   "tests/e2e/test_multiprotocol_server.py",
   "tests/e2e/test_sni_country_workflow.py",
   "tests/e2e/test_sni_controlled_verification.py",
+  "tests/e2e/test_awg_peer_lifecycle.py",
 ]
 rationale = """
 These need a real deployment: clean-slate provisioning, server onboarding, SSH,
 protocol installation, client creation, packet traversal or failover. A local
 fixture cannot prove any of it, so they stay live and fail closed when a
 prerequisite is missing.
+
+The AWG peer lifecycle suite (#1072) drives the real server page's connection
+toggle against the deployed AWG container and live awg0 interface, including
+apply and observation failures, so it needs the same deployment and SSH pool.
 
 The controlled SNI verification suite (#1135) needs the same deployment plus an
 authorized scan target of its own: it talks to a fixture zone served from the

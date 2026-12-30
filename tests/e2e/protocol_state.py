@@ -23,7 +23,9 @@ suite exercise exactly the code the live suites assert with.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from tests.e2e.awg_report import AWGParseError, Reason
 
 PROTOCOLS = ("awg", "telemt", "vless", "naive")
 RUNNING = "running"
@@ -154,7 +156,7 @@ def _peer_block_lines(config_text: str) -> List[List[str]]:
     for line in config_text.split("\n"):
         name, bracketed = _section_name(line)
         if bracketed and name is None:
-            raise ValueError(f"refusing to interpret configuration section {line.strip()!r}")
+            raise AWGParseError(Reason.INVALID_SECTION)
         if name == "peer":
             if current is not None:
                 blocks.append(current)
@@ -178,21 +180,19 @@ def _effective_key(block_lines: List[str]) -> Optional[str]:
     key, and aborts the whole file before any earlier key can take effect.
     """
     key: Optional[str] = None
+    prefix_length = len(_PUBLIC_KEY_PREFIX)
+    lowered_prefix = _PUBLIC_KEY_PREFIX.lower()
     for line in block_lines:
         identity = _line_identity(line)
-        if len(identity) < len(_PUBLIC_KEY_PREFIX):
+        if len(identity) < prefix_length:
             continue
-        if identity[: len(_PUBLIC_KEY_PREFIX)].lower() != _PUBLIC_KEY_PREFIX.lower():
+        if identity[:prefix_length].lower() != lowered_prefix:
             continue
-        value = identity[len(_PUBLIC_KEY_PREFIX) :]
+        value = identity[prefix_length:]
         if value == "":
-            raise ValueError(
-                f"refusing to read configuration with an empty PublicKey assignment: {line.strip()!r}"
-            )
+            raise AWGParseError(Reason.EMPTY_KEY)
         if not _VALID_PEER_KEY.match(value):
-            raise ValueError(
-                f"refusing to read configuration with an invalid PublicKey value {value!r}"
-            )
+            raise AWGParseError(Reason.INVALID_KEY)
         key = value
     return key
 
@@ -213,24 +213,76 @@ def effective_peer_keys(config_text: str) -> List[str]:
             bracketed line names a section the parser does not support.
     """
     keys: List[str] = []
-    for index, block in enumerate(_peer_block_lines(config_text), start=1):
+    for block in _peer_block_lines(config_text):
         key = _effective_key(block)
         if key is None:
-            raise ValueError(f"configuration [Peer] section {index} has no PublicKey")
+            raise AWGParseError(Reason.NO_KEY)
         keys.append(key)
     return keys
 
 
 def _require_representable_key(key: str) -> str:
     if not isinstance(key, str) or key == "":
-        raise ValueError("peer public key is empty")
+        raise AWGParseError(Reason.EMPTY_TARGET)
     if _line_identity(key) != key:
-        raise ValueError(
-            f"peer public key {key!r} is not representable in the configuration grammar"
-        )
+        raise AWGParseError(Reason.TARGET_GRAMMAR)
     if not _VALID_PEER_KEY.match(key):
-        raise ValueError(f"peer public key {key!r} is not a valid peer public key")
+        raise AWGParseError(Reason.TARGET_INVALID)
     return key
+
+
+CanonicalLiveConfig = Tuple[Tuple[str, ...], Tuple[Tuple[str, ...], ...]]
+
+
+def _canonical_section_lines(lines: List[str]) -> Tuple[str, ...]:
+    """Return one section's lines as the pinned parser compares them, blanks dropped."""
+    identities = (_line_identity(line) for line in lines)
+    return tuple(identity for identity in identities if identity)
+
+
+def canonical_live_config(config_text: str) -> CanonicalLiveConfig:
+    """Return an order-independent canonical form of one live AWG configuration.
+
+    ``awg showconf`` lists peers in kernel order, so two reads of one unchanged
+    interface can differ only in ``[Peer]`` block order. The canonical form is
+    the ``[Interface]`` section plus every ``[Peer]`` section as collapsed,
+    normalized line tuples with the peer blocks sorted: a pure peer reordering
+    compares equal, while an added, removed or edited peer or interface line
+    compares unequal. Line order inside a section is kept, because the last
+    valid ``PublicKey`` assignment is the peer the tools act on.
+
+    Raises:
+        TypeError: ``config_text`` is not a str.
+        ValueError: a bracketed section is unsupported, content precedes the
+            first section, the text does not hold exactly one ``[Interface]``
+            section, or a ``[Peer]`` section has no valid ``PublicKey``. Such a
+            text is refused instead of comparing as an empty configuration.
+    """
+    if not isinstance(config_text, str):
+        raise TypeError("configuration text must be str")
+    sections: List[Tuple[str, List[str]]] = []
+    for line in config_text.split("\n"):
+        name, bracketed = _section_name(line)
+        if bracketed and name is None:
+            raise AWGParseError(Reason.INVALID_SECTION)
+        if bracketed and name is not None:
+            sections.append((name, []))
+        elif _line_identity(line) and not sections:
+            raise AWGParseError(Reason.OUTSIDE_SECTION)
+        elif sections:
+            sections[-1][1].append(line)
+    interfaces = [body for name, body in sections if name == "interface"]
+    if len(interfaces) != 1:
+        raise AWGParseError(Reason.INTERFACE_COUNT, len(interfaces))
+    peers: List[Tuple[str, ...]] = []
+    for name, body in sections:
+        if name != "peer":
+            continue
+        block = _canonical_section_lines(body)
+        if _effective_key(list(block)) is None:
+            raise AWGParseError(Reason.NO_KEY)
+        peers.append(block)
+    return _canonical_section_lines(interfaces[0]), tuple(sorted(peers))
 
 
 def count_effective_declarations(config_text: str, key: str) -> int:
