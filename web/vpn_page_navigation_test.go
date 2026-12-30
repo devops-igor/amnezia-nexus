@@ -109,9 +109,9 @@ func TestVPNPageOverviewModalAnchorLandsOnItsOpener(t *testing.T) {
 }
 
 // TestVPNPageBackendsInspectArrivalIsScopedToOneNavigation proves the Inspect request
-// belongs to the arrival that carried it: the failed first read consumes it off tab
-// storage and keeps it page-local, the retry in the same arrival still reveals and
-// focuses the row, and a fresh document - which is what an ordinary later visit is -
+// belongs to the arrival that carried it: the failed first read takes it off tab
+// storage and keeps it for the same arrival's retry, that retry reveals and focuses
+// the LIVE row cell, and a fresh document - which is what an ordinary later visit is -
 // finds nothing left to replay.
 func TestVPNPageBackendsInspectArrivalIsScopedToOneNavigation(t *testing.T) {
 	fixture := NewVPNTestFixtureForPage(t, "vpn_backends")
@@ -147,17 +147,22 @@ func TestVPNPageBackendsInspectArrivalIsScopedToOneNavigation(t *testing.T) {
     assert.strictEqual(announcement.textContent, '', 'a failed arrival announces nothing about a missing entity');
     assert.strictEqual(w.sessionStorage.getItem('vpn.backend-inspect.tunnel'), null,
         'the arrival took the durable request off tab storage');
-    assert.strictEqual(w.eval('vpnPendingInspectTunnelId'), 't-2',
-        'the request stays page-local for the retry in this arrival');
+    assert.strictEqual(w.location.hash, '#backends',
+        'the Inspect arrival identity was retired when the request was claimed');
 
-    // 2. The retry in the same arrival may still use the request: it is page-local,
-    //    not lost with the storage slot. The reveal-and-focus itself is pinned by the
-    //    retained reveal oracle (TestVPN955R9BackendReveal), including which cell takes
-    //    focus; here the request's survival is what this case owns.
+    // 2. The retry in the same arrival still lands: the refusal kept the request for
+    //    this arrival only, and the reveal-and-focus itself names the live row cell.
     mode = 'ok';
     await w.vpnLoadBackends();
     assert.strictEqual(rowCount(), 2, 'the inventory rendered on the retry');
-    assert.strictEqual(w.eval('vpnPendingInspectTunnelId'), null, 'the request was used once');
+    const revealed = Array.from(tbody.children).find(tr => tr.getAttribute('data-tunnel-id') === 't-2');
+    assert(revealed, 'the named tunnel row is rendered');
+    const liveCell = revealed.querySelector('[data-backend-name]');
+    assert(liveCell && liveCell.isConnected && liveCell.getAttribute('tabindex') !== null,
+        'the named row cell is painted and focusable');
+    assert.notStrictEqual(revealed.style.display, 'none', 'the named row is not hidden by the table');
+    assert.strictEqual(w.document.activeElement, liveCell,
+        'the same-arrival retry focuses the LIVE name cell of the named tunnel');
     assert.strictEqual(announcement.textContent, '', 'a revealed row announces nothing');
 
     // 3. An ordinary later visit is a fresh document: nothing page-local survives, and
@@ -165,7 +170,6 @@ func TestVPNPageBackendsInspectArrivalIsScopedToOneNavigation(t *testing.T) {
     //    to reset - filling the table is all it does, so there is nothing here that
     //    could reposition an ordinary visit.
     w.history.replaceState(null, '', '/vpn/backends');
-    w.eval('vpnPendingInspectTunnelId = null');
     w.document.activeElement.blur();
     await w.vpnLoadBackends();
     assert.strictEqual(rowCount(), 2, 'the inventory is still rendered');

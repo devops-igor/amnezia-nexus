@@ -182,21 +182,50 @@ function vpnRenderConfiguration(status, cfg) {
     if (subnetEl) subnetEl.textContent = config.subnet_cidr || '-';
 }
 
+// Every status read carries a monotonic token. One page runs one status stream, and
+// a newer read supersedes an older one: a response that arrives after a newer
+// outcome was already observed belongs to a sample nobody is looking at any more,
+// so it neither paints, nor reports authority, nor overwrites newer values.
+let vpnOverviewReadSeq = 0;
+let vpnOverviewObservedSeq = 0;
+
 // vpnLoadOverview refreshes the overview only. A status failure renders the
 // unavailable state; a config failure leaves the configuration rows at their
 // last written values instead of blanking the page or failing the signals.
-async function vpnLoadOverview() {
+//
+// ticket is the caller's read record. `onStatusOutcome(seq, status)` runs at the
+// OUTCOME of the status read and BEFORE the independent configuration request: a
+// refused or unavailable sample has to revoke health authority now, and must
+// neither wait for nor be granted by a config answer that says nothing about
+// health. `ticket.superseded` reports that a newer read took the page while this
+// one was waiting.
+async function vpnLoadOverview(ticket) {
+    const read = (ticket && typeof ticket === 'object') ? ticket : {};
+    const seq = ++vpnOverviewReadSeq;
+    read.seq = seq;
     let status = null;
-    let cfg = {};
     try {
         status = await API.get('/api/vpn/status');
     } catch (_) {
         status = null;
     }
+    if (seq <= vpnOverviewObservedSeq) {
+        read.superseded = true;
+        return null;
+    }
+    vpnOverviewObservedSeq = seq;
+    if (typeof read.onStatusOutcome === 'function') read.onStatusOutcome(seq, status);
+    let cfg = {};
     try {
         cfg = (await API.get('/api/vpn/config')) || {};
     } catch (_) {
         cfg = {};
+    }
+    // An older delayed config completion cannot republish an older health sample or
+    // clobber the values a newer read already wrote.
+    if (seq !== vpnOverviewObservedSeq) {
+        read.superseded = true;
+        return null;
     }
     vpnRenderConfiguration(status, cfg);
     vpnRenderSignals(status);
@@ -234,7 +263,15 @@ async function vpnSubmitEditEndpoint() {
         });
         UI.toast(_('vpn_endpoint_updated_success'), 'success');
         closeModal('editEndpointModal');
-        await vpnLoadOverview();
+        // The post-save refresh goes through the page's own status tick where there
+        // is one: a second read path would paint without the page's authority fence
+        // and could race the poll that is already in flight. A host without the boot
+        // (the overview section on its own) keeps the plain overview load.
+        if (typeof window !== 'undefined' && typeof window.vpnTickOnce === 'function') {
+            await window.vpnTickOnce();
+        } else {
+            await vpnLoadOverview();
+        }
     } catch (err) {
         const errMsg = vpnFormatApiError(err);
         if (errBox) {

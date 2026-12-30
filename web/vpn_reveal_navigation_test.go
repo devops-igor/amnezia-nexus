@@ -88,24 +88,38 @@ function inspectProblem(index) {
 // ids 1..12 plus one extra backend (tunnel 60 on server 7), so a search term and a
 // page each have something real to hide. Tunnel ids are unique: a duplicated id
 // would make every row lookup ambiguous and the test would prove nothing.
+//
+// An Inspect outcome is reached the way the product reaches it: the arrival's stored
+// request plus its inspect fragment, then the real inventory READ that paints the
+// rows. The navigation entry point itself never produces an entity outcome.
 const vpnRevealBackendsTableJS = vpnVisibilityOracleJS + `
 function backendRow(tunnelId) {
     return Array.from(d.getElementById('vpn-backends-tbody').children)
         .find(function (r) { return r && r.getAttribute && r.getAttribute('data-tunnel-id') === tunnelId; }) || null;
 }
-function storeBackendArrival(tunnelId) {
+function backendList() {
+    const rows = [];
+    for (let i = 1; i <= 12; i++) {
+        rows.push({ id: 40 + i, server_id: i, endpoint: '198.51.100.' + i + ':51820', enabled: true, status: 'active', latency_ms: 10, active_connections: 1 });
+    }
+    // One more backend, named by a tunnel id no other row uses, so it is the only row
+    // a handoff for 60 can land on and it is reachable by a distinctive search term.
+    rows.push({ id: 60, server_id: 7, endpoint: '203.0.113.7:51820', enabled: true, status: 'active', latency_ms: 12, active_connections: 2 });
+    return rows;
+}
+w.API = {
+    get: async (ep) => ep === '/api/vpn/backends' ? { backends: backendList() } : {},
+    post: async () => ({})
+};
+async function inspectArrival(tunnelId) {
     const nonce = w.vpnStoreBackendHandoff(tunnelId);
     w.history.replaceState(null, '', '/vpn/backends#vpn-inspect-' + nonce);
+    await w.vpnLoadBackends();
 }
 w.vpnCachedServers = [{ id: 1, name: 'Alpha Gateway' }, { id: 3, name: 'Gamma' }, { id: 7, name: 'Delta' }, { id: 12, name: 'Beta Relay' }];
 const btbody = d.getElementById('vpn-backends-tbody');
 btbody.textContent = '';
-for (let i = 1; i <= 12; i++) {
-    btbody.appendChild(w.vpnRenderBackendRow({ id: 40 + i, server_id: i, endpoint: '198.51.100.' + i + ':51820', enabled: true, status: 'active', latency_ms: 10, active_connections: 1 }));
-}
-// One more backend, named by a tunnel id no other row uses, so it is the only row
-// a handoff for 60 can land on and it is reachable by a distinctive search term.
-btbody.appendChild(w.vpnRenderBackendRow({ id: 60, server_id: 7, endpoint: '203.0.113.7:51820', enabled: true, status: 'active', latency_ms: 12, active_connections: 2 }));
+for (const b of backendList()) btbody.appendChild(w.vpnRenderBackendRow(b));
 w.vpnTableInstance = new w.NexusTable('#vpnBackendsTable', {
     searchable: true, sortable: true, paginate: true, pageSize: 10,
     statusFilters: ['all', 'active', 'degraded', 'disabled'], statusAttribute: 'data-status'
@@ -147,7 +161,7 @@ function queuePressureProblem() {
 func TestVPN955R9BackendReveal(t *testing.T) {
 	t.Run("HiddenByPagination", func(t *testing.T) {
 		runVPNRevealScript(t, "vpn_backends", `
-(() => {
+(async () => {
 const assert = require('assert');
 `+vpnRevealBackendsTableJS+`
 const target = backendRow('52');
@@ -166,14 +180,16 @@ assert.strictEqual(d.activeElement.id, 'backends', 'focus starts away from the t
 assert.strictEqual(w.vpnApplyBackendsLanding(), null, 'an ordinary visit lands on nothing');
 assert.strictEqual(target.style.display, 'none', 'and the paginated row stays hidden');
 
-storeBackendArrival('52');
-assert.strictEqual(w.vpnApplyBackendsLanding(), 'inspect', 'the handoff names a row to reveal');
+// The arrival claims its request at the real inventory read that paints the rows.
+await inspectArrival('52');
+const revealed = backendRow('52');
+const revealedCell = revealed.querySelector('td[data-backend-name]');
 
 // OUTCOME: the row is painted, focus is on it, and the table shows its page.
-assert.strictEqual(isVisible(cell), true, 'the handoff revealed the paginated backend row');
-assert.notStrictEqual(target.style.display, 'none', 'its own row style is no longer hiding it');
+assert.strictEqual(isVisible(revealedCell), true, 'the handoff revealed the paginated backend row');
+assert.notStrictEqual(revealed.style.display, 'none', 'its own row style is no longer hiding it');
 assert.strictEqual(w.vpnTableInstance.currentPage, 2, 'the table navigated to the page holding the target');
-assert.strictEqual(d.activeElement, cell, 'focus landed on the revealed backend cell');
+assert.strictEqual(d.activeElement, revealedCell, 'focus landed on the revealed backend cell');
 assert.strictEqual(d.activeElement.getAttribute('data-backend-name'), '12', 'and on the reported backend');
 console.log('VPN955_R9_BACKEND_PAGE_OK');
 })();
@@ -182,7 +198,7 @@ console.log('VPN955_R9_BACKEND_PAGE_OK');
 
 	t.Run("HiddenBySearch", func(t *testing.T) {
 		runVPNRevealScript(t, "vpn_backends", `
-(() => {
+(async () => {
 const assert = require('assert');
 `+vpnRevealBackendsTableJS+`
 const target = backendRow('60');
@@ -195,13 +211,13 @@ assert.strictEqual(isVisible(cell), false, 'and its name cell is not painted');
 assert.strictEqual(w.vpnTableInstance.searchQuery, 'nothing-matches-this', 'and that search term is what hides it');
 
 d.getElementById('backends').focus();
-storeBackendArrival('60');
-w.vpnApplyBackendsLanding();
+await inspectArrival('60');
+const revealedCell = backendRow('60').querySelector('td[data-backend-name]');
 
-assert.strictEqual(isVisible(cell), true, 'the handoff revealed the search-hidden backend row');
+assert.strictEqual(isVisible(revealedCell), true, 'the handoff revealed the search-hidden backend row');
 assert.strictEqual(w.vpnTableInstance.searchQuery, '', 'the conflicting search term was cleared');
 assert.strictEqual(w.vpnTableInstance.searchInputEl.value, '', 'and the search box no longer shows it');
-assert.strictEqual(d.activeElement, cell, 'focus landed on the revealed backend cell');
+assert.strictEqual(d.activeElement, revealedCell, 'focus landed on the revealed backend cell');
 console.log('VPN955_R9_BACKEND_SEARCH_OK');
 })();
 `, "VPN955_R9_BACKEND_SEARCH_OK")
@@ -209,7 +225,7 @@ console.log('VPN955_R9_BACKEND_SEARCH_OK');
 
 	t.Run("HiddenByStatusFilter", func(t *testing.T) {
 		runVPNRevealScript(t, "vpn_backends", `
-(() => {
+(async () => {
 const assert = require('assert');
 `+vpnRevealBackendsTableJS+`
 const target = backendRow('60');
@@ -223,12 +239,12 @@ assert.strictEqual(isVisible(cell), false, 'and its name cell is not painted');
 assert.strictEqual(w.vpnTableInstance.currentStatusFilter, 'degraded', 'and that chip is what hides it');
 
 d.getElementById('backends').focus();
-storeBackendArrival('60');
-w.vpnApplyBackendsLanding();
+await inspectArrival('60');
+const revealedCell = backendRow('60').querySelector('td[data-backend-name]');
 
-assert.strictEqual(isVisible(cell), true, 'the handoff revealed the status-hidden backend row');
+assert.strictEqual(isVisible(revealedCell), true, 'the handoff revealed the status-hidden backend row');
 assert.strictEqual(w.vpnTableInstance.currentStatusFilter, 'all', 'the conflicting status filter was cleared');
-assert.strictEqual(d.activeElement, cell, 'focus landed on the revealed backend cell');
+assert.strictEqual(d.activeElement, revealedCell, 'focus landed on the revealed backend cell');
 console.log('VPN955_R9_BACKEND_FILTER_OK');
 })();
 `, "VPN955_R9_BACKEND_FILTER_OK")
@@ -238,7 +254,7 @@ console.log('VPN955_R9_BACKEND_FILTER_OK');
 		// The chip is the control the operator reads the filter from, so clearing the
 		// filter without moving the chip would make the toolbar lie about the table.
 		runVPNRevealScript(t, "vpn_backends", `
-(() => {
+(async () => {
 const assert = require('assert');
 `+vpnRevealBackendsTableJS+`
 const wrapper = d.getElementById('vpnBackendsTable').closest('.card') || d.body;
@@ -257,8 +273,7 @@ assert(degradedChip.classList.contains('active'), 'the degraded chip is active b
 assert(!allChip.classList.contains('active'), 'and All is not');
 assert.strictEqual(backendRow('60').style.display, 'none', 'the row is hidden');
 
-storeBackendArrival('60');
-w.vpnApplyBackendsLanding();
+await inspectArrival('60');
 
 // OUTCOME: the row is painted and the toolbar shows the filter the table now uses.
 assert.strictEqual(isVisible(backendRow('60')), true, 'the row was revealed');
@@ -274,11 +289,10 @@ console.log('VPN955_R9_CHIP_SYNC_OK');
 		// the existing missing-entity statement, announced at the heading. It is not
 		// the read's error state.
 		runVPNRevealScript(t, "vpn_backends", `
-(() => {
+(async () => {
 const assert = require('assert');
 `+vpnRevealBackendsTableJS+`
-storeBackendArrival('999');
-assert.strictEqual(w.vpnApplyBackendsLanding(), 'inspect-missing', 'the handoff reports the missing row');
+await inspectArrival('999');
 const region = d.getElementById('vpn-backends-announcement');
 assert(region && region.getAttribute('role') === 'status', 'the inventory heading owns a live region');
 assert(region.textContent.includes('no longer'), 'the operator is told the backend is gone: ' + JSON.stringify(region.textContent));
@@ -486,22 +500,18 @@ console.log('VPN955_R9_SESSION_ABSENT_OK');
 // whatever backend it finds first.
 func TestVPN955R9BackendRevealPreservesIdentity(t *testing.T) {
 	runVPNRevealScript(t, "vpn_backends", `
-(() => {
+(async () => {
 const assert = require('assert');
 `+vpnRevealBackendsTableJS+`
-const targetA = backendRow('43');
-const targetB = backendRow('52');
-assert(targetA && targetB, 'both targets are listed');
-assert.strictEqual(targetB.style.display, 'none', 'PRE-CONDITION: the page-2 target is hidden');
+assert(backendRow('43') && backendRow('52'), 'both targets are listed');
+assert.strictEqual(backendRow('52').style.display, 'none', 'PRE-CONDITION: the page-2 target is hidden');
 
-storeBackendArrival('52');
-w.vpnApplyBackendsLanding();
-assert.strictEqual(d.activeElement, targetB.querySelector('td[data-backend-name]'), 'the handoff focuses the named backend');
+await inspectArrival('52');
+assert.strictEqual(d.activeElement, backendRow('52').querySelector('td[data-backend-name]'), 'the handoff focuses the named backend');
 assert.strictEqual(d.activeElement.getAttribute('data-backend-name'), '12', 'which is server 12, its own server id');
 
-storeBackendArrival('43');
-w.vpnApplyBackendsLanding();
-assert.strictEqual(d.activeElement, targetA.querySelector('td[data-backend-name]'), 'the second handoff focuses the other backend');
+await inspectArrival('43');
+assert.strictEqual(d.activeElement, backendRow('43').querySelector('td[data-backend-name]'), 'the second handoff focuses the other backend');
 assert.strictEqual(d.activeElement.getAttribute('data-backend-name'), '3', 'and it is backend 43 (server 3), not its neighbour');
 console.log('VPN955_R9_IDENTITY_OK');
 })();
@@ -559,12 +569,12 @@ func TestVPN955R9RevealRegressionsFailWithoutTheFix(t *testing.T) {
 			fixture: vpnRevealBackendsTableJS,
 			setup: `
 const target = backendRow('52');
-const cell = target.querySelector('td[data-backend-name]');
+const hiddenCell = target.querySelector('td[data-backend-name]');
 assert.strictEqual(target.style.display, 'none', 'PRE-CONDITION: pagination hides the backend');
-assert.strictEqual(isVisible(cell), false, 'PRE-CONDITION: its cell is not painted');
+assert.strictEqual(isVisible(hiddenCell), false, 'PRE-CONDITION: its cell is not painted');
 assert.strictEqual(w.vpnTableInstance.currentPage, 1, 'PRE-CONDITION: the table shows page 1');
-storeBackendArrival('52');
-w.vpnApplyBackendsLanding();
+await inspectArrival('52');
+const cell = backendRow('52').querySelector('td[data-backend-name]');
 `,
 			outcome: `
 assert.strictEqual(isVisible(cell), true, expectedAssertion);
@@ -579,13 +589,13 @@ assert.strictEqual(d.activeElement, cell, 'focus lands on the revealed backend')
 			fixture: vpnRevealBackendsTableJS,
 			setup: `
 const target = backendRow('60');
-const cell = target.querySelector('td[data-backend-name]');
+const hiddenCell = target.querySelector('td[data-backend-name]');
 w.vpnTableInstance.search('nothing-matches-this');
 assert.strictEqual(target.style.display, 'none', 'PRE-CONDITION: search hides the backend');
-assert.strictEqual(isVisible(cell), false, 'PRE-CONDITION: its cell is not painted');
+assert.strictEqual(isVisible(hiddenCell), false, 'PRE-CONDITION: its cell is not painted');
 assert.strictEqual(w.vpnTableInstance.searchQuery, 'nothing-matches-this', 'PRE-CONDITION: search is active');
-storeBackendArrival('60');
-w.vpnApplyBackendsLanding();
+await inspectArrival('60');
+const cell = backendRow('60').querySelector('td[data-backend-name]');
 `,
 			outcome: `
 assert.strictEqual(isVisible(cell), true, expectedAssertion);
@@ -659,7 +669,7 @@ assert(!d.getElementById('vpn-fwd-headline-summary').textContent.includes('no lo
 			if strings.Count(fixture.PageJS, tc.from) != 1 {
 				t.Fatalf("expected exactly one reveal call to mutate: %q", tc.from)
 			}
-			extra := "(() => {\nconst assert = require('assert');\nconst expectedAssertion = " + strconv.Quote(tc.assertion) + ";\n" +
+			extra := "(async () => {\nconst assert = require('assert');\nconst expectedAssertion = " + strconv.Quote(tc.assertion) + ";\n" +
 				"try {\n" + tc.fixture + tc.setup +
 				"console.log('VPN_REVEAL_ACTION_COMPLETE');\n" + tc.outcome +
 				"console.log('VPN_REVEAL_POSITIVE_OK');\n" + `
@@ -669,7 +679,8 @@ assert(!d.getElementById('vpn-fwd-headline-summary').textContent.includes('no lo
         e.message.startsWith(expectedAssertion)) {
         console.error('VPN_REVEAL_EXPECTED_ASSERTION:' + expectedAssertion);
     }
-    throw e;
+    console.error(e && e.stack || e);
+    process.exit(1);
 }
 })();
 `
