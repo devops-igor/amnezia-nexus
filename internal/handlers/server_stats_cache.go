@@ -627,17 +627,35 @@ func (c *serverStatsCache) recordFailure(serverID int64, identity serverStatsHos
 	return serverStatsRefreshOutcome{err: fetchErr}
 }
 
-// authorityRetirement reports the scope's retirement token while the scope
-// still belongs to this worker's identity and ownership epoch. A live
-// measurement carries it so final response selection refuses the response if a
-// retirement happened while the measurement was in flight.
-func (c *serverStatsCache) authorityRetirement(serverID int64, identity serverStatsHostIdentity, epoch uint64) (uint64, bool) {
+// authorityRetirement reports the scope's retirement token and content
+// generation while the scope still belongs to this worker's identity and
+// ownership epoch. A live measurement carries the retirement token so final
+// response selection refuses the response if a retirement happened while the
+// measurement was in flight; the content generation lets a hard refusal retire
+// only the sample that was already retained when the measurement started.
+func (c *serverStatsCache) authorityRetirement(serverID int64, identity serverStatsHostIdentity, epoch uint64) (uint64, uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.scopeMatchesLocked(serverID, identity, epoch) {
-		return 0, false
+		return 0, 0, false
 	}
-	return c.scopes[serverID].retirement, true
+	scope := c.scopes[serverID]
+	return scope.retirement, scope.generation, true
+}
+
+// retireLiveRefusal retires the retained sample after an explicit measurement
+// failed with a refusal that clears the host identity (provider absent or
+// host-key mismatch), but only while the scope still matches that measurement
+// and its content generation is the one captured when the measurement started.
+// A sample published after the explicit measurement began has a newer
+// generation and is preserved.
+func (c *serverStatsCache) retireLiveRefusal(serverID int64, identity serverStatsHostIdentity, epoch, generation uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.scopeMatchesLocked(serverID, identity, epoch) || c.scopes[serverID].generation != generation {
+		return
+	}
+	c.retireSampleLocked(serverID, c.now())
 }
 
 // authorityGeneration reports the scope's current content generation while the
@@ -676,9 +694,11 @@ func asServerStatsFetchError(err error) *serverStatsFetchError {
 	return &serverStatsFetchError{kind: serverStatsFailureCollect, err: err}
 }
 
-// live performs one explicit refresh without reading or writing the passive
-// cache. It still shares the bounded remote-concurrency gate so explicit
-// refreshes cannot exceed the same fleet-wide bound.
+// live performs one explicit refresh without reading or updating the passive
+// sample cache. The only cache mutation is retiring a sample that predates the
+// measurement when the fetch refuses the host identity (provider absent or
+// host-key mismatch). It still shares the bounded remote-concurrency gate so
+// explicit refreshes cannot exceed the same fleet-wide bound.
 func (c *serverStatsCache) live(ctx context.Context, serverID int64, identity serverStatsHostIdentity, epoch uint64, fetch serverStatsFetcher) (serverStatsLive, error) {
 	if err := ctx.Err(); err != nil {
 		return serverStatsLive{}, err
@@ -695,13 +715,17 @@ func (c *serverStatsCache) live(ctx context.Context, serverID int64, identity se
 		return serverStatsLive{}, &serverStatsFetchError{kind: serverStatsFailureCollect, err: err}
 	}
 	defer c.release()
-	retirement, ok := c.authorityRetirement(serverID, identity, epoch)
+	retirement, generation, ok := c.authorityRetirement(serverID, identity, epoch)
 	if !ok {
 		return serverStatsLive{}, errServerStatsInvalidated
 	}
 	sample, err := fetch(fetchCtx)
 	if err != nil {
-		return serverStatsLive{}, asServerStatsFetchError(err)
+		fetchErr := asServerStatsFetchError(err)
+		if fetchErr.clearsRetained() {
+			c.retireLiveRefusal(serverID, identity, epoch, generation)
+		}
+		return serverStatsLive{}, fetchErr
 	}
 	return serverStatsLive{sample: sample, capturedAt: c.now(), retirement: retirement}, nil
 }
