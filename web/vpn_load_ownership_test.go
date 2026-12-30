@@ -114,14 +114,11 @@ w.history.replaceState(null, '', '/vpn#editEndpointModal');
 // must still resolve the moment the read completes.
 //
 // The read is held at the real API boundary, so the request genuinely predates the
-// rows. What is asserted is that the request is honoured by the completed read - the
-// named row is revealed and it takes focus - and that it is consumed exactly once.
-//
-// The focus assertion is recorded rather than sampled, because an Inspect arrival
-// takes two inventory reads (the section's immediate poll and the landing's own
-// read), so the second render legitimately replaces the focused row and restores
-// focus to its heading. That re-render rule is pre-existing and belongs to the
-// table, not to this change; asserting a final focus snapshot would be asserting it.
+// rows. What is asserted is that the request is honoured by the completed read and
+// that the TERMINAL outcome is the live name cell of the named row - evaluated after
+// every writer has drained, not sampled mid-flight, because a cold Inspect arrival
+// can start two inventory reads (the section's immediate poll and the landing's own)
+// and the second render replaces the rows the first one focused.
 func TestVPNPendingInspectResolvesOnceTheInventoryArrives(t *testing.T) {
 	runVPNBootScript(t, JSDOMHarnessOptions{
 		IncludeNexusTable:    true,
@@ -136,8 +133,8 @@ w.vpnTestBackendsGate = new Promise(resolve => { w.vpnTestGateRelease = resolve;
     const assert = require('assert');
     const d = w.document;
 
-    // Record every focus the arrival performs, so the landing the completed read
-    // performs can be observed even though a later render may move focus again.
+    // Record every focus the arrival performs, so an extra landing would be visible;
+    // the outcome asserted below is the LIVE cell after the reads drain.
     w.vpnTestFocused = [];
     const realFocus = w.HTMLElement.prototype.focus;
     w.HTMLElement.prototype.focus = function () {
@@ -156,8 +153,10 @@ w.vpnTestBackendsGate = new Promise(resolve => { w.vpnTestGateRelease = resolve;
         'the Inspect arrival started its read: ' + JSON.stringify(w.vpnTestReads));
     assert.strictEqual(w.backendRow('43'), null,
         'PRE-CONDITION: the named backend row does not exist yet');
-    assert.strictEqual(w.eval('vpnPendingInspectTunnelId'), '43',
-        'the request is held page-local while the read is in flight');
+    assert.strictEqual(w.sessionStorage.getItem('vpn.backend-inspect.tunnel'), null,
+        'the arrival took the durable request off storage before the read');
+    assert.strictEqual(d.getElementById('vpn-backends-announcement').textContent, '',
+        'a read still in flight announces nothing about the named tunnel');
     assert.deepStrictEqual(w.vpnTestFocused, [],
         'PRE-CONDITION: the pending request has focused nothing: ' + JSON.stringify(w.vpnTestFocused));
 
@@ -167,15 +166,15 @@ w.vpnTestBackendsGate = new Promise(resolve => { w.vpnTestGateRelease = resolve;
 
     const row = w.backendRow('43');
     assert.ok(row, 'once the read completes, the named row exists');
-    assert.strictEqual(w.isVisible(row.querySelector('td[data-backend-name]')), true,
-        'and the named backend row is painted');
-    assert.ok(w.vpnTestFocused.indexOf('3') !== -1,
-        'the request resolved: focus landed on the name cell of the row owning tunnel 43 ' +
-        '(server 3, not the neighbouring rows): ' + JSON.stringify(w.vpnTestFocused));
+    const liveCell = row.querySelector('td[data-backend-name]');
+    assert.strictEqual(w.isVisible(liveCell), true, 'and the named backend row is painted');
+    assert.strictEqual(liveCell.getAttribute('data-backend-name'), '3',
+        'the row owning tunnel 43 is server 3, not a neighbouring server');
+    assert.strictEqual(d.activeElement, liveCell,
+        'the terminal outcome is the LIVE name cell of tunnel 43 after every writer drained: ' +
+        JSON.stringify(w.vpnTestFocused));
     assert.strictEqual(w.location.hash, '#backends',
         'the one-shot navigation identity was retired: ' + w.location.hash);
-    assert.strictEqual(w.eval('vpnPendingInspectTunnelId'), null,
-        'the request was consumed exactly once');
     assert.strictEqual(w.vpnConsumeBackendHandoff(), null,
         'and nothing is left in durable storage to replay');
 
