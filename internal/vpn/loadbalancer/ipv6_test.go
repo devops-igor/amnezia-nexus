@@ -197,17 +197,14 @@ func TestLoadBalancer_IPv6_DegradationAndFailover(t *testing.T) {
 		t.Fatalf("HandleFailover failed on IPv6 degradation: %v", err)
 	}
 
-	// Verify session migrated strictly to healthy Naive backend (tunIPv4Healthy)
-	if len(res.Migrations) != 1 {
-		t.Fatalf("expected 1 migration, got %d", len(res.Migrations))
+	// Verify the idle hint moved strictly to the healthy Naive backend
+	// (tunIPv4Healthy): a hint-only change is never an active migration receipt.
+	if len(res.Migrations) != 0 {
+		t.Fatalf("hint-only failover produced active migration receipts: %+v", res.Migrations)
 	}
-	mig := res.Migrations[0]
-	if mig.PeerPublicKey != "peer-naive-ipv6" {
-		t.Errorf("migration peer key = %q, want peer-naive-ipv6", mig.PeerPublicKey)
-	}
-	if mig.NewBackendTunnelID != tunIPv4Healthy.ID {
-		t.Fatalf("expected failover target to be healthy Naive backend %d, got %d (AWG crossover prohibited!)",
-			tunIPv4Healthy.ID, mig.NewBackendTunnelID)
+	if aff, ok := sm.GetPeerAffinity("peer-naive-ipv6"); !ok || aff != tunIPv4Healthy.ID {
+		t.Fatalf("expected failover hint to be healthy Naive backend %d, got %d (ok=%v) (AWG crossover prohibited!)",
+			tunIPv4Healthy.ID, aff, ok)
 	}
 
 	// 2. FilterHealthy excludes degraded IPv6 backend
@@ -251,13 +248,8 @@ func TestLoadBalancer_IPv6_DegradationAndFailover(t *testing.T) {
 		if err != nil {
 			t.Fatalf("HandleFailover on IPv4 degradation failed: %v", err)
 		}
-		if len(res.Migrations) != 2 {
-			t.Fatalf("expected 2 migrations (both peer-naive-ipv6 and peer-naive-ipv4), got %d", len(res.Migrations))
-		}
-		for _, mig := range res.Migrations {
-			if mig.NewBackendTunnelID != tunIPv6.ID {
-				t.Fatalf("expected migration to IPv6 backend %d, got %d", tunIPv6.ID, mig.NewBackendTunnelID)
-			}
+		if len(res.Migrations) != 0 {
+			t.Fatalf("hint-only failover produced active migration receipts: %+v", res.Migrations)
 		}
 		aff, ok := sm.GetPeerAffinity("peer-naive-ipv4")
 		if !ok || aff != tunIPv6.ID {

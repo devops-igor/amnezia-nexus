@@ -24,6 +24,7 @@ type moveFixture struct {
 	userID    string
 	sessionID string
 	sourceID  int64
+	sourceSrv int64
 	targetID  int64
 	targetSrv int64
 }
@@ -67,7 +68,7 @@ func newMoveFixture(t *testing.T) *moveFixture {
 	}); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	return &moveFixture{db: db, userID: userID, sessionID: sessionID, sourceID: sourceID, targetID: targetID, targetSrv: targetSrv}
+	return &moveFixture{db: db, userID: userID, sessionID: sessionID, sourceID: sourceID, sourceSrv: sourceSrv, targetID: targetID, targetSrv: targetSrv}
 }
 
 func (f *moveFixture) markTargetAbsent(t *testing.T) {

@@ -39,26 +39,29 @@ import (
 // placementEffects are the calls that put a session somewhere. A function containing one of
 // these is a placer and must reach the destination gate.
 var placementEffects = map[string]bool{
-	"MigrateSession":                  true, // live migration (route + session + counters)
-	"commitSessionMigration":          true, // owner-pinned connected-row publication
-	"commitAdminFailoverTransfer":     true, // administrative connected-session transfer handoff
-	"migrateHealthSession":            true, // finite health destination attempts
-	"CommitVPNSessionMigration":       true, // inventory-serialized connected-row commit
-	"UpdateVPNSessionBackendTunnel":   true, // durable repoint, no migration service
-	"MigrateVPNSessionBackend":        true, // rollback/persist half of a migration
-	"MigrateVPNSessionToActiveTunnel": true, // predicate-guarded repoint
-	"UpdateSessionBackend":            true, // in-memory session repoint
-	"UpdateSessionBackendIfCurrent":   true,
-	"CreateSessionWithDelta":          true, // fresh admission
-	"CreateSessionWithDeltaAndSource": true,
-	"CreateSession":                   true,
-	"TransferConnectionsIfActive":     true, // the counter commit that finalises a move
+	"MigrateSession":                    true, // live migration (route + session + counters)
+	"commitSessionMigration":            true, // owner-pinned connected-row publication
+	"commitObservedSessionMigration":    true, // administrative observed-destination connected-row publication
+	"commitAdminFailoverTransfer":       true, // administrative connected-session transfer handoff
+	"migrateHealthSession":              true, // finite health destination attempts
+	"CommitVPNSessionMigration":         true, // inventory-serialized connected-row commit
+	"CommitVPNSessionMigrationObserved": true, // administrative inventory-serialized connected-row commit
+	"UpdateVPNSessionBackendTunnel":     true, // durable repoint, no migration service
+	"MigrateVPNSessionBackend":          true, // rollback/persist half of a migration
+	"MigrateVPNSessionToActiveTunnel":   true, // predicate-guarded repoint
+	"UpdateSessionBackend":              true, // in-memory session repoint
+	"UpdateSessionBackendIfCurrent":     true,
+	"CreateSessionWithDelta":            true, // fresh admission
+	"CreateSessionWithDeltaAndSource":   true,
+	"CreateSession":                     true,
+	"TransferConnectionsIfActive":       true, // the counter commit that finalises a move
 }
 
 // destinationGateSymbols are the functions that make the decision or consult it on behalf of
 // their callers. Reaching any of them counts as reaching the gate.
 var destinationGateSymbols = map[string]bool{
 	"CommitVPNSessionMigration":         true,
+	"CommitVPNSessionMigrationObserved": true,
 	"TunnelDestinationAllowed":          true,
 	"EligibleTunnelDestinations":        true,
 	"EligibleTunnelDestinationValues":   true,

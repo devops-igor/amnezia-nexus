@@ -782,11 +782,8 @@ func TestDataplane_IPv4Client_To_LB_IPv6NaiveBackend_RoundTripAndFailover(t *tes
 	if err != nil {
 		t.Fatalf("HandleFailover on IPv6 degradation failed: %v", err)
 	}
-	if len(failoverRes.Migrations) != 1 {
-		t.Fatalf("expected 1 migration, got %d", len(failoverRes.Migrations))
-	}
-	if failoverRes.Migrations[0].NewBackendTunnelID != tunIPv4.ID {
-		t.Fatalf("expected failover to healthy IPv4 backend %d, got %d", tunIPv4.ID, failoverRes.Migrations[0].NewBackendTunnelID)
+	if len(failoverRes.Migrations) != 0 {
+		t.Fatalf("hint-only failover produced active migration receipts: %+v", failoverRes.Migrations)
 	}
 
 	aff, ok := sm.GetPeerAffinity(clientPeerKey)

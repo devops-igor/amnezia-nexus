@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
@@ -40,8 +41,8 @@ func (r *readFailStore) GetActiveVPNSessions(ctx context.Context) ([]models.VPNS
 	return nil, r.readErr
 }
 
-func (r *readFailStore) CommitPeerAffinityDestination(ctx context.Context, targetID int64, publish func()) error {
-	return r.inner.CommitPeerAffinityDestination(ctx, targetID, publish)
+func (r *readFailStore) CommitPeerAffinityDestination(ctx context.Context, dest database.MigrationDestination, publish func()) error {
+	return r.inner.CommitPeerAffinityDestination(ctx, dest, publish)
 }
 
 func (r *readFailStore) ListProviderAbsentServerIDs(ctx context.Context) ([]int64, error) {
@@ -60,8 +61,8 @@ func (h *hangingStore) GetActiveVPNSessions(ctx context.Context) ([]models.VPNSe
 	return h.inner.GetActiveVPNSessions(ctx)
 }
 
-func (h *hangingStore) CommitPeerAffinityDestination(ctx context.Context, targetID int64, publish func()) error {
-	return h.inner.CommitPeerAffinityDestination(ctx, targetID, publish)
+func (h *hangingStore) CommitPeerAffinityDestination(ctx context.Context, dest database.MigrationDestination, publish func()) error {
+	return h.inner.CommitPeerAffinityDestination(ctx, dest, publish)
 }
 
 func (h *hangingStore) ListProviderAbsentServerIDs(ctx context.Context) ([]int64, error) {

@@ -21,13 +21,13 @@ func TestAdminFailoverCommitterRejectsUnmatchedLiveSession(t *testing.T) {
 		t.Fatalf("target tunnel %d: %v", targetID, err)
 	}
 	transfer := loadbalancer.FailoverTransfer{
-		Source: models.VPNSession{
+		Source: loadbalancer.FailoverSessionRef{
 			ID:              sess.ID,
 			PeerPublicKey:   sess.PeerPublicKey,
 			BackendTunnelID: sourceID,
-			Status:          "connected",
 		},
-		Target: target,
+		Target:       target,
+		SourceFamily: models.ProtocolAWG,
 	}
 
 	// A service without a live session manager refuses the proposal.

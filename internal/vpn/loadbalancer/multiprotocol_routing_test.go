@@ -106,14 +106,18 @@ func TestStickySessionManager_HandleFailover_SameFamilyIsolation(t *testing.T) {
 
 	allAvailable := []*models.BackendTunnel{awgHealthy, vlessHealthy}
 
-	// Peer 1 on degraded AWG tunnel 1
+	// Peer 1 on degraded AWG tunnel 1: a hint-only move never produces an
+	// active migration receipt, and must stay in the AWG family.
 	sm.AssignPeerAffinity("peer-awg", awgDegraded.ID)
 	resAWG, err := sm.HandleFailover(ctx, awgDegraded.ID, allAvailable, FailoverHooks{}, models.ProtocolAWG)
 	if err != nil {
 		t.Fatalf("HandleFailover AWG failed: %v", err)
 	}
-	if len(resAWG.Migrations) != 1 || resAWG.Migrations[0].NewBackendTunnelID != awgHealthy.ID {
-		t.Fatalf("expected AWG peer to fail over to AWG target %d, got: %+v", awgHealthy.ID, resAWG.Migrations)
+	if len(resAWG.Migrations) != 0 {
+		t.Fatalf("hint-only AWG failover produced active receipts: %+v", resAWG.Migrations)
+	}
+	if aff, ok := sm.GetPeerAffinity("peer-awg"); !ok || aff != awgHealthy.ID {
+		t.Fatalf("expected AWG peer hint to fail over to AWG target %d, got %d (ok=%v)", awgHealthy.ID, aff, ok)
 	}
 
 	// Peer 2 on degraded VLESS tunnel 10
@@ -122,7 +126,10 @@ func TestStickySessionManager_HandleFailover_SameFamilyIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleFailover VLESS failed: %v", err)
 	}
-	if len(resVLESS.Migrations) != 1 || resVLESS.Migrations[0].NewBackendTunnelID != vlessHealthy.ID {
-		t.Fatalf("expected VLESS peer to fail over to VLESS target %d, got: %+v", vlessHealthy.ID, resVLESS.Migrations)
+	if len(resVLESS.Migrations) != 0 {
+		t.Fatalf("hint-only VLESS failover produced active receipts: %+v", resVLESS.Migrations)
+	}
+	if aff, ok := sm.GetPeerAffinity("peer-vless"); !ok || aff != vlessHealthy.ID {
+		t.Fatalf("expected VLESS peer hint to fail over to VLESS target %d, got %d (ok=%v)", vlessHealthy.ID, aff, ok)
 	}
 }
