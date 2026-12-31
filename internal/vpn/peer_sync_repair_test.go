@@ -5,10 +5,15 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
-func TestPeerSyncConvergeTimeoutsIncludesReceiptWait(t *testing.T) {
+// The caller-visible wait bound and its timeout telemetry belong to the
+// receipt that owns the wait (database.PeerSyncAwaitTimeouts). The retired
+// synchronizer-wide convergence wait kept its own counter; nothing counts on
+// its behalf any more, and a receipt wait is counted exactly once, by its owner.
+func TestPeerSyncAwaitTimeoutTelemetryCountsReceiptWait(t *testing.T) {
 	// Keep the real ten-second bound here: the receipt's channels and lifetime
 	// timer originate outside a synthetic-time bubble alongside the SQL write.
 	db := setupTestDB(t)
@@ -29,21 +34,19 @@ func TestPeerSyncConvergeTimeoutsIncludesReceiptWait(t *testing.T) {
 	if _, err := db.CreateConnection(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
-	ps := &peerSynchronizer{db: db}
-	ps.timeouts.Store(2)
-	if got := ps.ConvergeTimeouts(); got != 2 {
-		t.Fatalf("legacy timeout count changed: %d", got)
+	if got := db.PeerSyncAwaitTimeouts(); got != 0 {
+		t.Fatalf("fresh DB wait timeout count = %d, want 0", got)
 	}
 	if err := receipt.Await(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("receipt did not time out: %v", err)
+	} else if !errors.Is(err, database.ErrPeerRuntimeSync) {
+		t.Fatalf("receipt timeout error is not a runtime sync failure: %v", err)
 	}
 	if got := db.PeerSyncAwaitTimeouts(); got != 1 {
 		t.Fatalf("DB wait timeout count = %d, want 1", got)
 	}
-	if got := ps.ConvergeTimeouts(); got != 3 {
-		t.Fatalf("combined timeout count = %d, want 3", got)
-	}
-	if got := new(peerSynchronizer).ConvergeTimeouts(); got != 0 {
-		t.Fatalf("DB-less timeout count = %d, want 0", got)
+	result, terminal := receipt.Result()
+	if !terminal || result.Kind != database.PeerSyncResultTimedOut {
+		t.Fatalf("timed-out receipt must hold one terminal result: terminal=%v result=%+v", terminal, result)
 	}
 }

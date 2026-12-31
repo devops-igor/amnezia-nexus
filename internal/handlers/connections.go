@@ -332,7 +332,13 @@ func (h *Handlers) addLoadBalancedConnection(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// One operation scope spans the blank placeholder row, the renderer's own
+	// durable update and the final restatement. It is carried unchanged into
+	// the renderer, which only propagates an already-present scope and never
+	// starts a wait while assignmentMu is held.
 	ctx := r.Context()
+	ctx, receipt := h.db.BeginPeerRuntimeChange(ctx)
+	defer receipt.Release()
 	newConn := &models.UserConnection{
 		ID:         uuid.NewString(),
 		UserID:     user.ID,
@@ -379,9 +385,11 @@ func (h *Handlers) addLoadBalancedConnection(w http.ResponseWriter, r *http.Requ
 		h.peerChangeError(w, err)
 		return
 	}
-	// The commit only queued the runtime enforcement; confirm it converged
-	// before reporting success (issue #391 round 4b, finding 4).
-	if !h.peerChangeConvergedContext(w, ctx) {
+	// The commits only queued the runtime enforcement; confirm this
+	// operation's own writes took effect before handing out any config or
+	// link (issue #391 round 4b, finding 4). Await seals the scope here,
+	// after the last durable write and outside assignmentMu.
+	if !h.peerChangeConvergedContext(w, ctx, receipt) {
 		return
 	}
 	_ = h.db.RecordPeerLifecycle(ctx, 0, "awg", clientPub, req.Name, user.ID, "active")
@@ -586,6 +594,10 @@ func (h *Handlers) UserDeleteConnectionHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// Authorized: one scope spans the withdrawal and the portal client
+	// release. The confirmation waits only after ReleaseClient returned.
+	ctx, receipt := h.db.BeginPeerRuntimeChange(ctx)
+	defer receipt.Release()
 	if err := h.withdrawUserConnection(ctx, conn); err != nil {
 		if errors.Is(err, database.ErrSharedUserCredential) {
 			h.JSONError(w, http.StatusConflict, "credential_shared", "Cannot delete connection: credential is shared with another user")
@@ -600,7 +612,7 @@ func (h *Handlers) UserDeleteConnectionHandler(w http.ResponseWriter, r *http.Re
 	// The commit only queued the runtime enforcement; confirm the peer's live
 	// access was actually withdrawn before reporting success (issue #391
 	// round 4b, finding 4).
-	if !h.peerChangeConvergedContext(w, ctx) {
+	if !h.peerChangeConvergedContext(w, ctx, receipt) {
 		return
 	}
 	_ = h.db.DeletePeerLifecycle(ctx, conn.ServerID, conn.Protocol, conn.ClientID)

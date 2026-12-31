@@ -191,12 +191,6 @@ func (s *Service) NewIngressEngine(ctx context.Context, tunName string, peers []
 	}
 	detach := unsubscribe
 	unsubscribe = func() { peerSync.retireReceiptObserver(); detach() }
-	// Every access commit already recorded predates this subscription and will
-	// be installed by the synchronous initial reconciliation below. Claiming
-	// that durable revision as the coverage base keeps a caller whose watermark
-	// lies inside it from waiting for a notification that was never delivered,
-	// while every commit made after this point still notifies the worker.
-	peerSync.claimCoveredRevision(peerSync.authorityRevision())
 	// The initial reconciliation runs DIRECTLY through reconcileNow, never
 	// through the PeerChangeListener entry point: the enqueue path is armed
 	// and the worker is running, so ReconcilePeers would only enqueue and
@@ -537,23 +531,6 @@ func (e *IngressEngine) PeerSyncStatus() PeerSyncStatus { return e.peerSync.Stat
 // worker (issue #391 round 4a, finding 2).
 func (e *IngressEngine) ReconcilePeers(ctx context.Context) error {
 	return e.peerSync.reconcileNow(ctx)
-}
-
-// AwaitPeerRuntimeSync confirms to a CALLER that the runtime enforcement of
-// the durable change it just committed actually completed, and reports the
-// outcome (issue #391 round 4b, finding 4). This is the caller-visible half
-// of the asynchronous post-commit design: the commit path itself stays
-// non-blocking and never runs device I/O (which is what keeps it deadlock-free
-// under Service.mu), and the caller learns the truth here, on its own
-// goroutine, after the commit and after releasing its locks.
-//
-// It is bounded by the request context and by an internal deadline, so it can
-// never block indefinitely; an enforcement that does not confirm in time is
-// reported as database.ErrPeerRuntimeSync, never as a silent success. Callers
-// MUST NOT invoke it while holding Service.mu or peerSync.mu: the worker it
-// waits for takes exactly those locks.
-func (e *IngressEngine) AwaitPeerRuntimeSync(ctx context.Context) error {
-	return e.peerSync.AwaitPeerRuntimeSyncWithin(ctx, 0)
 }
 
 // Portal exposes the engine's upstream device for identity (public key) and

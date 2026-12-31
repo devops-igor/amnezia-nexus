@@ -27,8 +27,9 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
-// syncTestBound bounds the convergence and drain waits used by these tests, so
-// a regression fails fast instead of waiting out a production timeout.
+// syncTestBound bounds the drain wait and the fixture waits used by these
+// tests, so a regression fails fast instead of waiting out a production
+// timeout.
 const syncTestBound = 5 * time.Second
 
 // syncProbeParams is the key/value pair merged into a connection's existing
@@ -62,12 +63,12 @@ func syncProbeUpdate(ctx context.Context, db *database.DB, connID string) (map[s
 	return map[string]any{"client_params": params}, nil
 }
 
-// withSyncTestBounds installs short convergence and drain bounds for one test.
+// withSyncTestBounds installs a short drain bound for one test.
 func withSyncTestBounds(t *testing.T) {
 	t.Helper()
-	prevConverge, prevDrain := peerSyncConvergeTimeout, peerSyncDrainTimeout
-	peerSyncConvergeTimeout, peerSyncDrainTimeout = syncTestBound, syncTestBound
-	t.Cleanup(func() { peerSyncConvergeTimeout, peerSyncDrainTimeout = prevConverge, prevDrain })
+	prevDrain := peerSyncDrainTimeout
+	peerSyncDrainTimeout = syncTestBound
+	t.Cleanup(func() { peerSyncDrainTimeout = prevDrain })
 }
 
 // newTestPeerSynchronizer assembles a peerSynchronizer and attaches it as the
@@ -106,7 +107,6 @@ func newTestPeerSynchronizer(t *testing.T, svc *Service, db *database.DB) (*peer
 		_ = portal.Close()
 		t.Fatalf("subscribe peer changes: %v", err)
 	}
-	ps.claimCoveredRevision(ps.authorityRevision())
 	teardown := func() {
 		unsubscribe()
 		_ = stop()
@@ -185,11 +185,15 @@ func TestPeerSyncConstructionWindowNeverReconcilesInline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build notifying update: %v", err)
 	}
+	// The commit carries its own operation scope, begun before the write, so
+	// its caller confirms exactly this commit's effect and nothing else.
+	scopedCtx, receipt := db.BeginPeerRuntimeChange(ctx)
+	defer receipt.Release()
 	commitDone := make(chan error, 1)
 	go func() {
 		svc.mu.Lock()
 		defer svc.mu.Unlock()
-		_, err := db.UpdateConnection(ctx, connID, updates)
+		_, err := db.UpdateConnection(scopedCtx, connID, updates)
 		commitDone <- err
 	}()
 
@@ -208,8 +212,9 @@ func TestPeerSyncConstructionWindowNeverReconcilesInline(t *testing.T) {
 	}
 
 	// The commit must have returned promptly, and the enforcement must have
-	// happened on the worker rather than on the committing goroutine.
-	if err := ps.AwaitPeerRuntimeSyncWithin(ctx, syncTestBound); err != nil {
+	// happened on the worker rather than on the committing goroutine. The
+	// receipt began before the commit answers for that commit alone.
+	if err := receipt.Await(ctx); err != nil {
 		t.Fatalf("enforcement of the construction-window commit did not converge: %v", err)
 	}
 	// The commit reached the worker, which performed the enforcement: the
@@ -256,9 +261,11 @@ func TestPeerSyncShutdownWindowNeverReconcilesInline(t *testing.T) {
 	hanging := hangingStatusDevice{release: make(chan struct{})}
 	ps.setPortalDeviceForTest(hanging)
 
+	scopedCtx, receipt := db.BeginPeerRuntimeChange(ctx)
+	defer receipt.Release()
 	commitDone := make(chan error, 1)
 	go func() {
-		_, err := db.ToggleUser(ctx, userID, false)
+		_, err := db.ToggleUser(scopedCtx, userID, false)
 		commitDone <- err
 	}()
 	select {
@@ -280,14 +287,15 @@ func TestPeerSyncShutdownWindowNeverReconcilesInline(t *testing.T) {
 	if status.EnqueueFailures == 0 || status.LastEnqueueError == "" {
 		t.Fatalf("enqueue failure missing from peer sync status: %+v", status)
 	}
-	// A caller waiting on convergence is released with the failure instead of
-	// waiting out its bound.
-	err := ps.AwaitPeerRuntimeSyncWithin(ctx, syncTestBound)
+	// The caller that began a scope for the change is told the truth instead
+	// of waiting out its bound: a required worker that is gone resolves the
+	// member this commit bound as unavailable, never as success.
+	err := receipt.Await(ctx)
 	if err == nil {
-		t.Fatal("convergence wait reported success for a notification that was never enforced")
+		t.Fatal("receipt reported success for a notification that was never enforced")
 	}
 	if !errors.Is(err, database.ErrPeerRuntimeSync) {
-		t.Fatalf("convergence error is not a runtime sync failure: %v", err)
+		t.Fatalf("receipt error is not a runtime sync failure: %v", err)
 	}
 	// Release the wedged device and confirm the portal was left alone: the
 	// notification must not have run device I/O on the caller's goroutine.
@@ -485,9 +493,12 @@ func TestPeerSyncStopDrainsQueuedTokenAndReportsIt(t *testing.T) {
 	connID := peerConnectionID(t, db, peer.publicKey)
 	gate := newGatedPortalDevice(1)
 	ps.setPortalDeviceForTest(gate)
-	stageQueuedAccessChange(t, db, connID, gate)
-	if got := ps.pending.Load(); got != 1 {
-		t.Fatalf("queued count behind one running pass = %d, want 1", got)
+	queued := stageQueuedAccessChange(t, db, connID, gate)
+	// A scoped commit accepts the general notification and its own publish
+	// kick, both coalescing onto the one wake; what matters here is that a
+	// notification is queued behind the parked pass for the stop to settle.
+	if got := ps.pending.Load(); got == 0 {
+		t.Fatal("the queued access change left no notification behind the running pass")
 	}
 	if !ps.running.Load() {
 		t.Fatal("running flag not set while a pass is in flight")
@@ -513,10 +524,10 @@ func TestPeerSyncStopDrainsQueuedTokenAndReportsIt(t *testing.T) {
 		t.Fatal("running flag still set after the drain")
 	}
 	waitQuiesced(t, ps)
-	// The queued notification was never enforced and must be reported, not
-	// silently converted into a success.
-	if err := ps.AwaitPeerRuntimeSyncWithin(ctx, syncTestBound); !errors.Is(err, database.ErrPeerRuntimeSync) {
-		t.Fatalf("convergence outcome after stop = %v, want a runtime sync failure", err)
+	// The queued change was never enforced and must be reported to its own
+	// caller, not silently converted into a success.
+	if err := queued.Await(ctx); !errors.Is(err, database.ErrPeerRuntimeSync) {
+		t.Fatalf("queued receipt outcome after stop = %v, want a runtime sync failure", err)
 	}
 }
 
@@ -661,7 +672,7 @@ func TestPeerSyncRetiredGenerationCannotClobberLiveAccounting(t *testing.T) {
 		t.Fatal("the live generation does not own the running marker for its own pass")
 	}
 	// The retired generation finishes now, while its successor owns the marker.
-	ps.endNotifyPass(retiredGen, 0, nil)
+	ps.endNotifyPass(retiredGen)
 	if !ps.running.Load() {
 		t.Fatal("retired generation cleared the live generation's running marker: quiesce would report a false convergence")
 	}
@@ -761,12 +772,14 @@ func TestPeerSyncCallerSeesEnforcementFailure(t *testing.T) {
 
 		// The enforcement will fail: the portal refuses to remove the peer.
 		e.peerSync.setPortalDeviceForTest(failingRemovePeerDevice{real: e.Portal()})
-		if _, err := db.ToggleUser(ctx, userID, false); err != nil {
+		scope, receipt := db.BeginPeerRuntimeChange(ctx)
+		defer receipt.Release()
+		if _, err := db.ToggleUser(scope, userID, false); err != nil {
 			t.Fatalf("durable revocation must still commit: %v", err)
 		}
 		// The caller asks whether its own change took effect at runtime.
 		// The commit goroutine holds no lock here, which is the whole point.
-		err = e.AwaitPeerRuntimeSync(ctx)
+		err = receipt.Await(ctx)
 		if err == nil {
 			t.Fatal("caller was told the enforcement succeeded while the portal refused it")
 		}
@@ -792,10 +805,12 @@ func TestPeerSyncCallerSeesEnforcementFailure(t *testing.T) {
 		t.Cleanup(func() { _ = e.Stop() })
 		userID, _ := peerOwnerOf(t, db, peer.publicKey)
 
-		if _, err := db.ToggleUser(ctx, userID, false); err != nil {
+		scope, receipt := db.BeginPeerRuntimeChange(ctx)
+		defer receipt.Release()
+		if _, err := db.ToggleUser(scope, userID, false); err != nil {
 			t.Fatalf("durable revocation: %v", err)
 		}
-		if err := e.AwaitPeerRuntimeSync(ctx); err != nil {
+		if err := receipt.Await(ctx); err != nil {
 			t.Fatalf("caller was told a successful enforcement failed: %v", err)
 		}
 		if syncHasPeer(t, e, peer.publicKey, "") {
@@ -813,38 +828,42 @@ func TestPeerSyncCallerSeesEnforcementFailure(t *testing.T) {
 			t.Fatalf("initial reconcile: %v", err)
 		}
 		// Wedge the portal so no enforcement pass can complete, then prove
-		// the wait returns on its own bound instead of blocking forever.
+		// the receipt's own wait bound returns instead of blocking forever.
 		hanging := hangingStatusDevice{release: make(chan struct{})}
 		ps.setPortalDeviceForTest(hanging)
-		if _, err := db.ToggleUser(ctx, userID, false); err != nil {
+		scope, receipt := db.BeginPeerRuntimeChange(ctx)
+		defer receipt.Release()
+		if _, err := db.ToggleUser(scope, userID, false); err != nil {
 			t.Fatalf("durable revocation: %v", err)
 		}
 		waited := make(chan error, 1)
-		go func() { waited <- ps.AwaitPeerRuntimeSyncWithin(ctx, syncTestBound) }()
+		go func() { waited <- receipt.Await(ctx) }()
 		select {
 		case err := <-waited:
 			if err == nil {
-				t.Fatal("bounded convergence wait reported success for a wedged enforcement")
+				t.Fatal("bounded receipt wait reported success for a wedged enforcement")
 			}
 			if !errors.Is(err, database.ErrPeerRuntimeSync) {
 				t.Fatalf("timeout error is not a runtime sync failure: %v", err)
 			}
-			if ps.ConvergeTimeouts() == 0 {
-				t.Fatal("convergence timeout was not recorded")
+			if db.PeerSyncAwaitTimeouts() == 0 {
+				t.Fatal("receipt wait timeout was not recorded")
 			}
 		case <-time.After(3 * syncTestBound):
 			close(hanging.release)
-			t.Fatal("convergence wait blocked indefinitely on a wedged portal device")
+			t.Fatal("receipt wait blocked indefinitely on a wedged portal device")
 		}
 		// Unwedge and confirm the retry converges: the wait is a bounded
 		// confirmation, not a one-shot verdict.
 		close(hanging.release)
 		ps.setPortalDeviceForTest(portal)
-		if _, err := db.ToggleUser(ctx, userID, true); err != nil {
+		enableScope, enable := db.BeginPeerRuntimeChange(ctx)
+		defer enable.Release()
+		if _, err := db.ToggleUser(enableScope, userID, true); err != nil {
 			t.Fatalf("durable re-enable: %v", err)
 		}
-		if err := ps.AwaitPeerRuntimeSyncWithin(ctx, syncTestBound); err != nil {
-			t.Fatalf("convergence after unwedging the portal: %v", err)
+		if err := enable.Await(ctx); err != nil {
+			t.Fatalf("receipt after unwedging the portal: %v", err)
 		}
 		if !syncHasPeerOn(t, portal, peer.publicKey, peer.assignedIP) {
 			t.Fatal("re-enabled peer was not installed after convergence recovered")
@@ -877,11 +896,13 @@ func TestPeerSyncCallerConvergenceIsDeadlockFree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build notifying update: %v", err)
 	}
+	scopedCtx, receipt := db.BeginPeerRuntimeChange(ctx)
+	defer receipt.Release()
 	commitDone := make(chan error, 1)
 	go func() {
 		svc.mu.Lock()
 		defer svc.mu.Unlock()
-		_, err := db.UpdateConnection(ctx, connID, updates)
+		_, err := db.UpdateConnection(scopedCtx, connID, updates)
 		commitDone <- err
 	}()
 	select {
@@ -894,8 +915,8 @@ func TestPeerSyncCallerConvergenceIsDeadlockFree(t *testing.T) {
 	}
 	// The wait runs after the commit returned and Service.mu was released,
 	// so the worker can take that lock and converge.
-	if err := ps.AwaitPeerRuntimeSyncWithin(ctx, syncTestBound); err != nil {
-		t.Fatalf("convergence after a commit under Service.mu: %v", err)
+	if err := receipt.Await(ctx); err != nil {
+		t.Fatalf("receipt after a commit under Service.mu: %v", err)
 	}
 	if !syncHasPeerOn(t, portal, peer.publicKey, peer.assignedIP) {
 		t.Fatal("peer set diverged from durable state after a commit under Service.mu")
