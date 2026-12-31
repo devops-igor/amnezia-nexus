@@ -7,15 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.3.0] - Cygnus - 2026-12-31
+
+A release that brings the country-aware Find Best SNIs workflow with its reference catalog and scan evidence, makes the admin VPN page and per-host server statistics much lighter under concurrent viewers, and retires the AmneziaDNS experiment.
+
+### Added
+- Find Best SNIs across countries: import CrUX country lists into a searchable SNI reference catalog, run automatic batches from the server page, measure connectivity from the deployment host, classify target compatibility against supported Xray profiles, preflight the deployment host, and show scan evidence with an explicit target choice in a compact result panel (#1040, #1041, #1043, #1114, #1120, #1137, #1141, #1156, #1161).
+- Server configuration refuses telemt settings the service cannot apply (#1095).
+- The VPN Overview reports Transferred where it previously showed Dataplane drops (#1140).
+
 ### Changed
-- Server operations on AmneziaWG, NaiveProxy and Xray targets serialize through a kernel file lock (`flock`) on the target host, so an operation stopped by a crash or a dropped connection no longer leaves that target locked. Target hosts therefore need util-linux's `flock`, which mainstream Linux distributions already provide (#222).
+- Server operations on AmneziaWG, NaiveProxy and Xray targets serialize through a kernel file lock (`flock`) on the target host, so an operation stopped by a crash or a dropped connection no longer leaves that target locked. Target hosts need util-linux's `flock`, which mainstream Linux distributions already provide (#222).
 - Upgrading requires a quiet handover: let remote operations started by an older panel finish before starting this version. While a gate directory left by an interrupted older operation cannot be proven idle, the panel refuses the operation and names this requirement in the error instead of running alongside work it cannot account for (#222).
+- Asset cache keys are derived from the asset bytes instead of the release version, so changed scripts and styles refresh without a manual version bump (#1044).
+- Every SFTP operation opens its own SSH channel, and an unread remote outcome is reported as unknown rather than as a failure (#1079, #1094, #1104).
+- Dependencies updated: Alpine 3.25 base image, Go 1.26.12, amneziawg-go v3.1.20261221, sing-box 1.14.11 and related modules (#1058, #1063, #1067, #1158, #1188).
+- CI runs the repository's Python baseline gates (Black, Flake8, mypy) and their wiring checks on every change (#1176, #1181).
+
+### Performance
+- Concurrent administrators share one VPN status and sessions sample per 2-second window: snapshot builds and database enrichment no longer grow with viewer count, and status p95 fell by 20 to 58 percent in same-day matched runs (#1165).
+- Per-host SSH statistics are coalesced into one SSH command per host and refresh window: with 32 concurrent viewers this takes SSH commands from 32 to 1 per host and p95 from 628 ms to 20 ms (#1164).
+- The admin user list is paginated in SQLite (#1162).
+
+### Fixed
+- The managed helper Xray companion inbound moved out of the ephemeral port range: it now uses 24443 instead of 54321; an existing primary already on 24443 keeps it and moves the companion to 24444 (#1183).
+- Oversized backend TCP returns are segmented to the portal MTU, and portal-side MTU refusals are counted as oversized returns (#1179).
+- The server check reports protocol absence rather than unknown when Docker is not installed (#1174).
+- In VPN Active problems, Show details opens and focuses the matching detail section for global conditions, including sessions whose inventory loads after the click (#1167).
+- AmneziaWG reports success only after the fresh setup is verified, converges peer state and re-applies the live interface before returning, and reports a refused remote change as 409 (#1048, #1050, #1069).
+- Remote lock acquisition for AmneziaWG work is fenced with a kernel flock, and protected remote work is refused when the lock cannot be established (#1031, #1051).
+- Backup export and restore keep a share link's protection (#1029).
+- VPN: pending failover debt is cleared when the service stops, the idle reaper owns teardown of an already-evicted session, and queued plaintext stays bound to the ownership incarnation that accepted it (#1025, #1026, #1052).
+- Country data for AS35661 45.157.116.0/22 is split between DE Frankfurt and NL Amsterdam (#1152).
+- MTProxyL falls back to curl when wget is absent (#1098); telemt settings are read byte-for-byte (#1089); REALITY templates are admitted only when fresh or managed (#1110).
+- A lock gate directory left by an interrupted older operation is reclaimed once it is provably idle (#222).
+- Security scanner findings addressed and gosec pinned (#1145, #1148).
 
 ### Removed
 - AmneziaDNS is no longer installed, configured, toggled or uninstalled by the panel: its protocol entry, remote manager, server-page card, Services tab and install/config routes are gone, and an AmneziaWG install neither creates nor joins `amnezia-dns-net` (#1045). Nothing removes an existing DNS install any more, including the administrator's server clear, which no longer stops that container or deletes its network. The panel also keeps no DNS-specific compatibility path: a stored DNS protocol entry or connection is still stored, but nothing labels it, reads its status or offers help removing it.
-
-### Fixed
-- A lock gate directory abandoned by an interrupted older operation no longer blocks every later operation on that host; it is reclaimed once it is provably idle (#222).
 
 ## [4.2.0] - Rigel - 2026-11-30
 
