@@ -49,6 +49,10 @@ func consumerEngine(t *testing.T) (*Handlers, *database.DB, *vpn.IngressEngine) 
 		t.Fatal(err)
 	}
 	cfg.ListenPort = socket.LocalAddr().(*net.UDPAddr).Port
+	// A literal documentation address keeps these unit runs independent of
+	// public-IP discovery: the renderer only falls back to the network probe
+	// when no endpoint is configured.
+	cfg.PublicEndpoint = "192.0.2.200"
 	if err := socket.Close(); err != nil {
 		t.Fatal(err)
 	}

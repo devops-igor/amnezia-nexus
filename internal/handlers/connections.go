@@ -352,6 +352,10 @@ func (h *Handlers) addLoadBalancedConnection(w http.ResponseWriter, r *http.Requ
 	if req.AWGMimicry != nil {
 		newConn.AWGMimicry = models.AWGMimicryProfile(*req.AWGMimicry)
 	}
+	// Issuing a configuration requires this operation's own confirmed Present
+	// grant in confirmation-required mode; a satisfied absence (for example
+	// after a pre-grant quota crossing) is not issuance success.
+	receipt.RequirePresentGrant(newConn.ID)
 	if _, err := h.db.CreateConnection(ctx, newConn); err != nil {
 		h.JSONError(w, http.StatusInternalServerError, "internal_error", "Failed to save connection record")
 		return

@@ -21,6 +21,49 @@ func EligiblePeer(u models.User, c models.UserConnection, now time.Time) bool {
 		c.ClientParams["quarantined_ip_collision"] == nil
 }
 
+// quarantineRetainedAddress returns the conflicting address the recovery
+// quarantine recorded for this row. A quarantine keeps the losing claimant's
+// client key while clearing assigned_ip, so the durable collision evidence is
+// the only address its retired identity ever had. Only that exact recovery
+// shape (retained key, regeneration required, valid IPv4 collision text)
+// qualifies; every other partial row remains an addressless invalid target.
+func quarantineRetainedAddress(c models.UserConnection) (string, bool) {
+	if c.ClientID == "" || c.ClientParams["config_regeneration_required"] != true {
+		return "", false
+	}
+	text, ok := c.ClientParams["quarantined_ip_collision"].(string)
+	if !ok {
+		return "", false
+	}
+	ip, err := netip.ParseAddr(text)
+	if err != nil || !ip.Is4() {
+		return "", false
+	}
+	return ip.String(), true
+}
+
+// connectionTargetIdentity freezes the connection's portal identity fields.
+// A fully blank placeholder has no portal identity; a supported quarantine
+// keeps its retained collision address on the identity so a retirement can
+// prove it. The row stays Invalid (never grantable) until regenerated.
+func connectionTargetIdentity(c models.UserConnection) (PeerSyncTarget, bool, bool) {
+	ipValue, ipPresent := c.ClientParams["assigned_ip"]
+	ipText, ipIsText := ipValue.(string)
+	if c.ClientID == "" && ipText == "" && (!ipPresent || ipIsText) {
+		return PeerSyncTarget{}, false, false
+	}
+	target := PeerSyncTarget{UserID: c.UserID, ConnectionID: c.ID, PeerPublicKey: c.ClientID}
+	ip, err := netip.ParseAddr(ipText)
+	if err == nil && ip.Is4() {
+		target.AssignedIP = ip.String()
+	}
+	if addr, ok := quarantineRetainedAddress(c); ok && target.AssignedIP == "" {
+		target.AssignedIP = addr
+		return target, true, true
+	}
+	return target, true, false
+}
+
 // PeerSyncConnectionTarget freezes only matching inputs, never a user/config
 // object. Present is a requested effect, NOT a declaration of device validity.
 // A fully blank placeholder has no effect; a partial identity is invalid.
@@ -28,18 +71,12 @@ func PeerSyncConnectionTarget(u models.User, c models.UserConnection, now time.T
 	if !portalScopedConnection(&c) {
 		return PeerSyncTarget{}, false
 	}
-	ipValue, ipPresent := c.ClientParams["assigned_ip"]
-	ipText, ipIsText := ipValue.(string)
-	if c.ClientID == "" && ipText == "" && (!ipPresent || ipIsText) {
+	target, present, quarantined := connectionTargetIdentity(c)
+	if !present {
 		return PeerSyncTarget{}, false
 	}
-	target := PeerSyncTarget{UserID: c.UserID, ConnectionID: c.ID, PeerPublicKey: c.ClientID}
-	ip, err := netip.ParseAddr(ipText)
-	if err == nil && ip.Is4() {
-		target.AssignedIP = ip.String()
-	}
 	switch {
-	case c.ClientID == "" || target.AssignedIP == "":
+	case c.ClientID == "" || target.AssignedIP == "" || quarantined:
 		target.Kind = PeerSyncEffectInvalid
 	case !EligiblePeer(u, c, now):
 		target.Kind = PeerSyncEffectAbsent
@@ -220,6 +257,16 @@ func (d *DB) failUnknownPeerSyncTargets(change peerSyncWrite) {
 	}
 }
 
+// quarantineCollisionValue preserves the recorded collision address as a
+// canonical IPv4 string and falls back to the presence-only marker for any
+// other shape.
+func quarantineCollisionValue(text string) any {
+	if ip, err := netip.ParseAddr(text); err == nil && ip.Is4() {
+		return ip.String()
+	}
+	return true
+}
+
 // readPeerSyncProjections selects only access inputs. JSON credential/config
 // blobs and password hashes are never retained in write or observer state.
 // Caller holds the authority write fence; the query has a finite bound.
@@ -237,6 +284,7 @@ func (d *DB) readPeerSyncProjections(ctx context.Context, where string, args ...
 		COALESCE(json_type(c.params, '$.disabled') = 'true', 0),
 		COALESCE(json_type(c.params, '$.config_regeneration_required') = 'true', 0),
 		COALESCE(json_type(c.params, '$.quarantined_ip_collision') NOT IN ('null'), 0),
+		COALESCE(CASE WHEN json_type(c.params, '$.quarantined_ip_collision') = 'text' THEN json_extract(c.params, '$.quarantined_ip_collision') ELSE '' END, ''),
 		COALESCE(u.enabled, 0), COALESCE(u.traffic_limit <= 0 OR u.traffic_used < u.traffic_limit, 0),
 		u.expires_at, u.expiration_date
 		FROM projected_connections c LEFT JOIN users u ON u.id = c.user_id
@@ -252,9 +300,10 @@ func (d *DB) readPeerSyncProjections(ctx context.Context, where string, args ...
 		var p peerSyncProjection
 		var ip string
 		var ipNonText bool
+		var collisionIP string
 		var expires, expiration sql.NullString
 		if err := rows.Scan(&p.target.ConnectionID, &p.target.UserID, &p.target.PeerPublicKey, &ip, &ipNonText,
-			&p.disabled, &p.regeneration, &p.collision, &p.enabled, &p.quotaAllowed, &expires, &expiration); err != nil {
+			&p.disabled, &p.regeneration, &p.collision, &collisionIP, &p.enabled, &p.quotaAllowed, &expires, &expiration); err != nil {
 			return nil, err
 		}
 		p.expiresAt, p.expirationDate = parseTime(expires.String), parseTime(expiration.String)
@@ -272,7 +321,7 @@ func (d *DB) readPeerSyncProjections(ctx context.Context, where string, args ...
 			c.ClientParams["assigned_ip"] = nil
 		}
 		if p.collision {
-			c.ClientParams["quarantined_ip_collision"] = true
+			c.ClientParams["quarantined_ip_collision"] = quarantineCollisionValue(collisionIP)
 		}
 		if target, present := PeerSyncConnectionTarget(u, c, now); present {
 			p.target = target

@@ -180,6 +180,14 @@ func (o *PeerSyncObserver) Settle(results []PeerSyncSettlement) {
 
 func (c *peerSyncCoordinator) settle(m *peerSyncMember, result PeerSyncResult) {
 	r := m.receipt
+	if result.Kind == PeerSyncResultConfirmed && m.obligation.Target.Kind == PeerSyncEffectPresent {
+		if _, required := r.requiredGrants[m.obligation.Target.ConnectionID]; required {
+			if r.provedGrants == nil {
+				r.provedGrants = make(map[string]struct{})
+			}
+			r.provedGrants[m.obligation.Target.ConnectionID] = struct{}{}
+		}
+	}
 	delete(c.pending, m.obligation.ID)
 	m.obligation.Target = PeerSyncTarget{}
 	m.retired = false

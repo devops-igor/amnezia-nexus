@@ -82,6 +82,36 @@ func TestPeerSyncEffectsBatchDeletesFreezeEveryIdentity(t *testing.T) {
 	effectsWant(t, removed, PeerSyncResultConfirmed)
 }
 
+func TestPeerSyncEffectsQuarantineProjectionCapturesRetainedAddress(t *testing.T) {
+	d, o, _, c, _ := effectsFixture(t)
+	if _, err := d.UpdateConnection(t.Context(), c, map[string]any{
+		"client_id": "quarantine-public",
+		"client_params": map[string]any{
+			"config_regeneration_required": true,
+			"quarantined_ip_collision":     "192.0.2.9",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	projections, err := d.readPeerSyncProjections(t.Context(), "c.id = ?", c)
+	if err != nil || len(projections) != 1 || projections[0].target.Kind != PeerSyncEffectInvalid ||
+		projections[0].target.AssignedIP != "192.0.2.9" {
+		t.Fatalf("projection lost the retained quarantine address: %+v err=%v", projections, err)
+	}
+	ctx, removed := d.BeginPeerRuntimeChange(t.Context())
+	defer removed.Release()
+	if ok, err := d.DeleteConnection(ctx, c); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	members := o.Snapshot(d.PeerAuthorityRevision())
+	if len(members) != 1 || members[0].Target.Kind != PeerSyncEffectAbsent ||
+		members[0].Target.AssignedIP != "192.0.2.9" || members[0].Target.ConnectionID != c {
+		t.Fatalf("retired quarantine obligation lost its address: %+v", members)
+	}
+	receiptSettle(o, d.PeerAuthorityRevision(), PeerSyncResultConfirmed)
+	effectsWant(t, removed, PeerSyncResultConfirmed)
+}
+
 func TestPeerSyncEffectsNoEffectAndSQLFailure(t *testing.T) {
 	d, o, u, c, _ := effectsFixture(t)
 	ctx, quiet := d.BeginPeerRuntimeChange(t.Context())
