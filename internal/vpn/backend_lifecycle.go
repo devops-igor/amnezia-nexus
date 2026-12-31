@@ -187,6 +187,12 @@ func (s *Service) failoverDisabledBackendLocked(ctx context.Context, tunnel *mod
 		for _, sk := range failover.Skipped {
 			log.Printf("[vpn] failover for backend %d: peer %s (user %s) NOT migrated: %s", serverID, sk.PeerPublicKey, sk.UserID, sk.Reason)
 		}
+		if failover.Uncertain {
+			// Neither a moved receipt nor a clean stranded refusal is truthful
+			// when a connected migration's durable outcome is unknown.
+			log.Printf("[vpn] failover for backend %d: durable migration outcome uncertain; moved/stranded outcome not recorded", serverID)
+			return
+		}
 		moved = len(failover.Migrations)
 	}
 	s.notifyFailoverIfAny(tunnel, moved, s.strandedSourceSessionsLocked(tunnel.ID, sourceCohort))

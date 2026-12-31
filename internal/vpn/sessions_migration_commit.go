@@ -149,6 +149,9 @@ func (s *Service) commitAdminFailoverTransfer(ctx context.Context, transfer load
 }
 
 func isStaleSessionTransfer(err error) bool {
+	if errors.Is(err, database.ErrMigrationCommitUncertain) {
+		return false
+	}
 	return errors.Is(err, session.ErrSessionNotFound) ||
 		errors.Is(err, session.ErrSessionStale) ||
 		errors.Is(err, database.ErrSessionStale)

@@ -310,6 +310,12 @@ type FailoverResult struct {
 	// Skipped lists the peers left behind, each with the reason. Empty list
 	// means every degraded-backend peer was migrated.
 	Skipped []FailoverSkippedPeer
+	// Uncertain reports that at least one connected-session migration ended
+	// with an uncertain durable outcome (the conditional UPDATE failed and the
+	// bounded settlement could not resolve it). Such a peer is neither a moved
+	// receipt nor a cleanly stranded refusal, so the caller must not record
+	// moved/stranded outcome accounting for this run.
+	Uncertain bool
 }
 
 // ErrSessionNotCurrent reports that a proposed connected-session transfer is no
@@ -777,6 +783,9 @@ func (sm *StickySessionManager) transferConnectedRow(ctx context.Context, sess m
 	}
 	target, err := sm.commitConnectedMove(ctx, sess, family, proposal, healthy, absent, hooks)
 	if err != nil {
+		if errors.Is(err, database.ErrMigrationCommitUncertain) {
+			result.Uncertain = true
+		}
 		sm.recordSkip(result, sess.PeerPublicKey, sess.UserID, err.Error())
 		return
 	}

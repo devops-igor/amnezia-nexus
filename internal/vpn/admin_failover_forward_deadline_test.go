@@ -259,6 +259,9 @@ func TestAdminFailoverForwardSQLDeadlineRefusesTransfer(t *testing.T) {
 	if !errors.Is(commitErr, context.DeadlineExceeded) {
 		t.Fatalf("administrative transfer error = %v, want context.DeadlineExceeded", commitErr)
 	}
+	if errors.Is(commitErr, database.ErrMigrationCommitUncertain) {
+		t.Fatalf("queued-admission deadline was misclassified as an uncertain commit outcome: %v", commitErr)
+	}
 	if errors.Is(commitErr, database.ErrDestinationRefused) {
 		t.Fatal("deadline error was misclassified as a destination refusal")
 	}
