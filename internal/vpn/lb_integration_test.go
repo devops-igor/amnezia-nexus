@@ -103,7 +103,8 @@ func TestDisconnectPathsDecrementPoolCounter(t *testing.T) {
 // counters must move with the session, and sticky peer affinity must follow.
 func TestDisableBackendRedirectsLiveRoutes(t *testing.T) {
 	db := setupTestDB(t)
-	svc, _, _, _, _ := setupTestVPNService(t, db)
+	svc, _, _, uID, _ := setupTestVPNService(t, db)
+	ctx := t.Context()
 
 	activeConns := func(tunnelID int64) int {
 		t.Helper()
@@ -117,13 +118,17 @@ func TestDisableBackendRedirectsLiveRoutes(t *testing.T) {
 	oldTun := lbTunnel(t, svc, db, 901, "awg901", "pub901", "priv901", "10.9.9.91:51820")
 	newTun := lbTunnel(t, svc, db, 902, "awg902", "pub902", "priv902", "10.9.9.92:51820")
 
+	sess, err := svc.sessionMgr.CreateSession(ctx, uID, "peer-live-1", "10.201.0.1", oldTun.ID, "")
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
 	svc.pool.IncrementConnections(oldTun.ID)
-	svc.forwarder.RegisterSession("sess-901", "conn-901", "peer-live-1", "10.201.0.1", oldTun.ID)
-	svc.forwarder.StartPumps(t.Context())
+	svc.forwarder.RegisterSession(sess.ID, "conn-901", "peer-live-1", "10.201.0.1", oldTun.ID)
+	svc.forwarder.StartPumps(ctx)
 	defer svc.forwarder.StopPumps()
 	svc.stickyMgr.AssignPeerAffinity("peer-live-1", oldTun.ID)
 
-	if err := svc.DisableBackend(t.Context(), oldTun.ServerID); err != nil {
+	if err := svc.DisableBackend(ctx, oldTun.ServerID); err != nil {
 		t.Fatalf("DisableBackend failed: %v", err)
 	}
 

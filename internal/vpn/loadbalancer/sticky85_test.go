@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -121,31 +120,32 @@ func TestFailoverSelectionFailureDoesNotStrandOthers(t *testing.T) {
 	caps := CapacityConfig{MaxTotalPeers: 100, MaxPeersPerBackend: 50}
 	sm := NewStickySessionManager(db, lb, caps)
 
-	healthy := []*models.BackendTunnel{{ID: t2, Enabled: true, Status: "active", ActiveConnections: 0}}
+	// The alternative healthy candidate is a real pool row; a hint move is not
+	// an active migration receipt.
+	t2Row, err := db.GetBackendTunnelByID(ctx, t2)
+	if err != nil || t2Row == nil {
+		t.Fatalf("read healthy tunnel %d: %v", t2, err)
+	}
+	healthy := []*models.BackendTunnel{t2Row}
 
 	sm.AssignPeerAffinity("peer-ok", t1)
 	sm.AssignPeerAffinity("peer-bad", t1)
 
-	res, err := sm.HandleFailover(ctx, t1, healthy)
+	res, err := sm.HandleFailover(ctx, t1, healthy, FailoverHooks{})
 	if err != nil {
 		t.Fatalf("HandleFailover: %v", err)
 	}
 
-	// peer-ok migrated; peer-bad did not.
-	foundOK := false
-	for _, m := range res.Migrations {
-		if m.PeerPublicKey == "peer-ok" {
-			foundOK = true
-			if m.NewBackendTunnelID != t2 {
-				t.Errorf("peer-ok migrated to %d, want %d", m.NewBackendTunnelID, t2)
-			}
-		}
-		if m.PeerPublicKey == "peer-bad" {
-			t.Errorf("peer-bad must NOT appear in migrations: %+v", res.Migrations)
-		}
+	// peer-ok's hint moved to the healthy backend; a hint-only change never
+	// produces an active migration receipt. peer-bad did not move.
+	if len(res.Migrations) != 0 {
+		t.Errorf("hint-only failover produced active migration receipts: %+v", res.Migrations)
 	}
-	if !foundOK {
-		t.Errorf("peer-ok missing from migrations: %+v", res.Migrations)
+	if got, ok := sm.GetPeerAffinity("peer-ok"); !ok || got != t2 {
+		t.Errorf("peer-ok hint = %d/%t, want %d", got, ok, t2)
+	}
+	if got, ok := sm.GetPeerAffinity("peer-bad"); !ok || got != t1 {
+		t.Errorf("peer-bad hint = %d/%t, want source %d", got, ok, t1)
 	}
 
 	// The skip is explicit: counted + reported.
@@ -177,7 +177,7 @@ func TestFailoverNoSessionLeftOnDisabledBackendUnlessReported(t *testing.T) {
 	mkSession(t, db, "sess-b", "u85b", "peer-dbonly", t1)
 	sm.AssignPeerAffinity("peer-aff", t1)
 
-	res, err := sm.HandleFailover(ctx, t1, healthy)
+	res, err := sm.HandleFailover(ctx, t1, healthy, FailoverHooks{CommitTransfer: fixtureCommitter(sm, db)})
 	if err != nil {
 		t.Fatalf("HandleFailover: %v", err)
 	}
@@ -204,76 +204,77 @@ func TestFailoverNoSessionLeftOnDisabledBackendUnlessReported(t *testing.T) {
 	}
 }
 
-// persistFailingDB fails the first N CreateVPNSession calls, then delegates.
-type persistFailingDB struct {
-	*database.DB
-	failures int
-	mu       sync.Mutex
-	calls    int
-}
-
-func (p *persistFailingDB) CommitVPNSessionDestination(ctx context.Context, targetID int64, s *models.VPNSession, publish func()) error {
-	p.mu.Lock()
-	p.calls++
-	shouldFail := p.calls <= p.failures
-	p.mu.Unlock()
-	if shouldFail {
-		return errors.New("injected persist failure")
+// failingCommitter fails the first N commit calls, then delegates to the
+// fixture committer.
+func failingCommitter(sm *StickySessionManager, db *database.DB, failures int) FailoverCommitter {
+	calls := 0
+	return func(ctx context.Context, transfer FailoverTransfer) error {
+		calls++
+		if calls <= failures {
+			return errors.New("injected persist failure")
+		}
+		return fixtureCommitter(sm, db)(ctx, transfer)
 	}
-	return p.DB.CommitVPNSessionDestination(ctx, targetID, s, publish)
 }
 
 // TestFailoverPersistErrorSurfaced pins issue #85: a DB write failure during
-// migration is retried once; if it still fails, it is REPORTED (Skipped) and
-// never silently dropped. With only one transient failure the retry succeeds
-// and the row is consistent with memory.
+// migration is reported once and never blindly retried - the peer is in Skipped
+// and the row stays at the source. A control with no injected failure persists
+// the same move with no skips, so the reporting is not vacuous.
 func TestFailoverPersistErrorSurfaced(t *testing.T) {
 	db, t1, t2 := failoverFixture(t)
 	ctx := context.Background()
-	pdb := &persistFailingDB{DB: db, failures: 1}
-
 	caps := CapacityConfig{MaxTotalPeers: 100, MaxPeersPerBackend: 50}
-	sm := NewStickySessionManager(pdb, NewLeastConnectionsBalancer(caps), caps)
-	healthy := []*models.BackendTunnel{{ID: t2, Enabled: true, Status: "active", ActiveConnections: 0}}
+	sm := NewStickySessionManager(db, NewLeastConnectionsBalancer(caps), caps)
+	t2Row, err := db.GetBackendTunnelByID(ctx, t2)
+	if err != nil || t2Row == nil {
+		t.Fatalf("read healthy tunnel %d: %v", t2, err)
+	}
+	healthy := []*models.BackendTunnel{t2Row}
 
 	mkSession(t, db, "sess-p", "u85p", "peer-persist", t1)
 
-	res, err := sm.HandleFailover(ctx, t1, healthy)
+	res, err := sm.HandleFailover(ctx, t1, healthy, FailoverHooks{CommitTransfer: failingCommitter(sm, db, 1)})
 	if err != nil {
 		t.Fatalf("HandleFailover: %v", err)
 	}
-	// Retry succeeded: row updated, no skips.
-	if len(res.Skipped) != 0 {
-		t.Errorf("expected retry to succeed (no skips), got %+v", res.Skipped)
+	if len(res.Migrations) != 0 {
+		t.Errorf("a failed commit produced a migration receipt: %+v", res.Migrations)
+	}
+	if len(res.Skipped) != 1 || res.Skipped[0].PeerPublicKey != "peer-persist" {
+		t.Fatalf("persist failure must be reported in Skipped, got %+v", res.Skipped)
+	}
+	if sm.SkippedMigrationsTotal() != 1 {
+		t.Errorf("SkippedMigrationsTotal = %d, want 1 (persist failure counts as an un-migrated peer)", sm.SkippedMigrationsTotal())
 	}
 	s, err := db.GetVPNSessionByID(ctx, "sess-p")
 	if err != nil || s == nil {
 		t.Fatalf("GetVPNSessionByID: %v, %v", s, err)
 	}
-	if s.BackendTunnelID != t2 {
-		t.Errorf("session row backend = %d, want %d (retry must persist)", s.BackendTunnelID, t2)
+	if s.BackendTunnelID != t1 {
+		t.Errorf("un-persisted row must still point at the old backend, got %d", s.BackendTunnelID)
 	}
 
-	// Now a hard failure (both attempts fail): must be reported.
+	// Control: with a working committer the same setup moves the row.
 	db2, t1b, t2b := failoverFixture(t)
-	pdb2 := &persistFailingDB{DB: db2, failures: 2}
-	sm2 := NewStickySessionManager(pdb2, NewLeastConnectionsBalancer(caps), caps)
-	healthy2 := []*models.BackendTunnel{{ID: t2b, Enabled: true, Status: "active", ActiveConnections: 0}}
-	mkSession(t, db2, "sess-q", "uq", "peer-hardfail", t1b)
+	sm2 := NewStickySessionManager(db2, NewLeastConnectionsBalancer(caps), caps)
+	t2bRow, err := db2.GetBackendTunnelByID(ctx, t2b)
+	if err != nil || t2bRow == nil {
+		t.Fatalf("read healthy tunnel %d: %v", t2b, err)
+	}
+	healthy2 := []*models.BackendTunnel{t2bRow}
+	mkSession(t, db2, "sess-q", "uq", "peer-ok", t1b)
 
-	res2, err := sm2.HandleFailover(ctx, t1b, healthy2)
+	res2, err := sm2.HandleFailover(ctx, t1b, healthy2, FailoverHooks{CommitTransfer: fixtureCommitter(sm2, db2)})
 	if err != nil {
-		t.Fatalf("HandleFailover (hard fail): %v", err)
+		t.Fatalf("HandleFailover (control): %v", err)
 	}
-	if len(res2.Skipped) != 1 || res2.Skipped[0].PeerPublicKey != "peer-hardfail" {
-		t.Errorf("hard persist failure must be reported in Skipped, got %+v", res2.Skipped)
+	if len(res2.Skipped) != 0 || len(res2.Migrations) != 1 || res2.Migrations[0].NewBackendTunnelID != t2b {
+		t.Fatalf("control move: migrations=%+v skips=%+v", res2.Migrations, res2.Skipped)
 	}
-	if sm2.SkippedMigrationsTotal() != 1 {
-		t.Errorf("SkippedMigrationsTotal = %d, want 1 (persist failure counts as an un-migrated peer)", sm2.SkippedMigrationsTotal())
-	}
-	s2, _ := db2.GetVPNSessionByID(ctx, "sess-q")
-	if s2 != nil && s2.BackendTunnelID != t1b {
-		t.Errorf("un-persisted row must still point at the old backend, got %d", s2.BackendTunnelID)
+	s2, err := db2.GetVPNSessionByID(ctx, "sess-q")
+	if err != nil || s2 == nil || s2.BackendTunnelID != t2b {
+		t.Fatalf("control row: %+v err=%v, want backend %d", s2, err, t2b)
 	}
 }
 
@@ -299,7 +300,7 @@ func TestGetAffinityNotBlockedBehindFailoverDBDelay(t *testing.T) {
 	failoverDone := make(chan struct{})
 	go func() {
 		close(failoverStarted)
-		if _, err := sm.HandleFailover(ctx, t1, healthy); err != nil {
+		if _, err := sm.HandleFailover(ctx, t1, healthy, FailoverHooks{CommitTransfer: fixtureCommitter(sm, db)}); err != nil {
 			t.Errorf("HandleFailover: %v", err)
 		}
 		close(failoverDone)

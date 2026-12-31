@@ -142,80 +142,78 @@ func (s *Service) disableBackendLocked(ctx context.Context, serverID int64, prov
 		delete(s.backendDeviceEndpoints, tunnel.ID)
 	}
 
-	// Trigger failover for active sessions on this backend
-	if s.stickyMgr != nil {
-		// A backend the provider has deleted is not a failover destination: its
-		// "active" status is only the last health sample, and moving sessions there
-		// would strand them again.
-		activeTunnels := withoutProviderAbsent(s.pool.GetActiveTunnels(), providerAbsent)
-		// Issue #85: HandleFailover returns a result with successful
-		// migrations AND explicitly reported skipped peers — every peer left
-		// on the disabled backend is logged here so stranding is visible.
-		var routeErrors []error
-		failover, err := s.stickyMgr.HandleFailoverAndPublish(ctx, tunnel.ID, activeTunnels, func(m loadbalancer.FailoverMigration) {
-			if s.forwarder != nil {
-				if err := s.forwarder.UpdateSessionBackend(m.PeerPublicKey, m.NewBackendTunnelID); err != nil {
-					routeErrors = append(routeErrors, fmt.Errorf("peer %s -> backend %d: %w", m.PeerPublicKey, m.NewBackendTunnelID, err))
-				}
-			}
-		}, tunnel.Protocol)
-		logFailoverRouteErrors(routeErrors)
-		if err != nil {
-			log.Printf("[vpn] failover for backend %d found no healthy target: %v", serverID, err)
-		}
-		if failover != nil {
-			for _, sk := range failover.Skipped {
-				log.Printf("[vpn] failover for backend %d: peer %s (user %s) NOT migrated: %s", serverID, sk.PeerPublicKey, sk.UserID, sk.Reason)
-			}
-		}
-		// Redirect live traffic: the detached backend's device is closed, so
-		// any session still routed to it would silently drop packets. The
-		// sticky maps alone do not move the forwarder's per-session route.
-		var migrations []loadbalancer.FailoverMigration
-		if failover != nil {
-			migrations = failover.Migrations
-		}
-		for _, m := range migrations {
-			// Route publication already occurred inside the destination gate.
-			// Counter persistence must stay outside the database write lock.
-			// Move the connection count with the session: the pool counter
-			// tracks currently-connected peers per backend and feeds
-			// least-connections and capacity filtering.
-			s.pool.DecrementConnections(tunnel.ID)
-			s.pool.IncrementConnections(m.NewBackendTunnelID)
-		}
-		if len(migrations) > 0 && s.sessionMgr != nil {
-			s.sessionMgr.BumpLifecycleVersion()
-		}
-		// Report only outcomes that moved or stranded sessions. A manual
-		// disable with no pinned sessions is routine and must stay quiet.
-		if failover != nil && (len(failover.Migrations) > 0 || len(failover.Skipped) > 0) {
-			decision := "success"
-			if len(failover.Skipped) > 0 {
-				decision = "partial"
-			}
-			s.notifyFailoverOutcome(models.FailoverOutcome{
-				SourceTunnelID: tunnel.ID,
-				SourceServerID: tunnel.ServerID,
-				Protocol:       tunnel.Protocol,
-				Decision:       decision,
-				Migrated:       len(failover.Migrations),
-				Stranded:       len(failover.Skipped),
-				StateVersion:   tunnel.StateVersion,
-				Manual:         true,
-			})
-		}
-	}
+	// Trigger failover for active sessions on this backend. A backend the
+	// provider has deleted is not a failover destination: its "active" status
+	// is only the last health sample, and moving sessions there would strand
+	// them again.
+	s.failoverDisabledBackendLocked(ctx, tunnel, serverID, withoutProviderAbsent(s.pool.GetActiveTunnels(), providerAbsent))
 
 	return nil
 }
 
-// logFailoverRouteErrors runs after destination publication has released the
-// inventory writer lock, keeping log I/O outside the memory-only callback.
-func logFailoverRouteErrors(errs []error) {
-	for _, err := range errs {
-		log.Printf("[vpn] failover route redirect: %v", err)
+// failoverDisabledBackendLocked runs destination planning and the guarded
+// connected-session commit for a disabled backend. The caller holds Service.mu.
+func (s *Service) failoverDisabledBackendLocked(ctx context.Context, tunnel *models.BackendTunnel, serverID int64, activeTunnels []*models.BackendTunnel) {
+	if s.stickyMgr == nil {
+		return
 	}
+	// Connected sessions move only through the guarded migration commit owned
+	// by this service; the sticky planner keeps destination selection, bounded
+	// refusal reselection and provider-refusal fallback. Peers with a live
+	// session are never treated as idle affinity hints. The source cohort is
+	// captured beside that live read so the terminal outcome can only count
+	// sessions that actually remained connected on the source.
+	livePeers, sourceCohort := s.liveFailoverStateLocked(tunnel.ID)
+	hooks := loadbalancer.FailoverHooks{
+		CommitTransfer: func(ctx context.Context, transfer loadbalancer.FailoverTransfer) error {
+			return s.commitAdminFailoverTransfer(ctx, transfer)
+		},
+		LivePeers: livePeers,
+	}
+	if s.pool != nil {
+		hooks.RefreshCandidates = s.pool.GetActiveTunnels
+		hooks.CommitAffinity = func(_ context.Context, observation *models.BackendTunnel, sourceFamily string, commit func() error) error {
+			return s.pool.CommitAffinityDestination(tunnel.ID, observation, sourceFamily, commit)
+		}
+	}
+	failover, err := s.stickyMgr.HandleFailover(ctx, tunnel.ID, activeTunnels, hooks, tunnel.Protocol)
+	if err != nil {
+		log.Printf("[vpn] failover for backend %d found no healthy target: %v", serverID, err)
+	}
+	moved := 0
+	if failover != nil {
+		// Issue #85: HandleFailover reports refused peers as per-peer
+		// diagnostics. They are never active-outcome counts.
+		for _, sk := range failover.Skipped {
+			log.Printf("[vpn] failover for backend %d: peer %s (user %s) NOT migrated: %s", serverID, sk.PeerPublicKey, sk.UserID, sk.Reason)
+		}
+		moved = len(failover.Migrations)
+	}
+	s.notifyFailoverIfAny(tunnel, moved, s.strandedSourceSessionsLocked(tunnel.ID, sourceCohort))
+}
+
+// notifyFailoverIfAny reports only outcomes that moved a committed connected
+// session or left a still-current connected session on the source. Idle hint
+// changes, per-peer diagnostics and unknown lookups are not active outcomes; a
+// drain with zero moved and zero actually stranded stays quiet.
+func (s *Service) notifyFailoverIfAny(tunnel *models.BackendTunnel, moved, stranded int) {
+	if moved == 0 && stranded == 0 {
+		return
+	}
+	decision := "success"
+	if stranded > 0 {
+		decision = "partial"
+	}
+	s.notifyFailoverOutcome(models.FailoverOutcome{
+		SourceTunnelID: tunnel.ID,
+		SourceServerID: tunnel.ServerID,
+		Protocol:       tunnel.Protocol,
+		Decision:       decision,
+		Migrated:       moved,
+		Stranded:       stranded,
+		StateVersion:   tunnel.StateVersion,
+		Manual:         true,
+	})
 }
 
 func (s *Service) resolveNewBackendEndpoint(ctx context.Context, serverID int64, currentEndpoint, newHost string) (string, error) {

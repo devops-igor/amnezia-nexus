@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
@@ -40,8 +41,8 @@ func (r *readFailStore) GetActiveVPNSessions(ctx context.Context) ([]models.VPNS
 	return nil, r.readErr
 }
 
-func (r *readFailStore) CommitVPNSessionDestination(ctx context.Context, targetID int64, s *models.VPNSession, publish func()) error {
-	return r.inner.CommitVPNSessionDestination(ctx, targetID, s, publish)
+func (r *readFailStore) CommitPeerAffinityDestination(ctx context.Context, dest database.MigrationDestination, publish func()) error {
+	return r.inner.CommitPeerAffinityDestination(ctx, dest, publish)
 }
 
 func (r *readFailStore) ListProviderAbsentServerIDs(ctx context.Context) ([]int64, error) {
@@ -60,8 +61,8 @@ func (h *hangingStore) GetActiveVPNSessions(ctx context.Context) ([]models.VPNSe
 	return h.inner.GetActiveVPNSessions(ctx)
 }
 
-func (h *hangingStore) CommitVPNSessionDestination(ctx context.Context, targetID int64, s *models.VPNSession, publish func()) error {
-	return h.inner.CommitVPNSessionDestination(ctx, targetID, s, publish)
+func (h *hangingStore) CommitPeerAffinityDestination(ctx context.Context, dest database.MigrationDestination, publish func()) error {
+	return h.inner.CommitPeerAffinityDestination(ctx, dest, publish)
 }
 
 func (h *hangingStore) ListProviderAbsentServerIDs(ctx context.Context) ([]int64, error) {
@@ -147,7 +148,7 @@ func TestFailoverBackendDiesMidMigrationMatrix(t *testing.T) {
 		healthy := []*models.BackendTunnel{{ID: t2, Enabled: true, Status: "active", ActiveConnections: 0}}
 
 		sm.AssignPeerAffinity("peer-bad", t1)
-		res, err := sm.HandleFailover(ctx, t1, healthy)
+		res, err := sm.HandleFailover(ctx, t1, healthy, FailoverHooks{})
 		if err != nil {
 			t.Fatalf("HandleFailover: %v", err)
 		}
@@ -184,39 +185,25 @@ func TestFailoverBackendDiesMidMigrationMatrix(t *testing.T) {
 		mkSession(t, db, "sess-readfail", "u-rf", "peer-readfail", t1)
 		sm.AssignPeerAffinity("peer-readfail", t1)
 
-		res, err := sm.HandleFailover(ctx, t1, healthy)
+		res, err := sm.HandleFailover(ctx, t1, healthy, FailoverHooks{})
 		if err != nil {
 			t.Fatalf("HandleFailover: %v", err)
 		}
-		// In-memory migration must still happen.
-		found := false
-		for _, m := range res.Migrations {
-			if m.PeerPublicKey == "peer-readfail" {
-				found = true
-				if m.NewBackendTunnelID != t2 {
-					t.Errorf("migrated to %d, want healthy %d", m.NewBackendTunnelID, t2)
-				}
-			}
+		// A failed active-row read is UNKNOWN, not idle: no peer takes the
+		// affinity-only arm, and the stranded state is reported as skipped.
+		if len(res.Migrations) != 0 {
+			t.Errorf("unknown active-row state produced migrations: %+v", res.Migrations)
 		}
-		if !found {
-			t.Errorf("in-memory peer not migrated despite DB read failure: %+v", res.Migrations)
+		if len(res.Skipped) != 1 || sm.SkippedMigrationsTotal() != 1 {
+			t.Errorf("unknown state produced %d skips (counter %d), want one observable skip", len(res.Skipped), sm.SkippedMigrationsTotal())
 		}
-		// Invariant scope: the DB READ failed, so no DB row was visible to
-		// the failover - the row (mkSession created it via the real db)
-		// still names the dead backend, and that stranding is invisible to
-		// the failover by construction. The documented contract (sticky.go
-		// HandleFailover) is "DB read failure is not fatal; migrate
-		// in-memory affinities only" - so the exact invariant here is:
-		// (a) in-memory migration happened (asserted above), (b) the skip
-		// reporting stays consistent (counter == reported), (c) sticky
-		// affinity does not resolve back onto the dead backend, and (d) the
-		// divergence is LOGGED (observable), not silent.
-		if sm.SkippedMigrationsTotal() != int64(len(res.Skipped)) {
-			t.Errorf("SkippedMigrationsTotal=%d != reported skips=%d", sm.SkippedMigrationsTotal(), len(res.Skipped))
+		if res.Skipped[0].PeerPublicKey != "peer-readfail" || res.Skipped[0].Reason == "" {
+			t.Errorf("unknown-state skip malformed: %+v", res.Skipped)
 		}
-		if tid, ok := sm.GetPeerAffinity("peer-readfail"); ok && tid == t1 {
-			t.Errorf("sticky affinity still on dead backend after successful in-memory migration")
+		if tid, ok := sm.GetPeerAffinity("peer-readfail"); !ok || tid != t1 {
+			t.Errorf("unknown active-row state moved the hint: %d/%t, want source %d", tid, ok, t1)
 		}
+		strandingInvariant(t, db, t1, res)
 	})
 
 	t.Run("no-healthy-target-when-peer-has-db-row", func(t *testing.T) {
@@ -232,7 +219,7 @@ func TestFailoverBackendDiesMidMigrationMatrix(t *testing.T) {
 		// disableBackendLocked passes via pool.GetActiveTunnels().
 		res, err := sm.HandleFailover(ctx, t1, []*models.BackendTunnel{
 			{ID: t1 + 999, Status: "degraded", ActiveConnections: 0},
-		})
+		}, FailoverHooks{})
 		if err == nil {
 			t.Logf("HandleFailover returned result %+v with no healthy target", res)
 			if res != nil {
@@ -283,7 +270,7 @@ func TestFailoverDBReadBlocksWithReadersUnblocked(t *testing.T) {
 	failoverDone := make(chan struct{})
 	go func() {
 		close(failoverStarted)
-		if _, err := sm.HandleFailover(ctx, t1, healthy); err != nil {
+		if _, err := sm.HandleFailover(ctx, t1, healthy, FailoverHooks{CommitTransfer: fixtureCommitter(sm, db)}); err != nil {
 			t.Errorf("HandleFailover: %v", err)
 		}
 		close(failoverDone)

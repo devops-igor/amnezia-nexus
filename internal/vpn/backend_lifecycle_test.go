@@ -65,20 +65,13 @@ func TestDisableBackend_Lifecycle(t *testing.T) {
 			}
 		}()
 
-		// Seed session on s1
-		seed := &models.VPNSession{
-			UserID:          uID,
-			BackendTunnelID: tun1.ID,
-			PeerPublicKey:   peerKeyAlice,
-			AssignedIP:      "10.100.0.10",
-			Status:          "connected",
+		// Seed a live connected session on s1 (with its durable row and route).
+		sess, err := svc.sessionMgr.CreateSession(ctx, uID, peerKeyAlice, "10.100.0.10", tun1.ID, "")
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
 		}
-		if err := db.CreateVPNSession(ctx, seed); err != nil {
-			t.Fatalf("CreateVPNSession: %v", err)
-		}
-
 		svc.pool.IncrementConnections(tun1.ID)
-		svc.forwarder.RegisterSession("sess-1", "conn-1", peerKeyAlice, "10.100.0.10", tun1.ID)
+		svc.forwarder.RegisterSession(sess.ID, "conn-1", peerKeyAlice, "10.100.0.10", tun1.ID)
 		svc.forwarder.StartPumps(ctx)
 		defer svc.forwarder.StopPumps()
 		svc.stickyMgr.AssignPeerAffinity(peerKeyAlice, tun1.ID)
@@ -583,19 +576,12 @@ func TestDeleteBackend_Lifecycle(t *testing.T) {
 		oldTun := lbTunnel(t, svc, db, 951, "awg951", "pub951", "priv951", "198.51.100.151:51820")
 		newTun := lbTunnel(t, svc, db, 952, "awg952", "pub952", "priv952", "198.51.100.152:51820")
 
-		seed := &models.VPNSession{
-			UserID:          uID,
-			BackendTunnelID: oldTun.ID,
-			PeerPublicKey:   "peer-del-lifecycle-1",
-			AssignedIP:      "10.100.0.51",
-			Status:          "connected",
+		sess, err := svc.sessionMgr.CreateSession(ctx, uID, "peer-del-lifecycle-1", "10.100.0.51", oldTun.ID, "")
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
 		}
-		if err := db.CreateVPNSession(ctx, seed); err != nil {
-			t.Fatalf("CreateVPNSession: %v", err)
-		}
-
 		svc.pool.IncrementConnections(oldTun.ID)
-		svc.forwarder.RegisterSession("sess-del-lc", "conn-del-lc", "peer-del-lifecycle-1", "10.100.0.51", oldTun.ID)
+		svc.forwarder.RegisterSession(sess.ID, "conn-del-lc", "peer-del-lifecycle-1", "10.100.0.51", oldTun.ID)
 		svc.forwarder.StartPumps(ctx)
 		defer svc.forwarder.StopPumps()
 		svc.stickyMgr.AssignPeerAffinity("peer-del-lifecycle-1", oldTun.ID)

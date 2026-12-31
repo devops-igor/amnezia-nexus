@@ -25,7 +25,10 @@ import (
 // future caller cannot quietly skip the re-read.
 type StickyStore interface {
 	GetActiveVPNSessions(ctx context.Context) ([]models.VPNSession, error)
-	CommitVPNSessionDestination(ctx context.Context, targetID int64, row *models.VPNSession, publish func()) error
+	// CommitPeerAffinityDestination applies the administrative destination
+	// policy under the inventory writer lock and then publishes an idle peer
+	// hint. It never creates or updates a durable session row.
+	CommitPeerAffinityDestination(ctx context.Context, dest database.MigrationDestination, publish func()) error
 	ListProviderAbsentServerIDs(ctx context.Context) ([]int64, error)
 }
 
@@ -309,6 +312,54 @@ type FailoverResult struct {
 	Skipped []FailoverSkippedPeer
 }
 
+// ErrSessionNotCurrent reports that a proposed connected-session transfer is no
+// longer current: the session was retired, replaced, moved or lost its connected
+// status. A stale proposal is terminal for its plan and must not be retried or
+// downgraded to an affinity-only move.
+var ErrSessionNotCurrent = errors.New("failover session proposal is no longer current")
+
+// FailoverSessionRef identifies the connected session a proposal was built for:
+// the session ID, peer and the source tunnel it must still be placed on. The
+// planning row's telemetry is never carried into a transfer.
+type FailoverSessionRef struct {
+	ID              string
+	PeerPublicKey   string
+	BackendTunnelID int64
+}
+
+// FailoverTransfer carries the captured source identity, the copied destination
+// observation selected from the pool snapshot, and the source protocol family.
+// The planner never resolves a session by peer and the service committer decides
+// from current identity/eligibility, not from the observation's health state
+// version.
+type FailoverTransfer struct {
+	Source       FailoverSessionRef
+	Target       *models.BackendTunnel
+	SourceFamily string
+}
+
+// FailoverCommitter accepts one connected-session transfer and returns nil only
+// after the guarded migration commit succeeded.
+type FailoverCommitter func(ctx context.Context, transfer FailoverTransfer) error
+
+// FailoverAffinityCommitter fences one idle hint proposal with the pool-owned
+// destination decision and runs commit only when the destination is accepted.
+// commit is the affinity-only database callback: no durable session row is
+// created or updated; it replaces in-memory hint state only.
+type FailoverAffinityCommitter func(ctx context.Context, observation *models.BackendTunnel, sourceFamily string, commit func() error) error
+
+// FailoverHooks carries the service-owned inputs of one failover plan. The
+// production caller supplies the guarded committer, the affinity destination
+// fence, the current pool snapshot reader and the peers that hold a live
+// session; test callers may leave them zero when the plan cannot touch
+// connected rows.
+type FailoverHooks struct {
+	CommitTransfer    FailoverCommitter
+	CommitAffinity    FailoverAffinityCommitter
+	RefreshCandidates func() []*models.BackendTunnel
+	LivePeers         map[string]bool
+}
+
 // stickyPeerTarget pairs an in-memory peer affinity snapshot entry with the
 // user ID the failover should attribute the migration to.
 type stickyPeerTarget struct {
@@ -382,146 +433,200 @@ func (sm *StickySessionManager) snapshotFailoverTargets(degradedTunnelID int64, 
 	return healthy, snap, nil
 }
 
-func (sm *StickySessionManager) applyFailoverMoves(degradedTunnelID int64, snap failoverSnapshot, moves []peerMove) []FailoverMigration {
+// pruneFailoverAffinities runs the independent cleanup arm: expired source
+// hints and the disabled-source user fallback are pruned. It never chooses a
+// destination and never publishes an active placement.
+func (sm *StickySessionManager) pruneFailoverAffinities(degradedTunnelID int64, snap failoverSnapshot) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-
-	now := sm.now()
-	for _, uID := range snap.expiredUsers {
-		if rec, exists := sm.userAffinity[uID]; exists && rec.tunnelID == degradedTunnelID {
-			delete(sm.userAffinity, uID)
-		}
-	}
-	for _, pKey := range snap.expiredPeers {
-		if rec, exists := sm.peerAffinity[pKey]; exists && rec.tunnelID == degradedTunnelID {
-			delete(sm.peerAffinity, pKey)
-		}
-	}
-	for _, uID := range snap.degradedUsers {
-		if sm.userAffinity[uID].tunnelID == degradedTunnelID {
-			delete(sm.userAffinity, uID)
-		}
-	}
-
-	migrations := make([]FailoverMigration, 0, len(moves))
-	for _, mv := range moves {
-		// Re-check: only overwrite if the peer is still on the degraded
-		// backend (it may have re-assigned between snapshot and apply).
-		current, exists := sm.peerAffinity[mv.peerKey]
-		if !exists || current.tunnelID == degradedTunnelID || current.tunnelID == 0 {
-			sm.peerAffinity[mv.peerKey] = affinityRecord{
-				tunnelID: mv.newID,
-				lastSeen: now,
-			}
-		}
-		migrations = append(migrations, FailoverMigration{
-			PeerPublicKey:      mv.peerKey,
-			UserID:             mv.userID,
-			NewBackendTunnelID: mv.newID,
-		})
-	}
-	return migrations
+	sm.pruneTunnelAffinity(sm.userAffinity, degradedTunnelID, snap.expiredUsers)
+	sm.pruneTunnelAffinity(sm.peerAffinity, degradedTunnelID, snap.expiredPeers)
+	sm.pruneTunnelAffinity(sm.userAffinity, degradedTunnelID, snap.degradedUsers)
 }
 
-func (sm *StickySessionManager) persistFailoverMoves(ctx context.Context, degradedTunnelID int64, snap failoverSnapshot, moves []peerMove, dbMoves []dbMove, healthy []*models.BackendTunnel, result *FailoverResult, publish func(FailoverMigration)) {
-	rows := make(map[string]*models.VPNSession, len(dbMoves))
-	planned := make(map[string]bool, len(moves))
-	for i := range dbMoves {
-		dm := &dbMoves[i]
-		rows[dm.sess.PeerPublicKey] = &dm.sess
-	}
-	for _, mv := range moves {
-		planned[mv.peerKey] = true
-	}
-	for _, dm := range dbMoves {
-		if !planned[dm.sess.PeerPublicKey] {
-			moves = append(moves, peerMove{peerKey: dm.sess.PeerPublicKey, userID: dm.sess.UserID, newID: dm.newID})
-		}
-	}
-	// Expiry cleanup has no destination; publish each actual move only inside
-	// its store gate, after the row was accepted.
-	sm.applyFailoverMoves(degradedTunnelID, snap, nil)
-	for _, mv := range moves {
-		if err := sm.commitFailoverMove(ctx, degradedTunnelID, mv, rows[mv.peerKey], healthy, result, publish); err != nil {
-			sm.skipCounter.Add(1)
-			result.Skipped = append(result.Skipped, FailoverSkippedPeer{
-				PeerPublicKey: mv.peerKey, UserID: mv.userID, Reason: err.Error(),
-			})
+func (sm *StickySessionManager) pruneTunnelAffinity(records map[string]affinityRecord, tunnelID int64, keys []string) {
+	for _, key := range keys {
+		if rec, exists := records[key]; exists && rec.tunnelID == tunnelID {
+			delete(records, key)
 		}
 	}
 }
 
-// commitFailoverMove tries each refused destination at most once. Confirmed
-// absence is not a transient write failure: select again without that candidate.
-func (sm *StickySessionManager) commitFailoverMove(ctx context.Context, sourceID int64, mv peerMove, row *models.VPNSession, candidates []*models.BackendTunnel, result *FailoverResult, publish func(FailoverMigration)) error {
+func (sm *StickySessionManager) recordSkip(result *FailoverResult, peerKey, userID, reason string) {
+	sm.skipCounter.Add(1)
+	log.Printf("[vpn] sticky failover: peer %s (user %s): %s", peerKey, userID, reason)
+	result.Skipped = append(result.Skipped, FailoverSkippedPeer{
+		PeerPublicKey: peerKey, UserID: userID, Reason: reason,
+	})
+}
+
+// selectFailoverObservation asks the existing balancer for a destination from an
+// explicit offer of copied pool snapshots and returns this planner's own copy of
+// the offered member. The balancer is never called with an empty offer (its
+// cached-backend fallback would consult a different population) and a selection
+// outside the offer is rejected rather than trusted.
+func (sm *StickySessionManager) selectFailoverObservation(ctx context.Context, userID, peerKey string, candidates []*models.BackendTunnel) (*models.BackendTunnel, error) {
+	if len(candidates) == 0 {
+		return nil, ErrNoActiveBackends
+	}
+	chosen, err := sm.baseBalancer.SelectBackend(ctx, &RoutingRequest{
+		UserID: userID, PeerPublicKey: peerKey, AvailableTunnels: candidates,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return offeredFailoverObservation(candidates, chosen)
+}
+
+func (sm *StickySessionManager) appendMigration(result *FailoverResult, peerKey, userID string, targetID int64) {
+	result.Migrations = append(result.Migrations, FailoverMigration{
+		PeerPublicKey: peerKey, UserID: userID, NewBackendTunnelID: targetID,
+	})
+}
+
+// commitConnectedMove proposes one destination at a time for a connected
+// session. A typed pre-publication destination refusal excludes that server
+// slot for this peer; once per peer the candidate snapshots are refreshed from
+// the pool in memory after the owners were released, and each remaining slot is
+// tried at most once. Every attempt crosses the final pool and database fence.
+// Any other error is terminal for this session and never selects a different
+// destination.
+func (sm *StickySessionManager) commitConnectedMove(ctx context.Context, sess models.VPNSession, family string, proposal *models.BackendTunnel, candidates []*models.BackendTunnel, absent models.AbsentServerSet, hooks FailoverHooks) (*models.BackendTunnel, error) {
+	ref := FailoverSessionRef{ID: sess.ID, PeerPublicKey: sess.PeerPublicKey, BackendTunnelID: sess.BackendTunnelID}
+	remaining := candidates
+	excluded := make(map[int64]bool)
+	refreshed := false
 	for {
-		if row != nil {
-			row.BackendTunnelID = mv.newID
+		err := hooks.CommitTransfer(ctx, FailoverTransfer{Source: ref, Target: proposal, SourceFamily: family})
+		if err == nil {
+			return proposal, nil
 		}
-		err := sm.persistSession(ctx, mv.newID, row, func() {
-			migrations := sm.applyFailoverMoves(sourceID, failoverSnapshot{}, []peerMove{mv})
-			result.Migrations = append(result.Migrations, migrations...)
-			if publish != nil {
-				publish(migrations[0])
-			}
-		})
-		if !errors.Is(err, database.ErrDestinationProviderAbsent) {
+		if !isDestinationRefusal(err) {
+			return nil, err
+		}
+		excluded[proposal.ServerID] = true
+		if refreshed {
+			remaining = excludeFailoverServer(remaining, proposal.ServerID)
+		} else {
+			refreshed = true
+			remaining = sm.refreshFailoverCandidates(hooks.RefreshCandidates, family, ref.BackendTunnelID, excluded, absent)
+		}
+		if len(remaining) == 0 {
+			return nil, fmt.Errorf("no destination remains after destination refusal: %w", err)
+		}
+		next, selErr := sm.selectFailoverObservation(ctx, sess.UserID, ref.PeerPublicKey, remaining)
+		if selErr != nil {
+			return nil, fmt.Errorf("backend selection failed after destination refusal: %w", selErr)
+		}
+		proposal = next
+	}
+}
+
+// commitAffinityMove moves a pre-existing nonexpired source hint for an idle
+// peer. It publishes only the hint: no durable row, route, pool delta,
+// lifecycle change or active result. A typed pre-publication destination refusal
+// excludes that server slot and reselects once from fresh pool snapshots; any
+// other error ends the attempt for this peer.
+func (sm *StickySessionManager) commitAffinityMove(ctx context.Context, sourceID int64, mv peerMove, family string, proposal *models.BackendTunnel, candidates []*models.BackendTunnel, absent models.AbsentServerSet, hooks FailoverHooks) error {
+	remaining := candidates
+	excluded := make(map[int64]bool)
+	refreshed := false
+	for {
+		err := sm.commitAffinityDestination(ctx, sourceID, mv.peerKey, family, proposal, hooks)
+		if err == nil {
+			return nil
+		}
+		if !isDestinationRefusal(err) {
 			return err
 		}
-		candidates = excludeFailoverDestination(candidates, mv.newID)
-		if len(candidates) == 0 {
-			return fmt.Errorf("no destination remains after provider absence refusal: %w", err)
+		excluded[proposal.ServerID] = true
+		if refreshed {
+			remaining = excludeFailoverServer(remaining, proposal.ServerID)
+		} else {
+			refreshed = true
+			remaining = sm.refreshFailoverCandidates(hooks.RefreshCandidates, family, sourceID, excluded, absent)
 		}
-		target, selectErr := sm.baseBalancer.SelectBackend(ctx, &RoutingRequest{
-			UserID: mv.userID, PeerPublicKey: mv.peerKey, AvailableTunnels: candidates,
+		if len(remaining) == 0 {
+			return fmt.Errorf("no destination remains after destination refusal: %w", err)
+		}
+		next, selErr := sm.selectFailoverObservation(ctx, mv.userID, mv.peerKey, remaining)
+		if selErr != nil {
+			return fmt.Errorf("backend selection failed after destination refusal: %w", selErr)
+		}
+		proposal = next
+	}
+}
+
+// commitAffinityDestination substitutes a still-current source hint for the
+// proposed destination. The service-owned pool fence runs first when wired and
+// invokes the affinity-only database callback while it holds the pool owner;
+// publish replaces the hint only if it still points at the source and has not
+// expired. A hint that already moved or expired publishes nothing and is not an
+// error. No connected-row write, counter, route, lifecycle or result exists.
+func (sm *StickySessionManager) commitAffinityDestination(ctx context.Context, sourceID int64, peerKey, family string, dest *models.BackendTunnel, hooks FailoverHooks) error {
+	if !sm.peerHintOnSource(peerKey, sourceID) {
+		return nil
+	}
+	publish := func() {
+		sm.replaceSourcePeerHint(sourceID, peerKey, dest.ID)
+	}
+	if hooks.CommitAffinity != nil {
+		return hooks.CommitAffinity(ctx, dest, family, func() error {
+			return sm.persistAffinityDestination(ctx, dest, publish)
 		})
-		if selectErr != nil {
-			return fmt.Errorf("backend selection failed after destination refusal: %w", selectErr)
-		}
-		mv.newID = target.ID
 	}
+	return sm.persistAffinityDestination(ctx, dest, publish)
 }
 
-// excludeFailoverDestination returns a fresh candidate slice so a refusal
-// cannot mutate another peer's plan or retry the same destination indefinitely.
-func excludeFailoverDestination(candidates []*models.BackendTunnel, refusedID int64) []*models.BackendTunnel {
-	remaining := make([]*models.BackendTunnel, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate.ID != refusedID {
-			remaining = append(remaining, candidate)
-		}
+func (sm *StickySessionManager) peerHintOnSource(peerKey string, sourceID int64) bool {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	rec, ok := sm.peerAffinity[peerKey]
+	if !ok || rec.tunnelID != sourceID {
+		return false
 	}
-	return remaining
+	return sm.now().Sub(rec.lastSeen) <= sm.affinityTTL
 }
 
-func (sm *StickySessionManager) HandleFailover(ctx context.Context, degradedTunnelID int64, availableTunnels []*models.BackendTunnel, sourceProto ...string) (*FailoverResult, error) {
-	return sm.handleFailover(ctx, degradedTunnelID, availableTunnels, nil, sourceProto...)
+// replaceSourcePeerHint rechecks the source hint under the map lock and
+// replaces it only while it still points at the degraded source and has not
+// expired. It reports whether a replacement was published.
+func (sm *StickySessionManager) replaceSourcePeerHint(sourceID int64, peerKey string, targetID int64) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	now := sm.now()
+	rec, ok := sm.peerAffinity[peerKey]
+	if !ok || rec.tunnelID != sourceID {
+		return false
+	}
+	if now.Sub(rec.lastSeen) > sm.affinityTTL {
+		delete(sm.peerAffinity, peerKey)
+		return false
+	}
+	sm.peerAffinity[peerKey] = affinityRecord{tunnelID: targetID, lastSeen: now}
+	return true
 }
 
-// HandleFailoverAndPublish publishes each accepted route inside the same
-// inventory-serialized gate as its durable assignment and affinity. The callback
-// must be memory-only; persist counters after this method returns.
-func (sm *StickySessionManager) HandleFailoverAndPublish(ctx context.Context, degradedTunnelID int64, availableTunnels []*models.BackendTunnel, publish func(FailoverMigration), sourceProto ...string) (*FailoverResult, error) {
-	return sm.handleFailover(ctx, degradedTunnelID, availableTunnels, publish, sourceProto...)
-}
-
-func (sm *StickySessionManager) handleFailover(ctx context.Context, degradedTunnelID int64, availableTunnels []*models.BackendTunnel, publish func(FailoverMigration), sourceProto ...string) (*FailoverResult, error) {
+// HandleFailover plans and applies session moves off degradedTunnelID. Connected
+// rows are transferred only through hooks.CommitTransfer, the service-owned
+// guarded migration commit; the planner itself never writes a connected row.
+// Each proposal carries a copied pool observation and the normalized source
+// family, and chooses destination eligibility at commit (never a health state
+// version). A pre-existing nonexpired source hint for an idle peer may move as
+// an affinity-only hint. Peers seen active at any planning step (live session or
+// connected row) never take the idle arm, and an unsuccessful active-row read
+// is unknown rather than idle.
+func (sm *StickySessionManager) HandleFailover(ctx context.Context, degradedTunnelID int64, availableTunnels []*models.BackendTunnel, hooks FailoverHooks, sourceProto ...string) (*FailoverResult, error) {
 	// Issue #713: Do NOT evict pinned client sessions from handshake_blocked backends!
 	// Keep established sessions pinned to the backend as long as the data plane is viable.
 	// Only truly disabled (or non-handshake_blocked degraded) backends trigger failover moves.
-	for _, t := range availableTunnels {
-		if t != nil && t.ID == degradedTunnelID && strings.EqualFold(t.Status, models.TunnelStatusHandshakeBlocked) {
-			return &FailoverResult{}, nil
-		}
+	if failoverHandshakeBlocked(degradedTunnelID, availableTunnels) {
+		return &FailoverResult{}, nil
 	}
-
-	family := models.ProtocolAWG
-	if len(sourceProto) > 0 && sourceProto[0] != "" {
-		family = models.NormalizeTunnelProtocol(sourceProto[0])
-	}
-	filtered := models.FilterTunnelsByProtocol(availableTunnels, family)
-	if len(filtered) == 0 {
-		return nil, ErrNoActiveBackends
+	family := normalizedFailoverFamily(sourceProto)
+	filtered, err := filterFailoverFamily(availableTunnels, family)
+	if err != nil {
+		return nil, err
 	}
 	healthy, snap, err := sm.snapshotFailoverTargets(degradedTunnelID, filtered)
 	if err != nil {
@@ -541,184 +646,183 @@ func (sm *StickySessionManager) handleFailover(ctx context.Context, degradedTunn
 	if sm.candidateHookForTest != nil {
 		sm.candidateHookForTest()
 	}
-	healthy, known := sm.revalidateDestinations(ctx, healthy)
+	healthy, absent, known := sm.revalidateDestinations(ctx, healthy)
 	if !known {
-		result := &FailoverResult{}
-		for _, dp := range sm.snapshotPeers(snap) {
-			sm.skipCounter.Add(1)
-			result.Skipped = append(result.Skipped, FailoverSkippedPeer{
-				PeerPublicKey: dp.peerKey,
-				UserID:        dp.userID,
-				Reason:        "destination eligibility unknown: provider absence could not be re-read",
-			})
-		}
-		sort.SliceStable(result.Skipped, func(i, j int) bool {
-			return result.Skipped[i].PeerPublicKey < result.Skipped[j].PeerPublicKey
-		})
-		return result, nil
+		return sm.skipSnapshotFailover(snap, "destination eligibility unknown: provider absence could not be re-read"), nil
 	}
 	if len(healthy) == 0 {
 		// Every candidate is confirmed absent: the peer keeps its current backend rather than
 		// being moved onto a deleted one.
-		result := &FailoverResult{}
-		for _, dp := range sm.snapshotPeers(snap) {
-			sm.skipCounter.Add(1)
-			result.Skipped = append(result.Skipped, FailoverSkippedPeer{
-				PeerPublicKey: dp.peerKey,
-				UserID:        dp.userID,
-				Reason:        "no destination remains after excluding provider-confirmed absent backends",
-			})
-		}
-		sort.SliceStable(result.Skipped, func(i, j int) bool {
-			return result.Skipped[i].PeerPublicKey < result.Skipped[j].PeerPublicKey
-		})
-		return result, nil
+		return sm.skipSnapshotFailover(snap, "no destination remains after excluding provider-confirmed absent backends"), nil
 	}
+	return sm.applyFailoverPlan(ctx, degradedTunnelID, family, healthy, absent, snap, hooks), nil
+}
 
+func failoverHandshakeBlocked(degradedTunnelID int64, availableTunnels []*models.BackendTunnel) bool {
+	for _, t := range availableTunnels {
+		if t != nil && t.ID == degradedTunnelID && strings.EqualFold(t.Status, models.TunnelStatusHandshakeBlocked) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizedFailoverFamily(sourceProto []string) string {
+	family := models.ProtocolAWG
+	if len(sourceProto) > 0 && sourceProto[0] != "" {
+		family = models.NormalizeTunnelProtocol(sourceProto[0])
+	}
+	return family
+}
+
+func filterFailoverFamily(availableTunnels []*models.BackendTunnel, family string) ([]*models.BackendTunnel, error) {
+	filtered := models.FilterTunnelsByProtocol(availableTunnels, family)
+	if len(filtered) == 0 {
+		return nil, ErrNoActiveBackends
+	}
+	return filtered, nil
+}
+
+func (sm *StickySessionManager) skipSnapshotFailover(snap failoverSnapshot, reason string) *FailoverResult {
 	result := &FailoverResult{}
-
-	// --- COMPUTE: DB reads + backend selection, mutex NOT held. ---
-	degradedPeers := snap.degradedPeers
-	var activeSessions []models.VPNSession
-	if sm.db != nil {
-		sessions, err := sm.db.GetActiveVPNSessions(ctx)
-		if err != nil {
-			// DB read failure is not fatal for the in-memory migration, but
-			// it IS observable: log it and continue with the snapshot-only
-			// peers. The DB-session loop below is skipped.
-			log.Printf("[vpn] sticky failover: DB session lookup failed, migrating in-memory affinities only: %v", err)
-		} else {
-			activeSessions = sessions
-			sessionByPeer := make(map[string]string, len(sessions))
-			for i := range sessions {
-				sessionByPeer[sessions[i].PeerPublicKey] = sessions[i].UserID
-			}
-			for i := range degradedPeers {
-				degradedPeers[i].userID = sessionByPeer[degradedPeers[i].peerKey]
-			}
-		}
+	for _, dp := range sm.snapshotPeers(snap) {
+		sm.recordSkip(result, dp.peerKey, dp.userID, reason)
 	}
+	sort.SliceStable(result.Skipped, func(i, j int) bool {
+		return result.Skipped[i].PeerPublicKey < result.Skipped[j].PeerPublicKey
+	})
+	return result
+}
 
-	// Compute one target backend per degraded peer via the base balancer.
-	// A selection failure for ONE peer must not strand the others: the
-	// failing peer is skipped (logged, counted, reported) and the loop
-	// continues.
-	moves := make([]peerMove, 0, len(degradedPeers))
-	skippedSeen := make(map[string]bool)
-	for _, dp := range degradedPeers {
-		req := &RoutingRequest{
-			UserID:           dp.userID,
-			PeerPublicKey:    dp.peerKey,
-			AvailableTunnels: healthy,
-		}
-		newBackend, err := sm.baseBalancer.SelectBackend(ctx, req)
-		if err != nil {
-			sm.skipCounter.Add(1)
-			skippedSeen[dp.peerKey] = true
-			log.Printf("[vpn] sticky failover: peer %s (user %s) backend selection failed off degraded tunnel %d: %v", dp.peerKey, dp.userID, degradedTunnelID, err)
-			result.Skipped = append(result.Skipped, FailoverSkippedPeer{
-				PeerPublicKey: dp.peerKey,
-				UserID:        dp.userID,
-				Reason:        fmt.Sprintf("backend selection failed: %v", err),
-			})
-			continue
-		}
-		moves = append(moves, peerMove{peerKey: dp.peerKey, userID: dp.userID, newID: newBackend.ID})
-	}
+func (sm *StickySessionManager) applyFailoverPlan(ctx context.Context, degradedTunnelID int64, family string, healthy []*models.BackendTunnel, absent models.AbsentServerSet, snap failoverSnapshot, hooks FailoverHooks) *FailoverResult {
+	result := &FailoverResult{}
+	// --- COMPUTE: active-row read + backend selection, mutex NOT held. ---
+	seenActive, activeSessions, activeRowsKnown := sm.planFailoverActivity(ctx, &snap, hooks.LivePeers)
 
-	// DB rows for EVERY connected session on the degraded backend must be
-	// updated: peers with a computed in-memory move reuse that target; peers
-	// without one get a fresh selection here (mutex still not held).
-	dbMoves := sm.planDBSessionMoves(ctx, degradedTunnelID, activeSessions, moves, skippedSeen, healthy, result)
+	// Expired-hint and disabled-source user fallback cleanup is independent of
+	// destination publication.
+	sm.pruneFailoverAffinities(degradedTunnelID, snap)
 
-	// Persistence and memory publication share the inventory writer's ordering.
-	sm.persistFailoverMoves(ctx, degradedTunnelID, snap, moves, dbMoves, healthy, result, publish)
+	// Every connected row on the degraded backend is transferred only through
+	// the service-owned guarded commit; the planner never writes the row.
+	handledPeers := sm.transferConnectedRows(ctx, degradedTunnelID, family, healthy, absent, activeSessions, hooks, result)
+
+	// Idle affinity-only arm: only a pre-existing nonexpired source hint for a
+	// peer with no live session and no connected row in a successful planning
+	// read may move. A peer seen active at any planning step is suppressed.
+	sm.transferIdleHints(ctx, degradedTunnelID, family, healthy, absent, snap, activeRowsKnown, seenActive, handledPeers, hooks, result)
 
 	// Stable contract: records are returned sorted by peer public key.
 	sort.SliceStable(result.Migrations, func(i, j int) bool {
 		return result.Migrations[i].PeerPublicKey < result.Migrations[j].PeerPublicKey
 	})
-
-	return result, nil
+	return result
 }
 
-// peerMove pairs one degraded-peer affinity snapshot entry with its selected
-// target backend.
-type peerMove struct {
-	peerKey string
-	userID  string
-	newID   int64
-}
-
-// dbMove pairs one connected DB session on the degraded backend with its
-// computed target backend.
-type dbMove struct {
-	sess  models.VPNSession
-	newID int64
-}
-
-// planDBSessionMoves computes target backends for every connected DB session
-// still on the degraded backend (issue #85). Peers with an in-memory move
-// reuse that target; peers without one get a fresh selection. Selection
-// failures are logged, counted, and appended to result.Skipped - never
-// silently dropped. Runs WITHOUT sm.mu held.
-func (sm *StickySessionManager) planDBSessionMoves(ctx context.Context, degradedTunnelID int64, activeSessions []models.VPNSession, moves []peerMove, skippedSeen map[string]bool, healthy []*models.BackendTunnel, result *FailoverResult) []dbMove {
-	dbMoves := make([]dbMove, 0)
-	if len(activeSessions) == 0 {
-		return dbMoves
+// planFailoverActivity performs the active-row read and records which peers
+// were seen active at any planning step: service-supplied live peers plus every
+// connected row in a successful read. A failed read leaves activeRowsKnown
+// false so the idle affinity arm cannot treat unknown peers as idle.
+func (sm *StickySessionManager) planFailoverActivity(ctx context.Context, snap *failoverSnapshot, live map[string]bool) (seenActive map[string]bool, activeSessions []models.VPNSession, activeRowsKnown bool) {
+	seenActive = make(map[string]bool, len(live))
+	for peer := range live {
+		seenActive[peer] = true
 	}
-	moveByPeer := make(map[string]int64, len(moves))
-	for _, mv := range moves {
-		moveByPeer[mv.peerKey] = mv.newID
+	activeRowsKnown = sm.db == nil
+	if sm.db == nil {
+		return seenActive, nil, activeRowsKnown
 	}
+	sessions, readErr := sm.db.GetActiveVPNSessions(ctx)
+	if readErr != nil {
+		// A failed active-row read is unknown, not idle: the connected
+		// transfer arm cannot run and the idle affinity arm is suppressed.
+		log.Printf("[vpn] sticky failover: DB session lookup failed, active peer state unknown: %v", readErr)
+		return seenActive, nil, false
+	}
+	activeRowsKnown = true
+	activeSessions = sessions
+	sessionByPeer := make(map[string]string, len(sessions))
+	for i := range sessions {
+		sessionByPeer[sessions[i].PeerPublicKey] = sessions[i].UserID
+		seenActive[sessions[i].PeerPublicKey] = true
+	}
+	for i := range snap.degradedPeers {
+		snap.degradedPeers[i].userID = sessionByPeer[snap.degradedPeers[i].peerKey]
+	}
+	return seenActive, activeSessions, activeRowsKnown
+}
+
+func (sm *StickySessionManager) transferConnectedRows(ctx context.Context, degradedTunnelID int64, family string, healthy []*models.BackendTunnel, absent models.AbsentServerSet, activeSessions []models.VPNSession, hooks FailoverHooks, result *FailoverResult) map[string]bool {
+	handled := make(map[string]bool, len(activeSessions))
 	for i := range activeSessions {
 		sess := activeSessions[i]
 		if sess.BackendTunnelID != degradedTunnelID {
 			continue
 		}
-		if skippedSeen[sess.PeerPublicKey] {
-			// Already reported as skipped via the affinity pass.
-			continue
-		}
-		if newID, ok := moveByPeer[sess.PeerPublicKey]; ok {
-			dbMoves = append(dbMoves, dbMove{sess: sess, newID: newID})
-			continue
-		}
-		req := &RoutingRequest{
-			UserID:           sess.UserID,
-			PeerPublicKey:    sess.PeerPublicKey,
-			AvailableTunnels: healthy,
-		}
-		newBackend, err := sm.baseBalancer.SelectBackend(ctx, req)
-		if err != nil {
-			sm.skipCounter.Add(1)
-			skippedSeen[sess.PeerPublicKey] = true
-			log.Printf("[vpn] sticky failover: DB session %s (peer %s) left on degraded backend %d: backend selection failed: %v", sess.ID, sess.PeerPublicKey, degradedTunnelID, err)
-			result.Skipped = append(result.Skipped, FailoverSkippedPeer{
-				PeerPublicKey: sess.PeerPublicKey,
-				UserID:        sess.UserID,
-				Reason:        fmt.Sprintf("backend selection failed: %v", err),
-			})
-			continue
-		}
-		dbMoves = append(dbMoves, dbMove{sess: sess, newID: newBackend.ID})
+		handled[sess.PeerPublicKey] = true
+		sm.transferConnectedRow(ctx, sess, family, healthy, absent, hooks, result)
 	}
-	return dbMoves
+	return handled
 }
 
-// persistSession writes the migrated session row, retrying once on failure
-// (issue #85: persist errors surfaced, never silently dropped).
-func (sm *StickySessionManager) persistSession(ctx context.Context, targetID int64, sess *models.VPNSession, publish func()) error {
+func (sm *StickySessionManager) transferConnectedRow(ctx context.Context, sess models.VPNSession, family string, healthy []*models.BackendTunnel, absent models.AbsentServerSet, hooks FailoverHooks, result *FailoverResult) {
+	if hooks.CommitTransfer == nil {
+		sm.recordSkip(result, sess.PeerPublicKey, sess.UserID, "connected session transfer requires a service committer")
+		return
+	}
+	proposal, selErr := sm.selectFailoverObservation(ctx, sess.UserID, sess.PeerPublicKey, healthy)
+	if selErr != nil {
+		sm.recordSkip(result, sess.PeerPublicKey, sess.UserID, fmt.Sprintf("backend selection failed: %v", selErr))
+		return
+	}
+	target, err := sm.commitConnectedMove(ctx, sess, family, proposal, healthy, absent, hooks)
+	if err != nil {
+		sm.recordSkip(result, sess.PeerPublicKey, sess.UserID, err.Error())
+		return
+	}
+	sm.appendMigration(result, sess.PeerPublicKey, sess.UserID, target.ID)
+}
+
+func (sm *StickySessionManager) transferIdleHints(ctx context.Context, degradedTunnelID int64, family string, healthy []*models.BackendTunnel, absent models.AbsentServerSet, snap failoverSnapshot, activeRowsKnown bool, seenActive, handled map[string]bool, hooks FailoverHooks, result *FailoverResult) {
+	for _, dp := range snap.degradedPeers {
+		if handled[dp.peerKey] {
+			continue
+		}
+		if !activeRowsKnown {
+			sm.recordSkip(result, dp.peerKey, dp.userID, "active session lookup failed: peer state unknown")
+			continue
+		}
+		if seenActive[dp.peerKey] {
+			continue
+		}
+		proposal, selErr := sm.selectFailoverObservation(ctx, dp.userID, dp.peerKey, healthy)
+		if selErr != nil {
+			sm.recordSkip(result, dp.peerKey, dp.userID, fmt.Sprintf("backend selection failed: %v", selErr))
+			continue
+		}
+		move := peerMove{peerKey: dp.peerKey, userID: dp.userID}
+		if err := sm.commitAffinityMove(ctx, degradedTunnelID, move, family, proposal, healthy, absent, hooks); err != nil {
+			sm.recordSkip(result, dp.peerKey, dp.userID, err.Error())
+		}
+	}
+}
+
+// peerMove pairs one degraded-peer affinity snapshot entry with its user
+// attribution.
+type peerMove struct {
+	peerKey string
+	userID  string
+}
+
+// persistAffinityDestination runs the affinity-only database callback with a
+// bounded context. A typed destination refusal or an unknown store error is
+// returned once and never retried.
+func (sm *StickySessionManager) persistAffinityDestination(ctx context.Context, dest *models.BackendTunnel, publish func()) error {
 	if sm.db == nil {
 		publish()
 		return nil
 	}
 	commitCtx, cancel := context.WithTimeout(ctx, failoverAbsenceReadTimeout)
 	defer cancel()
-	err := sm.db.CommitVPNSessionDestination(commitCtx, targetID, sess, publish)
-	if err == nil || errors.Is(err, database.ErrDestinationProviderAbsent) {
-		return err
-	}
-	log.Printf("[vpn] sticky failover: destination commit failed, retrying once: %v", err)
-	return sm.db.CommitVPNSessionDestination(commitCtx, targetID, sess, publish)
+	return sm.db.CommitPeerAffinityDestination(commitCtx, database.MigrationDestination{TunnelID: dest.ID, ServerID: dest.ServerID}, publish)
 }
