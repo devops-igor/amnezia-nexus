@@ -9,7 +9,6 @@ import (
 	"net"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
@@ -141,6 +140,16 @@ func (s *Service) disableBackendLocked(ctx context.Context, serverID int64, prov
 	}
 	if s.backendDeviceEndpoints != nil {
 		delete(s.backendDeviceEndpoints, tunnel.ID)
+	}
+
+	// Consult the session-owned unresolved placement registry before sticky
+	// planning: an already-known participant is never replanned as a live
+	// source merely because a durable row names the target. A fresh authorized
+	// source disable resolves still-live entries through one bounded settlement
+	// pass and returns the accepted zero-move result; any remaining record is
+	// the typed uncertainty with no new drain effects.
+	if handled, err := s.resolveUnresolvedPlacementBeforeDrainLocked(ctx, tunnel); handled {
+		return err
 	}
 
 	// Trigger failover for active sessions on this backend. A backend the
@@ -768,6 +777,18 @@ func (s *Service) DeleteBackend(ctx context.Context, serverID int64) error {
 		return s.deleteBackendErr
 	}
 
+	if s.sweepClaimHeldLocked(serverID) {
+		return fmt.Errorf("%w: server %d", ErrBackendCleanupClaimed, serverID)
+	}
+
+	// A marker implicates the requested backend by server identity or by its
+	// exact tunnel identities. Refuse the destructive request with the typed
+	// uncertainty BEFORE the tombstone/NotFound swallowing, peer-preservation
+	// mutations, disable/planning or any row removal.
+	if err := s.refuseDeleteForUnresolvedPlacementLocked("delete backend", serverID, 0); err != nil {
+		return err
+	}
+
 	if s.isServerDeletedLocked(serverID) && !isDeleteServerContext(ctx) {
 		return ErrBackendTunnelNotFound
 	}
@@ -822,6 +843,13 @@ func (s *Service) DeleteBackend(ctx context.Context, serverID int64) error {
 		return err
 	}
 
+	// Recheck the registry after the drain: this very call may have created a
+	// marker (an uncertain transfer), and a target-side record may implicate a
+	// tuple of tunnel IDs on this server.
+	if err := s.refuseDeleteForUnresolvedPlacementLocked("delete backend", serverID, tunnel.ID); err != nil {
+		return err
+	}
+
 	// Phase 1.5 — destructive cleanup is gated on the live authority. A clean
 	// drain moved every session off the source; a still-live session or route
 	// on it means placement was not settled (uncertain outcome or a session
@@ -845,131 +873,4 @@ func (s *Service) DeleteBackend(ctx context.Context, serverID int64) error {
 	// backend, deletes the leftover row, and never fails the delete: a
 	// missing row is the expected path.
 	return s.sweepLeftoverBackendLocked(ctx, serverID, tunnel.ID, providerAbsent)
-}
-
-var (
-	sweepPreLookupHookMu sync.RWMutex
-	sweepPreLookupHook   func()
-)
-
-// SetSweepPreLookupHookForTest sets a test hook invoked during sweepLeftoverBackendLocked
-// after s.mu is released and before querying leftover rows.
-func (s *Service) SetSweepPreLookupHookForTest(fn func()) {
-	sweepPreLookupHookMu.Lock()
-	defer sweepPreLookupHookMu.Unlock()
-	sweepPreLookupHook = fn
-}
-
-func getSweepPreLookupHook() func() {
-	sweepPreLookupHookMu.RLock()
-	defer sweepPreLookupHookMu.RUnlock()
-	return sweepPreLookupHook
-}
-
-func (s *Service) isLivePoolTunnel(serverID int64, tunnelID int64) bool {
-	if s == nil || s.pool == nil {
-		return false
-	}
-	if liveTun, err := s.pool.GetTunnel(serverID); err == nil && liveTun != nil && liveTun.ID == tunnelID {
-		return true
-	}
-	if tunByID, err := s.pool.GetTunnelByID(tunnelID); err == nil && tunByID != nil && tunByID.ServerID == serverID {
-		return true
-	}
-	return false
-}
-
-func (s *Service) sweepLeftoverBackendLocked(ctx context.Context, serverID int64, excludedTunnelID int64, providerAbsent models.AbsentServerSet) error {
-	if s.db == nil {
-		return nil
-	}
-
-	// failoverTarget is a surviving ACTIVE pool tunnel (never the deleted
-	// one): reassigning sessions onto the just-deleted row would only move
-	// the orphan. Zero means no healthy target exists — HandleFailover
-	// already hit the same terminal state and logged it.
-	failoverTarget := int64(0)
-	for _, tun := range withoutProviderAbsent(s.pool.GetActiveTunnels(), providerAbsent) {
-		if tun.ID != excludedTunnelID {
-			failoverTarget = tun.ID
-			break
-		}
-	}
-
-	// DB calls run without s.mu held (db methods take their own locks) — the
-	// disabled tunnel cannot re-enter the pool in between: pool mutations
-	// all happen under s.mu, which we re-acquire immediately on return.
-	s.mu.Unlock()
-	defer s.mu.Lock()
-
-	hook := getSweepPreLookupHook()
-	if hook != nil {
-		hook()
-	}
-
-	leftovers, dbErr := s.db.GetBackendTunnelsByServerID(ctx, serverID)
-	if dbErr != nil {
-		log.Printf("[vpn] warning: delete backend %d: DB sweep lookup failed: %v", serverID, dbErr)
-		return fmt.Errorf("failed to query leftover backend tunnels for server %d: %w", serverID, dbErr)
-	}
-	for i := range leftovers {
-		leftover := &leftovers[i]
-		if s.isLivePoolTunnel(serverID, leftover.ID) {
-			log.Printf("[vpn] defensive sweep: skipping leftover row %d matching live pool tunnel for server %d", leftover.ID, serverID)
-			continue
-		}
-
-		if err := EnsureBackendProxyPeerPreservation(ctx, s.db, serverID, leftover.Protocol, leftover.ProtocolParams); err != nil {
-			log.Printf("[vpn] warning: delete backend %d: failed to ensure peer preservation for leftover row %d: %v", serverID, leftover.ID, err)
-			return fmt.Errorf("failed to ensure peer preservation for leftover row %d: %w", leftover.ID, err)
-		}
-		// Reassign connected sessions that lost the failover race onto the
-		// leftover row, marking them draining (issue #29: no orphaned
-		// vpn_sessions row may reference a deleted backend_tunnels row).
-		//
-		// GetActiveVPNSessions returns ONLY status='connected' rows, so the
-		// sweep covers exactly those. Sessions already marked 'draining' are
-		// intentionally NOT swept: draining is a terminal state per issue
-		// #44 — such sessions are winding down and must never be migrated
-		// again, even if their stale backend_tunnels row is deleted here.
-		sessions, sessErr := s.db.GetActiveVPNSessions(ctx)
-		if sessErr != nil {
-			log.Printf("[vpn] warning: delete backend %d: orphan-session sweep lookup failed: %v", serverID, sessErr)
-			return fmt.Errorf("failed to query active vpn sessions during sweep for server %d: %w", serverID, sessErr)
-		}
-		for j := range sessions {
-			if sessions[j].BackendTunnelID != leftover.ID {
-				continue
-			}
-			target := failoverTarget
-			if target == 0 {
-				log.Printf("[vpn] warning: delete backend %d: no healthy backend left to reassign session %s (leftover row %d deleted, session left draining)", serverID, sessions[j].ID, leftover.ID)
-				continue
-			}
-			if err := s.db.UpdateVPNSessionBackendTunnel(ctx, sessions[j].ID, target); err != nil {
-				log.Printf("[vpn] warning: delete backend %d: could not reassign session %s off leftover row %d: %v", serverID, sessions[j].ID, leftover.ID, err)
-				return fmt.Errorf("failed to reassign session %s off leftover row %d: %w", sessions[j].ID, leftover.ID, err)
-			}
-			log.Printf("[vpn] delete backend %d: reassigned session %s off leftover backend_tunnels row %d onto backend %d (draining)", serverID, sessions[j].ID, leftover.ID, target)
-		}
-
-		// Re-verify that leftover.ID has not been adopted or re-enabled by a concurrent
-		// operation before physically deleting the row.
-		if s.isLivePoolTunnel(serverID, leftover.ID) {
-			log.Printf("[vpn] defensive sweep: skipping deletion of row %d matching live pool tunnel for server %d", leftover.ID, serverID)
-			continue
-		}
-		// Same live-authority gate as the primary removal: a leftover row that
-		// a live session or route still references is not dead yet.
-		if err := s.ensureSourceUnreferenced(leftover.ID, serverID); err != nil {
-			return err
-		}
-
-		if err := s.db.DeleteBackendTunnel(ctx, leftover.ID); err != nil {
-			log.Printf("[vpn] warning: delete backend %d: failed to delete leftover backend_tunnels row %d: %v", serverID, leftover.ID, err)
-			return fmt.Errorf("failed to delete leftover backend tunnel row %d: %w", leftover.ID, err)
-		}
-	}
-
-	return nil
 }

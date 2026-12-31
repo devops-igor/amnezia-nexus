@@ -21,9 +21,11 @@ import (
 // request context. poolCommit pins the pool owner; both publish callbacks
 // change memory only and never re-enter an owner.
 type migrationCommitPlan struct {
-	targetID   int64
-	dbCommit   func(ctx context.Context, publish func() error) error
-	poolCommit func(commit func(publish func()) error) (persist func(), err error)
+	targetID       int64
+	targetServerID int64
+	sourceServerID int64
+	dbCommit       func(ctx context.Context, publish func() error) error
+	poolCommit     func(commit func(publish func()) error) (persist func(), err error)
 }
 
 // runMigrationCommit nests session -> pool -> database ownership. Publication
@@ -36,7 +38,7 @@ func (s *Service) runMigrationCommit(ctx context.Context, observed models.VPNSes
 		s.preCommitMigrationHookForTest()
 	}
 	var persist func()
-	err := s.sessionMgr.CommitBackendMigration(observed, plan.targetID, func(publishSession func()) error {
+	err := s.sessionMgr.CommitBackendMigrationOwned(observed, plan.targetID, plan.sourceServerID, plan.targetServerID, func(publishSession func()) error {
 		commit := func(publishCounters func()) error {
 			publish := func() error {
 				if err := s.publishMigrationRoute(observed, plan.targetID); err != nil {
@@ -68,7 +70,9 @@ func (s *Service) runMigrationCommit(ctx context.Context, observed models.VPNSes
 // it pins both destination eligibility and the target's health state version.
 func (s *Service) commitSessionMigration(ctx context.Context, observed models.VPNSession, targetID, expectedVersion int64) error {
 	return s.runMigrationCommit(ctx, observed, migrationCommitPlan{
-		targetID: targetID,
+		targetID:       targetID,
+		sourceServerID: s.tunnelServerID(observed.BackendTunnelID),
+		targetServerID: s.tunnelServerID(targetID),
 		dbCommit: func(ctx context.Context, publish func() error) error {
 			if s.db == nil {
 				return publish()
@@ -102,7 +106,9 @@ func (s *Service) commitObservedSessionMigration(ctx context.Context, observed m
 	writeCtx, cancel := context.WithTimeout(ctx, adminDestinationWriteTimeout)
 	defer cancel()
 	return s.runMigrationCommit(writeCtx, observed, migrationCommitPlan{
-		targetID: destination.ID,
+		targetID:       destination.ID,
+		sourceServerID: s.tunnelServerID(observed.BackendTunnelID),
+		targetServerID: destination.ServerID,
 		dbCommit: func(ctx context.Context, publish func() error) error {
 			if s.db == nil {
 				return publish()

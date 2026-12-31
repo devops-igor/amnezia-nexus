@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/database"
+	"github.com/devops-igor/amnezia-nexus/internal/models"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/session"
 )
 
 // Start launches the complete VPN subsystem.
@@ -57,11 +59,30 @@ func (s *Service) Start(ctx context.Context) error {
 			return fmt.Errorf("failed to invalidate VPN sessions on restart: %w", err)
 		}
 		s.restartInvalidatedSessions.Store(invalidated)
+		// The restart invalidation deleted every ephemeral session row and
+		// zeroed the persisted gauges in one transaction. Only now may an
+		// in-place reset release unresolved-placement records from the old
+		// runtime incarnation; the reset decrements no gauge again.
+		if s.sessionMgr != nil {
+			s.sessionMgr.ResetUnresolvedPlacementsForRestart()
+		}
 		log.Printf("[vpn] restart reconciliation invalidated %d persisted connected session(s); awaiting fresh client handshakes", invalidated)
 	}
 
 	// 1. Sync tunnels from DB
 	if s.pool != nil {
+		// A wholesale pool reload must not adopt a row some leftover sweep has
+		// claimed for destructive removal.
+		s.mu.RLock()
+		claimHeld := s.anySweepClaimHeldLocked()
+		s.mu.RUnlock()
+		if claimHeld {
+			s.mu.Lock()
+			s.running = false
+			s.startedAt = time.Time{}
+			s.mu.Unlock()
+			return fmt.Errorf("%w: a leftover backend sweep is still running", ErrBackendCleanupClaimed)
+		}
 		if err := s.pool.SyncFromDB(ctx); err != nil {
 			s.mu.Lock()
 			s.running = false
@@ -296,13 +317,15 @@ func (s *Service) liveSourceSessions(tunnelID int64) int {
 }
 
 // liveSourceRoutes counts the live forwarder routes still pointing at tunnelID.
-// Caller must not hold the forwarder lock.
+// It reads the structural route inventory, never a diagnostic route sample, so
+// a guard cannot consume or advance the route-pressure baseline. Caller must
+// not hold the forwarder lock.
 func (s *Service) liveSourceRoutes(tunnelID int64) int {
 	if s.forwarder == nil {
 		return 0
 	}
 	count := 0
-	for _, route := range s.forwarder.InspectRoutes() {
+	for _, route := range s.forwarder.StructuralRouteReferences() {
 		if route.BackendTunnelID == tunnelID {
 			count++
 		}
@@ -323,6 +346,41 @@ func (s *Service) ensureSourceUnreferenced(tunnelID, serverID int64) error {
 	}
 	return fmt.Errorf("%w: backend %d (tunnel %d) is still referenced by %d live connected session(s) and %d live route(s) on the source; destructive cleanup refused",
 		database.ErrMigrationCommitUncertain, serverID, tunnelID, sessions, routes)
+}
+
+// joinUnresolvedGaugeCounts joins the fresh durable rows to the pinned
+// unresolved-placement registry and returns the desired gauge count per tunnel
+// plus how many rows/sessions were counted. Every durable row for a marked
+// exact session ID is suppressed (including one on the possible target), and
+// each still-current live marked session is counted ONCE on its live source
+// even when its row is absent or not connected. A retiring record with no live
+// owner counts nothing. B is never added and A is never subtracted as separate
+// compensating operations. The caller holds Service.mu and the manager
+// lifecycle lock.
+func joinUnresolvedGaugeCounts(sessions []models.VPNSession, sessionMgr *session.SessionManager) (map[int64]int, int) {
+	desired := make(map[int64]int)
+	marked := make(map[string]session.UnresolvedPlacement)
+	counted := 0
+	if sessionMgr != nil {
+		live, recs := sessionMgr.GaugeJoinLocked()
+		for _, rec := range recs {
+			marked[rec.SessionID] = rec
+		}
+		for i := range live {
+			if rec, ok := marked[live[i].ID]; ok {
+				desired[rec.SourceTunnelID]++
+				counted++
+			}
+		}
+	}
+	for i := range sessions {
+		if _, isMarked := marked[sessions[i].ID]; isMarked {
+			continue
+		}
+		desired[sessions[i].BackendTunnelID]++
+		counted++
+	}
+	return desired, counted
 }
 
 // reconcileConnectionCounts recomputes the active_connections gauge of every
@@ -382,10 +440,7 @@ func (s *Service) reconcileConnectionCounts(ctx context.Context) {
 		return
 	}
 
-	desired := make(map[int64]int)
-	for i := range sessions {
-		desired[sessions[i].BackendTunnelID]++
-	}
+	desired, counted := joinUnresolvedGaugeCounts(sessions, s.sessionMgr)
 
 	tunnels := s.pool.ListTunnels()
 	tunnelChanges := make(map[int64]int)
@@ -441,7 +496,7 @@ func (s *Service) reconcileConnectionCounts(ctx context.Context) {
 	for _, tun := range tunnels {
 		knownCount += desired[tun.ID]
 	}
-	unknown := len(sessions) - knownCount
+	unknown := counted - knownCount
 	if unknown > 0 {
 		log.Printf("[vpn] warning: %d connected session(s) reference backend tunnels outside the pool; left for existing failover/sweeper logic", unknown)
 	}

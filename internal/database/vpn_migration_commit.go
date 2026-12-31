@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sync"
@@ -149,7 +150,15 @@ func (d *DB) commitConnectedMigrationLocked(ctx context.Context, sessionID strin
 	if err := publish(); err != nil {
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		return errors.Join(err, d.restoreConnectedSessionBackend(restoreCtx, sessionID, targetID, sourceID))
+		if restoreErr := d.restoreConnectedSessionBackend(restoreCtx, sessionID, targetID, sourceID); restoreErr != nil {
+			// A refused publication whose compensation failed can leave the
+			// same durable split: the row may still name the target while
+			// nothing was published. Classify it with the unresolved outcome
+			// so the caller records the placement instead of reporting a clean
+			// refusal.
+			return errors.Join(err, fmt.Errorf("%w: compensate session %s publication failure: %w", ErrMigrationCommitUncertain, sessionID, restoreErr))
+		}
+		return err
 	}
 	return nil
 }
@@ -224,4 +233,69 @@ func (d *DB) restoreConnectedSessionBackend(ctx context.Context, sessionID strin
 		return fmt.Errorf("%w: vpn session %s was not restored to backend %d", ErrSessionStale, sessionID, toID)
 	}
 	return nil
+}
+
+// UnresolvedPlacementState classifies one bounded read-back of an unresolved
+// connected session row.
+type UnresolvedPlacementState int
+
+const (
+	// UnresolvedPlacementSource: the row is still connected on its live source.
+	UnresolvedPlacementSource UnresolvedPlacementState = iota + 1
+	// UnresolvedPlacementRestored: the row was connected on the target and the
+	// conditional reversal moved it back to its source.
+	UnresolvedPlacementRestored
+	// UnresolvedPlacementUnexpected: the row is connected on a backend that is
+	// neither source nor target; ObservedTunnelID names it.
+	UnresolvedPlacementUnexpected
+	// UnresolvedPlacementAbsent: no durable row exists for the session ID.
+	UnresolvedPlacementAbsent
+	// UnresolvedPlacementNotConnected: the row exists but is not connected.
+	UnresolvedPlacementNotConnected
+)
+
+// UnresolvedPlacementObservation is the outcome of settling one unresolved
+// placement. A non-nil error means the durable outcome could not be
+// established (unreadable store or ambiguous reversal); the caller keeps its
+// record.
+type UnresolvedPlacementObservation struct {
+	State            UnresolvedPlacementState
+	ObservedTunnelID int64
+}
+
+// SettleUnresolvedSessionPlacement reads the durable placement of a session
+// whose earlier migration outcome was uncertain and, when the connected row
+// landed on its attempted target, conditionally reverses it to the still-live
+// source under the same writer lock. It never replays the forward move, never
+// inserts and applies no destination eligibility check to the reversal. The
+// caller supplies the shared SQL budget through ctx.
+func (d *DB) SettleUnresolvedSessionPlacement(ctx context.Context, sessionID string, sourceID, targetID int64) (UnresolvedPlacementObservation, error) {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+
+	var backendID int64
+	var status string
+	err := d.sqlDB.QueryRowContext(ctx,
+		`SELECT backend_tunnel_id, status FROM vpn_sessions WHERE id = ?`, sessionID).Scan(&backendID, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return UnresolvedPlacementObservation{State: UnresolvedPlacementAbsent}, nil
+	}
+	if err != nil {
+		return UnresolvedPlacementObservation{}, fmt.Errorf("read back vpn session %s placement: %w", sessionID, err)
+	}
+	if status != "connected" {
+		return UnresolvedPlacementObservation{State: UnresolvedPlacementNotConnected, ObservedTunnelID: backendID}, nil
+	}
+	switch backendID {
+	case sourceID:
+		return UnresolvedPlacementObservation{State: UnresolvedPlacementSource, ObservedTunnelID: backendID}, nil
+	case targetID:
+		if err := d.restoreConnectedSessionBackend(ctx, sessionID, targetID, sourceID); err != nil {
+			return UnresolvedPlacementObservation{State: UnresolvedPlacementUnexpected, ObservedTunnelID: targetID},
+				fmt.Errorf("reverse vpn session %s placement to source %d: %w", sessionID, sourceID, err)
+		}
+		return UnresolvedPlacementObservation{State: UnresolvedPlacementRestored, ObservedTunnelID: sourceID}, nil
+	default:
+		return UnresolvedPlacementObservation{State: UnresolvedPlacementUnexpected, ObservedTunnelID: backendID}, nil
+	}
 }

@@ -76,6 +76,11 @@ func (s *Service) closeAndRetireSession(ctx context.Context, sess *models.VPNSes
 	if s.pool != nil {
 		s.pool.DecrementConnections(sess.BackendTunnelID)
 	}
+	// The old route generation and the gauge count are retired here by their
+	// existing owners. A retirement record survives a failed durable close:
+	// the retiring entry is dropped only once the exact row is proven gone
+	// (RetryDurableCloses) as well.
+	s.noteSessionRetirementCleanup(sess.ID)
 	if closeErr != nil {
 		return retirement, fmt.Errorf("close %s session %s: %w", reason, sess.ID, closeErr)
 	}
@@ -204,6 +209,19 @@ func (s *Service) reapIngressSession(sess *models.VPNSession) {
 		if shouldDecrement {
 			s.pool.DecrementConnections(sess.BackendTunnelID)
 		}
+	}
+	// Phase two of the two-phase timeout retired the old route generation (or
+	// the successor already owns the route) and settled the gauge count
+	// (decremented, or already removed by the watermark). The retiring record
+	// is dropped only once its exact durable row is also proven gone.
+	s.noteSessionRetirementCleanup(sess.ID)
+}
+
+// noteSessionRetirementCleanup reports the completed route/gauge cleanup for
+// one session to the unresolved-placement registry. A nil manager is a no-op.
+func (s *Service) noteSessionRetirementCleanup(sessionID string) {
+	if s.sessionMgr != nil {
+		s.sessionMgr.NoteRetirementCleanup(sessionID, true, true)
 	}
 }
 

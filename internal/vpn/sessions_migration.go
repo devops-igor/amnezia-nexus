@@ -129,6 +129,11 @@ func (s *Service) MigrateSession(ctx context.Context, sessionID string, targetTu
 
 	peerKey := sess.PeerPublicKey
 	oldTunnelID := sess.BackendTunnelID
+	// The final placement boundary refuses any forward move of a session with
+	// an unresolved placement, including the same-target fast path below.
+	if s.sessionMgr.SessionPlacementUnresolved(sessionID) {
+		return fmt.Errorf("%w: session %s placement is unresolved; explicit move refused", database.ErrMigrationCommitUncertain, sessionID)
+	}
 	if oldTunnelID == targetTunnelID {
 		return nil
 	}

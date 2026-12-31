@@ -103,6 +103,11 @@ type SessionManager struct {
 	// succeeds, i.e. when durable absence is verified. Guarded by mu; the
 	// delete itself runs outside it.
 	pendingDurableCloses map[string]owedDurableClose
+	// unresolved holds the session-owned unresolved-placement records
+	// (unresolved_placement.go). It is lazy and keyed by exact session ID; the
+	// record is the single truth for a durable placement that could not be
+	// proven while the live placement never moved. Guarded by mu.
+	unresolved map[string]UnresolvedPlacement
 }
 
 // owedDurableClose is the immutable evidence for one session row whose durable
@@ -237,14 +242,19 @@ func (sm *SessionManager) createSessionLocked(ctx context.Context, userID, peerP
 		sm.activeCount.Add(-1)
 		sm.lifecycleVersion.Add(1)
 		sm.metrics.ReplacementsTotal.Add(1)
+		replacedCloseProven := true
 		if sm.db != nil {
 			// Same teardown primitive as CloseSession: the row must go, or
 			// the gauge reconcile (issue #54/#78) would keep counting it.
 			if err := sm.db.CloseVPNSession(ctx, oldSess.ID); err != nil {
 				sm.metrics.ReplacementDBTeardownErrorsTotal.Add(1)
+				replacedCloseProven = false
 				log.Printf("[endpoint] warning: session replacement teardown for peer %s: failed to close old DB session %s: %v", peerPublicKey, oldSess.ID, err)
 			}
 		}
+		// A replaced session that carried an unresolved record moves that
+		// record into its retiring phase; the successor owns its own state.
+		sm.markUnresolvedRetiringLocked(oldSess.ID, replacedCloseProven)
 		// NOTE: the old session's IPAM allocation is intentionally NOT
 		// released here - the replacement reuses the same peer IP (the
 		// caller re-resolved the allocation just before CreateSession), so
@@ -489,6 +499,11 @@ func (sm *SessionManager) CloseSession(ctx context.Context, sessionID string, st
 			sm.recordDurableCloseOwed(sess.ID, sess.PeerPublicKey, sess.AssignedIP)
 		}
 	}
+	// An unresolved record follows the exact closed session into its retiring
+	// phase. The live event of the route retirement and the gauge settlement
+	// arrive later through NoteRetirementCleanup; a failed durable close keeps
+	// the record until RetryDurableCloses proves the row gone.
+	sm.markUnresolvedRetiringLocked(sess.ID, durableErr == nil)
 	sm.releaseUnpersistedLease(ctx, sess.PeerPublicKey)
 
 	delete(sm.sessionsByID, sessionID)
@@ -576,9 +591,27 @@ func (sm *SessionManager) RetryDurableCloses(ctx context.Context, peerKey string
 		}
 		sm.mu.Lock()
 		delete(sm.pendingDurableCloses, id)
+		sm.finalizeRetiringAfterDurableCloseLocked(id)
 		sm.mu.Unlock()
 	}
 	return failures
+}
+
+// finalizeRetiringAfterDurableCloseLocked completes the retiring record of an
+// exact session ID once its owed durable close is proven gone. Both the owed
+// close map and the registry are keyed by that exact ID, so a different session
+// ID at the same address is never touched. Caller holds sm.mu.
+func (sm *SessionManager) finalizeRetiringAfterDurableCloseLocked(id string) {
+	rec, ok := sm.unresolved[id]
+	if !ok || rec.Phase != UnresolvedPhaseRetiring {
+		return
+	}
+	rec.DurableCloseProven = true
+	sm.unresolved[id] = rec
+	if rec.RouteRetired && rec.GaugeRetired {
+		delete(sm.unresolved, id)
+	}
+	sm.placementVersion.Add(1)
 }
 
 // UpdateSessionBackend safely updates a session's backend tunnel ID and status in memory (issue #289).
@@ -649,6 +682,7 @@ func (sm *SessionManager) CheckTimeouts(ctx context.Context, idleTimeout time.Du
 	for _, sess := range timedOut {
 		sess.TimedOutAt = now
 		sess.Status = "disconnected"
+		closeProven := true
 		if sm.db != nil {
 			if err := sm.db.CloseVPNSession(ctx, sess.ID); err != nil {
 				// The row survives the runtime close: keep it as an owed
@@ -656,8 +690,10 @@ func (sm *SessionManager) CheckTimeouts(ctx context.Context, idleTimeout time.Du
 				// of leaving a connected row for a session that is gone
 				// (issue #408 F408-02B).
 				sm.recordDurableCloseOwed(sess.ID, sess.PeerPublicKey, sess.AssignedIP)
+				closeProven = false
 			}
 		}
+		sm.markUnresolvedRetiringLocked(sess.ID, closeProven)
 		sm.releaseUnpersistedLease(ctx, sess.PeerPublicKey)
 		delete(sm.sessionsByID, sess.ID)
 		delete(sm.sessionsByPeer, sess.PeerPublicKey)

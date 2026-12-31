@@ -288,10 +288,15 @@ type Service struct {
 	updateBackendServerHostErr             error
 	publicKeyUpdateSeams                   publicKeyUpdateSeams
 	deleteBackendErr                       error
-	syncBackendForwarderHook               func() error
-	enableBackendPreAddTunnelHook          func()
-	enableBackendPostAddTunnelHook         func()
-	reaperHook                             func(context.Context, *models.VPNSession)
+	// sweepClaims holds the bounded destructive claim on a server's
+	// registration slot while a leftover sweep reassigns or deletes its exact
+	// orphan row (unresolved_placement.go). Guarded by mu.
+	sweepClaims                    map[int64]sweepClaim
+	sweepClaimSeq                  uint64
+	syncBackendForwarderHook       func() error
+	enableBackendPreAddTunnelHook  func()
+	enableBackendPostAddTunnelHook func()
+	reaperHook                     func(context.Context, *models.VPNSession)
 
 	rollingHistory   *RollingHistory
 	diagRatesMu      sync.Mutex

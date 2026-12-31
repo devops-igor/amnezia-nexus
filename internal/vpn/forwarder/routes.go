@@ -425,6 +425,42 @@ func (f *Forwarder) ActiveRoutesCount() int {
 	return len(f.routesByPeer)
 }
 
+// RouteReference is one active route's structural identity. It is read without
+// capturing pressure windows, so it never advances the route-pressure baseline
+// a status response later observes.
+type RouteReference struct {
+	PeerKey         string
+	SessionID       string
+	AssignedIP      string
+	ConnectionID    string
+	BackendTunnelID int64
+}
+
+// StructuralRouteReferences returns a snapshot of every active route's
+// structural identity. Guards use this pure structural lookup instead of a
+// diagnostic route sample (InspectRoutes captures a pressure window).
+func (f *Forwarder) StructuralRouteReferences() []RouteReference {
+	if f == nil {
+		return nil
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	out := make([]RouteReference, 0, len(f.routesByPeer))
+	for peerKey, route := range f.routesByPeer {
+		if route == nil || route.retired.Load() {
+			continue
+		}
+		out = append(out, RouteReference{
+			PeerKey:         peerKey,
+			SessionID:       route.sessionID,
+			AssignedIP:      route.assignedIP,
+			ConnectionID:    route.connectionID,
+			BackendTunnelID: route.backendTunnelID,
+		})
+	}
+	return out
+}
+
 // RouteInfo holds structural and performance state for an active forwarder route.
 type RouteInfo struct {
 	PeerKey           string          `json:"peer_key"`

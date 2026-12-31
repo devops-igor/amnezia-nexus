@@ -18,8 +18,12 @@ import (
 // current generation after a lifecycle reset. The trackers' reset(gen)
 // lifecycle is unchanged.
 type diagnosticsInputs struct {
-	generation                diagGeneration
-	sessions                  []Session
+	generation diagGeneration
+	sessions   []Session
+	// placementEpoch is the session manager's placement epoch read under the
+	// same manager snapshot as sessions, so a viewer seed binds one cohort to
+	// the epoch that describes unresolved-placement transitions.
+	placementEpoch            uint64
 	tunnels                   []*models.BackendTunnel
 	forwarder                 *forwarder.Forwarder
 	ingressEngine             *IngressEngine
@@ -51,16 +55,20 @@ func (s *Service) diagnosticsInputsLocked() diagnosticsInputs {
 		devices[id] = dev
 	}
 	var sessions []Session
+	var placementEpoch uint64
 	if s.sessionMgr != nil {
-		sessions = s.sessionMgr.ListActiveSessionsSnapshot()
+		var livePlacement uint64
+		sessions, _, livePlacement = s.sessionMgr.ActiveSessionsSnapshotWithPlacement()
+		placementEpoch = livePlacement
 	}
 	var tunnels []*models.BackendTunnel
 	if s.pool != nil {
 		tunnels = s.pool.ListTunnels()
 	}
 	return diagnosticsInputs{
-		generation: s.currentDiagGeneration(),
-		sessions:   sessions, tunnels: tunnels,
+		generation:     s.currentDiagGeneration(),
+		placementEpoch: placementEpoch,
+		sessions:       sessions, tunnels: tunnels,
 		forwarder: s.forwarder, ingressEngine: s.ingressEngine,
 		sessionMgr: s.sessionMgr, pool: s.pool, prober: s.prober, rollingHistory: s.rollingHistory,
 		backendDevices:            devices,

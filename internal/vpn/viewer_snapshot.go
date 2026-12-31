@@ -79,12 +79,13 @@ type ViewerSampleTestControls struct {
 }
 
 type viewerSampleSeed struct {
-	generation diagGeneration
-	running    bool
-	db         *database.DB
-	cfg        *models.VPNConfig
-	startedAt  time.Time
-	inputs     diagnosticsInputs
+	generation     diagGeneration
+	placementEpoch uint64
+	running        bool
+	db             *database.DB
+	cfg            *models.VPNConfig
+	startedAt      time.Time
+	inputs         diagnosticsInputs
 }
 
 type viewerSample struct {
@@ -114,11 +115,12 @@ type viewerSamplePartFlight[T any] struct {
 }
 
 type viewerSampleCreation struct {
-	generation diagGeneration
-	epoch      uint64
-	done       chan struct{}
-	sample     *viewerSample
-	err        error
+	generation     diagGeneration
+	placementEpoch uint64
+	epoch          uint64
+	done           chan struct{}
+	sample         *viewerSample
+	err            error
 }
 
 type viewerSampleCache struct {
@@ -264,6 +266,16 @@ func (s *Service) invalidateViewerSamples() {
 	cache.mu.Unlock()
 }
 
+// viewerPlacementEpoch reads the session placement epoch without taking
+// Service.mu, so viewer cache paths can fence a seed or an already-built half
+// across an unresolved-placement transition from under the cache lock.
+func (s *Service) viewerPlacementEpoch() uint64 {
+	if s == nil || s.sessionMgr == nil {
+		return 0
+	}
+	return s.sessionMgr.PlacementVersion()
+}
+
 // captureViewerSampleSeed snapshots the lifecycle/session inputs shared by the
 // status and sessions parts of one sample. Route pressure is deliberately NOT
 // observed here: InspectRoutes advances the forwarder's per-route recency
@@ -280,11 +292,12 @@ func (s *Service) captureViewerSampleSeed() viewerSampleSeed {
 // diagnostics input snapshot. Requires Service.mu.
 func (s *Service) viewerSampleSeedLocked(inputs diagnosticsInputs) viewerSampleSeed {
 	seed := viewerSampleSeed{
-		generation: inputs.generation,
-		running:    s.running,
-		db:         s.db,
-		startedAt:  s.startedAt,
-		inputs:     inputs,
+		generation:     inputs.generation,
+		placementEpoch: inputs.placementEpoch,
+		running:        s.running,
+		db:             s.db,
+		startedAt:      s.startedAt,
+		inputs:         inputs,
 	}
 	if s.cfg != nil {
 		seed.cfg = &models.VPNConfig{
@@ -332,6 +345,7 @@ func (s *Service) observeViewerStatus(expected *viewerSampleSeed, projection vie
 	inputs := s.diagnosticsInputsLocked()
 	seed := s.viewerSampleSeedLocked(inputs)
 	if expected != nil && (seed.generation != expected.generation ||
+		seed.placementEpoch != expected.placementEpoch ||
 		!sameViewerSessionCohort(expected.inputs.sessions, inputs.sessions)) {
 		return seed, nil, false
 	}
@@ -401,7 +415,8 @@ func (s *Service) replaceStaleViewerSample(stale *viewerSample, seed viewerSampl
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.sample != stale || stale.epoch != cache.epoch ||
-		seed.generation != stale.generation || seed.generation != s.currentDiagGeneration() {
+		seed.generation != stale.generation || seed.generation != s.currentDiagGeneration() ||
+		seed.placementEpoch != s.viewerPlacementEpoch() {
 		return false
 	}
 	now := cache.nowLocked()
@@ -540,17 +555,19 @@ func (s *Service) acquireViewerSample(ctx context.Context) (*viewerSample, error
 	cache := &s.viewerSamples
 	cache.mu.Lock()
 	gen := s.currentDiagGeneration()
-	if sample := cache.validSampleLocked(gen, cache.nowLocked()); sample != nil {
+	placement := s.viewerPlacementEpoch()
+	if sample := cache.validSampleLocked(gen, cache.nowLocked(), placement); sample != nil {
 		cache.mu.Unlock()
 		return sample, nil
 	}
-	creating := cache.pendingCreationLocked(gen)
+	creating := cache.pendingCreationLocked(gen, placement)
 	started := false
 	if creating == nil {
 		creating = &viewerSampleCreation{
-			generation: gen,
-			epoch:      cache.epoch,
-			done:       make(chan struct{}),
+			generation:     gen,
+			placementEpoch: placement,
+			epoch:          cache.epoch,
+			done:           make(chan struct{}),
 		}
 		cache.creating = creating
 		started = true
@@ -565,23 +582,23 @@ func (s *Service) acquireViewerSample(ctx context.Context) (*viewerSample, error
 	return waitViewerSampleCreation(ctx, creating)
 }
 
-func (c *viewerSampleCache) validSampleLocked(gen diagGeneration, now time.Time) *viewerSample {
+func (c *viewerSampleCache) validSampleLocked(gen diagGeneration, now time.Time, placementEpoch uint64) *viewerSample {
 	sample := c.sample
 	if sample == nil {
 		return nil
 	}
-	if sample.generation != gen || sample.epoch != c.epoch || !now.Before(sample.expiresAt) {
+	if sample.generation != gen || sample.epoch != c.epoch || sample.seed.placementEpoch != placementEpoch || !now.Before(sample.expiresAt) {
 		return nil
 	}
 	return sample
 }
 
-func (c *viewerSampleCache) pendingCreationLocked(gen diagGeneration) *viewerSampleCreation {
+func (c *viewerSampleCache) pendingCreationLocked(gen diagGeneration, placementEpoch uint64) *viewerSampleCreation {
 	creating := c.creating
 	if creating == nil {
 		return nil
 	}
-	if creating.generation != gen || creating.epoch != c.epoch {
+	if creating.generation != gen || creating.epoch != c.epoch || creating.placementEpoch != placementEpoch {
 		return nil
 	}
 	return creating
@@ -648,7 +665,9 @@ func (s *Service) publishViewerSample(creating *viewerSampleCreation, seed viewe
 		cache.creating = nil
 	}
 	if creating.epoch != cache.epoch || seed.generation != creating.generation ||
-		seed.generation != s.currentDiagGeneration() {
+		seed.generation != s.currentDiagGeneration() ||
+		creating.placementEpoch != seed.placementEpoch ||
+		seed.placementEpoch != s.viewerPlacementEpoch() {
 		creating.err = errViewerSampleSuperseded
 		return nil, creating.err
 	}
@@ -674,6 +693,7 @@ func (s *Service) viewerSampleCurrent(sample *viewerSample) bool {
 	return cache.sample == sample &&
 		sample.epoch == cache.epoch &&
 		sample.generation == s.currentDiagGeneration() &&
+		sample.seed.placementEpoch == s.viewerPlacementEpoch() &&
 		cache.nowLocked().Before(sample.expiresAt)
 }
 

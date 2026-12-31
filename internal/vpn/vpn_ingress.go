@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/forwarder"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
@@ -206,6 +207,37 @@ func (s *Service) ensureBackendSessionForIngress(ctx context.Context, o ingress.
 		}
 	}
 
+	// A successor is never published over an exact durable close that is still
+	// owed: the predecessor row would stay visible beside the new session.
+	if s.sessionMgr.DurableCloseOwed(o.PeerPublicKey) {
+		return nil, nil, retirement, fmt.Errorf("%w: predecessor session for peer %s still owes its durable close", database.ErrMigrationCommitUncertain, ingress.RedactKey(o.PeerPublicKey))
+	}
+
+	// Replacing an unresolved session retires the old generation through the
+	// same owned-close path before a successor is published: the old durable
+	// row is deleted by exact ID and the old route/gauge count retired by the
+	// current owners. The already-resolved protocol family is preserved.
+	inheritedFamily := ""
+	if live, ok := s.sessionMgr.GetSessionSnapshotByPeer(o.PeerPublicKey); ok && live.UserID == user.ID && live.Status == "connected" &&
+		s.sessionMgr.SessionPlacementUnresolved(live.ID) {
+		oldSnapshot := live
+		if oldTun, tunErr := s.pool.GetTunnelByID(oldSnapshot.BackendTunnelID); tunErr == nil && oldTun != nil {
+			inheritedFamily = models.NormalizeTunnelProtocol(oldTun.Protocol)
+		} else if s.db != nil {
+			if oldTun, dbErr := s.db.GetBackendTunnel(ctx, oldSnapshot.BackendTunnelID); dbErr == nil && oldTun != nil {
+				inheritedFamily = models.NormalizeTunnelProtocol(oldTun.Protocol)
+			}
+		}
+		if inheritedFamily == "" {
+			return nil, nil, retirement, loadbalancer.ErrNoActiveBackends
+		}
+		oldRetirement, closeErr := s.closeAndRetireSession(ctx, &oldSnapshot, "replaced", false)
+		retirement = oldRetirement
+		if closeErr != nil {
+			return nil, nil, retirement, fmt.Errorf("%w: retire unresolved predecessor session %s: %v", database.ErrMigrationCommitUncertain, oldSnapshot.ID, closeErr)
+		}
+	}
+
 	// New admission: select through the existing sticky/LB/capacity
 	// primitives (all under s.mu — issue #86).
 	activeTunnels := s.admissibleIngressCandidatesLocked(providerAbsent)
@@ -214,8 +246,8 @@ func (s *Service) ensureBackendSessionForIngress(ctx context.Context, o ingress.
 	}
 
 	// Resolve protocol family for this peer/session.
-	targetFamily := ""
-	if live, ok := s.sessionMgr.GetSessionSnapshotByPeer(o.PeerPublicKey); ok {
+	targetFamily := inheritedFamily
+	if live, ok := s.sessionMgr.GetSessionSnapshotByPeer(o.PeerPublicKey); ok && targetFamily == "" {
 		if oldTun, err := s.pool.GetTunnelByID(live.BackendTunnelID); err == nil && oldTun != nil {
 			targetFamily = models.NormalizeTunnelProtocol(oldTun.Protocol)
 		} else if s.db != nil {

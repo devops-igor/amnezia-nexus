@@ -125,7 +125,7 @@ func TestActiveTunnelConsumersDisqualifyProviderAbsentBackends(t *testing.T) {
 		"vpn_ingress.go:Service.admissibleIngressCandidatesLocked",
 		"backend_health_disable.go:Service.healthDisableTargets",
 		"backend_lifecycle.go:Service.disableBackendLocked",
-		"backend_lifecycle.go:Service.sweepLeftoverBackendLocked",
+		"backend_sweep.go:Service.sweepLeftoverBackendLocked",
 	}
 	for _, key := range wantConsumers {
 		if !observed[key] {

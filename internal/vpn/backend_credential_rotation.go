@@ -79,8 +79,17 @@ func (s *Service) RotateSharedBackendCredential(
 	defer unlock()
 
 	s.mu.Lock()
+	if s.sweepClaimHeldLocked(server.ID) {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: server %d", ErrBackendCleanupClaimed, server.ID)
+	}
 	current, err := s.pool.GetTunnel(server.ID)
 	if errors.Is(err, tunnel.ErrTunnelNotFound) {
+		// A wholesale reload must not adopt a row a leftover sweep claimed.
+		if s.anySweepClaimHeldLocked() {
+			s.mu.Unlock()
+			return fmt.Errorf("%w: server %d", ErrBackendCleanupClaimed, server.ID)
+		}
 		if err = s.pool.SyncFromDB(ctx); err == nil {
 			current, err = s.pool.GetTunnel(server.ID)
 		}
@@ -183,6 +192,9 @@ func (s *Service) commitBackendRotation(
 	proto string, params json.RawMessage, newID, name string,
 	prepared ...map[string]any,
 ) (error, bool) {
+	if s.sweepClaimHeldLocked(serverID) {
+		return fmt.Errorf("%w: server %d", ErrBackendCleanupClaimed, serverID), false
+	}
 	live, err := s.pool.GetTunnel(serverID)
 	if err != nil || s.isServerDeletedLocked(serverID) || !models.SameTunnelIdentity(live, current) {
 		// An external enable may already have adopted the replacement identity.
