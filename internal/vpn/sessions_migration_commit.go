@@ -15,11 +15,14 @@ import (
 
 // migrationCommitPlan separates the destination-specific durable commit from
 // the shared session-pinned publication chain. dbCommit runs under the pool
-// owner and takes the database writer lock; poolCommit pins the pool owner;
-// both publish callbacks change memory only and never re-enter an owner.
+// owner and takes the database writer lock. It receives the context handed to
+// runMigrationCommit rather than capturing one, so the caller's deadline and
+// cancellation reach the SQL statements and no closure can fall back to a wider
+// request context. poolCommit pins the pool owner; both publish callbacks
+// change memory only and never re-enter an owner.
 type migrationCommitPlan struct {
 	targetID   int64
-	dbCommit   func(publish func() error) error
+	dbCommit   func(ctx context.Context, publish func() error) error
 	poolCommit func(commit func(publish func()) error) (persist func(), err error)
 }
 
@@ -46,7 +49,7 @@ func (s *Service) runMigrationCommit(ctx context.Context, observed models.VPNSes
 				}
 				return nil
 			}
-			return plan.dbCommit(publish)
+			return plan.dbCommit(ctx, publish)
 		}
 		var err error
 		persist, err = plan.poolCommit(commit)
@@ -66,7 +69,7 @@ func (s *Service) runMigrationCommit(ctx context.Context, observed models.VPNSes
 func (s *Service) commitSessionMigration(ctx context.Context, observed models.VPNSession, targetID, expectedVersion int64) error {
 	return s.runMigrationCommit(ctx, observed, migrationCommitPlan{
 		targetID: targetID,
-		dbCommit: func(publish func() error) error {
+		dbCommit: func(ctx context.Context, publish func() error) error {
 			if s.db == nil {
 				return publish()
 			}
@@ -91,14 +94,16 @@ const adminDestinationWriteTimeout = 5 * time.Second
 // accepted destination is decided at commit by the copied pool observation
 // (current member identity/configuration/enrollment, protocol family and
 // eligibility) and the joined durable destination policy, never by the health
-// state version.
+// state version. The derived write budget is handed to runMigrationCommit and
+// threaded into the database commit, so the joined destination read, the
+// source-conditional UPDATE and the compensation path all see it.
 func (s *Service) commitObservedSessionMigration(ctx context.Context, observed models.VPNSession, transfer loadbalancer.FailoverTransfer) error {
 	destination := transfer.Target
 	writeCtx, cancel := context.WithTimeout(ctx, adminDestinationWriteTimeout)
 	defer cancel()
 	return s.runMigrationCommit(writeCtx, observed, migrationCommitPlan{
 		targetID: destination.ID,
-		dbCommit: func(publish func() error) error {
+		dbCommit: func(ctx context.Context, publish func() error) error {
 			if s.db == nil {
 				return publish()
 			}
