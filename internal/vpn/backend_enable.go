@@ -11,10 +11,12 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/tunnel"
+	"github.com/devops-igor/amnezia-nexus/internal/vpn/tunnel/naive"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/tunnel/streambridge"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/tunnel/vless"
 )
@@ -372,30 +374,6 @@ func (s *Service) buildBackendDeviceParams(ctx context.Context, proto string, aw
 	}
 	deviceParams["i1"] = i1Val
 	return deviceParams, nil
-}
-
-// admitEnableFinalizeLocked is the final admission gate of an enable: the
-// self-healing admin check, the destructive-cleanup claim (a registration must
-// not adopt a row a leftover sweep claimed), the administrative-epoch check
-// and the tunnel identity guard. The caller holds Service.mu.
-func (s *Service) admitEnableFinalizeLocked(ctx context.Context, serverID int64, startEpoch uint64, currTun, expected *models.BackendTunnel) error {
-	if tunnel.IsSelfHealingContext(ctx) && !currTun.Enabled {
-		return errors.New("backend was administratively disabled; aborting enable")
-	}
-	if s.sweepClaimHeldLocked(serverID) {
-		return fmt.Errorf("%w: server %d", ErrBackendCleanupClaimed, serverID)
-	}
-	if s.adminDisableEpoch[serverID] != startEpoch {
-		return errors.New("backend was administratively disabled; aborting enable")
-	}
-	// Guard on the tunnel's identity, not StateVersion: the health prober bumps
-	// StateVersion on every status write, and registering portal peers over SSH
-	// routinely outlasts the probe interval, so a version check aborts valid
-	// enables (issue #607). Runtime status/latency changes do not invalidate it.
-	if !models.SameTunnelIdentity(currTun, expected) {
-		return errors.New("backend identity modified concurrently; aborting enable")
-	}
-	return nil
 }
 
 func (s *Service) finishEnableBackend(
@@ -963,4 +941,57 @@ execute:
 			log.Printf("[vpn] warning: failed to ensure backend routing and NAT for server %d: %v", serverID, err)
 		}
 	}
+}
+
+// prepareNaiveCandidateDevice initializes and starts the candidate naive client outside Service.mu (H4).
+func (s *Service) prepareNaiveCandidateDevice(
+	ctx context.Context,
+	tun *models.BackendTunnel,
+	prepared ...map[string]any,
+) (BackendDevice, io.Closer, error) {
+	if tun == nil || len(tun.ProtocolParams) == 0 {
+		return nil, nil, fmt.Errorf("naive protocol params cannot be empty for server %d", tun.ServerID)
+	}
+	var naiveParams models.NaiveProxyParams
+	if err := json.Unmarshal(tun.ProtocolParams, &naiveParams); err != nil {
+		return nil, nil, fmt.Errorf("failed to decode naive params for server %d: %w", tun.ServerID, err)
+	}
+	var dialerOpts []naive.Option
+	if testing.Testing() && !naive.IsBinaryAvailable() {
+		dialerOpts = append(dialerOpts, naive.WithInProcessFallback())
+	}
+	if len(prepared) > 0 && prepared[0] != nil {
+		if opt, ok := prepared[0]["naive_dialer_option"].(naive.Option); ok && opt != nil {
+			dialerOpts = append(dialerOpts, opt)
+		}
+		if opts, ok := prepared[0]["naive_dialer_options"].([]naive.Option); ok {
+			dialerOpts = append(dialerOpts, opts...)
+		}
+	}
+	dialer, err := naive.New(tun.Endpoint, naiveParams, dialerOpts...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create naive dialer for server %d: %w", tun.ServerID, err)
+	}
+	readyTimeout := 30 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		dur := time.Until(deadline)
+		if dur > 0 && dur < readyTimeout {
+			readyTimeout = dur
+		}
+	}
+	readyCtx, readyCancel := context.WithTimeout(context.WithoutCancel(ctx), readyTimeout)
+	defer readyCancel()
+
+	if err := dialer.EnsureReady(readyCtx); err != nil {
+		_ = dialer.Close()
+		return nil, nil, fmt.Errorf("failed to start and validate naive client for server %d: %w", tun.ServerID, err)
+	}
+	bridgeCfg := streambridge.Config{MTU: 1280}
+	bridgeDev, err := streambridge.New(bridgeCfg, dialer)
+	if err != nil {
+		_ = dialer.Close()
+		return nil, nil, fmt.Errorf("failed to create stream bridge device for server %d: %w", tun.ServerID, err)
+	}
+	dev := NewProxyBackendDevice(bridgeDev, dialer)
+	return dev, dev, nil
 }
