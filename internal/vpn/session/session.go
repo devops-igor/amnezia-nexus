@@ -82,6 +82,13 @@ type SessionManager struct {
 	sessionsByID     map[string]*models.VPNSession // sessionID -> session
 	activeCount      atomic.Int64
 	lifecycleVersion atomic.Uint64
+	// placementVersion advances on a durable session placement change that is
+	// NOT a live publication: the ambiguous-migration settlement moving a
+	// connected row back to its source. lifecycleVersion alone cannot fence
+	// that change, because no live session moved; the maintenance gauge
+	// reconciler captures this epoch with lifecycleVersion and rejects a
+	// snapshot spanning either change.
+	placementVersion atomic.Uint64
 	metrics          SessionMetrics
 	replacementHook  ReplacementHook
 	// pendingDurableCloses maps a session row that could not be deleted when
@@ -136,6 +143,14 @@ func (sm *SessionManager) MetricsSnapshot() map[string]int64 {
 // LifecycleVersion returns the monotonically increasing session lifecycle version.
 func (sm *SessionManager) LifecycleVersion() uint64 {
 	return sm.lifecycleVersion.Load()
+}
+
+// PlacementVersion returns the epoch of durable session-placement changes that
+// happened without a live publication (an ambiguous migration commit that
+// settlement restored to its source). It is compared for equality by snapshot
+// consumers, together with LifecycleVersion.
+func (sm *SessionManager) PlacementVersion() uint64 {
+	return sm.placementVersion.Load()
 }
 
 // BumpLifecycleVersion manually increments and returns the session lifecycle version.

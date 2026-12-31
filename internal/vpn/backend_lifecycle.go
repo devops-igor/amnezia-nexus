@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/loadbalancer"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/tunnel"
@@ -146,16 +147,23 @@ func (s *Service) disableBackendLocked(ctx context.Context, serverID int64, prov
 	// provider has deleted is not a failover destination: its "active" status
 	// is only the last health sample, and moving sessions there would strand
 	// them again.
-	s.failoverDisabledBackendLocked(ctx, tunnel, serverID, withoutProviderAbsent(s.pool.GetActiveTunnels(), providerAbsent))
-
-	return nil
+	//
+	// The committed source disable and device detach above stand either way;
+	// the drain outcome is returned so every caller learns that a connected
+	// session's durable placement could not be settled.
+	return s.failoverDisabledBackendLocked(ctx, tunnel, serverID, withoutProviderAbsent(s.pool.GetActiveTunnels(), providerAbsent))
 }
 
 // failoverDisabledBackendLocked runs destination planning and the guarded
 // connected-session commit for a disabled backend. The caller holds Service.mu.
-func (s *Service) failoverDisabledBackendLocked(ctx context.Context, tunnel *models.BackendTunnel, serverID int64, activeTunnels []*models.BackendTunnel) {
+//
+// A connected transfer whose durable outcome is uncertain (settlement could not
+// establish where the row is) is returned as a typed non-success: the source is
+// already disabled and detached, nothing was published, and neither a moved
+// receipt nor clean moved/stranded accounting may be recorded for that attempt.
+func (s *Service) failoverDisabledBackendLocked(ctx context.Context, tunnel *models.BackendTunnel, serverID int64, activeTunnels []*models.BackendTunnel) error {
 	if s.stickyMgr == nil {
-		return
+		return nil
 	}
 	// Connected sessions move only through the guarded migration commit owned
 	// by this service; the sticky planner keeps destination selection, bounded
@@ -164,9 +172,17 @@ func (s *Service) failoverDisabledBackendLocked(ctx context.Context, tunnel *mod
 	// captured beside that live read so the terminal outcome can only count
 	// sessions that actually remained connected on the source.
 	livePeers, sourceCohort := s.liveFailoverStateLocked(tunnel.ID)
+	// The planner keeps only a boolean for an uncertain transfer; keep the
+	// typed error it came from so callers see the actual settlement failure.
+	// HandleFailover invokes the transfer hook synchronously on this goroutine.
+	uncertainErr := error(fmt.Errorf("%w: backend %d drain left connected placement unresolved", database.ErrMigrationCommitUncertain, serverID))
 	hooks := loadbalancer.FailoverHooks{
 		CommitTransfer: func(ctx context.Context, transfer loadbalancer.FailoverTransfer) error {
-			return s.commitAdminFailoverTransfer(ctx, transfer)
+			err := s.commitAdminFailoverTransfer(ctx, transfer)
+			if errors.Is(err, database.ErrMigrationCommitUncertain) {
+				uncertainErr = err
+			}
+			return err
 		},
 		LivePeers: livePeers,
 	}
@@ -191,11 +207,12 @@ func (s *Service) failoverDisabledBackendLocked(ctx context.Context, tunnel *mod
 			// Neither a moved receipt nor a clean stranded refusal is truthful
 			// when a connected migration's durable outcome is unknown.
 			log.Printf("[vpn] failover for backend %d: durable migration outcome uncertain; moved/stranded outcome not recorded", serverID)
-			return
+			return uncertainErr
 		}
 		moved = len(failover.Migrations)
 	}
 	s.notifyFailoverIfAny(tunnel, moved, s.strandedSourceSessionsLocked(tunnel.ID, sourceCohort))
+	return nil
 }
 
 // notifyFailoverIfAny reports only outcomes that moved a committed connected
@@ -805,6 +822,15 @@ func (s *Service) DeleteBackend(ctx context.Context, serverID int64) error {
 		return err
 	}
 
+	// Phase 1.5 — destructive cleanup is gated on the live authority. A clean
+	// drain moved every session off the source; a still-live session or route
+	// on it means placement was not settled (uncertain outcome or a session
+	// that could not move), so removing the registration would strand a live
+	// route. Repeating this delete must not infer safety from SQLite alone.
+	if err := s.ensureSourceUnreferenced(tunnel.ID, serverID); err != nil {
+		return err
+	}
+
 	// Phase 2 — removal: drops the pool entries and the persisted
 	// backend_tunnels row.
 	if err := s.pool.RemoveTunnel(ctx, serverID); err != nil {
@@ -932,6 +958,11 @@ func (s *Service) sweepLeftoverBackendLocked(ctx context.Context, serverID int64
 		if s.isLivePoolTunnel(serverID, leftover.ID) {
 			log.Printf("[vpn] defensive sweep: skipping deletion of row %d matching live pool tunnel for server %d", leftover.ID, serverID)
 			continue
+		}
+		// Same live-authority gate as the primary removal: a leftover row that
+		// a live session or route still references is not dead yet.
+		if err := s.ensureSourceUnreferenced(leftover.ID, serverID); err != nil {
+			return err
 		}
 
 		if err := s.db.DeleteBackendTunnel(ctx, leftover.ID); err != nil {

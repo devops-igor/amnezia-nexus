@@ -28,8 +28,12 @@ func settleRowOnTarget(t *testing.T, f *moveFixture) {
 func TestConnectedMigrationSettlementResolution(t *testing.T) {
 	t.Run("row_still_connected_on_source_is_clean_refusal", func(t *testing.T) {
 		f := newMoveFixture(t)
-		if err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID); err != nil {
+		restored, err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID)
+		if err != nil {
 			t.Fatalf("source row settlement = %v, want clean refusal", err)
+		}
+		if restored {
+			t.Fatal("source row settlement reported a restoration for a row that never moved")
 		}
 		if got := f.session(t); got.BackendTunnelID != f.sourceID || got.Status != "connected" {
 			t.Fatalf("source row settlement changed row: %+v", got)
@@ -39,8 +43,12 @@ func TestConnectedMigrationSettlementResolution(t *testing.T) {
 	t.Run("landed_target_row_is_conditionally_restored", func(t *testing.T) {
 		f := newMoveFixture(t)
 		settleRowOnTarget(t, f)
-		if err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID); err != nil {
+		restored, err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID)
+		if err != nil {
 			t.Fatalf("landed target settlement = %v, want restored clean refusal", err)
+		}
+		if !restored {
+			t.Fatal("landed target settlement did not report the durable restoration")
 		}
 		if got := f.session(t); got.BackendTunnelID != f.sourceID || got.Status != "connected" {
 			t.Fatalf("landed target settlement row = %+v, want connected source %d", got, f.sourceID)
@@ -52,8 +60,8 @@ func TestConnectedMigrationSettlementResolution(t *testing.T) {
 		settleRowOnTarget(t, f)
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := f.db.settleAmbiguousSessionMove(canceled, f.sessionID, f.sourceID, f.targetID); err != nil {
-			t.Fatalf("settlement under canceled request context = %v, want fresh bounded context", err)
+		if restored, err := f.db.settleAmbiguousSessionMove(canceled, f.sessionID, f.sourceID, f.targetID); err != nil || !restored {
+			t.Fatalf("settlement under canceled request context = restored=%t err=%v, want fresh bounded context restoration", restored, err)
 		}
 		if got := f.session(t); got.BackendTunnelID != f.sourceID || got.Status != "connected" {
 			t.Fatalf("settlement under canceled request context left row %+v, want source %d", got, f.sourceID)
@@ -66,9 +74,8 @@ func TestConnectedMigrationSettlementResolution(t *testing.T) {
 		readErr := errors.New("fixture settlement read failed")
 		SetMigrationSettleFailureForTest(readErr, nil)
 		t.Cleanup(func() { SetMigrationSettleFailureForTest(nil, nil) })
-		err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID)
-		if !errors.Is(err, readErr) || !strings.Contains(err.Error(), "read back") {
-			t.Fatalf("settlement error = %v, want read-back failure %v", err, readErr)
+		if restored, err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID); !errors.Is(err, readErr) || !strings.Contains(err.Error(), "read back") || restored {
+			t.Fatalf("settlement error = %v restored=%t, want read-back failure %v", err, restored, readErr)
 		}
 		if got := f.session(t); got.BackendTunnelID != f.targetID || got.Status != "connected" {
 			t.Fatalf("unresolved read-back changed row: %+v", got)
@@ -81,9 +88,8 @@ func TestConnectedMigrationSettlementResolution(t *testing.T) {
 		restoreErr := errors.New("fixture settlement restore failed")
 		SetMigrationSettleFailureForTest(nil, restoreErr)
 		t.Cleanup(func() { SetMigrationSettleFailureForTest(nil, nil) })
-		err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID)
-		if !errors.Is(err, restoreErr) || !strings.Contains(err.Error(), "restore") {
-			t.Fatalf("settlement error = %v, want restore failure %v", err, restoreErr)
+		if restored, err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID); !errors.Is(err, restoreErr) || !strings.Contains(err.Error(), "restore") || restored {
+			t.Fatalf("settlement error = %v restored=%t, want restore failure %v", err, restored, restoreErr)
 		}
 		if got := f.session(t); got.BackendTunnelID != f.targetID || got.Status != "connected" {
 			t.Fatalf("unresolved restore changed row: %+v", got)
@@ -93,8 +99,7 @@ func TestConnectedMigrationSettlementResolution(t *testing.T) {
 	t.Run("non_connected_row_is_inconclusive", func(t *testing.T) {
 		f := newMoveFixture(t)
 		execSQL(t, f, "UPDATE vpn_sessions SET status = 'disconnected' WHERE id = ?", f.sessionID)
-		err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID)
-		if err == nil || !strings.Contains(err.Error(), "expected connected") {
+		if _, err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID); err == nil || !strings.Contains(err.Error(), "expected connected") {
 			t.Fatalf("settlement error = %v, want non-connected status refusal", err)
 		}
 	})
@@ -109,8 +114,7 @@ func TestConnectedMigrationSettlementResolution(t *testing.T) {
 			t.Fatalf("create unexpected third tunnel: %v", err)
 		}
 		execSQL(t, f, "UPDATE vpn_sessions SET backend_tunnel_id = ? WHERE id = ?", otherID, f.sessionID)
-		err = f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID)
-		if err == nil || !strings.Contains(err.Error(), "unexpected backend") {
+		if _, err := f.db.settleAmbiguousSessionMove(t.Context(), f.sessionID, f.sourceID, f.targetID); err == nil || !strings.Contains(err.Error(), "unexpected backend") {
 			t.Fatalf("settlement error = %v, want unexpected-backend refusal", err)
 		}
 	})

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"time"
+
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 )
 
 // Start launches the complete VPN subsystem.
@@ -257,6 +259,72 @@ func (s *Service) isLifecycleMutated(versionBefore uint64) bool {
 	return s.sessionMgr != nil && s.sessionMgr.LifecycleVersion() != versionBefore
 }
 
+// reconcileSnapshotStale reports whether the snapshot the reconciler read can no
+// longer be applied. Two changes invalidate it: the live session lifecycle moved
+// (lifecycleVersion), and durable session placement was restored to a source
+// after an ambiguous migration commit that published nothing
+// (placementVersion). The restore advances no lifecycle version, so the second
+// epoch is what makes a queued read of the transient target get discarded.
+// The caller holds Service.mu and the session lifecycle lock.
+func (s *Service) reconcileSnapshotStale(stage string, versionBefore, placementBefore uint64) bool {
+	if s.isLifecycleMutated(versionBefore) {
+		log.Printf("[vpn] warning: connection gauge reconciliation skipped: session lifecycle mutated during %s (version %d -> %d)",
+			stage, versionBefore, s.sessionMgr.LifecycleVersion())
+		return true
+	}
+	if s.sessionMgr != nil && s.sessionMgr.PlacementVersion() != placementBefore {
+		log.Printf("[vpn] warning: connection gauge reconciliation skipped: durable session placement was restored during %s (epoch %d -> %d)",
+			stage, placementBefore, s.sessionMgr.PlacementVersion())
+		return true
+	}
+	return false
+}
+
+// liveSourceSessions counts the live connected sessions still placed on
+// tunnelID. Caller must not hold the session manager lock.
+func (s *Service) liveSourceSessions(tunnelID int64) int {
+	if s.sessionMgr == nil {
+		return 0
+	}
+	count := 0
+	for _, live := range s.sessionMgr.ListActiveSessionsSnapshot() {
+		if live.BackendTunnelID == tunnelID && live.Status == "connected" {
+			count++
+		}
+	}
+	return count
+}
+
+// liveSourceRoutes counts the live forwarder routes still pointing at tunnelID.
+// Caller must not hold the forwarder lock.
+func (s *Service) liveSourceRoutes(tunnelID int64) int {
+	if s.forwarder == nil {
+		return 0
+	}
+	count := 0
+	for _, route := range s.forwarder.InspectRoutes() {
+		if route.BackendTunnelID == tunnelID {
+			count++
+		}
+	}
+	return count
+}
+
+// ensureSourceUnreferenced refuses destructive cleanup of tunnelID while a live
+// connected session or a live forwarder route still references it. It reads the
+// live authorities, not vpn_sessions: an unresolved uncertain drain leaves the
+// durable row on the target while the live session and its route remain on the
+// source, so SQLite listing no session on the source proves nothing. The
+// refusal is the same typed non-success as the uncertain drain.
+func (s *Service) ensureSourceUnreferenced(tunnelID, serverID int64) error {
+	sessions, routes := s.liveSourceSessions(tunnelID), s.liveSourceRoutes(tunnelID)
+	if sessions == 0 && routes == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: backend %d (tunnel %d) is still referenced by %d live connected session(s) and %d live route(s) on the source; destructive cleanup refused",
+		database.ErrMigrationCommitUncertain, serverID, tunnelID, sessions, routes)
+}
+
 // reconcileConnectionCounts recomputes the active_connections gauge of every
 // tunnel in the pool from the authoritative vpn_sessions table (issue #54).
 // The gauge is a LIVE count of status='connected' sessions per backend
@@ -273,9 +341,10 @@ func (s *Service) reconcileConnectionCounts(ctx context.Context) {
 		return
 	}
 
-	var versionBefore uint64
+	var versionBefore, placementBefore uint64
 	if s.sessionMgr != nil {
 		versionBefore = s.sessionMgr.LifecycleVersion()
+		placementBefore = s.sessionMgr.PlacementVersion()
 	}
 
 	sessions, err := s.db.GetActiveVPNSessions(ctx)
@@ -301,9 +370,7 @@ func (s *Service) reconcileConnectionCounts(ctx context.Context) {
 		defer s.sessionMgr.UnlockLifecycle()
 	}
 
-	if s.isLifecycleMutated(versionBefore) {
-		log.Printf("[vpn] warning: connection gauge reconciliation skipped: session lifecycle mutated during DB snapshot (version %d -> %d)",
-			versionBefore, s.sessionMgr.LifecycleVersion())
+	if s.reconcileSnapshotStale("DB snapshot", versionBefore, placementBefore) {
 		return
 	}
 
@@ -311,9 +378,7 @@ func (s *Service) reconcileConnectionCounts(ctx context.Context) {
 		s.reconcilePreApplyHook()
 	}
 
-	if s.isLifecycleMutated(versionBefore) {
-		log.Printf("[vpn] warning: connection gauge reconciliation skipped: session lifecycle mutated during pre-apply hook (version %d -> %d)",
-			versionBefore, s.sessionMgr.LifecycleVersion())
+	if s.reconcileSnapshotStale("pre-apply hook", versionBefore, placementBefore) {
 		return
 	}
 
@@ -339,9 +404,7 @@ func (s *Service) reconcileConnectionCounts(ctx context.Context) {
 		s.reconcilePreCommitHook()
 	}
 
-	if s.isLifecycleMutated(versionBefore) {
-		log.Printf("[vpn] warning: connection gauge reconciliation aborted: session lifecycle mutated before commit (version %d -> %d)",
-			versionBefore, s.sessionMgr.LifecycleVersion())
+	if s.reconcileSnapshotStale("pre-commit hook", versionBefore, placementBefore) {
 		return
 	}
 

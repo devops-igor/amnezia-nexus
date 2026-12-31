@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/forwarder"
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/ingress"
@@ -582,9 +583,18 @@ func TestEnsureBackendSessionForIngress_DeletedSourceDoesNotFallbackToAWG(t *tes
 		t.Fatal(err)
 	}
 
-	// Delete the Naive backend server
-	if err := svc.DeleteBackend(ctx, naiveSrv); err != nil {
-		t.Fatalf("DeleteBackend failed: %v", err)
+	// Delete the Naive backend server. The live connected session on it cannot
+	// move to the surviving AWG tunnel (different protocol family), and the
+	// guarded delete now refuses to remove a source that a live session and
+	// route still reference. This fixture therefore stages the older drift
+	// state directly - registration removed while the runtime session and its
+	// route survive - which is exactly what the readmission guard defends
+	// against.
+	if err := svc.DeleteBackend(ctx, naiveSrv); !errors.Is(err, database.ErrMigrationCommitUncertain) {
+		t.Fatalf("DeleteBackend with a live connected session on the source = %v, want ErrMigrationCommitUncertain", err)
+	}
+	if err := svc.pool.RemoveTunnel(ctx, naiveSrv); err != nil {
+		t.Fatalf("stage removed naive registration for the drift fixture: %v", err)
 	}
 
 	// Readmission of same peer with live session on deleted source must fail closed (Finding R4),

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/devops-igor/amnezia-nexus/internal/database"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
 )
 
@@ -16,6 +17,13 @@ var ErrSessionStale = errors.New("vpn session changed before backend migration")
 // durable placement. commit calls publish only after acceptance; publish changes
 // memory only and must run synchronously, at most once. The lock order is session
 // then pool then database; commit must not re-enter the session manager.
+//
+// An error wrapping database.ErrMigrationCommitRestored means the durable row was
+// moved back to its source after an ambiguous commit that published nothing.
+// The lifecycle version deliberately stays put (no live placement moved), and
+// placementVersion advances here, still inside the session lock, so a snapshot
+// observer that captured the earlier epoch rejects its read instead of applying
+// the transient placement the restore undid.
 func (sm *SessionManager) CommitBackendMigration(expected models.VPNSession, targetID int64, commit func(publish func()) error) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -28,9 +36,13 @@ func (sm *SessionManager) CommitBackendMigration(expected models.VPNSession, tar
 		live.BackendTunnelID != expected.BackendTunnelID || live.Status != expected.Status {
 		return fmt.Errorf("%w: session %s", ErrSessionStale, expected.ID)
 	}
-	return commit(func() {
+	err := commit(func() {
 		live.BackendTunnelID = targetID
 		live.Status = "connected"
 		sm.lifecycleVersion.Add(1)
 	})
+	if errors.Is(err, database.ErrMigrationCommitRestored) {
+		sm.placementVersion.Add(1)
+	}
+	return err
 }

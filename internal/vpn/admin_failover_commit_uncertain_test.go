@@ -152,8 +152,11 @@ func TestAdminFailoverNativeCommitSettlementFailureIsUncertain(t *testing.T) {
 			f.svc.SetPreCommitMigrationHookForTest(nil)
 			registerSQLiteCommitHook(t, f.svc, nil)
 			database.SetMigrationSettleFailureForTest(nil, nil)
-			if disableErr != nil {
-				t.Fatalf("DisableBackend(%d): %v", f.sourceSrv, disableErr)
+			if !errors.Is(disableErr, database.ErrMigrationCommitUncertain) {
+				t.Fatalf("DisableBackend(%d) = %v, want the uncertain drain error propagated", f.sourceSrv, disableErr)
+			}
+			if !strings.Contains(disableErr.Error(), settleErr.Error()) {
+				t.Fatalf("DisableBackend(%d) error = %v, want the settlement cause %q", f.sourceSrv, disableErr, settleErr)
 			}
 			probe.assertStaged(t, ctx.Err())
 

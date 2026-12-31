@@ -21,6 +21,16 @@ var ErrSessionStale = errors.New("vpn session no longer matches the migration so
 // not record a moved receipt or clean moved/stranded accounting from it.
 var ErrMigrationCommitUncertain = errors.New("vpn session migration commit outcome is uncertain")
 
+// ErrMigrationCommitRestored reports that the ambiguous connected migration
+// UPDATE had already committed onto the target and the bounded settlement
+// conditionally moved the connected row back to its source before returning the
+// original error as a clean refusal. Nothing was published: the live session,
+// route, affinity and gauges never moved. Because this path changes durable
+// placement without advancing the session lifecycle version, it is reported
+// separately so a snapshot consumer (the gauge reconciler) can reject a read
+// that may have observed the transient target.
+var ErrMigrationCommitRestored = errors.New("vpn session migration commit was restored to its source after an ambiguous outcome")
+
 // migrationCommitSettleTimeout bounds the independent read-back and the
 // conditional restoration that settle an ambiguous connected-migration UPDATE
 // result. The settlement context is derived with context.WithoutCancel, so the
@@ -119,12 +129,19 @@ func (d *DB) CommitVPNSessionMigrationObserved(ctx context.Context, sessionID st
 // did not land and the original error is returned unchanged. If the read-back or
 // restoration fails or observes any other row state, ErrMigrationCommitUncertain
 // is returned instead: the caller must not record a moved receipt or clean
-// moved/stranded accounting. The forward UPDATE is never retried.
+// moved/stranded accounting. The forward UPDATE is never retried. A successful
+// restoration additionally wraps the returned refusal with
+// ErrMigrationCommitRestored, so a snapshot consumer can tell that durable
+// placement changed even though the live lifecycle version did not.
 func (d *DB) commitConnectedMigrationLocked(ctx context.Context, sessionID string, sourceID, targetID int64, publish func() error) error {
 	if err := d.moveConnectedSessionBackend(ctx, sessionID, sourceID, targetID); err != nil {
 		if !errors.Is(err, ErrSessionStale) {
-			if settleErr := d.settleAmbiguousSessionMove(ctx, sessionID, sourceID, targetID); settleErr != nil {
+			restored, settleErr := d.settleAmbiguousSessionMove(ctx, sessionID, sourceID, targetID)
+			if settleErr != nil {
 				return fmt.Errorf("%w: %w (settle: %w)", ErrMigrationCommitUncertain, err, settleErr)
+			}
+			if restored {
+				return fmt.Errorf("%w: %w", err, ErrMigrationCommitRestored)
 			}
 		}
 		return err
@@ -140,38 +157,40 @@ func (d *DB) commitConnectedMigrationLocked(ctx context.Context, sessionID strin
 // settleAmbiguousSessionMove resolves the durable outcome of a connected
 // migration UPDATE whose driver result is ambiguous. It runs under the caller's
 // writeMu with an independent bounded context and never replays the forward
-// UPDATE. A nil return means the operation settled as an ordinary clean refusal
-// with the row connected on sourceID; any non-nil return means the durable
+// UPDATE. A nil error means the operation settled as an ordinary clean refusal
+// with the row connected on sourceID; restored reports whether the row had
+// already landed on targetID and was conditionally moved back (durable
+// placement changed without publication). Any non-nil error means the durable
 // outcome could not be established.
-func (d *DB) settleAmbiguousSessionMove(ctx context.Context, sessionID string, sourceID, targetID int64) error {
+func (d *DB) settleAmbiguousSessionMove(ctx context.Context, sessionID string, sourceID, targetID int64) (restored bool, err error) {
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), migrationCommitSettleTimeout)
 	defer cancel()
 
 	if err := migrationSettleFailure(false); err != nil {
-		return fmt.Errorf("read back vpn session %s placement: %w", sessionID, err)
+		return false, fmt.Errorf("read back vpn session %s placement: %w", sessionID, err)
 	}
 	var backendID int64
 	var status string
-	err := d.sqlDB.QueryRowContext(settleCtx,
+	err = d.sqlDB.QueryRowContext(settleCtx,
 		`SELECT backend_tunnel_id, status FROM vpn_sessions WHERE id = ?`, sessionID).Scan(&backendID, &status)
 	if err != nil {
-		return fmt.Errorf("read back vpn session %s placement: %w", sessionID, err)
+		return false, fmt.Errorf("read back vpn session %s placement: %w", sessionID, err)
 	}
 	switch {
 	case status != "connected":
-		return fmt.Errorf("vpn session %s read back with status %q, expected connected", sessionID, status)
+		return false, fmt.Errorf("vpn session %s read back with status %q, expected connected", sessionID, status)
 	case backendID == sourceID:
-		return nil
+		return false, nil
 	case backendID == targetID:
 		if err := migrationSettleFailure(true); err != nil {
-			return fmt.Errorf("restore vpn session %s to source %d: %w", sessionID, sourceID, err)
+			return false, fmt.Errorf("restore vpn session %s to source %d: %w", sessionID, sourceID, err)
 		}
 		if err := d.restoreConnectedSessionBackend(settleCtx, sessionID, targetID, sourceID); err != nil {
-			return fmt.Errorf("restore vpn session %s to source %d: %w", sessionID, sourceID, err)
+			return false, fmt.Errorf("restore vpn session %s to source %d: %w", sessionID, sourceID, err)
 		}
-		return nil
+		return true, nil
 	default:
-		return fmt.Errorf("vpn session %s read back connected on unexpected backend %d", sessionID, backendID)
+		return false, fmt.Errorf("vpn session %s read back connected on unexpected backend %d", sessionID, backendID)
 	}
 }
 
