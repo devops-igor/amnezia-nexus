@@ -214,34 +214,71 @@ func TestProblemRoutesKeepPressureWithinOneSamplingWindow(t *testing.T) {
 	}
 }
 
-// TestRoutePressureWindowLifecycle unit-tests the window itself, including the
-// counter-DECREASED case a route generation replacement produces.
+// TestRoutePressureWindowLifecycle unit-tests the window itself: priming, the
+// 200ms floor, an accepted delta, rejection of a lower vector within one
+// epoch, and the two legitimate resets — a replaced route object (fresh
+// window) and a new forwarder generation (primes fresh without touching the
+// lifetime counters or the capture token).
 func TestRoutePressureWindowLifecycle(t *testing.T) {
 	base := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
-	var w routePressureWindow
+	p := newPressureProbe()
 
 	// First sample primes and reports zero.
-	if got := w.sample(base, 5, 3, 2); got != (pressureSnapshot{}) {
+	if got := p.observe(t, base, 5, 3, 2, false); got != (pressureSnapshot{}) {
 		t.Fatalf("the first sample must prime and report zero, got %+v", got)
 	}
 	// Inside the floor the previous delta is returned unchanged.
-	if got := w.sample(base.Add(routePressureSampleInterval/10), 9, 9, 9); got != (pressureSnapshot{}) {
+	if got := p.observe(t, base.Add(routePressureSampleInterval/10), 9, 9, 9, false); got != (pressureSnapshot{}) {
 		t.Fatalf("a sample inside the floor must return the previous delta, got %+v", got)
 	}
 	// Past the floor, the increase is reported.
-	got := w.sample(base.Add(routePressureSampleInterval*2), 9, 3, 2)
+	got := p.observe(t, base.Add(routePressureSampleInterval*2), 9, 3, 2, false)
 	if got.QueueFullDropsRecent != 4 || got.WriteErrorsRecent != 0 || got.WriteStallsRecent != 0 {
 		t.Fatalf("expected a 4 drop delta and no other, got %+v", got)
 	}
-	// A counter that decreased contributes no new loss this window.
-	got = w.sample(base.Add(routePressureSampleInterval*3), 1, 3, 0)
-	if got.QueueFullDropsRecent != 0 || got.WriteStallsRecent != 0 {
-		t.Fatalf("a decreased counter must contribute zero, got %+v", got)
+	// A LOWER vector inside the same route generation and epoch is rejected:
+	// the whole observation is refused, nothing is rebased or replaced with a
+	// per-field max, and the previous accepted window is what readers see.
+	got = p.observe(t, base.Add(routePressureSampleInterval*3), 1, 3, 0, false)
+	if got.QueueFullDropsRecent != 4 || got.WriteStallsRecent != 0 {
+		t.Fatalf("a lower vector must not manufacture a new window, got %+v", got)
 	}
-	// And the window keeps tracking afterwards.
-	got = w.sample(base.Add(routePressureSampleInterval*4), 3, 3, 0)
-	if got.QueueFullDropsRecent != 2 {
-		t.Fatalf("expected 2 recent drops, got %d", got.QueueFullDropsRecent)
+	if p.w.lastDrops != 9 || p.w.lastStalls != 2 {
+		t.Fatalf("a lower vector must not rebase the accepted baseline: %d/%d", p.w.lastDrops, p.w.lastStalls)
+	}
+	// Once the counters move forward again the window keeps tracking from the
+	// unchanged baseline (9 -> 12 over the floor interval since the anchor).
+	got = p.observe(t, base.Add(routePressureSampleInterval*4), 12, 3, 2, false)
+	if got.QueueFullDropsRecent != 3 {
+		t.Fatalf("expected 3 recent drops from the preserved baseline, got %d", got.QueueFullDropsRecent)
+	}
+
+	// A legitimate reset is a replaced route object: the successor has its own
+	// unprimed window, so its first observation primes fresh (zero recent) and
+	// old history never enters it.
+	successor := newPressureProbe()
+	if first := successor.observe(t, base.Add(routePressureSampleInterval*5), 2, 1, 1, false); first != (pressureSnapshot{}) {
+		t.Fatalf("replacement route must prime fresh with zero recent, got %+v", first)
+	}
+
+	// A new forwarder generation on the SAME route object primes the ledger
+	// fresh (zero recent) while the route's lifetime counters and the forwarder
+	// capture token continue untouched.
+	gen := Generation(1)
+	raw := rawRouteObservation{
+		route:          p.route,
+		epoch:          gen,
+		captureSeq:     p.seq + 1,
+		capturedAt:     base.Add(routePressureSampleInterval * 6),
+		queueFullDrops: 12,
+		writes:         DeviceWriteTelemetry{Errors: 3, Stalls: 2},
+	}
+	snap, _, stale, ok := p.w.applyLocked(raw, false)
+	if stale || !ok || snap != (pressureSnapshot{}) {
+		t.Fatalf("generation change must prime fresh: stale=%v ok=%v snap=%+v", stale, ok, snap)
+	}
+	if p.w.epoch != gen || p.w.lastAppliedCapture != raw.captureSeq || p.w.lastDrops != 12 {
+		t.Fatalf("generation prime state = epoch %d capture %d drops %d", p.w.epoch, p.w.lastAppliedCapture, p.w.lastDrops)
 	}
 }
 

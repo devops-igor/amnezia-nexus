@@ -439,118 +439,177 @@ type RouteInfo struct {
 	LastTrafficAgeSec int64           `json:"last_traffic_age_sec"`
 	Traffic           TrafficSnapshot `json:"traffic"`
 	HasPressure       bool            `json:"has_pressure"`
+
+	// PressureSampleSeq is the reported sample window; PressureElapsedSec is its
+	// length (the projected replay span on the status observation). Not serialized.
+	PressureSampleSeq  uint64  `json:"-"`
+	PressureElapsedSec float64 `json:"-"`
 }
 
-// InspectRoutes returns a point-in-time inventory of all currently registered routes.
+// InspectRoutes returns the current route inventory's latest pressure window.
 func (f *Forwarder) InspectRoutes() []RouteInfo {
-	type rawRoute struct {
-		peerKey          string
-		assignedIP       string
-		sessionID        string
-		connectionID     string
-		backendTunnelID  int64
-		route            *sessionRoute
-		writes           DeviceWriteTelemetry
-		latencies        routeLatencyReservoir
-		occupancy        int
-		capacity         int
-		highWater        int
-		queueFullDrops   uint64
-		hasReturnPath    bool
-		returnPathClosed bool
-		createdAt        time.Time
-	}
+	return f.inspectRoutes(false)
+}
 
+// InspectRoutesForStatus projects retained replay windows for the protected
+// admin status observation; InspectRoutes keeps legacy single-window semantics.
+func (f *Forwarder) InspectRoutesForStatus() []RouteInfo {
+	return f.inspectRoutes(true)
+}
+
+// captureTimeLocked reads the monotonic observation clock. Caller holds
+// writeMetricsMu, so capture tokens and capture times share one order and
+// capturedAt never moves backwards.
+func (f *Forwarder) captureTimeLocked() time.Time {
+	now := f.nowTime()
+	if now.Before(f.captureClock) {
+		now = f.captureClock
+	}
+	f.captureClock = now
+	return now
+}
+
+// captureRouteLocked copies one route's raw observation row. Caller holds
+// f.mu (read or write), aggregateQueueMu and writeMetricsMu, in that order.
+// It is the single raw-row copier for the bulk capture, the single-peer
+// capture and the bounded stale-row recapture.
+//
+// capturedAt is read inside this acquisition adjacent to the one atomic
+// per-route drop load. The atomic load is the counter observation: these locks
+// serialize observers and freeze completed write telemetry; they do not
+// freeze packet drops and capturedAt is not a packet-event timestamp.
+func (f *Forwarder) captureRouteLocked(peerKey string, route *sessionRoute, epoch Generation, seq uint64) rawRouteObservation {
+	observedAt := f.captureTimeLocked()
+	drops := route.queueFullDrops.Load()
+	obs := rawRouteObservation{
+		route:           route,
+		epoch:           epoch,
+		captureSeq:      seq,
+		capturedAt:      observedAt,
+		peerKey:         peerKey,
+		assignedIP:      route.assignedIP,
+		sessionID:       route.sessionID,
+		connectionID:    route.connectionID,
+		backendTunnelID: route.backendTunnelID,
+		writes:          route.writeMetrics,
+		latencies:       route.writeLatencies,
+		occupancy:       len(route.clientQueue),
+		capacity:        cap(route.clientQueue),
+		highWater:       int(route.queueHighWater.Load()), // #nosec G115 -- bounded by channel capacity.
+		queueFullDrops:  drops,
+		hasReturnPath:   route.returnPath != nil,
+		createdAt:       route.createdAt,
+	}
+	if started, ok := f.writesInFlight[route]; ok {
+		obs.inFlight = true
+		obs.oldestInFlight = time.Since(started)
+	}
+	if obs.hasReturnPath {
+		obs.returnPathClosed = route.returnPath.Closed()
+	}
+	return obs
+}
+
+// captureRoutes copies one guarded raw observation of every active route.
+// Membership is read under f.mu.RLock, queue fields under aggregateQueueMu and
+// completed write telemetry under writeMetricsMu; one capture token is minted
+// for the batch under writeMetricsMu.
+func (f *Forwarder) captureRoutes() (epoch Generation, rows []rawRouteObservation) {
 	f.mu.RLock()
 	f.aggregateQueueMu.Lock()
 	f.writeMetricsMu.Lock()
-
-	raw := make([]rawRoute, 0, len(f.routesByPeer))
+	f.routeCaptureSeq++
+	seq := f.routeCaptureSeq
+	epoch = f.currentGeneration()
+	rows = make([]rawRouteObservation, 0, len(f.routesByPeer))
 	for peerKey, route := range f.routesByPeer {
 		if route == nil {
 			continue
 		}
-		writes := route.writeMetrics
-		if started, ok := f.writesInFlight[route]; ok {
-			writes.InFlight = 1
-			writes.OldestInFlight = time.Since(started)
-			if writes.OldestInFlight >= DeviceWriteStallThreshold {
-				writes.Stalls++
-			}
-		}
-		hasReturnPath := route.returnPath != nil
-		returnPathClosed := hasReturnPath && route.returnPath.Closed()
-		raw = append(raw, rawRoute{
-			peerKey:          peerKey,
-			assignedIP:       route.assignedIP,
-			sessionID:        route.sessionID,
-			connectionID:     route.connectionID,
-			backendTunnelID:  route.backendTunnelID,
-			route:            route,
-			writes:           writes,
-			latencies:        route.writeLatencies,
-			occupancy:        len(route.clientQueue),
-			capacity:         cap(route.clientQueue),
-			highWater:        int(route.queueHighWater.Load()), // #nosec G115 -- bounded by channel capacity.
-			queueFullDrops:   route.queueFullDrops.Load(),
-			hasReturnPath:    hasReturnPath,
-			returnPathClosed: returnPathClosed,
-			createdAt:        route.createdAt,
-		})
+		rows = append(rows, f.captureRouteLocked(peerKey, route, epoch, seq))
 	}
-
 	f.writeMetricsMu.Unlock()
 	f.aggregateQueueMu.Unlock()
 	f.mu.RUnlock()
+	return epoch, rows
+}
 
-	now := time.Now()
+// capturePeerRoute copies one guarded raw observation of the peer's current
+// route, or reports false when the peer has no active route.
+func (f *Forwarder) capturePeerRoute(peerKey string) (rawRouteObservation, bool) {
+	f.mu.RLock()
+	f.aggregateQueueMu.Lock()
+	f.writeMetricsMu.Lock()
+	route, ok := f.routesByPeer[peerKey]
+	var obs rawRouteObservation
+	if ok && route != nil {
+		f.routeCaptureSeq++
+		obs = f.captureRouteLocked(peerKey, route, f.currentGeneration(), f.routeCaptureSeq)
+	}
+	f.writeMetricsMu.Unlock()
+	f.aggregateQueueMu.Unlock()
+	f.mu.RUnlock()
+	if !ok || route == nil {
+		return rawRouteObservation{}, false
+	}
+	return obs, true
+}
+
+// inspectRoutes orders every captured row through one route-local apply and
+// renders the result from the resolved observation. A route that retires
+// before resolution is omitted; if the forwarder generation moves during the
+// batch the whole batch is discarded rather than mixing epochs.
+func (f *Forwarder) inspectRoutes(projectReplay bool) []RouteInfo {
+	epoch, raw := f.captureRoutes()
 	routes := make([]RouteInfo, 0, len(raw))
 	for _, item := range raw {
-		p95 := item.latencies.p95()
-		recent := item.route.pressure.sample(now, item.queueFullDrops, item.writes.Errors, item.writes.Stalls)
-		stats := RouteQueueStats{
-			Occupancy:            item.occupancy,
-			Capacity:             item.capacity,
-			HighWater:            item.highWater,
-			QueueFullDrops:       item.queueFullDrops,
-			WriteCount:           item.writes.Count,
-			WriteErrors:          item.writes.Errors,
-			WriteStalls:          item.writes.Stalls,
-			WritesInFlight:       item.writes.InFlight,
-			OldestWriteMS:        item.writes.OldestInFlight.Milliseconds(),
-			MaxWriteDurationMS:   item.writes.MaxDuration.Milliseconds(),
-			P95WriteMS:           p95.Milliseconds(),
-			P95WriteSamples:      item.latencies.count,
-			QueueFullDropsRecent: recent.QueueFullDropsRecent,
-			QueueFullDropRatePPS: recent.DropRatePPS,
-			WriteErrorsRecent:    recent.WriteErrorsRecent,
-			WriteStallsRecent:    recent.WriteStallsRecent,
+		observed, ok := f.observeRoute(item, projectReplay)
+		if !ok {
+			if f.currentGeneration() != epoch {
+				return nil
+			}
+			continue
 		}
-
-		// HasPressure means DEGRADED NOW, not "degraded at some point since
-		// this route was created" (issue #424 round 6, finding 3).
-		hasPressure := (stats.Capacity > 0 && routeUtilization(stats) >= thresholds.RoutePressureUtilization()) ||
-			stats.OldestWriteMS >= 100 ||
-			stats.QueueFullDropsRecent > 0 ||
-			stats.WriteErrorsRecent > 0 ||
-			stats.WriteStallsRecent > 0
-
-		routes = append(routes, RouteInfo{
-			PeerKey:           item.peerKey,
-			AssignedIP:        item.assignedIP,
-			SessionID:         item.sessionID,
-			ConnectionID:      item.connectionID,
-			BackendTunnelID:   item.backendTunnelID,
-			HasReturnPath:     item.hasReturnPath,
-			ReturnPathClosed:  item.returnPathClosed,
-			Stats:             stats,
-			SessionAgeSec:     int64(now.Sub(item.createdAt) / time.Second),
-			LastTrafficAgeSec: item.route.traffic.lastTrafficAge(now),
-			Traffic:           item.route.traffic.snapshot(now),
-			HasPressure:       hasPressure,
-		})
+		routes = append(routes, routeInfoFromObservation(observed))
+	}
+	if f.currentGeneration() != epoch {
+		return nil
 	}
 	return routes
+}
+
+// routeInfoFromObservation renders one resolved observation: the stats, the
+// pressure decision and the traffic/age fields all come from that same row.
+func routeInfoFromObservation(observed observedRoute) RouteInfo {
+	row := observed.raw
+	stats := row.queueStats(observed.pressure, row.latencies.p95())
+	stats.QueueFullDropRatePPS = observed.pressure.DropRatePPS
+	return RouteInfo{
+		PeerKey:            row.peerKey,
+		AssignedIP:         row.assignedIP,
+		SessionID:          row.sessionID,
+		ConnectionID:       row.connectionID,
+		BackendTunnelID:    row.backendTunnelID,
+		HasReturnPath:      row.hasReturnPath,
+		ReturnPathClosed:   row.returnPathClosed,
+		Stats:              stats,
+		SessionAgeSec:      int64(row.capturedAt.Sub(row.createdAt) / time.Second),
+		LastTrafficAgeSec:  row.route.traffic.lastTrafficAge(row.capturedAt),
+		Traffic:            row.route.traffic.snapshot(row.capturedAt),
+		HasPressure:        routeHasPressure(stats),
+		PressureSampleSeq:  observed.seq,
+		PressureElapsedSec: observed.pressure.ElapsedSec,
+	}
+}
+
+// routeHasPressure means DEGRADED NOW, not "degraded at some point since this
+// route was created" (issue #424 round 6, finding 3).
+func routeHasPressure(stats RouteQueueStats) bool {
+	return (stats.Capacity > 0 && routeUtilization(stats) >= thresholds.RoutePressureUtilization()) ||
+		stats.OldestWriteMS >= 100 ||
+		stats.QueueFullDropsRecent > 0 ||
+		stats.WriteErrorsRecent > 0 ||
+		stats.WriteStallsRecent > 0
 }
 
 // ProblemRoutes returns active routes ranked by current/recent pressure.

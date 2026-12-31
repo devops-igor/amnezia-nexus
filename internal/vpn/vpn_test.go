@@ -19,7 +19,7 @@ import (
 	"github.com/devops-igor/amnezia-nexus/internal/vpn/virtualtun"
 )
 
-func setupTestDB(t *testing.T) *database.DB {
+func setupTestDB(t testing.TB) *database.DB {
 	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test_vpn_service.db")
@@ -40,7 +40,7 @@ func setupTestDB(t *testing.T) *database.DB {
 // A generated client profile is refused when nothing resolves an endpoint
 // (issue #354), so no fixture may depend on this host's egress to render one.
 // Tests that exercise detection itself override this stub afterwards.
-func stubPublicEndpointDetection(t *testing.T) {
+func stubPublicEndpointDetection(t testing.TB) {
 	t.Helper()
 	origDetector := externalIPDetector
 	externalIPDetector = func(context.Context) string { return "203.0.113.9" }
@@ -95,7 +95,7 @@ func TestServiceAndBalancerSelection(t *testing.T) {
 	}
 }
 
-func setupTestVPNService(t *testing.T, db *database.DB, cfgMutators ...func(*models.VPNConfig)) (*Service, int64, int64, string, string) {
+func setupTestVPNService(t testing.TB, db *database.DB, cfgMutators ...func(*models.VPNConfig)) (*Service, int64, int64, string, string) {
 	t.Helper()
 	ctx := context.Background()
 

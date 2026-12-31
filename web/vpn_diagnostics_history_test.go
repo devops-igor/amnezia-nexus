@@ -317,11 +317,11 @@ const DETAIL_PANEL_IDS = [
  'vpn-diag-queue-occ', 'vpn-diag-queue-peak',
  'vpn-diag-lat-percentiles',
  'vpn-diag-drops-client', 'vpn-diag-drops-return', 'vpn-diag-drops-total',
- 'vpn-diag-engine-status', 'vpn-diag-peers-status', 'vpn-diag-hs-freshness',
+ 'vpn-diag-peers-status', 'vpn-diag-hs-freshness',
  'vpn-diag-routing-counts', 'vpn-diag-res-cpu', 'vpn-diag-res-mem', 'vpn-diag-res-fd'
 ];
 
-function assertAllSurfacesCleared(context) {
+function assertAllSurfacesCleared(context, expectedEngineText) {
  assert.strictEqual(document.getElementById('vpn-fwd-status-badge').className, 'badge', context + ': status badge className');
  assert.strictEqual(document.getElementById('vpn-fwd-status-text').textContent, _('vpn_forwarder_unavailable'), context + ': status text');
  assert.strictEqual(document.getElementById('vpn-fwd-headline-summary').textContent, _('vpn_forwarder_unavailable'), context + ': headline');
@@ -333,6 +333,11 @@ function assertAllSurfacesCleared(context) {
   const expected = id === 'vpn-diag-lat-percentiles' ? _('vpn_diag_not_measured') : '-';
   assert.strictEqual(document.getElementById(id).textContent, expected, context + ': detail elem ' + id);
  }
+ // The listener readout is independent of the forwarder gate: the engine row
+ // keeps the listener classification and virtual TUN unavailability instead of
+ // collapsing to a dash.
+ assert.strictEqual(document.getElementById('vpn-diag-engine-status').textContent, expectedEngineText,
+  context + ': engine row listener classification');
 
  const routBadge = document.getElementById('vpn-diag-routing-badge');
  assert.strictEqual(routBadge.className, 'badge', context + ': routing badge className');
@@ -357,19 +362,21 @@ function assertAllSurfacesCleared(context) {
  }
 }
 
-assertAllSurfacesCleared('immediately after forwarder_available: false');
+const UNAVAILABLE_ENGINE = 'amneziawg-go (' + _('vpn_diag_peer_sync_unavailable') + ') \u2022 VirtualTUN: ' + _('vpn_diag_loss_unavailable');
+const LEGACY_STOPPED_ENGINE = 'amneziawg-go (' + _('vpn_diag_state_stopped') + ') \u2022 VirtualTUN: ' + _('vpn_diag_loss_unavailable');
+assertAllSurfacesCleared('immediately after forwarder_available: false', LEGACY_STOPPED_ENGINE);
 
 // The cleared state must be terminal: toggling the route filter or switching
 // history windows without a new poll must NOT resurrect stale available diagnostics.
 vpnToggleShowAllRoutes(); // Toggle 1: show all routes
-assertAllSurfacesCleared('after route toggle 1');
+assertAllSurfacesCleared('after route toggle 1', LEGACY_STOPPED_ENGINE);
 
 vpnToggleShowAllRoutes(); // Toggle 2: show problem routes only
-assertAllSurfacesCleared('after route toggle 2');
+assertAllSurfacesCleared('after route toggle 2', LEGACY_STOPPED_ENGINE);
 
 for (const w of ['1h', '6h', '24h', '15m']) {
  vpnSetHistoryWindow(w);
- assertAllSurfacesCleared('after switching history window to ' + w);
+ assertAllSurfacesCleared('after switching history window to ' + w, LEGACY_STOPPED_ENGINE);
 }
 
 // Deliver a fresh available response and verify live data returns cleanly.
@@ -409,16 +416,16 @@ for (const id of SERIES_CHARTS) assert(document.getElementById(id).children.leng
 // Sequence 2: Polling error response (null status) must also invalidate cache
 // and not resurrect on local toggles.
 vpnRenderForwarderHealth(null);
-assertAllSurfacesCleared('after null polling failure');
+assertAllSurfacesCleared('after null polling failure', UNAVAILABLE_ENGINE);
 
 vpnToggleShowAllRoutes();
-assertAllSurfacesCleared('after null route toggle 1');
+assertAllSurfacesCleared('after null route toggle 1', UNAVAILABLE_ENGINE);
 vpnToggleShowAllRoutes();
-assertAllSurfacesCleared('after null route toggle 2');
+assertAllSurfacesCleared('after null route toggle 2', UNAVAILABLE_ENGINE);
 vpnSetHistoryWindow('1h');
-assertAllSurfacesCleared('after null window 1h');
+assertAllSurfacesCleared('after null window 1h', UNAVAILABLE_ENGINE);
 vpnSetHistoryWindow('15m');
-assertAllSurfacesCleared('after null window 15m');
+assertAllSurfacesCleared('after null window 15m', UNAVAILABLE_ENGINE);
 
 // Recovery from null status when live poll succeeds
 vpnRenderForwarderHealth(freshAvailableStatus);

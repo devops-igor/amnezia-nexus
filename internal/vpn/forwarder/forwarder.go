@@ -173,12 +173,24 @@ type Forwarder struct {
 	// queue -> client device leg, e.g. "no transport keys for peer", used to
 	// vanish silently). CAS-based on a monotonic deadline, same pattern as
 	// the endpoint listener's rejectLogUntil; safe under concurrent pumps.
-	writeErrLogUntil   atomic.Int64
-	writeMetricsMu     sync.Mutex
-	writeMetrics       DeviceWriteTelemetry
-	writeHistogram     writeDurationHistogram
-	writeLatencies     latencyReservoir
-	writesInFlight     map[*sessionRoute]time.Time
+	writeErrLogUntil atomic.Int64
+	writeMetricsMu   sync.Mutex
+	writeMetrics     DeviceWriteTelemetry
+	writeHistogram   writeDurationHistogram
+	writeLatencies   latencyReservoir
+	writesInFlight   map[*sessionRoute]time.Time
+	// routeCaptureSeq orders raw route observations. It advances under
+	// writeMetricsMu while the raw capture guards are held: one token per
+	// guarded batch, never reset on the same forwarder object. Tokens order
+	// observations; routePressureWindow.seq still counts accepted samples.
+	routeCaptureSeq uint64
+	// captureClock is the last observation time read inside a capture, so
+	// per-row capturedAt never moves backwards on the same forwarder.
+	captureClock time.Time
+	// observeHook is a test-only seam at the route observation handoff: after
+	// the guarded raw row is copied and released, before it is applied to the
+	// route's pressure ledger. nil in production.
+	observeHook        atomic.Pointer[func(peerKey string, captureSeq uint64)]
 	rateTracker        *RateTracker
 	historyRateTracker *RateTracker
 	// genEpoch is the forwarder's generation counter (issue #429 review
@@ -206,6 +218,9 @@ type Forwarder struct {
 	// sessionRoute.sessionID, never inferred from this counter.
 	peerRegs    map[string]uint64 // peerKey -> registrations seen
 	stopTimeout time.Duration
+	// clockFn is nil in production (time.Now); tests install one logical clock
+	// shared with the viewer sample cache.
+	clockFn func() time.Time
 
 	// Policy-based routing and direct egress:
 	pbrEnabled    atomic.Bool

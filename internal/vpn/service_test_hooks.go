@@ -286,6 +286,18 @@ func (s *Service) DestinationClassifierForTest() forwarder.DestinationClassifier
 	return s.forwarder.DestinationClassifier()
 }
 
+// SetForwarderForTest installs a forwarder on the service for tests outside
+// this package that need a real route inventory and route-pressure observation.
+// Test-only.
+func (s *Service) SetForwarderForTest(f *forwarder.Forwarder) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.forwarder = f
+	s.mu.Unlock()
+}
+
 // SetPolicySyncerForTest registers a policy syncer as the service's live policy
 // runtime, so handlers exercising the sync endpoint can drive the
 // already-running branch without a real fetch. It is test-only and exists because
@@ -339,4 +351,15 @@ func (s *Service) PortalHostDetectionInFlightForTest() bool {
 	s.publicIP.mu.Lock()
 	defer s.publicIP.mu.Unlock()
 	return s.publicIP.inflight != nil
+}
+
+// SetPortalHostDetectorForTest swaps the public-IP detector seam and returns a
+// restore function, so a test in another package can hold the optional public
+// address discovery at a known point. Test-only.
+func SetPortalHostDetectorForTest(fn func(context.Context) string) func() {
+	previous := externalIPDetector
+	externalIPDetector = fn
+	return func() {
+		externalIPDetector = previous
+	}
 }

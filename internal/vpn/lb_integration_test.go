@@ -16,7 +16,7 @@ import (
 // tunnels, and ActiveConnections assertions read through Pool.GetTunnel
 // (which returns the live in-pool tunnel object).
 
-func lbTunnel(t *testing.T, svc *Service, db *database.DB, serverID int64, iface, pub, priv, endpoint string) *models.BackendTunnel {
+func lbTunnel(t testing.TB, svc *Service, db *database.DB, serverID int64, iface, pub, priv, endpoint string) *models.BackendTunnel {
 	t.Helper()
 	// The pool persists tunnels to the DB with a FK on servers(id); the
 	// BackendTunnel row's ServerID must reference an existing server row.
