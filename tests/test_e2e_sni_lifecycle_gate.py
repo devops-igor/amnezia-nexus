@@ -26,6 +26,24 @@ import pytest
 
 from tests.e2e.connections_payload import awg_clients_from_payload
 from tests.e2e.status_labels import normalize_status_label
+from tests.e2e_server_status_process_controls import (  # noqa: F401 — wired by this offline gate
+    test_card_c_awg_connections_consumer_accepts_healthy_empty_and_filled,
+    test_card_c_awg_connections_consumer_hides_json_exception_marker,
+    test_card_c_awg_connections_consumer_rejects_http_error_without_echo,
+    test_card_c_awg_connections_consumer_rejects_malformed_without_echo,
+    test_card_c_failure_reports_keep_markers_out_of_terminal_and_junit,
+    test_card_c_final_check_requires_a_measured_host,
+    test_card_c_final_check_requires_owned_container_readback,
+    test_card_c_final_check_rejects_unknown_and_unrestored_protocols,
+    test_card_c_host_absence_present_and_absent_controls,
+    test_card_c_host_absence_refuses_indeterminate_sudo,
+    test_card_c_host_probe_requires_an_attributable_verdict,
+    test_card_c_restore_accepts_only_measured_already_running,
+    test_card_c_restore_falls_back_and_reports_docker_start_failure,
+    test_card_c_restore_rejects_missing_and_unmeasured_container,
+    test_card_c_restore_starts_through_the_panel_and_reads_back,
+    test_card_c_suite_uses_the_shared_awg_connection_consumer,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "run_e2e_lifecycle.sh"

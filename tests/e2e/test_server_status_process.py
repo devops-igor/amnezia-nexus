@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -22,26 +21,19 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import pytest
 from playwright.sync_api import Locator, Page, Response, expect
 
-from tests.e2e import protocol_fixtures, provisioning
+from tests.e2e import protocol_fixtures, provisioning, server_status_support as support
 from tests.e2e.api import api_post
 from tests.e2e.prerequisites import require
-from tests.e2e.protocol_state import ABSENT, RUNNING, STOPPED, UNKNOWN, protocol_state
+from tests.e2e.protocol_state import RUNNING, STOPPED, UNKNOWN, protocol_state
 from tests.e2e.status_labels import normalize_status_label
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRANSLATIONS_DIR = REPO_ROOT / "web" / "translations"
 TELEMETRY_JS = REPO_ROOT / "web" / "static" / "js" / "server_telemetry.js"
 
-# Container protocols whose deployed container name matches
-# models.ContainerNameForProtocol; telemt is a host CLI, not a container.
-CONTAINER_NAMES = {"naive": "amnezia-caddy", "vless": "amnezia-xray"}
-CONTAINER_PROTOCOLS = ("naive", "vless")
-# Absence is looked for container protocols first: their witness is one container.
-ABSENT_SEARCH_ORDER = ("vless", "naive", "telemt", "awg")
-TELEMT_CLI = protocol_fixtures.TELEMT_CLI_PATH
-
-CHECK_TIMEOUT_MS = 120_000
-TOGGLE_TIMEOUT_MS = 120_000
+TELEMT_CLI = support.TELEMT_CLI
+CHECK_TIMEOUT_MS = support.CHECK_TIMEOUT_MS
+TOGGLE_TIMEOUT_MS = support.TOGGLE_TIMEOUT_MS
 INSTALL_TIMEOUT_MS = 300_000
 TOAST_TIMEOUT_MS = 5_000
 POLL_TIMEOUT_SECONDS = 120.0
@@ -83,57 +75,15 @@ def _expect_true(condition: object, message: str) -> None:
         raise AssertionError(message)
 
 
-# ── Host commands ────────────────────────────────────────────────────
-
-
-def _sudo(argv: List[str]) -> subprocess.CompletedProcess:
-    """Run one host command through passwordless sudo, keeping its bytes."""
-    return subprocess.run(["sudo", "-n", *argv], capture_output=True, timeout=60)
-
-
-def _docker_names() -> Set[str]:
-    """Return every container name Docker reports on the host."""
-    proc = _sudo(["docker", "ps", "-a", "--format", "{{.Names}}"])
-    assert proc.returncode == 0, f"docker ps -a exited {proc.returncode}"
-    lines = proc.stdout.decode("utf-8", "replace").splitlines()
-    return {line.strip() for line in lines if line.strip()}
-
-
-def _container_facts(name: str) -> Dict[str, Any]:
-    """Return the running flag, start timestamp and restart count of one container."""
-    fmt = "{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}"
-    proc = _sudo(["docker", "inspect", "--format", fmt, name])
-    assert proc.returncode == 0, f"docker inspect {name} exited {proc.returncode}"
-    running, started_at, restarts = proc.stdout.decode("utf-8", "replace").strip().split("|")
-    return {"running": running == "true", "started_at": started_at, "restart_count": int(restarts)}
-
-
-def _require_absent_on_host(proto: str) -> str:
-    """Prove on the host that the protocol the check called absent really is."""
-    names = _docker_names()
-    if proto == "telemt":
-        assert "telemt" not in names, "a telemt container exists although /check said absent"
-        assert (
-            _sudo(["test", "-e", TELEMT_CLI]).returncode != 0
-        ), f"{TELEMT_CLI} exists although /check reported telemt absent"
-        return "no telemt container and no CLI binary"
-    name = CONTAINER_NAMES[proto]
-    assert name not in names, f"container {name} exists although /check said {proto} absent"
-    return f"no {name} container"
-
-
 # ── API and page helpers ─────────────────────────────────────────────
 
 
-def _api_check(page: Page, base_url: str, csrf_token: str, server_id: int) -> Dict[str, Any]:
-    """Run one fresh server check through the API and return its body."""
-    url = base_url.rstrip("/") + f"/api/servers/{server_id}/check"
-    result = api_post(page, url, {}, csrf_token, timeout=CHECK_TIMEOUT_MS)
-    require(
-        result.get("status") == 200 and isinstance(result.get("body"), dict),
-        f"POST /api/servers/{server_id}/check answered {result.get('status')}",
-    )
-    return result["body"]
+def _response_json(response: Response, what: str) -> Any:
+    """Return a response body as JSON, failing with a closed message."""
+    try:
+        return response.json()
+    except Exception:
+        raise AssertionError(f"{what} response body is not JSON") from None
 
 
 def _check_match(server_id: int) -> Callable[[Response], bool]:
@@ -175,9 +125,11 @@ def _click_check(page: Page, server_id: int) -> Dict[str, Any]:
     with page.expect_response(_check_match(server_id), timeout=CHECK_TIMEOUT_MS) as info:
         page.click("#checkBtn")
     response = info.value
-    assert response.status == 200, f"check answered {response.status}"
-    body = response.json()
+    assert response.status == 200, f"check answered status={support.closed_status(response.status)}"
+    body = _response_json(response, "check")
     _wait_check_idle(page)
+    if not isinstance(body, dict):
+        raise AssertionError("check response is not a JSON object")
     return body
 
 
@@ -289,31 +241,37 @@ def _assert_unknown_card(page: Page, proto: str, labels: Dict[str, str]) -> None
 
 def _assert_running_state(protocols: Any, proto: str) -> None:
     """Assert one check response reports the protocol running."""
+    state = protocol_state(protocols, proto)
+    summary = support.closed_protocol_fields(protocols, proto)
     entry = protocols.get(proto) if isinstance(protocols, dict) else None
-    assert protocol_state(protocols, proto) == RUNNING, f"{proto} reports {entry!r}"
+    assert state == RUNNING, f"{proto} reports state={state} fields=({summary})"
     assert (
         isinstance(entry, dict) and entry.get("container_running") is True
-    ), f"{proto} reports {entry!r}"
+    ), f"{proto} reports state={state} fields=({summary})"
 
 
 def _assert_stopped_state(protocols: Any, proto: str) -> None:
     """Assert one check response reports a stopped container, not an absent one."""
     entry = protocols.get(proto) if isinstance(protocols, dict) else None
     entry = entry if isinstance(entry, dict) else {}
-    assert protocol_state(protocols, proto) == STOPPED, f"after Stop {proto} reports {entry!r}"
-    assert entry.get("container_state") == "stopped", f"after Stop: {entry!r}"
-    assert entry.get("container_running") is False, f"after Stop: {entry!r}"
+    state = protocol_state(protocols, proto)
+    summary = support.closed_protocol_fields(protocols, proto)
+    assert state == STOPPED, f"after Stop {proto} reports state={state} fields=({summary})"
+    assert entry.get("container_state") == "stopped", f"after Stop {proto} fields=({summary})"
+    assert entry.get("container_running") is False, f"after Stop {proto} fields=({summary})"
 
 
 def _assert_unknown_state(protocols: Any, proto: str) -> None:
     """Assert one check response marks the protocol unmeasured and carries no value."""
     entry = protocols.get(proto) if isinstance(protocols, dict) else None
-    assert isinstance(entry, dict), f"{proto} entry after the fault: {entry!r}"
-    assert entry.get("status_unknown") is True, f"the unanswerable {proto} probe: {entry!r}"
+    state = protocol_state(protocols, proto)
+    summary = support.closed_protocol_fields(protocols, proto)
+    assert isinstance(entry, dict), f"{proto} entry after the fault: fields=({summary})"
     assert (
-        "container_running" not in entry
-    ), f"the unanswerable {proto} probe still claims a running value: {entry!r}"
-    assert protocol_state(protocols, proto) == UNKNOWN
+        entry.get("status_unknown") is True
+    ), f"the unanswerable {proto} probe: state={state} fields=({summary})"
+    assert "container_running" not in entry, f"the unanswerable {proto} probe still claims a value"
+    assert state == UNKNOWN
 
 
 # ── Protocol and container steps ──────────────────────────────────────
@@ -328,18 +286,18 @@ def _install_protocol(
     result = api_post(page, url, payload, csrf_token, timeout=INSTALL_TIMEOUT_MS)
     require(
         result.get("status") == 200,
-        f"panel {proto} install answered {result.get('status')}: {result.get('body')!r}",
+        f"panel {proto} install answered status={support.closed_status(result.get('status'))}",
     )
     deadline = time.monotonic() + POLL_TIMEOUT_SECONDS
     state = UNKNOWN
     while True:
         state = protocol_state(
-            _api_check(page, base_url, csrf_token, server_id).get("protocols"), proto
+            support.api_check(page, base_url, csrf_token, server_id).get("protocols"), proto
         )
         if state == RUNNING or time.monotonic() >= deadline:
             break
         time.sleep(POLL_INTERVAL_SECONDS)
-    require(state == RUNNING, f"{proto} did not reach running after install (state {state!r})")
+    require(state == RUNNING, f"{proto} did not reach running after install (state={state})")
 
 
 def _resolve_container_protocol(
@@ -350,24 +308,24 @@ def _resolve_container_protocol(
     The protocol must be one whose mapped container name is the container the
     host really has, proved by Docker rather than assumed.
     """
-    protocols = _api_check(page, base_url, csrf_token, server_id).get("protocols")
-    names = _docker_names()
-    for proto in CONTAINER_PROTOCOLS:
-        name = CONTAINER_NAMES[proto]
+    protocols = support.api_check(page, base_url, csrf_token, server_id).get("protocols")
+    names = support.docker_names()
+    for proto in support.CONTAINER_PROTOCOLS:
+        name = support.CONTAINER_NAMES[proto]
         if protocol_state(protocols, proto) == RUNNING and name in names:
             require(
-                _container_facts(name)["running"],
+                support.container_facts(name)["running"],
                 f"container {name} is not running although /check says {proto} running",
             )
             return proto, False
-    proto = CONTAINER_PROTOCOLS[0]
-    name = CONTAINER_NAMES[proto]
+    proto = support.CONTAINER_PROTOCOLS[0]
+    name = support.CONTAINER_NAMES[proto]
     installed = False
     if name not in names:
         _install_protocol(page, base_url, csrf_token, server_id, proto)
         installed = True
-    require(name in _docker_names(), f"no container named {name} after the {proto} install")
-    if not _container_facts(name)["running"]:
+    require(name in support.docker_names(), f"no container named {name} after the {proto} install")
+    if not support.container_facts(name)["running"]:
         # An existing stopped container is recovered through the panel's own
         # Start path, so the Stop step below always begins from a running host.
         result = api_post(
@@ -377,8 +335,11 @@ def _resolve_container_protocol(
             csrf_token,
             timeout=TOGGLE_TIMEOUT_MS,
         )
-        require(result.get("status") == 200, f"the panel could not start {name}: {result!r}")
-    require(_container_facts(name)["running"], f"container {name} is not running")
+        require(
+            result.get("status") == 200,
+            f"the panel could not start {name}: status={support.closed_status(result.get('status'))}",
+        )
+    require(support.container_facts(name)["running"], f"container {name} is not running")
     return proto, installed
 
 
@@ -402,13 +363,20 @@ def _click_container_control(
     # the one the panel's own action produced.
     with page.expect_response(_check_match(server_id), timeout=CHECK_TIMEOUT_MS) as check_info:
         pass
-    check_body = check_info.value.json()
+    check_body = _response_json(check_info.value, "container toggle check")
     _wait_check_idle(page)
     return response, payload, check_body
 
 
-def _load_awg_connections(page: Page, server_id: int) -> List[Dict[str, Any]]:
-    """Click the answering protocol's Connections action and assert it loads rows."""
+def _load_awg_connections(
+    page: Page, server_id: int, owned_connection: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Click the answering protocol's Connections action and assert its settled UI.
+
+    An explicit empty or null listing is the healthy empty state; when the
+    suite asserts row-bearing evidence it names the disposable AWG connection
+    it owns, so the row proves a known answering peer rather than any count.
+    """
     _clear_toasts(page)
     button = _button(page, "awg", "actions", "selectProtocolForConns('awg')")
     expect(button).to_have_count(1)
@@ -420,9 +388,14 @@ def _load_awg_connections(page: Page, server_id: int) -> List[Dict[str, Any]]:
     with page.expect_response(matcher, timeout=CHECK_TIMEOUT_MS) as info:
         button.click()
     response = info.value
-    assert response.status == 200, f"AWG connections answered {response.status}"
-    clients = response.json().get("clients")
-    assert isinstance(clients, list), f"AWG connections payload: {response.json()!r}"
+    clients = support.awg_connections_from_response(response)
+    if owned_connection is not None:
+        listed = [c for c in clients if isinstance(c, dict) and c.get("name") == owned_connection]
+        if len(listed) != 1:
+            raise AssertionError(
+                f"owned AWG connection {owned_connection} was listed {len(listed)} time(s) "
+                f"among {len(clients)} response entries"
+            )
     assert page.eval_on_selector("#connProtoSelect", "el => el.value") == "awg"
     expect(page.locator("#connectionsSection")).to_be_visible()
     expect(page.locator("#connectionsLoading")).to_be_hidden(timeout=CHECK_TIMEOUT_MS)
@@ -431,45 +404,16 @@ def _load_awg_connections(page: Page, server_id: int) -> List[Dict[str, Any]]:
     )
     if clients:
         expect(page.locator("#connectionsTableContainer")).to_be_visible()
+        if owned_connection is not None:
+            owned_row = page.locator("#connectionsTableBody tr[data-status]").filter(
+                has_text=owned_connection
+            )
+            expect(owned_row).to_have_count(1, timeout=CHECK_TIMEOUT_MS)
     else:
         expect(page.locator("#connectionsEmpty")).to_be_visible()
+        expect(page.locator("#connectionsTableContainer")).to_be_hidden(timeout=CHECK_TIMEOUT_MS)
     assert page.locator(".toast-error").count() == 0
     return clients
-
-
-def _leave_container_running(
-    page: Page, csrf_token: str, server_id: int, container_proto: str
-) -> None:
-    """Start a container this suite stopped, through the panel, then directly if needed."""
-    name = CONTAINER_NAMES[container_proto]
-    if name not in _docker_names() or _container_facts(name)["running"]:
-        return
-    result = api_post(
-        page,
-        f"/api/servers/{server_id}/container/toggle",
-        {"protocol": container_proto, "action": "start"},
-        csrf_token,
-        timeout=TOGGLE_TIMEOUT_MS,
-    )
-    if result.get("status") != 200 or not _container_facts(name)["running"]:
-        _sudo(["docker", "start", name])
-    _expect_true(_container_facts(name)["running"], f"{name} is still stopped after teardown")
-
-
-def _assert_host_quiet(
-    page: Page, base_url: str, csrf_token: str, server_id: int, telemt_ensured: bool
-) -> None:
-    """Assert the host reports no unmeasured protocol and MTProxyL is back up."""
-    protocols = _api_check(page, base_url, csrf_token, server_id).get("protocols") or {}
-    unknown = [
-        proto
-        for proto, entry in protocols.items()
-        if isinstance(entry, dict) and entry.get("status_unknown") is True
-    ]
-    _expect_true(not unknown, f"a protocol still reports unknown after teardown: {unknown}")
-    if telemt_ensured:
-        state = protocol_state(protocols, "telemt")
-        _expect_true(state == RUNNING, f"telemt is {state!r} after teardown")
 
 
 def _teardown(
@@ -480,8 +424,10 @@ def _teardown(
     container_proto: Optional[str],
     telemt_cli_disabled: bool,
     telemt_ensured: bool,
+    owned_user_id: Optional[str],
+    owned_conn_name: Optional[str],
 ) -> List[str]:
-    """Restore the CLI mode and leave no stopped container behind."""
+    """Restore the CLI mode, the owned container and the disposable AWG peer."""
     errors: List[str] = []
 
     def step(what: str, action: Callable[[], Any]) -> None:
@@ -496,7 +442,7 @@ def _teardown(
         step(
             "telemt CLI executable",
             lambda: _expect_true(
-                _sudo(["test", "-x", TELEMT_CLI]).returncode == 0,
+                support.host_path_state(TELEMT_CLI, "-x"),
                 f"{TELEMT_CLI} is not executable after teardown",
             ),
         )
@@ -504,12 +450,22 @@ def _teardown(
         proto = container_proto
         step(
             "restart container",
-            lambda: _leave_container_running(page, csrf_token, server_id, proto),
+            lambda: support.leave_container_running(page, csrf_token, server_id, proto),
+        )
+    if owned_user_id is not None and owned_conn_name is not None:
+        user_id, conn_name = owned_user_id, owned_conn_name
+        step(
+            "delete disposable AWG user",
+            lambda: support.delete_disposable_awg_user(
+                page, server_id, csrf_token, user_id, conn_name
+            ),
         )
     if telemt_ensured or container_proto is not None:
         step(
             "final check",
-            lambda: _assert_host_quiet(page, base_url, csrf_token, server_id, telemt_ensured),
+            lambda: support.assert_host_quiet(
+                page, base_url, csrf_token, server_id, telemt_ensured, container_proto
+            ),
         )
     return errors
 
@@ -523,22 +479,23 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
     container_proto: Optional[str] = None
     telemt_disabled = False
     telemt_ensured = False
+    owned_user_id: Optional[str] = None
+    owned_conn_name: Optional[str] = None
     evidence: Dict[str, Any] = {}
 
     _open_server(page, base_url, server_id)
     baseline = _click_check(page, server_id)
-    require(
-        baseline.get("connection") == "ok" and baseline.get("docker_installed") is True,
-        f"server {server_id} check is not a measured host: {baseline!r}",
-    )
-    protocols = baseline.get("protocols") or {}
+    support.require_measured_check(baseline, server_id)
+    protocols = baseline.get("protocols")
+    if not isinstance(protocols, dict):
+        raise AssertionError("server 1 check carries no protocol map")
 
     try:
         # P2-A — a running protocol renders its card, controls and actions.
+        awg_state = protocol_state(protocols, "awg")
         require(
-            protocol_state(protocols, "awg") == RUNNING,
-            f"AWG must be running on the lifecycle host; /check says "
-            f"{protocol_state(protocols, 'awg')!r}",
+            awg_state == RUNNING,
+            f"AWG must be running on the lifecycle host; /check says state={awg_state}",
         )
         _assert_check_toast(page, labels, partial=False)
         _assert_running_card(page, "awg", labels)
@@ -546,65 +503,64 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
         assert _count_text(page) == f"{_running_count(protocols)}/{len(_selector_protocols())}"
 
         # P2-C — a genuinely absent protocol offers Install only.
-        absent_proto = next(
-            (p for p in ABSENT_SEARCH_ORDER if protocol_state(protocols, p) == ABSENT), None
-        )
-        require(
-            absent_proto is not None,
-            "no protocol is genuinely absent on the lifecycle host, so the Not installed "
-            f"card cannot be observed from {protocols!r}",
-        )
-        assert absent_proto is not None, "the absent protocol disappeared after the require"
+        absent_proto = support.require_absent_protocol(protocols)
         _assert_absent_card(page, absent_proto, labels)
         evidence["absent_protocol"] = absent_proto
-        evidence["absent_host_witness"] = _require_absent_on_host(absent_proto)
+        evidence["absent_host_witness"] = support.require_absent_on_host(absent_proto)
 
         # P2-B — stop the real container, then Start it through the card.
         container_proto, installed_by_suite = _resolve_container_protocol(
             page, base_url, csrf_token, server_id
         )
-        container_name = CONTAINER_NAMES[container_proto]
+        container_name = support.CONTAINER_NAMES[container_proto]
         evidence["container_protocol"] = container_proto
         evidence["container_name"] = container_name
         evidence["container_installed_by_suite"] = installed_by_suite
-        facts_before = _container_facts(container_name)
+        facts_before = support.container_facts(container_name)
         require(facts_before["running"], f"container {container_name} is not running")
 
         _open_server(page, base_url, server_id)
         body = _click_check(page, server_id)
         _assert_check_toast(page, labels, partial=False)
+        before_state = protocol_state(body.get("protocols"), container_proto)
         require(
-            protocol_state(body.get("protocols"), container_proto) == RUNNING,
-            f"{container_proto} is not running before the Stop step",
+            before_state == RUNNING,
+            f"{container_proto} is not running before the Stop step: state={before_state}",
         )
         _assert_running_card(page, container_proto, labels)
 
         stop_response, stop_payload, stop_body = _click_container_control(
             page, container_proto, "stop", server_id
         )
-        assert stop_payload.get("protocol") == container_proto, f"stop payload {stop_payload!r}"
-        assert stop_payload.get("action") == "stop", f"stop payload {stop_payload!r}"
+        assert stop_payload.get("protocol") == container_proto, "stop request protocol mismatch"
+        assert stop_payload.get("action") == "stop", "stop request action is not stop"
         assert stop_response.status == 200
-        assert stop_response.json().get("state") == "stop"
+        stop_state_body = _response_json(stop_response, "stop toggle")
+        assert (
+            isinstance(stop_state_body, dict) and stop_state_body.get("state") == "stop"
+        ), "stop toggle response did not report state=stop"
         _assert_stopped_state(stop_body.get("protocols"), container_proto)
         _assert_stopped_card(page, container_proto, labels)
         assert (
-            _container_facts(container_name)["running"] is False
+            support.container_facts(container_name)["running"] is False
         ), f"{container_name} still runs after Stop"
 
         start_response, start_payload, start_body = _click_container_control(
             page, container_proto, "start", server_id
         )
-        assert start_payload.get("protocol") == container_proto, f"start payload {start_payload!r}"
+        assert start_payload.get("protocol") == container_proto, "start request protocol mismatch"
         # The handler defaults an omitted action to restart, so Start must name itself.
-        assert "action" in start_payload, f"start request carries no action: {start_payload!r}"
-        assert start_payload["action"] == "start", f"start request sent {start_payload!r}"
+        assert "action" in start_payload, "start request carries no action"
+        assert start_payload.get("action") == "start", "start request action is not start"
         assert start_response.status == 200
-        assert start_response.json().get("state") == "start", start_response.json()
+        start_state_body = _response_json(start_response, "start toggle")
+        assert (
+            isinstance(start_state_body, dict) and start_state_body.get("state") == "start"
+        ), "start toggle response did not report state=start"
         _assert_running_state(start_body.get("protocols"), container_proto)
         _assert_running_card(page, container_proto, labels)
         _assert_selector_offers(page, container_proto)
-        facts_after = _container_facts(container_name)
+        facts_after = support.container_facts(container_name)
         assert facts_after["running"] is True, f"{container_name} is not running after Start"
         assert facts_after["restart_count"] == facts_before["restart_count"], (
             f"RestartCount moved {facts_before['restart_count']} -> "
@@ -640,9 +596,10 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
         body = _click_check(page, server_id)
         _assert_check_toast(page, labels, partial=False)
         measured = body.get("protocols") or {}
+        telemt_measured = protocol_state(measured, "telemt")
         require(
-            protocol_state(measured, "telemt") == RUNNING,
-            f"telemt is not running before the unknown-probe step: {measured.get('telemt')!r}",
+            telemt_measured == RUNNING,
+            f"telemt is not running before the unknown-probe step: state={telemt_measured}",
         )
         require(
             protocol_state(measured, "awg") == RUNNING,
@@ -673,17 +630,25 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
         ), f"the unanswerable protocol was still counted: {count_before} -> {count_after}"
         assert _count_text(page) == f"{count_after}/{total}"
 
+        peer_name = support.disposable_awg_name()
+        owned_user_id = support.create_disposable_user(page, csrf_token, peer_name)
+        owned_conn_name = peer_name
+        support.add_disposable_awg_connection(
+            page, server_id, csrf_token, owned_user_id, owned_conn_name
+        )
         _assert_selector_offers(page, "awg")
-        evidence["awg_connections_loaded"] = len(_load_awg_connections(page, server_id))
+        evidence["awg_connections_loaded"] = len(
+            _load_awg_connections(page, server_id, owned_conn_name)
+        )
 
         protocol_fixtures.restore_telemt_cli()
         telemt_disabled = False
         restored = _click_check(page, server_id)
         _assert_check_toast(page, labels, partial=False)
-        assert protocol_state(restored.get("protocols"), "telemt") == RUNNING, (
-            f"telemt did not return to its measured state: "
-            f"{(restored.get('protocols') or {}).get('telemt')!r}"
-        )
+        restored_telemt = protocol_state(restored.get("protocols"), "telemt")
+        assert (
+            restored_telemt == RUNNING
+        ), f"telemt did not return to its measured state: state={restored_telemt}"
         _assert_running_card(page, "telemt", labels)
         _assert_selector_offers(page, "telemt")
         assert _running_count(restored.get("protocols")) == count_before
@@ -692,14 +657,30 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
 
     except BaseException as exc:
         errors = _teardown(
-            page, base_url, csrf_token, server_id, container_proto, telemt_disabled, telemt_ensured
+            page,
+            base_url,
+            csrf_token,
+            server_id,
+            container_proto,
+            telemt_disabled,
+            telemt_ensured,
+            owned_user_id,
+            owned_conn_name,
         )
         if errors:
             raise AssertionError(f"{exc}; teardown failed: {'; '.join(errors)}") from exc
         raise
     else:
         errors = _teardown(
-            page, base_url, csrf_token, server_id, container_proto, telemt_disabled, telemt_ensured
+            page,
+            base_url,
+            csrf_token,
+            server_id,
+            container_proto,
+            telemt_disabled,
+            telemt_ensured,
+            owned_user_id,
+            owned_conn_name,
         )
         if errors:
             raise AssertionError("teardown failed: " + "; ".join(errors))
