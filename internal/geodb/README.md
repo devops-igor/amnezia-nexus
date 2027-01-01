@@ -70,3 +70,63 @@ no unrelated compression drift.
 
 `internal/geodb/geodb_test.go` pins the split boundaries, the corrected country
 for 45.157.116.240, and the unchanged neighbouring records.
+
+## 2027-01-02 — country correction for 45.88.200.0-45.88.202.255 (AS56655)
+
+The baseline table contained one record whose country was unassigned:
+
+```
+45.88.200.0 - 45.88.202.255  AS56655  --
+```
+
+Public registration and operator data for the covered prefixes:
+
+- RIPE `inetnum` `45.88.201.0/24` (`netname` `GIGAHOST-NET`) lists
+  `country` `NL` and `geofeed`
+  `https://as56655.net/geofeed.csv`.
+- The operator geofeed `https://as56655.net/geofeed.csv` lists
+  `45.88.200.0/24`, `45.88.201.0/24`, `45.88.202.0/24` and `45.88.203.0/24`
+  as `NO` (`NO-38`, Sandefjord, `3241`).
+- RIPE `prefix-overview` reports `45.88.200.0/24`, `45.88.201.0/24` and
+  `45.88.202.0/24` announced by AS56655 (`GIGAHOST Gigahost AS`);
+  `45.88.203.0/24` is not announced and is not covered by any table record.
+
+The RIPE `inetnum` `country` attribute (`NL`) and the operator geofeed (`NO`)
+disagree. The geofeed is the operator's physical-location statement for the
+same prefixes and is what the #1151 correction used, so the record takes `NO`.
+
+Sources consulted 2027-01-01 UTC: the RIPE whois record via
+`https://stat.ripe.net/data/whois/data.json?resource=45.88.201.238`, the
+prefix origins via
+`https://stat.ripe.net/data/prefix-overview/data.json?resource=45.88.200.0/24`,
+`...?resource=45.88.201.0/24`, `...?resource=45.88.202.0/24` and
+`...?resource=45.88.203.0/24`, and the operator geofeed.
+
+The single record at 0-based index 41330 in the decompressed table changed only
+its country field:
+
+| First address | Last address | ASN | Country | Record bytes (hex) |
+|---------------|--------------|-----|---------|--------------------|
+| 45.88.200.0 | 45.88.202.255 | 56655 | `--` (removed) | `2d58c8002d58caff0000dd4f2d2d` |
+| 45.88.200.0 | 45.88.202.255 | 56655 | NO | `2d58c8002d58caff0000dd4f4e4f` |
+
+Every other record is byte-identical to the baseline, the table stays sorted and
+non-overlapping, the record count and the union of covered IPv4 addresses are
+unchanged, and 45.88.203.0/24 remains outside the table.
+
+Encoding: the corrected decompressed table was encoded with
+`gzip.compress(raw, compresslevel=9, mtime=0)`. The same encoding reproduces the
+baseline asset byte-for-byte from its decompressed bytes, so the re-encode adds
+no unrelated compression drift.
+
+| Asset | SHA-256 | Size (bytes) | Records | Decompressed (bytes) |
+|-------|---------|--------------|---------|----------------------|
+| Baseline | `d50d35f222cc8c5ac2cea7ca250d6b26ebe6b3aa3ee87cd119908d97d435ad7c` | 2969571 | 405552 | 5677728 |
+| Corrected | `14cb8569cafd6e068b0218e5b0be642134990f510eb23bcd8d3f6f93a9260bae` | 2969568 | 405552 | 5677728 |
+
+Decompressed SHA-256: baseline
+`c80af76ae5f6df15e649d9373a4104fd5688b1d69d46c7f74a87fa7042a24b0c`, corrected
+`2f0a29cbafa82ab5fba0efafe24e87ca7cb77da2365097790dad4fa5019e7005`.
+
+`internal/geodb/geodb_test.go` pins the corrected record boundaries, the
+AS56655/NO lookup for 45.88.201.238, and the unchanged neighbouring records.

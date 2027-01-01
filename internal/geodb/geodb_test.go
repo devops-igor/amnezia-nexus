@@ -74,6 +74,68 @@ func TestGeoDB_EmbeddedFrankfurtAllocationCountries(t *testing.T) {
 	}
 }
 
+func TestGeoDB_EmbeddedGigahostCountryCorrection(t *testing.T) {
+	db, err := DefaultGeoDB()
+	if err != nil {
+		t.Fatalf("DefaultGeoDB failed: %v", err)
+	}
+
+	// The AS56655 operator geofeed lists 45.88.200.0/24, 45.88.201.0/24 and
+	// 45.88.202.0/24 as NO. The covering table record reported an unassigned
+	// country ("--") and was corrected to NO in place, without a split. The
+	// records immediately before and after the range are controls: they must
+	// keep their own origin ASN and country, and the gap after the corrected
+	// range must stay uncovered because 45.88.203.0/24 is not announced.
+	tests := []struct {
+		address string
+		asn     uint32
+		country string
+		found   bool
+	}{
+		{address: "45.88.196.0", asn: 47583, country: "CY", found: true},   // control: preceding record start
+		{address: "45.88.199.255", asn: 47583, country: "CY", found: true}, // control: preceding record end
+		{address: "45.88.200.0", asn: 56655, country: "NO", found: true},   // corrected record start
+		{address: "45.88.201.0", asn: 56655, country: "NO", found: true},
+		{address: "45.88.201.238", asn: 56655, country: "NO", found: true}, // reported server
+		{address: "45.88.202.255", asn: 56655, country: "NO", found: true}, // corrected record end
+		{address: "45.88.203.0", found: false},                             // gap after the corrected record
+		{address: "45.88.207.255", found: false},                           // gap after the corrected record
+		{address: "45.88.208.0", asn: 212667, country: "RU", found: true},  // control: following record start
+	}
+	for _, tt := range tests {
+		asn, country, found := db.Lookup(net.ParseIP(tt.address))
+		if found != tt.found {
+			t.Errorf("%s: found=%v, want %v", tt.address, found, tt.found)
+			continue
+		}
+		if !found {
+			continue
+		}
+		if asn != tt.asn || country != tt.country {
+			t.Errorf("%s: got AS%d %q, want AS%d %q", tt.address, asn, country, tt.asn, tt.country)
+		}
+	}
+
+	// Pin the exact boundaries of the corrected record itself.
+	target := binary.BigEndian.Uint32(net.ParseIP("45.88.201.238").To4())
+	var corrected *IPRange
+	for i := range db.ranges {
+		if db.ranges[i].StartIP <= target && db.ranges[i].EndIP >= target {
+			corrected = &db.ranges[i]
+			break
+		}
+	}
+	if corrected == nil {
+		t.Fatal("no embedded range covers 45.88.201.238")
+	}
+	if corrected.StartIP != 0x2d58c800 || corrected.EndIP != 0x2d58caff {
+		t.Errorf("corrected range is %08x-%08x, want 2d58c800-2d58caff", corrected.StartIP, corrected.EndIP)
+	}
+	if corrected.ASN != 56655 || string(corrected.Country[:]) != "NO" {
+		t.Errorf("corrected record is AS%d %q, want AS56655 %q", corrected.ASN, string(corrected.Country[:]), "NO")
+	}
+}
+
 func TestLoadGeoDBGz_DecodesSingleRecord(t *testing.T) {
 	record := make([]byte, 14)
 	binary.BigEndian.PutUint32(record[0:4], 0x0A000000) // 10.0.0.0
