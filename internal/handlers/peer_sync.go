@@ -22,38 +22,28 @@ func (h *Handlers) peerChangeError(w http.ResponseWriter, err error) {
 	h.JSONError(w, http.StatusInternalServerError, "database_error", "Failed to save change")
 }
 
-// peerChangeConverged confirms the runtime enforcement of a durable access
-// change the handler just committed, and answers the caller accordingly
+// peerChangeConvergedContext confirms the runtime enforcement of the durable
+// operation the handler just committed, and answers the caller accordingly
 // (issue #391 round 4b, finding 4).
 //
 // The post-commit notification is deliberately asynchronous, so the durable
 // call itself cannot report the runtime outcome: it returns as soon as the
 // change is committed and the enforcement is queued. This is where the missing
 // half of that design is supplied. It is called AFTER the durable call
-// returned and after every lock the handler held was released, which is what
+// returned and after every lock the worker needs was released, which is what
 // makes it safe: it performs no device I/O itself and holds no runtime lock,
-// it only waits for the serialized worker that does. It is bounded by the
-// request context and by the worker's own deadline, so a wedged portal device
-// delays the response by a bounded amount instead of hanging it, and an
-// unconfirmed enforcement is reported rather than passed off as success.
+// it only waits for the receipt the operation itself began. It is bounded by
+// the request context and by the receipt's own ten-second bound, so a wedged
+// portal device delays the response by a bounded amount instead of hanging it,
+// and an unconfirmed enforcement is reported rather than passed off as success.
 //
 // It returns true when the handler may continue to its success response.
 // When it returns false the response has already been written.
 //
-// Every call site already holds a request-derived context, so the confirmation
-// takes that context directly rather than the request.
-func (h *Handlers) peerChangeConvergedContext(w http.ResponseWriter, ctx context.Context) bool {
-	if err := h.db.AwaitPeerRuntimeSync(ctx); err != nil {
-		h.peerChangeError(w, err)
-		return false
-	}
-	return true
-}
-
-// peerChangeReceiptConvergedContext confirms only the originating operation.
-// Await seals its writes and does not consult the legacy global confirmation.
-// A nil receipt is a contract error, never a fallback to unrelated work.
-func (h *Handlers) peerChangeReceiptConvergedContext(w http.ResponseWriter, ctx context.Context, receipt *database.PeerSyncReceipt) bool {
+// The receipt names ONLY the writes this operation admitted: it never consults
+// a global watermark, another pass's outcome or an unrelated row's refusal. A
+// nil receipt is a contract error, never a fallback to unrelated work.
+func (h *Handlers) peerChangeConvergedContext(w http.ResponseWriter, ctx context.Context, receipt *database.PeerSyncReceipt) bool {
 	if err := receipt.Await(ctx); err != nil {
 		h.peerChangeError(w, err)
 		return false

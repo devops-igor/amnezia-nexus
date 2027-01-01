@@ -72,12 +72,15 @@ func TestQuarantineDoesNotFailAnIndependentChangeAcknowledgement(t *testing.T) {
 		}
 
 		// WITNESS: a legitimate, independent portal connection, committed
-		// while the quarantine stands.
-		independent, _, independentOwner, _ := createPeerForUser(t, svc, db, "isolation-independent")
+		// while the quarantine stands, carrying its own operation scope.
+		createCtx, independentScope := db.BeginPeerRuntimeChange(ctx)
+		defer independentScope.Release()
+		independent, _ := newEnginePeerWithContext(t, createCtx, svc, db, "isolation-independent")
 		independentIP := netip.MustParseAddr(independent.assignedIP)
+		independentOwner := portalConnOf(t, db, independent.publicKey).UserID
 
 		// The acknowledgement of THAT change must report its actual outcome.
-		if ack := db.AwaitPeerRuntimeSync(ctx); ack != nil {
+		if ack := independentScope.Await(ctx); ack != nil {
 			t.Fatalf("an independently verified change was reported as failed because a DIFFERENT row is quarantined: %v", ack)
 		}
 
@@ -119,20 +122,27 @@ func TestQuarantineDoesNotFailAnIndependentChangeAcknowledgement(t *testing.T) {
 			t.Fatalf("construction: %v", err)
 		}
 		t.Cleanup(func() { _ = engine.Stop() })
-		if err := db.AwaitPeerRuntimeSync(ctx); err != nil {
-			t.Fatalf("baseline acknowledgement before the transfer: %v", err)
+		if !syncHasPeer(t, engine, peer.publicKey, peer.assignedIP) {
+			t.Fatal("construction did not install the durable peer")
 		}
 
 		transferTo := issueForeignPrincipalTarget(t, svc, "isolation-second-target")
-		if ok, err := db.UpdateConnection(ctx, connID, map[string]any{"user_id": transferTo}); !ok || err != nil {
+		transferCtx, transfer := db.BeginPeerRuntimeChange(ctx)
+		defer transfer.Release()
+		if ok, err := db.UpdateConnection(transferCtx, connID, map[string]any{"user_id": transferTo}); !ok || err != nil {
 			t.Fatalf("durable reassignment: ok=%v err=%v", ok, err)
 		}
-		ack := db.AwaitPeerRuntimeSync(ctx)
+		ack := transfer.Await(ctx)
 		if ack == nil {
 			t.Fatal("a transfer that newly quarantined a credential was acknowledged as success")
 		}
-		if !errors.Is(ack, database.ErrPeerRuntimeSync) || !strings.Contains(ack.Error(), "refusing to re-authorize") {
+		if !errors.Is(ack, database.ErrPeerRuntimeSync) {
 			t.Fatalf("a new refusal was reported as something else: %v", ack)
+		}
+		// The refusal reason is diagnostic detail: the caller sees the redacted
+		// envelope above, and the operator sees the reason in the pass status.
+		if status := engine.PeerSyncStatus(); !strings.Contains(status.LastError, "refusing to re-authorize") {
+			t.Fatalf("the new refusal is not named in the pass status: last_error=%q", status.LastError)
 		}
 		if owner, tracked := engine.Resolver().Lookup(peerIP); tracked {
 			t.Fatalf("the refused credential was published for the new principal: %+v", owner)
@@ -140,9 +150,11 @@ func TestQuarantineDoesNotFailAnIndependentChangeAcknowledgement(t *testing.T) {
 
 		// The SAME quarantine, now standing, no longer fails an unrelated
 		// change — the other direction of the same rule, in one sequence.
-		independent, _, _, _ := createPeerForUser(t, svc, db, "isolation-live-independent")
+		createCtx, independentScope := db.BeginPeerRuntimeChange(ctx)
+		defer independentScope.Release()
+		independent, _ := newEnginePeerWithContext(t, createCtx, svc, db, "isolation-live-independent")
 		independentIP := netip.MustParseAddr(independent.assignedIP)
-		if ack := db.AwaitPeerRuntimeSync(ctx); ack != nil {
+		if ack := independentScope.Await(ctx); ack != nil {
 			t.Fatalf("the standing quarantine still failed an unrelated change: %v", ack)
 		}
 		if _, tracked := engine.Resolver().Lookup(independentIP); !tracked {
@@ -166,8 +178,10 @@ func TestQuarantineDoesNotFailAnIndependentChangeAcknowledgement(t *testing.T) {
 		engine.peerSync.setDesiredReaderForTest(func(context.Context) (map[string]desiredPeer, int, error) {
 			return nil, 0, errors.New("injected durable read failure")
 		})
-		createPeerForUser(t, svc, db, "genuine-control-later")
-		ack := db.AwaitPeerRuntimeSync(ctx)
+		failCtx, failing := db.BeginPeerRuntimeChange(ctx)
+		defer failing.Release()
+		newEnginePeerWithContext(t, failCtx, svc, db, "genuine-control-later")
+		ack := failing.Await(ctx)
 		if ack == nil {
 			t.Fatal("a real enforcement failure was reported as success")
 		}
@@ -177,8 +191,10 @@ func TestQuarantineDoesNotFailAnIndependentChangeAcknowledgement(t *testing.T) {
 
 		// BOUNDED RETRY AFTER RECOVERY: the failure is not sticky.
 		engine.peerSync.setDesiredReaderForTest(nil)
-		recovered, _, _, _ := createPeerForUser(t, svc, db, "genuine-control-recovered")
-		if ack := db.AwaitPeerRuntimeSync(ctx); ack != nil {
+		recoverCtx, recoveredScope := db.BeginPeerRuntimeChange(ctx)
+		defer recoveredScope.Release()
+		recovered, _ := newEnginePeerWithContext(t, recoverCtx, svc, db, "genuine-control-recovered")
+		if ack := recoveredScope.Await(ctx); ack != nil {
 			t.Fatalf("the next acknowledgement after recovery still failed: %v", ack)
 		}
 		if _, tracked := engine.Resolver().Lookup(netip.MustParseAddr(recovered.assignedIP)); !tracked {

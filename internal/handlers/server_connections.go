@@ -355,6 +355,10 @@ func (h *Handlers) RemoveServerConnectionHandler(w http.ResponseWriter, r *http.
 	}
 	req.Protocol = protocol
 	if serverID == 0 {
+		// Authorized: one scope covers the direct-ID delete, the supplied-ID,
+		// protocol-filtered and canonical-key deletes, and their misses.
+		ctx, receipt := h.db.BeginPeerRuntimeChange(ctx)
+		defer receipt.Release()
 		clientPub := req.ClientID
 		if conn, err := h.db.GetConnection(ctx, req.ClientID); err == nil && conn != nil && conn.ServerID == 0 {
 			if conn.ClientID != "" {
@@ -384,7 +388,7 @@ func (h *Handlers) RemoveServerConnectionHandler(w http.ResponseWriter, r *http.
 		// converged once, after the last of them, so the caller is told
 		// whether the peer's portal access was actually withdrawn (issue
 		// #391 round 4b, finding 4).
-		if !h.peerChangeConvergedContext(w, ctx) {
+		if !h.peerChangeConvergedContext(w, ctx, receipt) {
 			return
 		}
 
@@ -585,6 +589,10 @@ func (h *Handlers) ToggleServerConnectionHandler(w http.ResponseWriter, r *http.
 			return
 		}
 
+		// One scope for this toggle; a zero-row toggle binds no obligation and
+		// confirms as NoEffect.
+		ctx, receipt := h.db.BeginPeerRuntimeChange(ctx)
+		defer receipt.Release()
 		_, err = h.db.ToggleConnection(ctx, conn.ID, enableState)
 		if err != nil {
 			h.peerChangeError(w, err)
@@ -594,7 +602,7 @@ func (h *Handlers) ToggleServerConnectionHandler(w http.ResponseWriter, r *http.
 		// confirm it converged before answering, so a toggle that did not
 		// take effect at the portal is not reported as applied (issue #391
 		// round 4b, finding 4).
-		if !h.peerChangeConvergedContext(w, ctx) {
+		if !h.peerChangeConvergedContext(w, ctx, receipt) {
 			return
 		}
 

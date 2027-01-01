@@ -152,10 +152,6 @@ type peerSynchronizer struct {
 	// retries it (issue #408 F408-02). Guarded by s.mu.
 	pendingRevoke map[string]struct{}
 
-	// quarantined is the standing per-peer refusal ledger (peer key -> the
-	// principal it is refused for); see recordQuarantines. Guarded by s.mu.
-	quarantined map[string]string
-
 	// desiredFn is the durable-intent reader. Nil means the real database
 	// (s.desired). Tests set it to inject a transient durable-read failure or
 	// a superseding commit inside one pass; production never sets it.
@@ -210,26 +206,10 @@ type peerSynchronizer struct {
 	// marker.
 	runOwner  uint64
 	armedFlag atomic.Bool
-	// doneRev is the coverage watermark whose enforcement has finished: every
-	// authoritative access commit at or below it has been through a
-	// reconciliation pass, and convergeErr is that pass's outcome. It is a
-	// DURABLE-ORDERING revision, not a notification counter, because a commit
-	// records its revision inside the same critical section that runs its
-	// durable statement (database.PeerAuthorityRevision). That is what makes
-	// coverage an attributable fact rather than a guess about what a later
-	// durable read might include (issue #408 F408-06D).
-	doneRev atomic.Uint64
-	// convergeErr is the outcome of the enforcement pass that published the
-	// current doneRev, published together with it under lcMu so a
-	// convergence waiter never reads a revision and an error from different
-	// passes.
-	convergeErr error
-	// convergeCh is the convergence broadcast channel, guarded by lcMu.
-	// Each publication closes it and installs a fresh one, so a waiter
-	// always selects on a channel the next completion closes.
-	convergeCh    chan struct{}
+	// Each operation's confirmation comes from the receipt that operation
+	// began (database.PeerSyncReceipt); there is deliberately no global
+	// coverage watermark, pass outcome or wake channel here to wait on.
 	stoppedFlag   atomic.Bool
-	timeouts      atomic.Uint64
 	pending       atomic.Int64 // queued-not-yet-started reconciles
 	running       atomic.Bool  // worker currently inside reconcileNow
 	enqueueFails  atomic.Uint64
@@ -256,7 +236,6 @@ func newPeerSynchronizer(db *database.DB, portal portalPeerDevice, resolver *ing
 		pendingQuiesce:     make(map[string]struct{}),
 		retainedOwners:     make(map[string]ingress.PeerOwnership),
 		pendingRevoke:      make(map[string]struct{}),
-		quarantined:        make(map[string]string),
 		publishedAuthority: make(map[database.PeerAuthorityKey]database.PeerAuthorityBaseline),
 		nowFn:              func() time.Time { return time.Now().UTC() },
 	}
@@ -395,12 +374,11 @@ func (s *peerSynchronizer) runNotifyWorker(gen uint64, attached <-chan *database
 
 // serveNotifyPass runs one claimed pass and re-arms coalesced notifications.
 func (s *peerSynchronizer) serveNotifyPass(gen uint64, observer *database.PeerSyncObserver, wake chan<- struct{}) {
-	outcome := s.reconcileReceiptPass(context.Background(), reportingPass, observer)
-	// ack, not pass: a standing refusal of ANOTHER row is not this change's
-	// failure (issue #408 F408-06C), and a refusal the pass did not cover is
-	// never recorded (see recordQuarantines), so the pass that covers it must
-	// report it instead of treating it as standing (issue #408 F408-06D).
-	s.endNotifyPass(gen, outcome.covered, outcome.ack)
+	// The pass reports its result to the receipts whose exact targets it
+	// proved; its own return value is pass-level telemetry, not an
+	// operation's answer (issue #408 F408-06C).
+	_ = s.reconcileReceiptPass(context.Background(), observer)
+	s.endNotifyPass(gen)
 	if s.pending.Load() > 0 {
 		select {
 		case wake <- struct{}{}:
@@ -417,8 +395,9 @@ func (s *peerSynchronizer) serveNotifyPass(gen uint64, observer *database.PeerSy
 // land its increment after the stop transition, and no token is left queued
 // with no worker to serve it. Retired workers see the generation mismatch and
 // neither decrement the settled count nor clear a newer generation's running
-// marker; their notifications are reported to waiters by
-// failOutstandingConvergence, never silently dropped.
+// marker. Retiring the observer settles every outstanding receipt before the
+// generation is reused, so no caller is left waiting on work the stop
+// discarded.
 func (s *peerSynchronizer) retireNotifyWorker(stopCh chan struct{}) {
 	s.lcMu.Lock()
 	s.lcState = peerSyncLifecycle{}
@@ -431,7 +410,6 @@ func (s *peerSynchronizer) retireNotifyWorker(stopCh chan struct{}) {
 	// reconcile is awaited by the caller up to peerSyncDrainTimeout so a
 	// wedged portal device cannot hang Stop.
 	close(stopCh)
-	s.failOutstandingConvergence()
 }
 
 // beginNotifyPass claims one queued token for the worker's generation and
@@ -456,21 +434,18 @@ func (s *peerSynchronizer) beginNotifyPass(gen uint64) bool {
 	return true
 }
 
-// endNotifyPass publishes the outcome of a claimed pass.
+// endNotifyPass clears the running marker of a claimed pass.
 //
 // The running marker is cleared only while this generation still owns it: a
 // retired worker finishing after a restart must not clear the live
 // generation's marker, which would let quiesceNotifyWorker report a
 // convergence for a pass that is still running (issue #729).
-func (s *peerSynchronizer) endNotifyPass(gen uint64, covered uint64, err error) {
+func (s *peerSynchronizer) endNotifyPass(gen uint64) {
 	s.lcMu.Lock()
 	defer s.lcMu.Unlock()
 	if s.runOwner == gen {
 		s.runOwner = 0
 		s.running.Store(false)
-	}
-	if gen == s.lcGen {
-		s.publishConvergenceLocked(covered, err)
 	}
 }
 
@@ -479,15 +454,6 @@ func (s *peerSynchronizer) endNotifyPass(gen uint64, covered uint64, err error) 
 // device wedged in a blocking call cannot turn engine Stop into a hang
 // (issue #391 round 4a). It is a variable so tests can shorten it.
 var peerSyncDrainTimeout = 30 * time.Second
-
-// peerSyncConvergeTimeout bounds the caller-visible convergence wait
-// (issue #391 round 4b, finding 4). A handler asks the worker to confirm the
-// enforcement of the change it just committed; the worker does the device
-// I/O, so the handler only ever waits, and it waits for at most this long.
-// Exceeding it is reported to the caller as an unconfirmed enforcement (the
-// same runtime_sync_failed envelope a failed pass produces), never as a hang
-// and never as a silent success.
-var peerSyncConvergeTimeout = 10 * time.Second
 
 // enqueuePeerReconcile is the PeerChangeListener notification
 // implementation (issue #391 round 4a, finding 2; round 4b, findings 2 and
@@ -503,8 +469,10 @@ var peerSyncConvergeTimeout = 10 * time.Second
 // (listener still attached, worker already stopped), where running the
 // reconciliation on the committing goroutine is exactly the deadlock and
 // post-close device I/O this design exists to prevent. A disarmed enqueue is
-// therefore recorded as a visible failure, both in the enqueue telemetry and
-// as the outcome of a convergence wait, so a caller is told the truth.
+// therefore recorded as a visible failure in the enqueue telemetry, and every
+// operation that was waiting on a receipt of its own is answered by that
+// receipt, never by a global wake: a required worker that is gone resolves the
+// affected member as Unavailable rather than as apparent success.
 func (s *peerSynchronizer) enqueuePeerReconcile() {
 	// Acceptance and the queued-count increment are ONE critical section
 	// (issue #729). Reading the armed state and incrementing separately left
@@ -523,22 +491,7 @@ func (s *peerSynchronizer) enqueuePeerReconcile() {
 			reason = "peer sync notify worker stopped before enforcement"
 		}
 		s.recordEnqueueFailure(reason)
-		// The notification is accounted for as FAILED, not merely
-		// dropped: a convergence waiter must not block until its timeout
-		// on a notification that will never be served. The failure is
-		// published at the current durable revision, which is at or above
-		// every commit accepted so far, so no waiter is left below it.
-		s.publishConvergence(s.authorityRevision(), errPeerSyncNotEnqueued(reason))
-		return
 	}
-}
-
-// errPeerSyncNotEnqueued marks a notification whose enforcement could not be
-// queued at all (the worker is not running). It is a runtime enforcement
-// failure of that durable change, exactly like a failed pass, so it reaches
-// the caller through the same runtime_sync_failed envelope.
-func errPeerSyncNotEnqueued(reason string) error {
-	return fmt.Errorf("%w: %s", database.ErrPeerRuntimeSync, reason)
 }
 
 // noteDivergenceState maintains DivergenceSince from the counts that were just
@@ -640,105 +593,13 @@ func (s *peerSynchronizer) Status() PeerSyncStatus {
 // running the reconciliation on the caller's goroutine would be correct.
 //
 // It reports no error: the commit is already durable, and the outcome of the
-// enforcement it requested is reported through AwaitPeerRuntimeSync, which
-// the caller invokes AFTER releasing every lock (finding 4).
+// enforcement it requested is reported to the operation's own receipt, which
+// the caller awaits AFTER releasing every lock it holds the worker needs
+// (finding 4). There is no management-wide wait here: a caller that confirms
+// an operation awaits that operation's receipt.
 func (s *peerSynchronizer) ReconcilePeers(context.Context) error {
 	s.enqueuePeerReconcile()
 	return nil
-}
-
-// AwaitPeerRuntimeSync blocks until the enforcement of every notification
-// accepted so far has completed, and reports its outcome
-// (issue #391 round 4b, finding 4). It is the caller-visible half of the
-// asynchronous design: the durable commit path stays non-blocking and
-// lock-free, and the caller learns the truth from a path that runs on its own
-// goroutine, after the commit and after any locks were released.
-//
-// The call performs NO runtime device I/O itself: the worker goroutine does,
-// which is what keeps this deadlock-free. It is bounded by
-// peerSyncConvergenceTimeout and by ctx, so it can never block
-// indefinitely; a bound that is exceeded is reported as an unconfirmed
-// enforcement (a database.ErrPeerRuntimeSync-wrapped error), never as a
-// silent success.
-//
-// It MUST NOT be called while holding peerSync.mu or Service.mu: the worker
-// it waits for takes exactly those locks.
-// AwaitPeerRuntimeSync implements database.PeerRuntimeConvergence on the
-// synchronizer itself (not only on the engine wrapper), so the database's
-// convergence confirmation reaches the live worker through the very listener
-// it already holds. See the method on IngressEngine for the caller contract.
-func (s *peerSynchronizer) AwaitPeerRuntimeSync(ctx context.Context) error {
-	return s.AwaitPeerRuntimeSyncWithin(ctx, 0)
-}
-
-// AwaitPeerRuntimeSyncWithin is AwaitPeerRuntimeSync with an explicit bound;
-// a non-positive timeout selects peerSyncConvergeTimeout. It exists so the
-// engine can delegate without re-deciding the deadline, and so tests can pin a
-// short bound.
-//
-// OUTCOME SCOPE (issue #408 F408-06C): a refusal that was already standing
-// when the pass began is another row's settled state, not this caller's
-// outcome; see settlePass for what a published outcome carries.
-func (s *peerSynchronizer) AwaitPeerRuntimeSyncWithin(ctx context.Context, timeout time.Duration) error {
-	if s == nil {
-		return nil
-	}
-	if timeout <= 0 {
-		timeout = peerSyncConvergeTimeout
-	}
-	target := s.authorityRevision()
-	// GLOBAL WATERMARK (reviewed and accepted for round 4b): the target is
-	// every durable access commit recorded so far, not strictly this
-	// caller's own. A caller therefore confirms enforcement of all commits
-	// that preceded its own call, and may be told about a CONCURRENT
-	// change's enforcement failure as if it were its own. That is deliberate
-	// and conservative: it can only ever cause a handler to report a failure
-	// that genuinely happened, never to swallow one. A commit recorded after
-	// this read belongs to a later change and is not waited for.
-	//
-	// A standing refusal of another row is not carried here; see OUTCOME SCOPE.
-	if s.doneRev.Load() >= target {
-		return s.convergenceOutcome()
-	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	for {
-		s.lcMu.Lock()
-		ch := s.convergeCh
-		if ch == nil {
-			ch = make(chan struct{})
-			s.convergeCh = ch
-		}
-		done := s.doneRev.Load()
-		s.lcMu.Unlock()
-		if done >= target {
-			return s.convergenceOutcome()
-		}
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return fmt.Errorf("%w: convergence wait canceled: %v", database.ErrPeerRuntimeSync, ctx.Err())
-		case <-deadline.C:
-			s.timeouts.Add(1)
-			log.Printf("[vpn/peer-sync] post-commit enforcement did not converge within %s", timeout)
-			return fmt.Errorf("%w: post-commit enforcement did not converge within %s", database.ErrPeerRuntimeSync, timeout)
-		}
-	}
-}
-
-// convergenceOutcome reads the published outcome of the pass that covered the
-// caller's watermark.
-func (s *peerSynchronizer) convergenceOutcome() error {
-	s.lcMu.Lock()
-	defer s.lcMu.Unlock()
-	err := s.convergeErr
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, database.ErrPeerRuntimeSync) {
-		return err
-	}
-	return fmt.Errorf("%w: %v", database.ErrPeerRuntimeSync, err)
 }
 
 // ValidatePortalConfig requires a controlled stop/restart for changes to
@@ -879,16 +740,20 @@ func isIPv4Broadcast(block netip.Prefix, ip netip.Addr) bool {
 // unaffected clients). On a failed durable read ownership is still fully
 // withdrawn. The upstream device's Status is the only source used for actual
 // peer state.
-func (s *peerSynchronizer) reconcilePass(ctx context.Context, bookkeeping quarantineBookkeeping) passOutcome {
-	return s.reconcileReceiptPass(ctx, bookkeeping, s.receiptObserver())
+func (s *peerSynchronizer) reconcilePass(ctx context.Context) error {
+	return s.reconcileReceiptPass(ctx, s.receiptObserver())
 }
 
-func (s *peerSynchronizer) reconcileReceiptPass(ctx context.Context, bookkeeping quarantineBookkeeping, observer *database.PeerSyncObserver) passOutcome {
+// reconcileReceiptPass is one reconciliation pass. Its return value is the
+// pass-level report telemetry and the startup classifier read; the outcome of
+// any originating operation is settled on that operation's receipt from exact
+// post-repair evidence (peer_sync_receipts.go), never copied from this error.
+func (s *peerSynchronizer) reconcileReceiptPass(ctx context.Context, observer *database.PeerSyncObserver) error {
 	// The immutable collaborators are checked before locking; s.portal is
 	// read only under s.mu, because setPortalDeviceForTest may swap it while
 	// the notify worker is mid-reconcile.
 	if !s.ready() {
-		return failedPass(0, errors.New("peer synchronizer is not initialized"))
+		return errors.New("peer synchronizer is not initialized")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -898,14 +763,14 @@ func (s *peerSynchronizer) reconcileReceiptPass(ctx context.Context, bookkeeping
 	// durable read below. Every commit at or below it is already durable and
 	// is reflected by that read; a commit landing between this line and the
 	// read is strictly above it and is therefore NOT covered, even though the
-	// read observes its row. The refusal bookkeeping and the acknowledgement
-	// both use this value, so neither can consume a change the pass did not
-	// cover (see recordQuarantines).
+	// read observes its row. Only obligations at or below this coverage are
+	// snapshotted and settled, so a pass can never consume a change it did
+	// not cover.
 	covered := s.authorityRevision()
 	evidence := &receiptPassEvidence{observer: observer, covered: covered, obligations: observer.Snapshot(covered)}
 	defer evidence.failUnsettled(s.db)
 	if s.portal == nil {
-		return failedPass(covered, errors.New("peer synchronizer is not initialized"))
+		return errors.New("peer synchronizer is not initialized")
 	}
 	configDrift := s.portalConfigDrift(ctx)
 	s.status.PortalConfigRestartRequired = configDrift != nil
@@ -926,7 +791,7 @@ func (s *peerSynchronizer) reconcileReceiptPass(ctx context.Context, bookkeeping
 		// F408-02).
 		s.retainOwners(s.resolver.Snapshot())
 		_ = s.resolver.Replace(nil)
-		return failedPass(covered, s.fail(err))
+		return s.fail(err)
 	}
 	s.noteInvalidRows(invalid)
 	s.status.DesiredPeers, s.status.InvalidRows = len(desired), invalid
@@ -946,7 +811,7 @@ func (s *peerSynchronizer) reconcileReceiptPass(ctx context.Context, bookkeeping
 		// actually read it.
 		failures := s.failClosedWithoutStatus(ctx, desired)
 		failures = append(failures, err)
-		return failedPass(covered, s.fail(errors.Join(failures...)))
+		return s.fail(errors.Join(failures...))
 	}
 	actual := make(map[string]clientawg.PeerStatus, len(current.Peers))
 	for _, peer := range current.Peers {
@@ -999,7 +864,7 @@ func (s *peerSynchronizer) reconcileReceiptPass(ctx context.Context, bookkeeping
 	// applies to a session row whose durable delete failed: it is retried
 	// until the row is verifiably gone (issue #408 F408-02B).
 	failures := s.finishPass(ctx, desired, actual, repair, configDrift, evidence)
-	return s.settlePass(covered, desired, repair, failures, bookkeeping)
+	return s.settlePass(repair, failures)
 }
 
 func (s *peerSynchronizer) portalConfigDrift(ctx context.Context) error {

@@ -398,7 +398,12 @@ func (s *Service) renderClientConfigForConnection(
 
 	s.assignmentMu.Lock()
 	defer s.assignmentMu.Unlock()
-	if err := reservePersistedClientIPs(ctx, db, s.ipam); err != nil {
+	// The persisted-lease recovery sweep is store-wide maintenance: its writes
+	// repair OTHER claims and must keep their own authority and repair duties
+	// without joining (or failing) the add operation that happened to trigger
+	// it. The requesting connection's own renderer write below stays inside
+	// its caller's scope. Cancellation and deadlines are preserved.
+	if err := reservePersistedClientIPs(database.WithoutPeerRuntimeScope(ctx), db, s.ipam); err != nil {
 		return "", "", fmt.Errorf("restore client IP assignments: %w", err)
 	}
 

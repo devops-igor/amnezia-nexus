@@ -14,9 +14,9 @@ package vpn
 // the refusal already standing and acknowledged the change as successful, while
 // the credential stayed refused in the dataplane and the durable flag read true.
 //
-// A pass now publishes at a durable coverage watermark and records a refusal
-// only when its causing commit is at or below that watermark, so the pass that
-// covers the change must report it (see recordQuarantines).
+// A pass snapshots only the ready obligations at or below its durable coverage
+// watermark, so a pass can never settle a later change: the pass that covers the
+// change must report it on that change's own receipt.
 //
 // These cases reproduce the exact legal ordering: a reporting pass has captured
 // its coverage and is stopped at its durable read, a later access change commits
@@ -83,24 +83,26 @@ func drainNotifyWorker(t *testing.T, ps *peerSynchronizer) {
 // stageQueuedAccessChange commits two REAL durable access changes against one
 // connection, waiting after the first for the parked reporting pass to take it,
 // so the second is accepted as a queued notification behind that pass. The
-// stop-transition lifecycle test uses it: the convergence watermark is the
-// durable access revision, so a queued notification has to come from a
-// committed change.
-func stageQueuedAccessChange(t *testing.T, db *database.DB, connID string, gate *gatedPortalDevice) {
+// stop-transition lifecycle test uses it: the queued change must have a caller
+// of its own to be reported to, which is the receipt returned here (the scope
+// of the second commit).
+func stageQueuedAccessChange(t *testing.T, db *database.DB, connID string, gate *gatedPortalDevice) *database.PeerSyncReceipt {
 	t.Helper()
 	ctx := t.Context()
 	updates, err := syncProbeUpdate(ctx, db, connID)
 	if err != nil {
 		t.Fatalf("build notifying update: %v", err)
 	}
-	for i := 0; i < 2; i++ {
-		if ok, err := db.UpdateConnection(ctx, connID, updates); !ok || err != nil {
-			t.Fatalf("access commit %d: ok=%v err=%v", i, ok, err)
-		}
-		if i == 0 {
-			waitGateEntered(t, gate, 1)
-		}
+	if ok, err := db.UpdateConnection(ctx, connID, updates); !ok || err != nil {
+		t.Fatalf("first access commit: ok=%v err=%v", ok, err)
 	}
+	waitGateEntered(t, gate, 1)
+	queuedCtx, receipt := db.BeginPeerRuntimeChange(ctx)
+	t.Cleanup(receipt.Release)
+	if ok, err := db.UpdateConnection(queuedCtx, connID, updates); !ok || err != nil {
+		t.Fatalf("queued access commit: ok=%v err=%v", ok, err)
+	}
+	return receipt
 }
 
 // TestNewRefusalBeyondTheCoveredWatermarkReachesItsCaller is the transfer form
@@ -122,8 +124,10 @@ func TestNewRefusalBeyondTheCoveredWatermarkReachesItsCaller(t *testing.T) {
 		t.Fatalf("construction: %v", err)
 	}
 	t.Cleanup(func() { _ = engine.Stop() })
-	if err := db.AwaitPeerRuntimeSync(ctx); err != nil {
-		t.Fatalf("initial convergence: %v", err)
+	// Construction installed the durable peer synchronously; the transfer
+	// exercised below starts from that published state.
+	if _, found := engine.Resolver().Lookup(peerIP); !found {
+		t.Fatal("construction did not publish the durable peer")
 	}
 
 	entered, release := holdCoveredPassAtItsDurableRead(t, engine.peerSync)
@@ -139,14 +143,18 @@ func TestNewRefusalBeyondTheCoveredWatermarkReachesItsCaller(t *testing.T) {
 	}
 
 	// The later change: this credential moves to another principal while that
-	// pass has already captured (and published) its own coverage.
-	if ok, err := db.UpdateConnection(ctx, connID, map[string]any{"user_id": refusedFor}); !ok || err != nil {
+	// pass has already captured (and published) its own coverage. It carries
+	// its own operation scope, so the transfer's caller is the one that must
+	// learn the refusal.
+	transferCtx, transfer := db.BeginPeerRuntimeChange(ctx)
+	defer transfer.Release()
+	if ok, err := db.UpdateConnection(transferCtx, connID, map[string]any{"user_id": refusedFor}); !ok || err != nil {
 		t.Fatalf("later transfer commit: ok=%v err=%v", ok, err)
 	}
 	release()
 	drainNotifyWorker(t, engine.peerSync)
 
-	ack := db.AwaitPeerRuntimeSync(ctx)
+	ack := transfer.Await(ctx)
 
 	// The refusal itself is intact: the credential is not published, not held
 	// upstream, and visible in the pass status. These are asserted BEFORE the
@@ -194,8 +202,11 @@ func TestAccessEnableRefusalBeyondTheCoveredWatermarkReachesItsCaller(t *testing
 		t.Fatalf("construction: %v", err)
 	}
 	t.Cleanup(func() { _ = engine.Stop() })
-	if err := db.AwaitPeerRuntimeSync(ctx); err != nil {
-		t.Fatalf("initial convergence: %v", err)
+	// Fixture precondition: the quarantined credential is not published — its
+	// principal was recorded at issuance, so the reconcile refuses it for the
+	// new owner.
+	if _, found := engine.Resolver().Lookup(peerIP); found {
+		t.Fatal("fixture: the quarantined credential was published")
 	}
 
 	entered, release := holdCoveredPassAtItsDurableRead(t, engine.peerSync)
@@ -211,13 +222,15 @@ func TestAccessEnableRefusalBeyondTheCoveredWatermarkReachesItsCaller(t *testing
 
 	// The later change: re-enable the principal whose persisted credential is
 	// bound to someone else. Its caller must learn that the grant was refused.
-	if ok, err := db.UpdateUser(ctx, refusedFor, map[string]any{"enabled": true}); !ok || err != nil {
+	enableCtx, enable := db.BeginPeerRuntimeChange(ctx)
+	defer enable.Release()
+	if ok, err := db.UpdateUser(enableCtx, refusedFor, map[string]any{"enabled": true}); !ok || err != nil {
 		t.Fatalf("later enable commit: ok=%v err=%v", ok, err)
 	}
 	release()
 	drainNotifyWorker(t, engine.peerSync)
 
-	ack := db.AwaitPeerRuntimeSync(ctx)
+	ack := enable.Await(ctx)
 
 	if _, found := engine.Resolver().Lookup(peerIP); found {
 		t.Fatal("the refused credential was authorized")
@@ -259,15 +272,18 @@ func TestCoveredRefusalIsStillReportedToItsCaller(t *testing.T) {
 		t.Fatalf("construction: %v", err)
 	}
 	t.Cleanup(func() { _ = engine.Stop() })
-	if err := db.AwaitPeerRuntimeSync(ctx); err != nil {
-		t.Fatalf("initial convergence: %v", err)
+	// Construction installed the durable peer synchronously.
+	if _, found := engine.Resolver().Lookup(peerIP); !found {
+		t.Fatal("construction did not publish the durable peer")
 	}
 
 	// No concurrent commit and no held pass: the transfer's own pass covers it.
-	if ok, err := db.UpdateConnection(ctx, connID, map[string]any{"user_id": refusedFor}); !ok || err != nil {
+	transferCtx, transfer := db.BeginPeerRuntimeChange(ctx)
+	defer transfer.Release()
+	if ok, err := db.UpdateConnection(transferCtx, connID, map[string]any{"user_id": refusedFor}); !ok || err != nil {
 		t.Fatalf("transfer commit: ok=%v err=%v", ok, err)
 	}
-	ack := db.AwaitPeerRuntimeSync(ctx)
+	ack := transfer.Await(ctx)
 	if _, found := engine.Resolver().Lookup(peerIP); found {
 		t.Fatal("the refused transfer was published")
 	}

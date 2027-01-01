@@ -28,7 +28,7 @@ func TestPeerChangeReceiptConvergedContext(t *testing.T) {
 				}
 			}
 			w := httptest.NewRecorder()
-			confirmed := h.peerChangeReceiptConvergedContext(w, ctx, receipt)
+			confirmed := h.peerChangeConvergedContext(w, ctx, receipt)
 			if name == "no_effect" {
 				if !confirmed || w.Body.Len() != 0 {
 					t.Fatalf("no-effect receipt refused: confirmed=%v body=%s", confirmed, w.Body.String())

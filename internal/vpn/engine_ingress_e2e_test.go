@@ -21,6 +21,7 @@ package vpn
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
@@ -111,7 +112,14 @@ type enginePeer struct {
 // and returns the identity pieces the tests need.
 func newEnginePeer(t *testing.T, svc *Service, db *database.DB, username string) (enginePeer, string) {
 	t.Helper()
-	ctx := t.Context()
+	return newEnginePeerWithContext(t, t.Context(), svc, db, username)
+}
+
+// newEnginePeerWithContext is newEnginePeer for a caller that owns the
+// operation context, so a test can carry an operation scope through the
+// production issuance path.
+func newEnginePeerWithContext(t *testing.T, ctx context.Context, svc *Service, db *database.DB, username string) (enginePeer, string) {
+	t.Helper()
 	userID, err := db.CreateUser(ctx, &models.User{Username: username, Role: "user", Enabled: true})
 	if err != nil {
 		t.Fatalf("create user %s: %v", username, err)

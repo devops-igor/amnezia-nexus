@@ -57,6 +57,17 @@ type PeerSyncReceipt struct {
 	result         PeerSyncResult
 	stopTimer      func() bool
 	stopCancel     func() bool
+	// confirmRequired records that a writer of this operation was admitted
+	// while the store required live confirmation. Management-only operations
+	// keep confirmationRequired false and retain their old no-observer
+	// behavior.
+	confirmRequired bool
+	// requiredGrants names the connections whose Present grant the caller
+	// declared to be this operation's purpose; provedGrants records the ones
+	// an own Present member settled Confirmed for. Both are only read while
+	// the coordinator mutex is held.
+	requiredGrants map[string]struct{}
+	provedGrants   map[string]struct{}
 }
 
 type peerSyncScopeKey struct{}
@@ -89,6 +100,48 @@ func (d *DB) BeginPeerRuntimeChange(ctx context.Context) (context.Context, *Peer
 	}
 	c.unlock()
 	return derived, r
+}
+
+// RequirePresentGrant declares that this operation's own purpose is to publish
+// a Present effect for connectionID. In confirmation-required mode the
+// operation may confirm only when one of its own Present obligations for that
+// connection settled Confirmed; a satisfied Absence for the same row is not
+// grant success. In management-only mode (no live confirmation required) this
+// declaration has no effect. Call it before Seal so aggregation sees it.
+func (r *PeerSyncReceipt) RequirePresentGrant(connectionID string) {
+	if r == nil || connectionID == "" {
+		return
+	}
+	c := r.owner
+	c.mu.Lock()
+	defer c.unlock()
+	if r.terminal {
+		return
+	}
+	if r.requiredGrants == nil {
+		r.requiredGrants = make(map[string]struct{})
+	}
+	r.requiredGrants[connectionID] = struct{}{}
+}
+
+// WithoutPeerRuntimeScope returns a context that keeps cancellation, deadlines
+// and ordinary values but drops this database's operation scope. Store-wide
+// maintenance writes run under it so their obligations cannot join (or fail)
+// the unrelated caller that happened to trigger them.
+func WithoutPeerRuntimeScope(ctx context.Context) context.Context {
+	if _, scoped := ctx.Value(peerSyncScopeKey{}).(*PeerSyncReceipt); !scoped {
+		return ctx
+	}
+	return peerSyncScopeStripped{Context: ctx}
+}
+
+type peerSyncScopeStripped struct{ context.Context }
+
+func (c peerSyncScopeStripped) Value(key any) any {
+	if key == (peerSyncScopeKey{}) {
+		return nil
+	}
+	return c.Context.Value(key)
 }
 
 func peerSyncContextResult(err error) PeerSyncResult {
@@ -240,7 +293,23 @@ func (c *peerSyncCoordinator) aggregate(r *PeerSyncReceipt) {
 			result = member.result
 		}
 	}
-	c.complete(r, result)
+	c.complete(r, r.requireGrantProof(result))
+}
+
+// requireGrantProof downgrades a confirmation that lacks its declared own
+// Present grant. Satisfied absence (for example after the account crossed its
+// quota before the grant write) is not issuance success; management-only
+// operations were never confirmation-required and keep their result.
+func (r *PeerSyncReceipt) requireGrantProof(result PeerSyncResult) PeerSyncResult {
+	if result.Kind > PeerSyncResultConfirmed || !r.confirmRequired {
+		return result
+	}
+	for connectionID := range r.requiredGrants {
+		if _, proved := r.provedGrants[connectionID]; !proved {
+			return peerSyncResult(PeerSyncResultSuperseded, nil)
+		}
+	}
+	return result
 }
 
 func (c *peerSyncCoordinator) complete(r *PeerSyncReceipt, result PeerSyncResult) {
@@ -286,17 +355,8 @@ func (d *DB) admitPeerSyncWrite(ctx context.Context) (*PeerSyncReceipt, error) {
 	}
 	c.mu.Lock()
 	defer c.unlock()
-	if err := ctx.Err(); err != nil && !r.terminal {
-		c.freeze(r, peerSyncContextResult(err))
-	}
-	if r.terminal {
-		if r.result.Err != nil {
-			return nil, r.result.Err
-		}
-		return nil, ErrPeerRuntimeSync
-	}
-	if r.sealed || r.writer {
-		return nil, ErrPeerRuntimeSync
+	if err := r.checkAdmissionLocked(ctx); err != nil {
+		return nil, err
 	}
 	if r.pinned && (c.current == nil || c.current.generation != r.generation) {
 		c.freeze(r, peerSyncResult(PeerSyncResultUnavailable, nil))
@@ -304,7 +364,28 @@ func (d *DB) admitPeerSyncWrite(ctx context.Context) (*PeerSyncReceipt, error) {
 	}
 	r.writer = true
 	r.writerObserver, r.writerRequired = c.current, c.required
+	r.confirmRequired = r.confirmRequired || r.writerRequired
 	return r, nil
+}
+
+// checkAdmissionLocked applies the context, terminal and lifecycle refusals
+// before a scoped writer may reserve ownership. Caller holds the coordinator
+// mutex.
+func (r *PeerSyncReceipt) checkAdmissionLocked(ctx context.Context) error {
+	c := r.owner
+	if err := ctx.Err(); err != nil && !r.terminal {
+		c.freeze(r, peerSyncContextResult(err))
+	}
+	if r.terminal {
+		if r.result.Err != nil {
+			return r.result.Err
+		}
+		return ErrPeerRuntimeSync
+	}
+	if r.sealed || r.writer {
+		return ErrPeerRuntimeSync
+	}
+	return nil
 }
 
 func (d *DB) finishPeerSyncWrite(r *PeerSyncReceipt) {

@@ -450,6 +450,11 @@ func (h *Handlers) UpdateUserHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// One scope spans whichever durable user update this operation performs.
+	// A password-only, name-only or empty update binds no device obligation
+	// and confirms as NoEffect once sealed.
+	ctx, receipt := h.db.BeginPeerRuntimeChange(ctx)
+	defer receipt.Release()
 	if passwordUpdated {
 		ok, newVer, err := h.db.UpdateUserAndBumpSession(ctx, userID, updates)
 		if err != nil {
@@ -480,7 +485,7 @@ func (h *Handlers) UpdateUserHandler(w http.ResponseWriter, r *http.Request) {
 	// change; confirm it converged before reporting success (issue #391
 	// round 4b, finding 4). An access change is exactly the case where a
 	// silent unenforced commit would leave a revoked user connected.
-	if !h.peerChangeConvergedContext(w, ctx) {
+	if !h.peerChangeConvergedContext(w, ctx, receipt) {
 		return
 	}
 
@@ -533,6 +538,10 @@ func (h *Handlers) DeleteUserHandler(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	// Authorized: one scope spans every withdrawal in this loop and the final
+	// user deletion, so the confirmation covers the whole deletion operation.
+	ctx, receipt := h.db.BeginPeerRuntimeChange(ctx)
+	defer receipt.Release()
 	for _, c := range conns {
 		current, err := h.db.GetConnection(ctx, c.ID)
 		if err != nil {
@@ -558,7 +567,7 @@ func (h *Handlers) DeleteUserHandler(w http.ResponseWriter, r *http.Request) {
 	// (issue #391 round 4b, finding 4). The convergence wait is placed after
 	// the user row is gone, so it observes the enforcement of the full
 	// deletion rather than a partial one.
-	if !h.peerChangeConvergedContext(w, ctx) {
+	if !h.peerChangeConvergedContext(w, ctx, receipt) {
 		return
 	}
 	_ = h.db.DeletePeerLifecycleByUserID(ctx, userID)
@@ -668,7 +677,7 @@ func (h *Handlers) ToggleUserHandler(w http.ResponseWriter, r *http.Request) {
 	// enforcement, so confirm it converged before reporting success and
 	// before toggling the per-server clients (issue #391 round 4b,
 	// finding 4).
-	if !h.peerChangeReceiptConvergedContext(w, ctx, receipt) {
+	if !h.peerChangeConvergedContext(w, ctx, receipt) {
 		return
 	}
 
