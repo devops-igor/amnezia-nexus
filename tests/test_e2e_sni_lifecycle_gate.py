@@ -36,6 +36,7 @@ SNI_SUITES = [
     "tests/e2e/test_sni_controlled_verification.py",
 ]
 AWG_PEER_LIFECYCLE_SUITE = "tests/e2e/test_awg_peer_lifecycle.py"
+SERVER_STATUS_PROCESS_SUITE = "tests/e2e/test_server_status_process.py"
 DEFAULT_STAGE3_PREFIX = [
     "tests/e2e/test_users.py",
     "tests/e2e/test_connections.py",
@@ -48,8 +49,12 @@ DEFAULT_STAGE3_PREFIX = [
     "tests/e2e/test_traffic.py",
     "tests/e2e/test_multiprotocol_server.py",
 ]
-# The AWG peer lifecycle suite is unconditional and runs after any opt-in SNI suites.
-DEFAULT_STAGE3 = DEFAULT_STAGE3_PREFIX + [AWG_PEER_LIFECYCLE_SUITE]
+# The AWG peer lifecycle suite and the server status process suite are
+# unconditional and run after any opt-in SNI suites, in that order.
+DEFAULT_STAGE3 = DEFAULT_STAGE3_PREFIX + [
+    AWG_PEER_LIFECYCLE_SUITE,
+    SERVER_STATUS_PROCESS_SUITE,
+]
 _F04_HELPER = textwrap.dedent("""\
     import sys
 
@@ -193,6 +198,7 @@ def test_opted_in_lifecycle_validates_first_then_includes_the_sni_suite(
         [f"{REPO_ROOT}/{path}" for path in DEFAULT_STAGE3_PREFIX]
         + [f"{REPO_ROOT}/{SNI_SUITE}" for SNI_SUITE in SNI_SUITES]
         + [f"{REPO_ROOT}/{AWG_PEER_LIFECYCLE_SUITE}"]
+        + [f"{REPO_ROOT}/{SERVER_STATUS_PROCESS_SUITE}"]
         + ["-v", "-m", "e2e"]
     )
 

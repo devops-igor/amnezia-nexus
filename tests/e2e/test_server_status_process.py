@@ -113,9 +113,9 @@ def _require_absent_on_host(proto: str) -> str:
     names = _docker_names()
     if proto == "telemt":
         assert "telemt" not in names, "a telemt container exists although /check said absent"
-        assert _sudo(["test", "-e", TELEMT_CLI]).returncode != 0, (
-            f"{TELEMT_CLI} exists although /check reported telemt absent"
-        )
+        assert (
+            _sudo(["test", "-e", TELEMT_CLI]).returncode != 0
+        ), f"{TELEMT_CLI} exists although /check reported telemt absent"
         return "no telemt container and no CLI binary"
     name = CONTAINER_NAMES[proto]
     assert name not in names, f"container {name} exists although /check said {proto} absent"
@@ -220,9 +220,9 @@ def _assert_running_card(page: Page, proto: str, labels: Dict[str, str]) -> None
     html = ctrl.inner_html()
     assert f"showServerConfig('{proto}')" in html, f"{proto} running card lost Config"
     assert f"toggleContainer('{proto}', true)" in html, f"{proto} running card lost Stop"
-    assert _button(page, proto, "ctrl", f"toggleContainer('{proto}', false)").count() == 0, (
-        f"{proto} running card still offers Start"
-    )
+    assert (
+        _button(page, proto, "ctrl", f"toggleContainer('{proto}', false)").count() == 0
+    ), f"{proto} running card still offers Start"
     for onclick, label in (
         (f"selectProtocolForConns('{proto}')", labels["connections"]),
         (f"uninstallProtocol('{proto}')", labels["uninstall"]),
@@ -248,9 +248,9 @@ def _assert_stopped_card(page: Page, proto: str, labels: Dict[str, str]) -> None
     assert _button(page, proto, "ctrl", f"toggleContainer('{proto}', true)").count() == 0
     action_texts = page.locator(f"#{proto}-actions button").all_inner_texts()
     texts = [normalize_status_label(t) for t in action_texts]
-    assert normalize_status_label(labels["install"]) not in texts, (
-        f"{proto} stopped card is offered a fresh Install: {texts!r}"
-    )
+    assert (
+        normalize_status_label(labels["install"]) not in texts
+    ), f"{proto} stopped card is offered a fresh Install: {texts!r}"
     assert normalize_status_label(labels["reinstall"]) in texts
     assert normalize_status_label(labels["uninstall"]) in texts
 
@@ -274,12 +274,12 @@ def _assert_unknown_card(page: Page, proto: str, labels: Dict[str, str]) -> None
     """Assert the Unknown presentation withholds every action and control."""
     classes, text = _badge(page, proto)
     assert "badge-warn" in classes, f"{proto} unknown badge classes: {sorted(classes)}"
-    assert text == normalize_status_label(labels["container_status_unknown"]), (
-        f"{proto} unknown label: {text!r}"
-    )
-    assert page.locator(f"#{proto}-actions").inner_html().strip() == "", (
-        f"{proto} unknown card still offers actions"
-    )
+    assert text == normalize_status_label(
+        labels["container_status_unknown"]
+    ), f"{proto} unknown label: {text!r}"
+    assert (
+        page.locator(f"#{proto}-actions").inner_html().strip() == ""
+    ), f"{proto} unknown card still offers actions"
     ctrl = page.locator(f"#{proto}-ctrl")
     expect(ctrl).to_be_hidden()
     assert ctrl.inner_html().strip() == "", f"{proto} unknown card still renders controls"
@@ -291,9 +291,9 @@ def _assert_running_state(protocols: Any, proto: str) -> None:
     """Assert one check response reports the protocol running."""
     entry = protocols.get(proto) if isinstance(protocols, dict) else None
     assert protocol_state(protocols, proto) == RUNNING, f"{proto} reports {entry!r}"
-    assert isinstance(entry, dict) and entry.get("container_running") is True, (
-        f"{proto} reports {entry!r}"
-    )
+    assert (
+        isinstance(entry, dict) and entry.get("container_running") is True
+    ), f"{proto} reports {entry!r}"
 
 
 def _assert_stopped_state(protocols: Any, proto: str) -> None:
@@ -310,9 +310,9 @@ def _assert_unknown_state(protocols: Any, proto: str) -> None:
     entry = protocols.get(proto) if isinstance(protocols, dict) else None
     assert isinstance(entry, dict), f"{proto} entry after the fault: {entry!r}"
     assert entry.get("status_unknown") is True, f"the unanswerable {proto} probe: {entry!r}"
-    assert "container_running" not in entry, (
-        f"the unanswerable {proto} probe still claims a running value: {entry!r}"
-    )
+    assert (
+        "container_running" not in entry
+    ), f"the unanswerable {proto} probe still claims a running value: {entry!r}"
     assert protocol_state(protocols, proto) == UNKNOWN
 
 
@@ -554,6 +554,7 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
             "no protocol is genuinely absent on the lifecycle host, so the Not installed "
             f"card cannot be observed from {protocols!r}",
         )
+        assert absent_proto is not None, "the absent protocol disappeared after the require"
         _assert_absent_card(page, absent_proto, labels)
         evidence["absent_protocol"] = absent_proto
         evidence["absent_host_witness"] = _require_absent_on_host(absent_proto)
@@ -587,9 +588,9 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
         assert stop_response.json().get("state") == "stop"
         _assert_stopped_state(stop_body.get("protocols"), container_proto)
         _assert_stopped_card(page, container_proto, labels)
-        assert _container_facts(container_name)["running"] is False, (
-            f"{container_name} still runs after Stop"
-        )
+        assert (
+            _container_facts(container_name)["running"] is False
+        ), f"{container_name} still runs after Stop"
 
         start_response, start_payload, start_body = _click_container_control(
             page, container_proto, "start", server_id
@@ -661,15 +662,15 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
         probed = probe.get("protocols") or {}
         _assert_unknown_state(probed, "telemt")
         _assert_unknown_card(page, "telemt", labels)
-        assert page.eval_on_selector("#connProtoSelect", "el => el.value") == "", (
-            "the selector kept a protocol whose measurement failed"
-        )
+        assert (
+            page.eval_on_selector("#connProtoSelect", "el => el.value") == ""
+        ), "the selector kept a protocol whose measurement failed"
         assert page.locator("#connProtoSelect option[value='telemt']").count() == 0
         expect(page.locator("#connectionsSection")).to_be_hidden()
         count_after = _running_count(probed)
-        assert count_after == count_before - 1, (
-            f"the unanswerable protocol was still counted: {count_before} -> {count_after}"
-        )
+        assert (
+            count_after == count_before - 1
+        ), f"the unanswerable protocol was still counted: {count_before} -> {count_after}"
         assert _count_text(page) == f"{count_after}/{total}"
 
         _assert_selector_offers(page, "awg")
