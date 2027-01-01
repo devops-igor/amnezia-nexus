@@ -56,17 +56,19 @@ func TestVlessSniScanDialogShowsNativeDeploymentEvidence(t *testing.T) {
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'complete', 'a native deployment-host scan is complete');
-    assert(metaEl.textContent.indexOf('Measured natively on the deployment host') !== -1,
-        'the native deployment-host origin label is shown');
-    assert.strictEqual(metaEl.textContent.indexOf('SSH transport overhead'), -1,
+    assert.strictEqual(d.getElementById('vlessScanMeta'), null, 'the measurement origin block is gone');
+    assert.strictEqual(d.body.textContent.indexOf('Measured natively on the deployment host'), -1,
+        'the native origin label is no longer displayed in this panel');
+    assert.strictEqual(d.body.textContent.indexOf('SSH transport overhead'), -1,
         'native observations must not claim tunnel overhead');
-    assert.strictEqual(metaEl.textContent.indexOf('Measured from the panel host') , -1,
+    assert.strictEqual(d.body.textContent.indexOf('Measured from the panel host') , -1,
         'a native observation is not panel evidence');
     const row = rowFor('native.example.net');
     assert(row, 'the native candidate is listed');
     assert.strictEqual(row.dataset.resultClass, 'compatible', 'the native candidate is compatible');
-    assert(row.textContent.indexOf('Duration: 12 ms') !== -1, 'the native total duration is rendered');
-    assert(row.textContent.indexOf('Probe attempts: 2') !== -1, 'the native attempt count is rendered');
+    assert.strictEqual(row.textContent.indexOf('Duration: 12 ms'), -1, 'the per-candidate duration is no longer rendered');
+    assert.strictEqual(row.textContent.indexOf('Probe attempts: 2'), -1, 'the per-candidate probe count is no longer rendered');
+    assert.strictEqual(row.querySelectorAll('.sni-scan-item-meta').length, 0, 'no evidence line is rendered');
     assert.strictEqual(useButtons().length, 1, 'the compatible native candidate is offered for selection');
     useButtons()[0].click();
     assert.strictEqual(input.value, 'native.example.net', 'an explicit click selects the native candidate');

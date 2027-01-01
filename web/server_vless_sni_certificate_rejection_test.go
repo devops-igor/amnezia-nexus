@@ -84,10 +84,14 @@ func TestVlessSniCertificateRejectionPresentationAndPreflight(t *testing.T) {
     assert.strictEqual(row.dataset.status, 'tls_failed', 'the row keeps the failed tls status');
     assert.strictEqual(row.dataset.resultClass, 'rejected', 'the affirmative certificate rejection is a conclusive rejection class');
     assert.strictEqual(row.querySelector('.badge').textContent, 'Rejected', 'the rejected row carries the rejected badge');
-    assert(row.textContent.indexOf('Certificate failure') !== -1, 'the row names the certificate_failure class');
-    assert(row.textContent.indexOf('certificate verification failed') !== -1, 'the certificate reason must be shown');
-    assert(row.textContent.indexOf('incomplete destination evidence') === -1, 'the certificate rejection must not be described as incomplete coverage');
-    assert(row.textContent.indexOf('11.0.0.3') !== -1 && row.textContent.indexOf('11.0.0.4') !== -1, 'both resolved addresses must remain listed');
+    assert.strictEqual(row.textContent.indexOf('Certificate failure'), -1,
+        'the removed certificate class line is no longer rendered');
+    assert.strictEqual(row.textContent.indexOf('certificate verification failed'), -1, 'the certificate reason is no longer displayed');
+    assert.strictEqual(row.textContent.indexOf('incomplete destination evidence') === -1, true,
+        'the certificate rejection must not be described as incomplete coverage');
+    assert.strictEqual(row.querySelectorAll('.sni-scan-item-meta').length, 0, 'no per-address evidence line is rendered');
+    assert.strictEqual(row.textContent.indexOf('11.0.0.3'), -1, 'resolved addresses are no longer displayed as row evidence');
+    assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
     assert.strictEqual(row.querySelector('button[data-sni-select]'), null, 'a rejected row must offer no scan-derived choice');
     assert.strictEqual(useButtons().length, 0, 'no selection button may be offered for the rejected row');
     const direct = w.selectVlessSniCandidate('certificate.example.test');

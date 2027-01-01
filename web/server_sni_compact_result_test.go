@@ -1,13 +1,15 @@
 package web
 
-// Compact Find Best SNIs result panel coverage: the default ready view keeps
-// only the outcome, recommended targets and explicit action visible; technical
-// evidence survives behind closed native Details disclosures and in-place
-// selection preserves focus and disclosure state.
+// Compact Find Best SNIs result panel coverage (#1191): the default ready view
+// keeps only the outcome, recommended targets and explicit action visible, the
+// automatic run shows the existing loading label without any stale progress or
+// batch counter, results are one flat list, and the panel's single Details
+// disclosure holds attribution, the stale-snapshot notice and (only when the run
+// is exhausted with failures) the failure breakdown.
 
 import "testing"
 
-func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
+func TestSNICompactResultPanelDefaultViewAndSingleDetails(t *testing.T) {
 	runSNIWorkflowScript(t, `
 (async () => {
   function hiddenByAncestor(el) {
@@ -31,16 +33,14 @@ func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
   assert.strictEqual(fetchCalls.length, 0, 'no request happens before the click');
 
   let resolveBatch = null;
-  let lastBatch = null;
-  const hosts = ['ok-one.example', 'fail.example', 'ok-two.example'];
   responder = function(entry) {
     if (entry.method === 'GET' && entry.url === '/api/servers/42/reality/sni-workflow') {
       return jsonResponse(200, workflowState({ snapshot: baseSnapshot({ stale: true }) }));
     }
     if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
       assert.deepStrictEqual(entry.body, { new_run: true }, 'the first batch starts a server-issued run');
-      lastBatch = batchWith(
-        hosts,
+      const batch = batchWith(
+        ['ok-one.example', 'fail.example', 'ok-two.example'],
         [
           okResult('ok-one.example', {
             pq_capable: true,
@@ -54,9 +54,9 @@ func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
         ['ok-one.example', 'ok-two.example'],
         { attempted: ['fail.example', 'ok-one.example', 'ok-two.example'], exhausted: true, snapshot: baseSnapshot({ stale: true }) }
       );
-      lastBatch.report.warning = 'panel warning';
+      batch.report.warning = 'panel warning';
       return new Promise(function(resolve) {
-        resolveBatch = function() { resolve(jsonResponse(200, lastBatch)); };
+        resolveBatch = function() { resolve(jsonResponse(200, batch)); };
       });
     }
     throw new Error('unexpected request ' + entry.method + ' ' + entry.url);
@@ -70,21 +70,25 @@ func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
   assert.strictEqual(panel.getAttribute('aria-busy'), 'true');
   assert.strictEqual(panelDetails.hidden, true, 'panel Details stays hidden while loading');
   assert.strictEqual(panelDetails.open, false, 'panel Details is closed while loading');
-  assert.strictEqual($('vlessSniPanelStatus').textContent,
-    tr('sni_auto_progress', { country: 'ru', batch: 1, max_batches: 10, checked: 0, max_candidates: 0 }),
-    'loading keeps one progress status line');
+  assert.strictEqual($('vlessSniPanelStatus').textContent, tr('policy_panel_loading'),
+    'the whole run shows the existing loading label and no progress counter');
   assert.strictEqual($('vlessSniScanBlock').hidden, true, 'results stay hidden while loading');
   assert.strictEqual($('vlessScanStatus').textContent, '', 'no result status is written before settle');
   assert.strictEqual($('vlessScanResults').children.length, 0, 'no candidate is visible while loading');
-  assert.strictEqual($('vlessSniBatchLog').children.length, 0, 'no failure row has landed yet');
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true, 'no failure breakdown is built during the run');
+  assert.strictEqual($('vlessSniFailureSummary').textContent, '', 'no failure summary lands during the run');
+  assert.strictEqual($('vlessSniBatchLog'), null, 'no per-batch log element exists');
+  assert.strictEqual($('vlessSniBatchSection'), null, 'no per-batch section exists');
+  const loadingText = panel.textContent;
+  for (const stale of ['Searching', 'CrUX candidates', 'batch 1 of 10', 'checked 0 of 0', 'Batch 1']) {
+    assert.strictEqual(loadingText.indexOf(stale), -1,
+      'the loading state must not show the removed progress text ' + JSON.stringify(stale));
+  }
   assert.strictEqual($('vlessSniContext').hidden, false, 'the compact context line appears once returned');
   assert.strictEqual($('vlessSniCountryValue').textContent, 'ru');
   assert.strictEqual($('vlessSniSnapshotCompact').hidden, false, 'the compact freshness line appears once returned');
   assert.strictEqual($('vlessSniSnapshotMonth').textContent, '202611');
   assert.strictEqual($('vlessSniSnapshotFreshness').dataset.freshness, 'stale');
-  assert.strictEqual($('vlessSniReferenceNotice').hidden, false, 'the reference notice is populated for the details disclosure');
-  assert.strictEqual(panelDetails.contains($('vlessSniReferenceNotice')), true, 'the reference notice lives inside panel Details');
-  assert.strictEqual(panelDetails.contains($('vlessSniSnapshotSection')), true, 'snapshot provenance lives inside panel Details');
   assert.strictEqual(visibleRetries().length, 0, 'no Retry is offered while loading');
 
   resolveBatch();
@@ -101,104 +105,78 @@ func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
     'the complete counts sentence is never rendered');
   assert.strictEqual($('vlessSniContext').hidden, false);
   assert.strictEqual($('vlessSniCountryValue').textContent, 'ru');
-  assert.strictEqual($('vlessSniSnapshotCompact').hidden, false);
   assert.strictEqual($('vlessSniSnapshotMonth').textContent, '202611');
   assert.strictEqual($('vlessSniSnapshotFreshness').textContent, tr('sni_catalog_freshness_stale'));
   assert.strictEqual($('vlessSniRecommendedHeading').textContent, tr('sni_auto_recommended_heading'));
 
+  // One flat list: rows are plain list items whose only child is the head line.
   const rows = $('vlessScanResults').querySelectorAll('li.sni-scan-item');
   assert.strictEqual(rows.length, 2, 'both recommended targets are listed in server order');
   assert.strictEqual(rows[0].dataset.domain, 'ok-one.example');
   assert.strictEqual(rows[1].dataset.domain, 'ok-two.example');
   assert.strictEqual(rows[0].dataset.recommended, 'true');
   assert.strictEqual(rows[0].dataset.selected, 'false');
+  assert.strictEqual(panel.querySelectorAll('table').length, 0, 'no table exists in the results');
+  assert.strictEqual(panel.querySelectorAll('details').length, 1, 'the panel Details is the only disclosure');
+  assert.strictEqual(panel.querySelectorAll('ul ul').length, 0, 'no nested list exists in the results');
   for (const row of Array.from(rows)) {
+    assert.strictEqual(row.children.length, 1, 'a flat row holds one head line and nothing else');
     const head = row.querySelector('.sni-scan-item-head');
     assert(head, 'each compact row has a head');
     assert.strictEqual(head.querySelector('strong').textContent, row.dataset.domain);
     assert.strictEqual(head.querySelector('.badge').textContent, tr('sni_scan_status_compatible'));
     assert.strictEqual(head.querySelector('.sni-scan-recommended'), null, 'no redundant recommended badge is rendered');
     assert.strictEqual(head.querySelector('button[data-sni-select]').textContent, tr('sni_scan_use_button'));
-    assert.strictEqual(head.querySelector('.sni-scan-item-meta'), null, 'technical evidence is not in the compact head');
-    const disclosure = row.querySelector('details.sni-candidate-details');
-    assert(disclosure, 'each candidate has an evidence Details disclosure');
-    assert.strictEqual(disclosure.open, false, 'candidate Details starts closed');
-    const summary = disclosure.querySelector('summary');
-    assert(summary, 'candidate Details has a native summary control');
-    assert.strictEqual(summary.textContent, tr('sni_details_toggle'));
-    const describedBy = summary.getAttribute('aria-describedby');
-    const domainEl = describedBy ? d.getElementById(describedBy) : null;
-    assert(domainEl && domainEl.textContent === row.dataset.domain, 'the candidate summary is described by its domain');
-    const evidence = disclosure.querySelector('.sni-candidate-details-body');
-    assert(evidence, 'candidate evidence is mounted');
-    assert.strictEqual(disclosure.contains(evidence.querySelector('.sni-scan-item-meta')), true);
+    assert.strictEqual(row.querySelector('details'), null, 'no per-candidate Details exists');
+    assert.strictEqual(row.querySelector('.sni-candidate-details'), null);
+    assert.strictEqual(row.querySelector('.sni-scan-item-meta'), null, 'no evidence line is in the compact row');
+    assert.strictEqual(row.querySelector('.sni-scan-address'), null, 'no per-address line is rendered');
+    assert.strictEqual(row.querySelector('.sni-scan-item-reason'), null, 'no candidate reason is rendered');
+    for (const evidence of ['Duration', 'Probe attempts', 'TLS 1.3', 'Certificate chain', 'Post-quantum', 'country match', '11.0.0.1']) {
+      assert.strictEqual(row.textContent.indexOf(evidence), -1,
+        'the row must not render the removed evidence ' + JSON.stringify(evidence));
+    }
   }
 
-  const rowOne = rows[0];
-  const evidenceOne = rowOne.querySelector('details.sni-candidate-details').textContent;
-  const ms = ' ' + tr('vpn_unit_ms');
-  assert(evidenceOne.indexOf(tr('vpn_diag_duration') + ': 5' + ms) !== -1, 'observed duration retained');
-  assert(evidenceOne.indexOf(tr('sni_scan_probes_row', { count: '3' })) !== -1, 'probe count retained');
-  assert(evidenceOne.indexOf('ru · AS64512') !== -1, 'country and ASN retained');
-  assert(evidenceOne.indexOf('TLS 1.3 ✓') !== -1, 'TLS check retained');
-  assert(evidenceOne.indexOf('X25519 ✓') !== -1, 'X25519 check retained');
-  assert(evidenceOne.indexOf('ALPN h2 ✓') !== -1, 'ALPN check retained');
-  assert(evidenceOne.indexOf('curve X25519') !== -1, 'curve retained');
-  assert(evidenceOne.indexOf(tr('sni_scan_class_label', { value: tr('sni_scan_status_compatible') })) !== -1,
-    'compatibility class retained');
-  assert(evidenceOne.indexOf(tr('sni_scan_pq_capable')) !== -1, 'PQ capability retained');
-  assert(evidenceOne.indexOf(tr('sni_scan_cert_chain', { bytes: 1200 })) !== -1, 'certificate chain bytes retained');
-  const durationLine = Array.from(rowOne.querySelectorAll('.sni-scan-item-meta')).find(function(el) {
-    return el.textContent.indexOf(tr('vpn_diag_duration') + ':') === 0;
-  });
-  assert(durationLine, 'the localized duration/probe line is mounted');
-  assert.strictEqual(durationLine.getAttribute('dir'), null,
-    'the localized duration/probe line keeps the document direction in an LTR locale');
-  const durationValues = Array.from(durationLine.querySelectorAll('span[dir="ltr"]')).map(function(el) { return el.textContent; });
-  assert.deepStrictEqual(durationValues, ['5' + ms, '3', 'ru · AS64512'],
-    'only the technical values are isolated in the localized duration/probe line');
-  const addressLine = rowOne.querySelector('.sni-scan-address');
-  assert(addressLine, 'per-IP observation retained');
-  assert.strictEqual(addressLine.textContent,
-    '11.0.0.1 (ipv4) · ok · connect 5' + ms + ' · tls 7' + ms + ' · edge sample');
-  assert.strictEqual(addressLine.dataset.address, '11.0.0.1');
-  assert.strictEqual(addressLine.dataset.status, 'ok');
-  assert(evidenceOne.indexOf('country match (ru)') !== -1, 'candidate reason retained');
-
-  assert.strictEqual(panelDetails.hidden, false, 'panel Details is shown on settle because diagnostics exist');
+  // One panel Details: attribution + stale notice only in the ready state.
+  const detailPanes = panel.querySelectorAll('details');
+  assert.strictEqual(detailPanes[0], panelDetails);
+  assert.strictEqual(panelDetails.hidden, false, 'panel Details is shown on settle because the snapshot is known');
   assert.strictEqual(panelDetails.open, false, 'panel Details starts closed');
   const panelSummary = panelDetails.querySelector('summary');
+  assert.strictEqual(panelSummary.id, 'vlessSniDetailsSummary');
   assert.strictEqual(panelSummary.textContent, tr('sni_details_toggle'));
   assert.strictEqual(panelSummary.getAttribute('aria-describedby'), 'vlessSniPanelTitle');
-  const failure = $('vlessSniBatchLog').querySelector('li.sni-auto-failure[data-domain="fail.example"]');
-  assert(failure, 'the failure row is retained');
-  assert.strictEqual(panelDetails.contains(failure), true, 'failure rows live inside panel Details');
-  assert.strictEqual(failure.dataset.reason, 'unreachable');
-  assert.strictEqual(failure.querySelector('.badge').textContent, tr('sni_auto_reason_unreachable'));
-  assert(failure.textContent.indexOf('tcp dial failed') !== -1, 'the raw failure detail is retained');
-  assert.strictEqual($('vlessSniFailureSummary').textContent,
-    tr('sni_auto_checked_counts', { checked: 3, reasons: tr('sni_auto_reason_unreachable') + ': 1' }));
-  assert.strictEqual(panelDetails.contains($('vlessSniSnapshotSection')), true);
-  assert.strictEqual($('vlessSniSnapshotSource').textContent,
-    'https://example.invalid/data/country/ru/202611.csv.gz');
-  assert.strictEqual($('vlessSniSnapshotImported').getAttribute('datetime'), '2026-11-05T00:00:00Z');
-  assert.strictEqual($('vlessSniSnapshotImported').textContent.indexOf('Imported '), 0);
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true, 'ready state carries no failure breakdown');
+  assert.strictEqual($('vlessSniFailureSummary').textContent, '');
+  assert.strictEqual($('vlessSniFailureSummary').getAttribute('role'), null, 'the failure breakdown is not a live region');
+  assert.strictEqual($('vlessSniFailureSummary').getAttribute('aria-live'), null);
+  assert.strictEqual($('vlessSniAttributionLine').hidden, false, 'attribution is shown whenever the snapshot is known');
   assert.strictEqual($('vlessSniAttribution').textContent, 'Chrome UX Report');
-  assert.strictEqual($('vlessSniStaleNotice').hidden, false);
-  assert.strictEqual(panelDetails.contains($('vlessSniStaleNotice')), true);
-  assert.strictEqual($('vlessSniReferenceNotice').hidden, false);
-  assert.strictEqual($('vlessSniReferenceNotice').textContent, tr('sni_catalog_reference_notice'));
-
-  const metaEl = $('vlessScanMeta');
-  assert.strictEqual(panelDetails.contains(metaEl), true, 'report metadata lives in panel Details');
-  assert(metaEl.textContent.indexOf(tr('sni_scan_origin_tunnel')) !== -1, 'measurement origin retained');
-  assert(metaEl.textContent.indexOf(tr('policy_client_field_evaluated') + ':') !== -1, 'sampled-at label retained');
-  const timeEl = metaEl.querySelector('time');
-  assert(timeEl && timeEl.getAttribute('datetime') === lastBatch.report.scanned_at, 'sampled timestamp retained');
-  assert(metaEl.textContent.indexOf(tr('gigahost_status_address') + ': 127.0.0.1') !== -1, 'address retained');
-  assert(metaEl.textContent.indexOf(tr('sni_scan_geo_note')) !== -1, 'geo note retained');
-  assert(metaEl.textContent.indexOf(tr('sni_scan_profile_label', { value: 'legacy' })) !== -1, 'profile retained');
-  assert(metaEl.textContent.indexOf(tr('vpn_fwd_warning') + ': panel warning') !== -1, 'warning retained');
+  assert.strictEqual($('vlessSniAttribution').getAttribute('dir'), 'auto');
+  assert.strictEqual($('vlessSniStaleNotice').hidden, false, 'a stale snapshot says so inside Details');
+  assert.strictEqual($('vlessSniAttributionLine').parentNode, $('vlessSniDetailsBody'));
+  assert.strictEqual($('vlessSniStaleNotice').parentNode, $('vlessSniDetailsBody'));
+  assert.strictEqual($('vlessSniFailureSummary').parentNode, $('vlessSniDetailsBody'));
+  const detailLines = Array.from($('vlessSniDetailsBody').children);
+  assert.strictEqual(detailLines.length, 3, 'the Details body holds only its three plain lines');
+  for (const line of detailLines) {
+    assert.strictEqual(line.tagName, 'P', 'every Details body line is a plain paragraph');
+  }
+  assert.strictEqual(panelDetails.querySelectorAll('section, h4, ul, table').length, 0,
+    'Details carries no nested section, heading, list or table');
+  for (const removed of ['vlessSniBatchSection', 'vlessSniBatchLog', 'vlessSniSnapshotSection',
+                         'vlessSniSnapshotSource', 'vlessSniSnapshotImported', 'vlessSniReferenceNotice',
+                         'vlessScanMeta']) {
+    assert.strictEqual($(removed), null, 'the removed element #' + removed + ' must not exist');
+  }
+  for (const removedText of [tr('sni_catalog_col_provenance'), tr('sni_catalog_imported_fmt', { value: 'x' }),
+                             'Measured natively', 'Validated profile', 'Address: 127.0.0.1',
+                             'Country and ASN are descriptive metadata', 'panel warning',
+                             'tcp dial failed', '202611.csv.gz', 'example.invalid']) {
+    assert.strictEqual(panelText.indexOf(removedText), -1,
+      'the panel must not render the removed metadata ' + JSON.stringify(removedText));
+  }
 
   const catalogLink = panel.querySelector('a.sni-workflow-catalog-link');
   assert(catalogLink && catalogLink.getAttribute('href') === '/sni-catalog');
@@ -214,10 +192,8 @@ func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
   assert($('vlessScanResults').compareDocumentPosition($('vlessScanActions')) & w.Node.DOCUMENT_POSITION_FOLLOWING,
     'the result Retry follows the recommended target list');
 
+  const rowOne = rows[0];
   const rowOneButton = rowOne.querySelector('button[data-sni-select]');
-  const rowOneDisclosure = rowOne.querySelector('details.sni-candidate-details');
-  const rowOneSummary = rowOneDisclosure.querySelector('summary');
-  rowOneDisclosure.open = true;
   panelDetails.open = true;
   rowOneButton.focus();
   assert.strictEqual(d.activeElement, rowOneButton);
@@ -229,9 +205,6 @@ func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
   assert.strictEqual(rowOneButton.getAttribute('aria-pressed'), 'true');
   assert.strictEqual(rows[1].querySelector('button[data-sni-select]').getAttribute('aria-pressed'), 'false');
   assert.strictEqual(d.activeElement, rowOneButton, 'selection keeps focus on the clicked control');
-  assert.strictEqual(rowOne.querySelector('details.sni-candidate-details'), rowOneDisclosure, 'selection does not replace the candidate row');
-  assert.strictEqual(rowOneDisclosure.querySelector('summary'), rowOneSummary, 'selection does not replace the candidate summary');
-  assert.strictEqual(rowOneDisclosure.open, true, 'selection keeps candidate Details open');
   assert.strictEqual(panelDetails.open, true, 'selection keeps panel Details open');
   assert.strictEqual($('vlessScanStatus').textContent,
     tr('sni_scan_selected_announcement', { domain: 'ok-one.example' }),
@@ -247,7 +220,6 @@ func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
   assert.strictEqual(rowOneButton.getAttribute('aria-pressed'), 'false', 'manual editing unpresses the control');
   assert.strictEqual(input.value, 'manual.example.com', 'the manually typed value is preserved');
   assert.strictEqual(d.activeElement, input, 'manual editing keeps focus in the input');
-  assert.strictEqual(rowOneDisclosure.open, true, 'manual editing keeps candidate Details open');
   assert.strictEqual(panelDetails.open, true, 'manual editing keeps panel Details open');
   assert.strictEqual($('vlessScanStatus').textContent, '', 'manual editing clears the selection announcement');
   assert.strictEqual(fetchCalls.length, callsBeforeSelection, 'manual editing never dispatches a request');
@@ -258,7 +230,7 @@ func TestSNICompactResultPanelDefaultViewAndDetailsRetention(t *testing.T) {
 `, "COMPACT_READY_DETAILS_PASS")
 }
 
-func TestSNICompactResultPanelResetsDetailsPerRunAndRetryFocus(t *testing.T) {
+func TestSNICompactResultPanelLoadingStatusAndExhaustedDetails(t *testing.T) {
 	runSNIWorkflowScript(t, `
 (async () => {
   function hiddenByAncestor(el) {
@@ -278,20 +250,21 @@ func TestSNICompactResultPanelResetsDetailsPerRunAndRetryFocus(t *testing.T) {
   const panel = $('vlessSniPanel');
   const panelDetails = $('vlessSniDetails');
 
-  const exhaustedFirst = batchWith(
-    ['first-fail.example', 'second-fail.example'],
-    [
-      failedResult('first-fail.example', 'dns_failed', { reason: 'DNS lookup failed' }),
-      failedResult('second-fail.example', 'dns_failed', { reason: 'multi-region CDN' })
-    ],
-    [
-      { hostname: 'first-fail.example', reason: 'dns', detail: 'DNS lookup failed' },
-      { hostname: 'second-fail.example', reason: 'cdn', detail: 'multi-region CDN' }
-    ],
+  const firstBatch = batchWith(
+    ['first-fail.example'],
+    [failedResult('first-fail.example', 'dns_failed', { reason: 'DNS lookup failed' })],
+    [{ hostname: 'first-fail.example', reason: 'dns', detail: 'DNS lookup failed' }],
     [],
-    { attempted: ['first-fail.example', 'second-fail.example'], exhausted: true }
+    { attempted: ['first-fail.example'], exhausted: false, remaining: 1, snapshot: baseSnapshot({ stale: false }) }
   );
-  const readySecond = batchWith(
+  const exhaustedSecond = batchWith(
+    ['second-fail.example'],
+    [failedResult('second-fail.example', 'dns_failed', { reason: 'multi-region CDN' })],
+    [{ hostname: 'second-fail.example', reason: 'cdn', detail: 'multi-region CDN' }],
+    [],
+    { attempted: ['first-fail.example', 'second-fail.example'], exhausted: true, remaining: 0, snapshot: baseSnapshot({ stale: false }) }
+  );
+  const readyThird = batchWith(
     ['retry-fail.example', 'recovered.example'],
     [
       failedResult('retry-fail.example', 'tls_failed', { compatibility: 'transport_failure' }),
@@ -299,27 +272,23 @@ func TestSNICompactResultPanelResetsDetailsPerRunAndRetryFocus(t *testing.T) {
     ],
     [{ hostname: 'retry-fail.example', reason: 'unreachable', detail: 'tcp dial failed' }],
     ['recovered.example'],
-    { attempted: ['recovered.example', 'retry-fail.example'], remaining: 0 }
+    { attempted: ['recovered.example', 'retry-fail.example'], remaining: 0, snapshot: baseSnapshot({ stale: false }) }
   );
-  const exhaustedThird = batchWith(
-    ['third-fail.example'],
-    [failedResult('third-fail.example', 'dns_failed', { reason: 'DNS lookup failed' })],
-    [{ hostname: 'third-fail.example', reason: 'dns', detail: 'DNS lookup failed' }],
-    [],
-    { attempted: ['third-fail.example'], exhausted: true }
-  );
-  const payloads = [exhaustedFirst, readySecond, exhaustedThird];
+  const payloads = [firstBatch, exhaustedSecond, readyThird];
   let postCount = 0;
   const pendingResolvers = [];
   responder = function(entry) {
     if (entry.method === 'GET' && entry.url === '/api/servers/42/reality/sni-workflow') {
-      return jsonResponse(200, workflowState({}));
+      return jsonResponse(200, workflowState({ snapshot: baseSnapshot({ stale: false }) }));
     }
     if (entry.method === 'POST' && entry.url === '/api/servers/42/reality/auto-scan') {
       postCount += 1;
-      assert.deepStrictEqual(entry.body, { new_run: true }, 'every retry starts a fresh server-issued run');
-      if (postCount === 1) return jsonResponse(200, payloads[0]);
-      const index = Math.min(postCount - 1, payloads.length - 1);
+      const index = postCount - 1;
+      if (index > 0 && index !== 2) {
+        assert.deepStrictEqual(entry.body, { run_id: 'run-1' }, 'a continuation names the server-issued run');
+      } else {
+        assert.deepStrictEqual(entry.body, { new_run: true }, 'a fresh run starts without naming a previous run');
+      }
       return new Promise(function(resolve) {
         pendingResolvers.push(function() { resolve(jsonResponse(200, payloads[index])); });
       });
@@ -328,18 +297,56 @@ func TestSNICompactResultPanelResetsDetailsPerRunAndRetryFocus(t *testing.T) {
   };
 
   opener.click();
-  await until(function() { return panel.dataset.state === 'exhausted'; }, 'the first run exhausted');
+  await until(function() { return pendingResolvers.length >= 1; }, 'the first batch was requested');
+  // Mid-run after the first checked batch: the status line stays the existing
+  // loading label — no progress counter, no batch count, no failure DOM — and
+  // Details stays hidden until settle.
+  pendingResolvers.shift()();
+  await until(function() { return pendingResolvers.length >= 1; }, 'the second batch was requested');
+  assert.strictEqual(panel.dataset.state, 'loading');
+  assert.strictEqual(panel.getAttribute('aria-busy'), 'true');
+  assert.strictEqual($('vlessSniPanelStatus').textContent, tr('policy_panel_loading'),
+    'the loading label stays the single status line across batches');
+  assert.strictEqual(panelDetails.hidden, true, 'Details stays hidden while the run continues');
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true, 'no failure breakdown is built mid-run');
+  assert.strictEqual($('vlessSniFailureSummary').textContent, '');
+  assert.strictEqual($('vlessSniBatchLog'), null, 'no per-batch log element exists');
+  const midRunText = panel.textContent;
+  for (const stale of ['Searching', 'CrUX candidates', 'batch 2 of 10', 'checked 1 of']) {
+    assert.strictEqual(midRunText.indexOf(stale), -1,
+      'mid-run state must not show the removed progress text ' + JSON.stringify(stale));
+  }
+
+  pendingResolvers.shift()();
+  await until(function() { return panel.dataset.state === 'exhausted'; }, 'the run exhausted its candidates');
+  assert.strictEqual(panel.getAttribute('aria-busy'), 'false');
   assert.strictEqual($('vlessSniPanelStatus').textContent,
-    tr('sni_auto_exhausted', { checked: 2, batches: 1 }));
+    tr('sni_auto_exhausted', { checked: 2, batches: 2 }));
   assert.strictEqual(panelDetails.hidden, false, 'exhaustion exposes panel Details');
   assert.strictEqual(panelDetails.open, false, 'panel Details is collapsed on settle');
   assert.strictEqual($('vlessSniScanBlock').hidden, true, 'exhaustion shows no recommended block');
   assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-scan-item').length, 0);
   assert.strictEqual(visibleRetries().length, 1, 'exhaustion offers exactly one visible Retry');
   assert.strictEqual(visibleRetries()[0], 'vlessSniRetryBtn');
-  assert(panelDetails.contains($('vlessSniBatchLog').querySelector('li[data-domain="first-fail.example"]')),
-    'exhausted failure rows live inside panel Details');
-  assert.strictEqual($('vlessSniReferenceNotice').hidden, false);
+  const failure = $('vlessSniFailureSummary');
+  assert.strictEqual(failure.hidden, false, 'exhaustion with failures shows the breakdown inside Details');
+  assert.strictEqual(failure.textContent, tr('sni_auto_checked_counts', {
+    checked: 2,
+    reasons: tr('sni_auto_reason_dns') + ': 1 · ' + tr('sni_auto_reason_cdn') + ': 1'
+  }));
+  assert.strictEqual(panelDetails.contains(failure), true, 'the failure breakdown lives inside panel Details');
+  assert.strictEqual(failure.getAttribute('role'), null, 'the breakdown is not a second live region');
+  assert.strictEqual($('vlessSniAttribution').textContent, 'Chrome UX Report');
+  assert.strictEqual($('vlessSniStaleNotice').hidden, true, 'a current snapshot shows no stale notice');
+  const detailText = panelDetails.textContent;
+  assert.strictEqual(detailText.indexOf('DNS resolution failed'), -1, 'raw per-candidate failure details are gone');
+  assert.strictEqual(detailText.indexOf('multi-region CDN'), -1, 'raw per-candidate failure details are gone');
+  assert.strictEqual(panelDetails.querySelectorAll('li').length, 0, 'no per-candidate failure row exists');
+  assert.strictEqual(panel.querySelectorAll('ul ul').length, 0);
+  const detailLines = Array.from($('vlessSniDetailsBody').children);
+  assert.strictEqual(detailLines.length, 3);
+  assert.strictEqual(detailLines[1], $('vlessSniAttributionLine'));
+  assert.strictEqual(detailLines[0], failure, 'the breakdown is the first Details line');
 
   panelDetails.open = true;
   const panelRetry = $('vlessSniRetryBtn');
@@ -348,56 +355,34 @@ func TestSNICompactResultPanelResetsDetailsPerRunAndRetryFocus(t *testing.T) {
   panelRetry.click();
   await until(function() { return pendingResolvers.length >= 1; }, 'the retry requested a fresh batch');
   assert.strictEqual(panel.dataset.state, 'loading');
+  assert.strictEqual($('vlessSniPanelStatus').textContent, tr('policy_panel_loading'),
+    'the new run returns to the existing loading label');
   assert.strictEqual(panelDetails.hidden, true, 'panel Details hides while the new run loads');
   assert.strictEqual(panelDetails.open, false, 'panel Details resets closed for the new run');
   assert.strictEqual(d.activeElement, $('vlessSniPanelTitle'),
     'a Retry trigger hidden by the reset moves focus to the panel title');
   assert.strictEqual(visibleRetries().length, 0, 'no Retry is visible while loading');
-  assert.strictEqual($('vlessSniBatchLog').children.length, 0, 'the previous run failure rows are cleared');
+  assert.strictEqual(failure.textContent, '', 'the previous run failure breakdown is cleared');
+  assert.strictEqual(failure.hidden, true);
   assert.strictEqual($('vlessScanResults').children.length, 0);
 
   pendingResolvers.shift()();
   await until(function() { return panel.dataset.state === 'ready'; }, 'the retry found a recommendation');
-  assert.strictEqual(panelDetails.hidden, false, 'the new run diagnostics expose panel Details');
+  assert.strictEqual(panelDetails.hidden, false, 'the fresh snapshot keeps panel Details available');
   assert.strictEqual(panelDetails.open, false, 'panel Details ends closed on the new run');
-  assert.strictEqual($('vlessSniBatchLog').querySelector('li[data-domain="first-fail.example"]'), null,
-    'the previous run failure rows are gone');
-  assert($('vlessSniBatchLog').querySelector('li[data-domain="retry-fail.example"]'),
-    'the new run failure row is shown');
+  assert.strictEqual(failure.hidden, true, 'a ready run carries no failure breakdown');
+  assert.strictEqual(failure.textContent, '');
+  assert.strictEqual($('vlessSniAttribution').textContent, 'Chrome UX Report');
+  assert.strictEqual($('vlessSniStaleNotice').hidden, true);
   const freshRows = $('vlessScanResults').querySelectorAll('li.sni-scan-item');
   assert.strictEqual(freshRows.length, 1);
   assert.strictEqual(freshRows[0].dataset.domain, 'recovered.example');
-  assert.strictEqual(freshRows[0].querySelector('details.sni-candidate-details').open, false,
-    'candidate Details starts closed on the new run');
-  panelDetails.open = true;
+  assert.strictEqual(freshRows[0].querySelectorAll('details').length, 0, 'no candidate Details is rebuilt');
 
-  const resultRetry = $('vlessScanRetryBtn');
-  assert(resultRetry, 'the ready result offers its own Retry');
-  assert.strictEqual(visibleRetries().length, 1, 'the ready result shows exactly one Retry');
-  resultRetry.focus();
-  assert.strictEqual(d.activeElement, resultRetry);
-  resultRetry.click();
-  await until(function() { return pendingResolvers.length >= 1; }, 'the result Retry requested a fresh batch');
-  assert.strictEqual(panel.dataset.state, 'loading');
-  assert.strictEqual(panelDetails.hidden, true, 'panel Details hides for the fresh run');
-  assert.strictEqual(panelDetails.open, false, 'panel Details resets closed after the result Retry');
-  assert.strictEqual(d.activeElement, $('vlessSniPanelTitle'),
-    'a hidden result Retry trigger moves focus to the panel title');
-  assert.strictEqual($('vlessScanResults').children.length, 0, 'the prior recommended rows are cleared');
-
-  pendingResolvers.shift()();
-  await until(function() { return panel.dataset.state === 'exhausted'; }, 'the third run exhausted');
-  assert.strictEqual(panelDetails.hidden, false);
-  assert.strictEqual(panelDetails.open, false, 'the third run panel Details ends closed');
-  assert($('vlessSniBatchLog').querySelector('li[data-domain="third-fail.example"]'),
-    'the third run failure row is shown');
-  assert.strictEqual($('vlessSniBatchLog').querySelector('li[data-domain="retry-fail.example"]'), null,
-    'the second run failure row is gone');
-
-  console.log('COMPACT_RESET_RETRY_PASS');
+  console.log('COMPACT_EXHAUSTED_PASS');
   process.exit(0);
 })().catch(function(err) { console.error((err && err.stack) || err); process.exit(1); });
-`, "COMPACT_RESET_RETRY_PASS")
+`, "COMPACT_EXHAUSTED_PASS")
 }
 
 func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
@@ -469,16 +454,15 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   assert.strictEqual($('vlessSniCountryUnknown').hidden, false);
   assert.strictEqual($('vlessSniCountryValue').hidden, true);
   assert.strictEqual($('vlessSniSnapshotCompact').hidden, true);
-  assert.strictEqual($('vlessSniReferenceNotice').hidden, true);
   assert.strictEqual($('vlessSniScanBlock').hidden, true);
   assert.strictEqual($('vlessScanResults').children.length, 0);
+  assert.strictEqual($('vlessSniAttributionLine').hidden, true);
   const catalog = panel.querySelector('a.sni-workflow-catalog-link');
   assert(catalog && hiddenByAncestor(catalog) === false, 'the catalog link stays reachable in the blocked state');
   assert.strictEqual(panelDetails.contains(catalog), false);
 
-  // Disabled refresh gate: the switch is named once in a <code> literal, no
-  // Retry, and Details carries only the reference notice when that is its only
-  // content (never an empty disclosure).
+  // Disabled refresh gate without a snapshot: the switch is named once in a
+  // <code> literal, no Retry, and Details stays hidden because it has no content.
   resetPanel();
   mode = 'disabled';
   await runAndWait(opener, panel, 'blocked');
@@ -492,13 +476,10 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   assert.strictEqual($('vlessSniActions').hidden, true);
   assert.strictEqual(visibleRetries().length, 0);
   assert.strictEqual($('vlessSniScanBlock').hidden, true);
-  assert.strictEqual($('vlessSniBatchSection').hidden, true);
-  assert.strictEqual($('vlessSniSnapshotSection').hidden, true);
-  assert.strictEqual($('vlessScanMeta').childNodes.length, 0);
-  assert.strictEqual($('vlessSniReferenceNotice').hidden, false);
-  assert.strictEqual(panelDetails.hidden, false, 'panel Details is shown only because the reference notice is content');
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true);
+  assert.strictEqual($('vlessSniAttribution').textContent, '');
+  assert.strictEqual(panelDetails.hidden, true, 'with no snapshot the panel Details is hidden rather than dead');
   assert.strictEqual(panelDetails.open, false);
-  assert.strictEqual(panelDetails.contains($('vlessSniReferenceNotice')), true);
 
   // A load failure before any context arrives leaves no content, so the
   // Details summary is hidden rather than a dead control.
@@ -516,8 +497,8 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   assert.strictEqual($('vlessSniScanBlock').hidden, true);
   assert.strictEqual($('vlessScanResults').children.length, 0);
 
-  // Scan busy: visible alert and one Retry; any loaded context/details stay
-  // collapsed and the error stays outside Details.
+  // Scan busy on a known snapshot: visible alert, one Retry, and Details holds
+  // the snapshot attribution only (collapsed, never an error message).
   resetPanel();
   mode = 'busy';
   await runAndWait(opener, panel, 'blocked');
@@ -528,7 +509,12 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   assert.strictEqual(visibleRetries()[0], 'vlessSniRetryBtn');
   assert.strictEqual($('vlessSniScanBlock').hidden, true);
   assert.strictEqual($('vlessScanResults').children.length, 0);
+  assert.strictEqual(panelDetails.hidden, false, 'a known snapshot keeps the attribution inside closed Details');
   assert.strictEqual(panelDetails.open, false);
+  assert.strictEqual($('vlessSniAttribution').textContent, 'Chrome UX Report');
+  assert.strictEqual($('vlessSniStaleNotice').hidden, true);
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true, 'a blocked run carries no failure breakdown');
+  assert.strictEqual($('vlessSniStaleNotice').parentNode, $('vlessSniDetailsBody'));
 
   // Run limit: typed refusal copy with server detail, one Retry, and no stale
   // results presented as current.
@@ -543,6 +529,7 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   assert.strictEqual($('vlessSniScanBlock').hidden, true);
   assert.strictEqual($('vlessScanResults').children.length, 0);
   assert.strictEqual(panelDetails.open, false);
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true);
 
   console.log('COMPACT_BLOCKED_PASS');
   process.exit(0);

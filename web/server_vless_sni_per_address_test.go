@@ -1,9 +1,9 @@
 package web
 
-// DOM regression for the native per-address observations and the retained
-// legacy tunneled scope: the dialog must render each address's own measured
-// outcome (including an observed 0 ms distinct from an absent duration) and
-// must never describe legacy tunneled evidence with the native origin label.
+// DOM regression for the native per-address report and the retained legacy
+// tunneled scope: both scopes still render their candidates as flat rows with
+// the compatibility badge, the panel no longer renders per-address evidence
+// lines, and the legacy tunneled scope stays selectable when compatible.
 
 import "testing"
 
@@ -60,37 +60,20 @@ func TestVlessSniScanDialogPerAddressObservationsAndLegacyInverse(t *testing.T) 
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'complete', 'the native report completes');
-    assert(metaEl.textContent.indexOf('Measured natively on the deployment host') !== -1,
-        'the native scope label is shown for native evidence');
     const row = rowFor('mixed.example.net');
     assert(row, 'the native candidate is listed');
-    const addressEls = Array.from(row.querySelectorAll('.sni-scan-address'));
-    assert.strictEqual(addressEls.length, 3, 'every per-address observation is rendered');
-    const byAddress = {};
-    addressEls.forEach(function(el) { byAddress[el.dataset.address] = el; });
-    assert(byAddress['2600::9'], 'the IPv6 observation has its own line');
-    assert(byAddress['2600::9'].textContent.indexOf('2600::9 (ipv6)') !== -1,
-        'the IPv6 line names its address and family');
-    assert(byAddress['2600::9'].textContent.indexOf('connect 5 ms') !== -1,
-        'the IPv6 line shows its native connect duration');
-    assert(byAddress['2600::9'].textContent.indexOf('tls 7 ms') !== -1,
-        'the IPv6 line shows its native TLS duration');
-    assert(byAddress['11.0.0.1'], 'the zero-duration observation has its own line');
-    assert(byAddress['11.0.0.1'].textContent.indexOf('connect 0 ms') !== -1,
-        'an observed 0 ms connect duration stays visible');
-    assert(byAddress['11.0.0.1'].textContent.indexOf('tls 0 ms') !== -1,
-        'an observed 0 ms TLS duration stays visible');
-    assert(byAddress['11.0.0.1'].textContent.indexOf('Not measured') === -1,
-        'an observed 0 ms is not rendered as absent');
-    assert(byAddress['11.0.0.2'], 'the failed observation has its own line');
-    assert(byAddress['11.0.0.2'].textContent.indexOf('connect Not measured') !== -1,
-        'an absent connect duration is rendered as not measured');
-    assert(byAddress['11.0.0.2'].textContent.indexOf('tls Not measured') !== -1,
-        'an absent TLS duration is rendered as not measured');
-    assert(byAddress['11.0.0.2'].textContent.indexOf('tcp dial failed') !== -1,
-        'the per-address failure reason is rendered');
-    assert(byAddress['11.0.0.2'].textContent.indexOf('0 ms') === -1,
-        'an absent duration must not borrow another address zero value');
+    assert.strictEqual(row.dataset.resultClass, 'compatible', 'the native candidate is compatible');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Compatible');
+    // The per-address observations are diagnostic data only: neither the
+    // address lines nor the measurement origin label are rendered any more.
+    assert.strictEqual(d.getElementById('vlessScanMeta'), null, 'no measurement origin block is rendered');
+    assert.strictEqual(row.querySelectorAll('.sni-scan-address').length, 0, 'no per-address line is rendered');
+    assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
+    for (const removed of ['2600::9', '11.0.0.1', '11.0.0.2', 'connect ', 'tls ', 'tcp dial failed', 'Duration', 'Probe attempts']) {
+        assert.strictEqual(row.textContent.indexOf(removed), -1,
+            'the row must not render the removed per-address evidence ' + JSON.stringify(removed));
+    }
+    assert.strictEqual(useButtons().length, 1, 'the compatible native candidate is offered for selection');
 
     resetScan();
     w.openInstallModal('vless');
@@ -120,16 +103,16 @@ func TestVlessSniScanDialogPerAddressObservationsAndLegacyInverse(t *testing.T) 
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'complete', 'the legacy scope remains selectable when compatible');
-    assert.strictEqual(metaEl.textContent.indexOf('Measured natively on the deployment host'), -1,
-        'legacy tunneled evidence must not be described as native deployment-host measurement');
-    assert(metaEl.textContent.indexOf('Measured from the panel host, not the deployment host') !== -1,
-        'legacy tunneled evidence carries the truthful panel-origin label');
+    assert.strictEqual(d.body.textContent.indexOf('Measured natively on the deployment host'), -1,
+        'legacy tunneled evidence is never described as a native deployment-host measurement');
+    assert.strictEqual(d.body.textContent.indexOf('Measured from the panel host'), -1,
+        'the panel-origin label is no longer displayed at all');
     const legacyRow = rowFor('legacy.example.net');
     assert(legacyRow, 'the legacy candidate is listed');
     assert.strictEqual(legacyRow.querySelectorAll('.sni-scan-address').length, 0,
         'a legacy payload without per-address observations renders no address lines');
-    assert(legacyRow.textContent.indexOf('Duration: 99 ms') !== -1,
-        'the legacy aggregate duration remains visible as before');
+    assert.strictEqual(legacyRow.textContent.indexOf('Duration: 99 ms'), -1,
+        'the legacy aggregate duration is no longer displayed as row evidence');
     assert.strictEqual(useButtons().length, 1, 'legacy selection still works mechanically');
     useButtons()[0].click();
     assert.strictEqual(input.value, 'legacy.example.net', 'the legacy candidate can still be chosen explicitly');

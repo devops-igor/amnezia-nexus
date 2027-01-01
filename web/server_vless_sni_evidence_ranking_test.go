@@ -64,11 +64,12 @@ func TestVlessSniEvidenceRankingPresentation(t *testing.T) {
     assert.strictEqual(first.dataset.cached, 'true', 'cached state is marked on the row');
     assert.strictEqual(stale.dataset.stale, 'true', 'stale state is marked on the row');
     assert.strictEqual(partial.dataset.partial, 'true', 'partial state is marked on the row');
-    assert(first.textContent.indexOf('Duration: 25 ms') !== -1, 'the bounded observation median is shown, not the old rtt_ms fallback');
-    assert(first.textContent.indexOf('Duration: 14 ms') === -1,
-        'the single-sample rtt fallback is not shown when a median exists');
-    assert(second.textContent.indexOf('Duration: 5 ms') !== -1, 'a fast lower-rate row still shows its median');
-    assert(first.textContent.indexOf('Probe attempts: 3') !== -1, 'the bounded observation attempts stay visible');
+    for (const row of [first, second]) {
+        assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
+        assert.strictEqual(row.querySelectorAll('.sni-scan-item-meta').length, 0, 'no evidence line is rendered');
+        assert.strictEqual(row.textContent.indexOf('Duration'), -1, 'the observation median is no longer displayed');
+        assert.strictEqual(row.textContent.indexOf('Probe attempts'), -1, 'the observation attempts are no longer displayed');
+    }
 
     assert.strictEqual(useButtons().length, 2, 'only fresh complete compatible rows offer selection');
     assert.strictEqual(partial.querySelector('button[data-sni-select]'), null, 'partial evidence offers no selection');
