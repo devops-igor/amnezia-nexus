@@ -1,6 +1,7 @@
 package awg
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -276,5 +277,188 @@ func TestRemoteLockCapabilityRefusalIsTyped(t *testing.T) {
 	}
 	if transport := remoteLockAcquireError("server_7", "detail", remoteLockExitCapabilityUnsupported, errors.New("connection reset")); errors.Is(transport, ErrRemoteLockCapabilityUnsupported) {
 		t.Fatalf("a transport failure was classified from an unreliable exit status: %v", transport)
+	}
+}
+
+// flockTimedWaitRejectingPath stages a wrapper named flock that delegates to the real lock
+// program for every invocation except one carrying the timed-wait option, which it refuses
+// the way a lock implementation without that option does. It models a target whose flock
+// can take plain exclusive locks but cannot perform the timed wait the guards are built on,
+// so the wrapper is the only capability substituted.
+func flockTimedWaitRejectingPath(t *testing.T) string {
+	t.Helper()
+	realFlock, err := exec.LookPath("flock")
+	if err != nil {
+		t.Skip("flock not available on this environment")
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  case \"$arg\" in\n" +
+		"    -w|-w*|--wait|--wait=*|--timeout|--timeout=*) echo \"flock: unrecognized option '$arg'\" >&2; exit 1;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"exec " + sq(t, realFlock) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "flock"), []byte(script), 0o755); err != nil {
+		t.Fatalf("stage the timed-wait-rejecting flock wrapper: %v", err)
+	}
+	return dir + string(os.PathListSeparator) + os.Getenv("PATH")
+}
+
+// TestRemoteLock_RefusesTimedWaitUnsupported covers a target whose lock program accepts
+// plain exclusive locks (so the earlier probe steps pass) but rejects the timed-wait option
+// the acquisition and release guards use. Such a target must be refused as a missing
+// capability before any protected command runs, not surfaced as lock contention: the
+// refusal carries the recognizable capability status, names the missing capability, never
+// says the lock wait timed out, and leaves no canonical lock, no guard and no probe file
+// behind. Genuine contention on a supported target stays a timeout.
+func TestRemoteLock_RefusesTimedWaitUnsupported(t *testing.T) {
+	const (
+		capabilityRefusal = "cannot enforce the kernel file lock"
+		timeoutRefusal    = "timed out waiting for remote lock"
+	)
+
+	t.Run("acquisition refuses the target as capability, not contention", func(t *testing.T) {
+		res, lockPath := scratchLock(t)
+		path := flockTimedWaitRejectingPath(t)
+
+		code, out := runShellWithPath(t, bounded(remoteLockAcquireCmd(res, "timed-wait-holder")), path)
+		if code != remoteLockExitCapabilityUnsupported {
+			t.Fatalf("unsupported timed flock was not refused with capability status %d: exit=%d out=%s",
+				remoteLockExitCapabilityUnsupported, code, out)
+		}
+		if !strings.Contains(out, capabilityRefusal) {
+			t.Fatalf("refusal does not name the missing capability: out=%s", out)
+		}
+		if strings.Contains(out, timeoutRefusal) {
+			t.Fatalf("unsupported timed flock was reported as contention: out=%s", out)
+		}
+		if _, err := os.Lstat(lockPath); !os.IsNotExist(err) {
+			t.Fatalf("capability refusal created the canonical lock: %v", err)
+		}
+		if _, err := os.Lstat(remoteLockGuardPath(res)); !os.IsNotExist(err) {
+			t.Fatalf("capability refusal opened the lock guard: %v", err)
+		}
+		if leftovers := mustGlob(t, lockPath+".guard.probe.*"); len(leftovers) > 0 {
+			t.Fatalf("refusal left capability probe files behind: %v", leftovers)
+		}
+		if guardIsHeld(t, remoteLockGuardPath(res)) {
+			t.Fatal("capability refusal left the guard locked")
+		}
+	})
+
+	t.Run("release guard refuses the target as capability, not contention", func(t *testing.T) {
+		res, lockPath := scratchLock(t)
+		path := flockTimedWaitRejectingPath(t)
+		if code, out := runShell(t, bounded(remoteLockAcquireCmd(res, "supported-holder"))); code != 0 {
+			t.Fatalf("control acquisition on a supported host failed: exit=%d out=%s", code, out)
+		}
+		assertLockOwnerEquals(t, lockPath, "supported-holder", "control acquisition")
+		guardBefore, err := os.Stat(remoteLockGuardPath(res))
+		if err != nil {
+			t.Fatalf("control acquisition did not create the guard file: %v", err)
+		}
+
+		code, out := runShellWithPath(t, remoteLockReleaseCmd(res, "supported-holder"), path)
+		if code != remoteLockExitCapabilityUnsupported {
+			t.Fatalf("release on a target without timed flock wait was not refused with capability status %d: exit=%d out=%s",
+				remoteLockExitCapabilityUnsupported, code, out)
+		}
+		if !strings.Contains(out, capabilityRefusal) {
+			t.Fatalf("release refusal does not name the missing capability: out=%s", out)
+		}
+		if !strings.Contains(out, "refusing to release") {
+			t.Fatalf("release refusal does not say the lock stays in place: out=%s", out)
+		}
+		if strings.Contains(out, timeoutRefusal) || strings.Contains(out, "timed out waiting for remote lock guard") {
+			t.Fatalf("unsupported timed flock was reported as contention: out=%s", out)
+		}
+		assertLockOwnerEquals(t, lockPath, "supported-holder", "refused release left the canonical lock untouched")
+		guardAfter, err := os.Stat(remoteLockGuardPath(res))
+		if err != nil {
+			t.Fatalf("refused release removed the guard file: %v", err)
+		}
+		if !os.SameFile(guardBefore, guardAfter) {
+			t.Fatal("refused release replaced the guard file")
+		}
+		if guardIsHeld(t, remoteLockGuardPath(res)) {
+			t.Fatal("refused release left the guard locked")
+		}
+
+		// Control: the same release succeeds on a host whose flock supports the timed wait.
+		if code, out := runShell(t, remoteLockReleaseCmd(res, "supported-holder")); code != 0 {
+			t.Fatalf("control release on a supported host failed: exit=%d out=%s", code, out)
+		}
+		if _, err := os.Lstat(lockPath); !os.IsNotExist(err) {
+			t.Fatalf("control release did not remove the canonical lock: %v", err)
+		}
+	})
+
+	t.Run("supported contention still reports a timeout", func(t *testing.T) {
+		res, lockPath := scratchLock(t)
+		guardPath := remoteLockGuardPath(res)
+
+		snippet, waitHit, resume := barrier(t)
+		holder, holderOut := startHolder(t, pauseAfter(t,
+			remoteLockAcquireCmd(res, "guard-holder"), `claimed=0; `, snippet))
+		waitHit()
+		if !guardIsHeld(t, guardPath) {
+			t.Fatal("guard holder is parked without holding the acquisition guard")
+		}
+
+		code, out := runShell(t, bounded(remoteLockAcquireCmd(res, "supported-contender")))
+		if code != 1 || !strings.Contains(out, timeoutRefusal) {
+			t.Fatalf("supported contention was not reported as a timeout: exit=%d out=%s", code, out)
+		}
+		if code == remoteLockExitCapabilityUnsupported || strings.Contains(out, capabilityRefusal) {
+			t.Fatalf("supported contention was misclassified as a capability refusal: exit=%d out=%s", code, out)
+		}
+		if _, err := os.Lstat(lockPath); !os.IsNotExist(err) {
+			t.Fatal("timed-out contender created the canonical lock")
+		}
+
+		resume()
+		if code := waitForExit(t, holder, holderOut, 10*time.Second); code != 0 {
+			t.Fatalf("guard holder exited %d, output:\n%s", code, holderOut.String())
+		}
+		assertLockOwnerEquals(t, lockPath, "guard-holder", "guard holder acquired after its barrier")
+		releaseLockAssertSuccess(t, t.Context(), res, "guard-holder")
+	})
+}
+
+// TestRemoteLock_TimedWaitRefusalReachesTypedError runs the real acquisition command against
+// the timed-wait-rejecting target, then feeds its exact exit status and output to the caller
+// path. The result must be the existing typed capability refusal (which the management
+// handler answers with its fixed operator instruction), carrying neither timeout text nor
+// any of the remote command's output.
+func TestRemoteLock_TimedWaitRefusalReachesTypedError(t *testing.T) {
+	res, _ := scratchLock(t)
+	path := flockTimedWaitRejectingPath(t)
+
+	code, realOutput := runShellWithPath(t, bounded(remoteLockAcquireCmd(res, "server_9191")), path)
+	if code != remoteLockExitCapabilityUnsupported {
+		t.Fatalf("real acquisition command did not refuse the timed-wait-rejecting target with status %d: exit=%d out=%s",
+			remoteLockExitCapabilityUnsupported, code, realOutput)
+	}
+
+	client := newMockAWGSSHClient()
+	client.sudoCmdHandler = func(string) (string, string, int, error) {
+		return "", realOutput, code, nil
+	}
+	unlock, err := AcquireRemoteServerLockWithHeartbeat(context.Background(), client, "server_9191", time.Hour, time.Second)
+	if unlock != nil {
+		unlock()
+		t.Fatal("a refused acquisition returned an unlock function")
+	}
+	if !errors.Is(err, ErrRemoteLockCapabilityUnsupported) {
+		t.Fatalf("caller error = %v, want the typed capability refusal", err)
+	}
+	if errors.Is(err, ErrRemoteLockLegacyGateUnproven) {
+		t.Fatalf("capability refusal was classified as the legacy-gate refusal: %v", err)
+	}
+	for _, leaked := range []string{"timed out", "capability probe failed", "/tmp/", "unrecognized option"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("typed refusal carries %q: %v", leaked, err)
+		}
 	}
 }

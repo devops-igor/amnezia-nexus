@@ -323,10 +323,18 @@ func remoteLockGuardPath(resource any) string {
 // written or removed because of it apart from the probe file itself. It runs before the legacy
 // gate sweep, so a target whose lock support is unproven is not even asked to give up a
 // provably stale legacy gate directory.
+//
+// The guards wait for the lock with a bound (`flock -w`), so the probe exercises that option
+// as well: on the descriptor it already holds exclusively it requests the same lock again
+// with a short timeout. A lock program without the timed option refuses that request
+// immediately, which is a missing capability rather than contention; a working one completes
+// it at once. The probe never takes the timed wait on a contested lock, so genuine contention
+// on a supported target stays a timeout.
 func remoteLockCapabilityProbeShell(action string) string {
 	return `cap_probe="$gate_path.probe.$$"; cap_rc=0; ` +
 		`( exec 8>>"$cap_probe" 2>/dev/null || exit 11; ` +
 		`flock -x -n 8 2>/dev/null || exit 12; ` +
+		`flock -x -w 1 8 2>/dev/null || exit 15; ` +
 		`exec 7>>"$cap_probe" 2>/dev/null || exit 13; ` +
 		`if flock -x -n 7 2>/dev/null; then flock -u 7 2>/dev/null; exit 14; fi; ` +
 		`flock -u 7 2>/dev/null; exec 7>&- 2>/dev/null; ` +
@@ -538,8 +546,8 @@ var ErrRemoteLockLegacyGateUnproven = errors.New("remote lock refused: the targe
 
 // ErrRemoteLockCapabilityUnsupported reports that acquisition was refused because the target
 // host could not establish that it enforces the exclusive kernel file lock the panel's remote
-// locking is built on: the lock program is missing, cannot take a lock, or the filesystem does
-// not keep two exclusive locks apart.
+// locking is built on: the lock program is missing, cannot take a lock, does not support the
+// timed wait the guards use, or the filesystem does not keep two exclusive locks apart.
 //
 // Nothing on that host was changed before the refusal: no canonical lock, no configuration
 // write, no container restart and no lock removal. Like ErrRemoteLockLegacyGateUnproven it
