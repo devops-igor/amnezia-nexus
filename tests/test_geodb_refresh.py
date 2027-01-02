@@ -59,6 +59,8 @@ SMALL_TSV = (
 )
 
 SPLIT_OVERLAY = "10.0.4.0/24\tNL\tRIPE test\n10.0.5.0/24\tBE\tRIPE test\n"
+# Gzip header followed by corrupt deflate data; gzip.decompress raises zlib.error.
+CORRUPT_DEFLATE_PAYLOAD = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03" + b"\xff" * 8
 
 
 def _payload(tsv: str = SMALL_TSV, *, compressed: bool = True) -> bytes:
@@ -292,6 +294,37 @@ def test_fetch_upstream_success_and_failure_paths(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(refresh.urllib.request, "urlopen", fail_urlopen)
     with pytest.raises(refresh.GeoDBRefreshError, match="cannot download"):
         refresh.fetch_upstream()
+
+
+def test_download_and_decompress_boundaries_do_not_swallow_programming_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class UnexpectedReadErrorResponse:
+        status = 200
+
+        def __enter__(self) -> "UnexpectedReadErrorResponse":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            raise TypeError("unexpected read failure")
+
+    monkeypatch.setattr(
+        refresh.urllib.request,
+        "urlopen",
+        lambda request, timeout=0.0: UnexpectedReadErrorResponse(),
+    )
+    with pytest.raises(TypeError):
+        refresh.fetch_upstream()
+
+    def fail_decompress(_payload: bytes) -> bytes:
+        raise AttributeError("unexpected decoder failure")
+
+    monkeypatch.setattr(refresh.gzip, "decompress", fail_decompress)
+    with pytest.raises(AttributeError):
+        refresh.decompress_upstream(CORRUPT_DEFLATE_PAYLOAD)
 
 
 def test_load_overlay_requires_readable_file(tmp_path: Path) -> None:
@@ -612,6 +645,11 @@ def test_freshness_reports_invalid_snapshot_against_metadata(tmp_path: Path) -> 
     broken = _evaluate(asset, meta, overlay, _payload())
     assert broken.status == freshness.STATUS_INVALID
     assert any("gzip" in problem for problem in broken.problems)
+
+    asset.write_bytes(CORRUPT_DEFLATE_PAYLOAD)
+    corrupt = _evaluate(asset, meta, overlay, _payload())
+    assert corrupt.status == freshness.STATUS_INVALID
+    assert any("not readable gzip" in problem for problem in corrupt.problems)
 
 
 def test_freshness_treats_future_timestamp_as_invalid(tmp_path: Path) -> None:

@@ -6,14 +6,21 @@ stub ``gh`` issue recorder on ``PATH``. No network or GitHub API is used.
 
 from __future__ import annotations
 
+import gzip
+import http.client
+import io
 import json
+import socket
+import zlib
 from pathlib import Path
-from typing import List
+from typing import List, cast
 
 import pytest
 
 from scripts import check_geodb_freshness as freshness
+from scripts import refresh_geodb as refresh
 from tests.test_geodb_refresh import (
+    CORRUPT_DEFLATE_PAYLOAD,
     NOW,
     SMALL_TSV,
     SPLIT_OVERLAY,
@@ -31,20 +38,67 @@ def _gh_calls(log_path: Path) -> List[List[str]]:
     return [json.loads(line) for line in lines]
 
 
-def _cli_args(root: Path, input_path: Path, now: str, *extra: str) -> List[str]:
-    return [
+def _cli_args(root: Path, input_path: Path | None, now: str, *extra: str) -> List[str]:
+    args = [
         "--asset",
         str(root / "ip2asn.bin.gz"),
         "--meta",
         str(root / "ip2asn.meta.json"),
         "--overlay",
         str(root / "overlay.tsv"),
-        "--input",
-        str(input_path),
-        "--now",
-        now,
-        *extra,
     ]
+    if input_path is not None:
+        args += ["--input", str(input_path)]
+    return [*args, "--now", now, *extra]
+
+
+class _StaticSocket:
+    """Socket stand-in serving one fixed HTTP response from memory."""
+
+    def __init__(self, raw: bytes) -> None:
+        self._raw = raw
+
+    def makefile(self, mode: str, buffering: int = -1) -> io.BytesIO:
+        del mode, buffering
+        return io.BytesIO(self._raw)
+
+    def close(self) -> None:
+        return None
+
+
+def _short_body_response(delivered: bytes, advertised: int) -> http.client.HTTPResponse:
+    head = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/octet-stream\r\n"
+        + f"Content-Length: {advertised}\r\n".encode("ascii")
+        + b"\r\n"
+    )
+    # HTTPResponse only needs the socket's makefile() stream.
+    source = cast(socket.socket, _StaticSocket(head + delivered))
+    response = http.client.HTTPResponse(source)
+    response.begin()
+    return response
+
+
+def _serve_short_http_body(
+    monkeypatch: pytest.MonkeyPatch, delivered: bytes, advertised: int
+) -> None:
+    def fake_urlopen(request: object, timeout: float = 0.0) -> http.client.HTTPResponse:
+        del request, timeout
+        return _short_body_response(delivered, advertised)
+
+    monkeypatch.setattr(refresh.urllib.request, "urlopen", fake_urlopen)
+
+
+def test_stdlib_fixtures_raise_expected_protocol_and_deflate_errors() -> None:
+    response = _short_body_response(b"x" * 37, 74)
+    try:
+        with pytest.raises(http.client.IncompleteRead):
+            response.read()
+    finally:
+        response.close()
+    with pytest.raises(zlib.error):
+        gzip.decompress(CORRUPT_DEFLATE_PAYLOAD)
 
 
 def test_freshness_cli_age_threshold_opens_stale_alert_only_past_exactly_90_days(
@@ -143,3 +197,106 @@ def test_freshness_cli_stale_unavailable_and_upstream_mismatch_controls(
     calls = _gh_calls(log_path)
     assert [c[:2] for c in calls] == [["issue", "list"], ["issue", "create"]]
     assert "upstream differs" in calls[1][calls[1].index("--title") + 1]
+
+
+def test_freshness_cli_stale_snapshot_alerts_on_short_http_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log_path = _gh_stub(tmp_path, monkeypatch)
+    monkeypatch.setenv("GH_STUB_LIST", "[]")
+    monkeypatch.setenv("GH_STUB_CREATE", "https://github.com/example/repo/issues/14\n")
+    _write_snapshot(tmp_path, _payload(), SPLIT_OVERLAY)
+    _serve_short_http_body(monkeypatch, b"x" * 37, 74)
+
+    stale = _cli_args(tmp_path, None, "2027-05-01T00:00:00Z")
+    assert freshness.main([*stale, "--json"]) == freshness.EXIT_ACTION_NEEDED
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "stale" and payload["action_needed"] is True
+    assert payload["stale"] is True and payload["differs"] is False
+    assert payload["observed_upstream_sha256"] is None
+    assert payload["recomputed_record_count"] is None
+    assert payload["differences"] == [] and payload["difference_count"] == 0
+    assert any(
+        "cannot download" in problem and "IncompleteRead" in problem
+        for problem in payload["problems"]
+    )
+    assert _gh_calls(log_path) == []
+
+    assert freshness.main([*stale, "--create-issue"]) == freshness.EXIT_FRESH
+    out = capsys.readouterr().out
+    assert "GeoDB freshness status: stale" in out
+    assert "problem: cannot download" in out and "IncompleteRead" in out
+    assert "Created alert issue: https://github.com/example/repo/issues/14" in out
+    calls = _gh_calls(log_path)
+    assert [c[:2] for c in calls] == [["issue", "list"], ["issue", "create"]]
+    assert calls[1][calls[1].index("--title") + 1].endswith("snapshot is stale")
+    body = calls[1][calls[1].index("--body") + 1]
+    assert "cannot download" in body and "IncompleteRead" in body
+
+
+def test_freshness_cli_short_http_body_on_fresh_snapshot_is_operational_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log_path = _gh_stub(tmp_path, monkeypatch)
+    _write_snapshot(tmp_path, _payload(), SPLIT_OVERLAY)
+    _serve_short_http_body(monkeypatch, b"x" * 37, 74)
+
+    args = _cli_args(tmp_path, None, NOW.strftime("%Y-%m-%dT%H:%M:%SZ"), "--create-issue")
+    assert freshness.main(args) == freshness.EXIT_ERROR
+    out = capsys.readouterr().out
+    assert "GeoDB freshness status: upstream_unavailable" in out
+    assert "problem: cannot download" in out and "IncompleteRead" in out
+    assert _gh_calls(log_path) == []
+
+
+def test_freshness_cli_stale_snapshot_alerts_on_corrupt_gzip_deflate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log_path = _gh_stub(tmp_path, monkeypatch)
+    monkeypatch.setenv("GH_STUB_LIST", "[]")
+    monkeypatch.setenv("GH_STUB_CREATE", "https://github.com/example/repo/issues/15\n")
+    _write_snapshot(tmp_path, _payload(), SPLIT_OVERLAY)
+    corrupt = _write_input(tmp_path, CORRUPT_DEFLATE_PAYLOAD)
+
+    stale = _cli_args(tmp_path, corrupt, "2027-05-01T00:00:00Z")
+    assert freshness.main([*stale, "--json"]) == freshness.EXIT_ACTION_NEEDED
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "stale" and payload["action_needed"] is True
+    assert payload["stale"] is True and payload["differs"] is False
+    assert payload["observed_upstream_sha256"] is None
+    assert payload["recomputed_record_count"] is None
+    assert payload["differences"] == [] and payload["difference_count"] == 0
+    assert any(
+        "upstream snapshot format error" in problem
+        and "upstream gzip payload is unreadable" in problem
+        for problem in payload["problems"]
+    )
+    assert _gh_calls(log_path) == []
+
+    assert freshness.main([*stale, "--create-issue"]) == freshness.EXIT_FRESH
+    out = capsys.readouterr().out
+    assert "GeoDB freshness status: stale" in out
+    assert "problem: upstream snapshot format error" in out
+    assert "upstream gzip payload is unreadable" in out
+    assert "Created alert issue: https://github.com/example/repo/issues/15" in out
+    calls = _gh_calls(log_path)
+    assert [c[:2] for c in calls] == [["issue", "list"], ["issue", "create"]]
+    assert calls[1][calls[1].index("--title") + 1].endswith("snapshot is stale")
+    body = calls[1][calls[1].index("--body") + 1]
+    assert "upstream gzip payload is unreadable" in body
+
+
+def test_freshness_cli_corrupt_gzip_deflate_on_fresh_snapshot_is_operational_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log_path = _gh_stub(tmp_path, monkeypatch)
+    _write_snapshot(tmp_path, _payload(), SPLIT_OVERLAY)
+    corrupt = _write_input(tmp_path, CORRUPT_DEFLATE_PAYLOAD)
+
+    args = _cli_args(tmp_path, corrupt, NOW.strftime("%Y-%m-%dT%H:%M:%SZ"), "--create-issue")
+    assert freshness.main(args) == freshness.EXIT_ERROR
+    out = capsys.readouterr().out
+    assert "GeoDB freshness status: upstream_invalid" in out
+    assert "problem: upstream snapshot format error" in out
+    assert "upstream gzip payload is unreadable" in out
+    assert _gh_calls(log_path) == []

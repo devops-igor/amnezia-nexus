@@ -14,7 +14,8 @@ Exit codes
 2   Action is needed (stale, upstream differs, or embedded state inconsistent);
     printed for review. With ``--create-issue`` the alert issue is opened or
     deduplicated first and the command exits 0.
-1   Operational failure: upstream unreachable or unusable while the snapshot is
+1   Operational failure: upstream unreachable or unusable (including an
+    interrupted response body or unreadable gzip stream) while the snapshot is
     not stale, unreadable metadata or a failed GitHub CLI call. A confirmed
     stale snapshot still opens its alert issue when the upstream comparison
     fails; the failure is preserved in the report problems.
@@ -34,6 +35,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import zlib
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -137,7 +139,7 @@ def inspect_embedded(
         )
     try:
         raw = gzip.decompress(compressed)
-    except (OSError, EOFError) as exc:
+    except (OSError, EOFError, zlib.error) as exc:
         problems.append(f"embedded GeoDB asset is not readable gzip: {exc}")
         return None, observed_sha, problems
     observed_decompressed_sha = hashlib.sha256(raw).hexdigest()

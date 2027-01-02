@@ -37,8 +37,10 @@ Usage
     python3 scripts/refresh_geodb.py --dry-run --print-provenance
 
 Without ``--input`` the tool downloads the source URL. ``--dry-run`` validates
-and prints without writing the asset or metadata. On any format, overlay or
-validation error the tool exits non-zero and writes nothing.
+and prints without writing the asset or metadata. On any download, format,
+gzip decoding, overlay or validation error the tool exits non-zero and writes
+nothing; a truncated HTTP response body or corrupt gzip stream is never
+accepted as partial input.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ import argparse
 import bisect
 import gzip
 import hashlib
+import http.client
 import ipaddress
 import json
 import re
@@ -54,6 +57,7 @@ import struct
 import sys
 import urllib.error
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -127,7 +131,13 @@ def parse_utc_timestamp(value: str, field: str = "fetched_at") -> datetime:
 
 
 def fetch_upstream(url: str = SOURCE_URL, timeout: float = _FETCH_TIMEOUT_SECONDS) -> bytes:
-    """Download the upstream snapshot; any transport or HTTP failure is an error."""
+    """Download the upstream snapshot; any transport or HTTP failure is an error.
+
+    A response body shorter than the advertised ``Content-Length`` raises
+    ``http.client.IncompleteRead``, which is not an ``OSError``. The HTTP
+    protocol exception family is normalized here as well, and a partial body
+    is never returned to the caller.
+    """
     request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -135,7 +145,12 @@ def fetch_upstream(url: str = SOURCE_URL, timeout: float = _FETCH_TIMEOUT_SECOND
             if status != 200:
                 raise GeoDBRefreshError(f"upstream {url} returned HTTP {status}")
             payload = response.read()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
         raise GeoDBRefreshError(f"cannot download {url}: {exc}") from exc
     if not payload:
         raise GeoDBRefreshError(f"upstream {url} returned an empty body")
@@ -143,13 +158,17 @@ def fetch_upstream(url: str = SOURCE_URL, timeout: float = _FETCH_TIMEOUT_SECOND
 
 
 def decompress_upstream(payload: bytes) -> bytes:
-    """Return the TSV bytes, accepting gzip or plain text upstream payloads."""
+    """Return the TSV bytes, accepting gzip or plain text upstream payloads.
+
+    Corrupt deflate data raises ``zlib.error``, which is not an ``OSError``;
+    it is normalized here and no partial decompressed bytes are returned.
+    """
     if not payload:
         raise GeoDBRefreshError("upstream payload is empty")
     if payload[:2] == b"\x1f\x8b":
         try:
             return gzip.decompress(payload)
-        except (OSError, EOFError) as exc:
+        except (OSError, EOFError, zlib.error) as exc:
             raise GeoDBRefreshError(f"upstream gzip payload is unreadable: {exc}") from exc
     return payload
 
