@@ -1,0 +1,16 @@
+{
+  "asset_bytes": 3276665,
+  "asset_sha256": "961f00ae2a8467e1ecead18379b670591aecae548ffa0c5133880e47b419554d",
+  "decompressed_bytes": 6478640,
+  "decompressed_sha256": "e24f1c97e066bf95859b92addf7928d08fb628795a44b74f16b6c251aff3d801",
+  "fetched_at": "2027-01-01T23:32:31Z",
+  "license": "Public Domain (PDDL v1.0) - https://opendatacommons.org/licenses/pddl/1.0/",
+  "overlay_file": "internal/geodb/geofeed_overlay.tsv",
+  "overlay_sha256": "2835b0d6bdfb8e1b508c7f68f6fec1e53cbb28ff3da621ce4c82a97aaefbf77b",
+  "record_count": 462760,
+  "source_url": "https://iptoasn.com/data/ip2asn-v4.tsv.gz",
+  "upstream_routed_rows": 462759,
+  "upstream_rows": 543740,
+  "upstream_sha256": "54dd2d2a11bdd9847d988b9b5bdcff0c938da2db57a6bcef88c47dbf3c6eeb5b",
+  "upstream_unrouted_rows": 80981
+}

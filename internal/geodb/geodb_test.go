@@ -59,6 +59,7 @@ func TestGeoDB_EmbeddedFrankfurtAllocationCountries(t *testing.T) {
 		{address: "45.157.116.240", asn: 35661, country: "DE"}, // inside 45.157.116.0/23
 		{address: "45.157.117.255", asn: 35661, country: "DE"}, // end of 45.157.116.0/23
 		{address: "45.157.118.0", asn: 35661, country: "NL"},   // start of 45.157.118.0/23
+		{address: "45.157.118.150", asn: 35661, country: "NL"}, // inside 45.157.118.0/23
 		{address: "45.157.119.255", asn: 35661, country: "NL"}, // end of 45.157.118.0/23
 		{address: "45.157.120.0", asn: 60781, country: "NL"},   // control: after the /22
 	}
@@ -81,19 +82,19 @@ func TestGeoDB_EmbeddedGigahostCountryCorrection(t *testing.T) {
 	}
 
 	// The AS56655 operator geofeed lists 45.88.200.0/24, 45.88.201.0/24 and
-	// 45.88.202.0/24 as NO. The covering table record reported an unassigned
-	// country ("--") and was corrected to NO in place, without a split. The
-	// records immediately before and after the range are controls: they must
-	// keep their own origin ASN and country, and the gap after the corrected
-	// range must stay uncovered because 45.88.203.0/24 is not announced.
+	// 45.88.202.0/24 as NO. The refreshed upstream snapshot carries NO for
+	// 45.88.200.0-45.88.202.255. The records immediately before and after the
+	// range are controls: they must keep their own origin ASN and country, and
+	// the gap after the range must stay uncovered because 45.88.203.0/24 is not
+	// announced.
 	tests := []struct {
 		address string
 		asn     uint32
 		country string
 		found   bool
 	}{
-		{address: "45.88.196.0", asn: 47583, country: "CY", found: true},   // control: preceding record start
-		{address: "45.88.199.255", asn: 47583, country: "CY", found: true}, // control: preceding record end
+		{address: "45.88.196.0", asn: 47583, country: "LT", found: true},   // control: preceding record start
+		{address: "45.88.199.255", asn: 47583, country: "LT", found: true}, // control: preceding record end
 		{address: "45.88.200.0", asn: 56655, country: "NO", found: true},   // corrected record start
 		{address: "45.88.201.0", asn: 56655, country: "NO", found: true},
 		{address: "45.88.201.238", asn: 56655, country: "NO", found: true}, // reported server
@@ -133,6 +134,38 @@ func TestGeoDB_EmbeddedGigahostCountryCorrection(t *testing.T) {
 	}
 	if corrected.ASN != 56655 || string(corrected.Country[:]) != "NO" {
 		t.Errorf("corrected record is AS%d %q, want AS56655 %q", corrected.ASN, string(corrected.Country[:]), "NO")
+	}
+}
+
+func TestGeoDB_EmbeddedUnknownAndUnroutedAddresses(t *testing.T) {
+	db, err := DefaultGeoDB()
+	if err != nil {
+		t.Fatalf("DefaultGeoDB failed: %v", err)
+	}
+
+	// A routed record whose upstream country is unknown keeps the record with
+	// the "--" country field, so Lookup reports found=true and an empty country
+	// instead of guessing a neighbour's country.
+	asn, country, found := db.Lookup(net.ParseIP("2.26.176.0"))
+	if !found || asn != 4593 || country != "" {
+		t.Errorf("2.26.176.0: got AS%d %q found=%v, want AS4593 \"\" found=true", asn, country, found)
+	}
+	target := binary.BigEndian.Uint32(net.ParseIP("2.26.176.0").To4())
+	for i := range db.ranges {
+		if db.ranges[i].StartIP <= target && db.ranges[i].EndIP >= target {
+			if db.ranges[i].Country != [2]byte{'-', '-'} {
+				t.Errorf("2.26.176.0 record country bytes = %q, want \"--\"", db.ranges[i].Country)
+			}
+			break
+		}
+	}
+
+	// Unrouted upstream ranges (ASN 0, country None) are not stored: an address
+	// no source can classify stays absent rather than carrying a guessed value.
+	for _, address := range []string{"1.0.1.0", "1.0.8.1"} {
+		if _, _, found := db.Lookup(net.ParseIP(address)); found {
+			t.Errorf("%s: unrouted address must not have a GeoDB record", address)
+		}
 	}
 }
 
