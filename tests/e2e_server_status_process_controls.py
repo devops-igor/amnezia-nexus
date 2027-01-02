@@ -56,6 +56,10 @@ def _must_not_call(*args: Any, **kwargs: Any) -> Any:
     raise AssertionError("unexpected call")
 
 
+def _raise_timeout(*args: Any, **kwargs: Any) -> Any:
+    raise TimeoutError(MARKER_CONN)
+
+
 # ── PR1195-R1-F02: AWG connections consumer oracle, HTTP and error privacy ──
 
 
@@ -471,18 +475,33 @@ def test_card_c_create_disposable_user_returns_server_assigned_id(
         "api_post",
         lambda *a, **k: {"status": 200, "body": {"status": "ok", "user_id": "synthetic-owner-id"}},
     )
-    assert (
-        support.create_disposable_user(None, "synthetic-csrf", "synthetic-disposable")
-        == "synthetic-owner-id"
-    )
+    attempt = support.DisposableUserAttempt("synthetic-disposable")
+    assert attempt.user_id is None
+    assert support.create_disposable_user(None, "synthetic-csrf", attempt) == "synthetic-owner-id"
+    assert attempt.user_id == "synthetic-owner-id"
+
+    refused = support.DisposableUserAttempt("synthetic-disposable")
     monkeypatch.setattr(support, "api_post", lambda *a, **k: {"status": 500})
-    with pytest.raises(AssertionError, match="status=500"):
-        support.create_disposable_user(None, "synthetic-csrf", "synthetic-disposable")
+    with pytest.raises(AssertionError, match="status=500; attempt=synthetic-disposable"):
+        support.create_disposable_user(None, "synthetic-csrf", refused)
+    assert refused.user_id is None
+
+    unacknowledged = support.DisposableUserAttempt("synthetic-disposable")
     monkeypatch.setattr(
         support, "api_post", lambda *a, **k: {"status": 200, "body": {"status": "ok"}}
     )
-    with pytest.raises(AssertionError, match="returned no user_id"):
-        support.create_disposable_user(None, "synthetic-csrf", "synthetic-disposable")
+    with pytest.raises(AssertionError, match="returned no user_id") as no_id_info:
+        support.create_disposable_user(None, "synthetic-csrf", unacknowledged)
+    assert "outcome=reconcile" in str(no_id_info.value)
+    assert unacknowledged.user_id is None
+
+    dropped = support.DisposableUserAttempt("synthetic-disposable")
+    monkeypatch.setattr(support, "api_post", _raise_timeout)
+    with pytest.raises(AssertionError, match="got no acknowledgement") as dropped_info:
+        support.create_disposable_user(None, "synthetic-csrf", dropped)
+    assert "outcome=reconcile" in str(dropped_info.value)
+    assert MARKER_CONN not in str(dropped_info.value)
+    assert dropped.user_id is None
 
 
 def test_card_c_confirm_disposable_user_listed_checks_owned_id(
@@ -504,6 +523,10 @@ def test_card_c_confirm_disposable_user_listed_checks_owned_id(
     monkeypatch.setattr(support, "api_get", lambda *a, **k: {"status": "error"})
     with pytest.raises(AssertionError, match="not listed exactly once"):
         support.confirm_disposable_user_listed(None, "synthetic-disposable", "synthetic-id")
+    monkeypatch.setattr(support, "api_get", _raise_timeout)
+    with pytest.raises(AssertionError, match="listing query failed") as failed_info:
+        support.confirm_disposable_user_listed(None, "synthetic-disposable", "synthetic-id")
+    assert MARKER_CONN not in str(failed_info.value)
 
 
 def test_card_c_followup_listing_failure_keeps_cleanup_ownership(
@@ -533,8 +556,10 @@ def test_card_c_followup_listing_failure_keeps_cleanup_ownership(
 
     monkeypatch.setattr(support, "api_post", fake_post)
     monkeypatch.setattr(support, "api_get", failing_listing)
-    owned_user_id = support.create_disposable_user(None, "synthetic-csrf", username)
+    attempt = support.DisposableUserAttempt(username)
+    owned_user_id = support.create_disposable_user(None, "synthetic-csrf", attempt)
     assert owned_user_id == user_id
+    assert attempt.user_id == user_id
     assert listing_calls == []
     with pytest.raises(AssertionError, match="not listed exactly once"):
         support.confirm_disposable_user_listed(None, username, owned_user_id)
@@ -547,7 +572,7 @@ def test_card_c_followup_listing_failure_keeps_cleanup_ownership(
         None,
         False,
         False,
-        owned_user_id,
+        attempt,
         None,
     )
     assert errors == []
@@ -659,6 +684,7 @@ def test_card_c_suite_teardown_verifies_owned_peer_identity(
         lambda *a, **k: {"status": "ok", "clients": clients, "connections": clients},
     )
     teardown = _load_suite_teardown()
+    attempt = support.DisposableUserAttempt("synthetic-disposable", user_id="synthetic-owner-id")
     errors = teardown(
         None,
         "http://fixture",
@@ -667,7 +693,7 @@ def test_card_c_suite_teardown_verifies_owned_peer_identity(
         None,
         False,
         False,
-        "synthetic-owner-id",
+        attempt,
         owned_id,
     )
     assert len(errors) == 1

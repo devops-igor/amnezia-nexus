@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import subprocess
 import uuid
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlencode
 
 from tests.e2e import protocol_fixtures
 from tests.e2e.api import api_get, api_post
@@ -233,33 +235,69 @@ def awg_connections_from_response(response: Any) -> List[Dict[str, Any]]:
 
 # ── Disposable AWG peer ───────────────────────────────────────────────
 
+# The supported users listing serves at most 100 rows per page; the ownership
+# reconciliation reads one bounded page and refuses anything larger.
+USER_INVENTORY_PAGE_SIZE = 100
+USER_QUERY_TIMEOUT_MS = 30_000
+
+
+@dataclass
+class DisposableUserAttempt:
+    """Ownership record for one disposable AWG user creation attempt.
+
+    The uniquely generated username is recorded before the create request is
+    dispatched, so cleanup still owns the identity when the server committed
+    the account but the acknowledgement was lost. ``user_id`` carries the
+    server-assigned id once a create response acknowledges it.
+    """
+
+    username: str
+    user_id: Optional[str] = None
+
 
 def disposable_awg_name() -> str:
-    """Return a unique name for the disposable AWG user and connection."""
-    return f"server-status-e2e-{uuid.uuid4().hex[:10]}"
+    """Return a cryptographic unique name for the disposable AWG user and peer."""
+    return f"server-status-e2e-{uuid.uuid4().hex[:16]}"
 
 
-def create_disposable_user(page: Any, csrf_token: str, username: str) -> str:
-    """Create one disposable AWG user; return its server-assigned owner id.
+def create_disposable_user(page: Any, csrf_token: str, attempt: DisposableUserAttempt) -> str:
+    """Create the disposable AWG user owned by ``attempt``; return its server id.
 
-    Ownership is captured from the acknowledged create response before any
-    optional follow-up read, so a later listing failure cannot lose it.
+    A transport failure or a missing acknowledgement leaves the attempt with no
+    server id: cleanup still owns the recorded identity and reconciles it
+    against the user inventory instead of treating the outcome as clean.
     """
-    result = api_post(
-        page,
-        "/api/users/add",
-        {"username": username, "password": "TestPass123!", "role": "user", "enabled": True},
-        csrf_token,
-    )
+    try:
+        result = api_post(
+            page,
+            "/api/users/add",
+            {
+                "username": attempt.username,
+                "password": "TestPass123!",
+                "role": "user",
+                "enabled": True,
+            },
+            csrf_token,
+        )
+    except Exception:
+        raise AssertionError(
+            "creating the disposable AWG user got no acknowledgement; "
+            f"attempt={attempt.username} outcome=reconcile"
+        ) from None
     status = result.get("status")
     if status != 200:
         raise AssertionError(
-            f"creating the disposable AWG user answered status={closed_status(status)}"
+            f"creating the disposable AWG user answered status={closed_status(status)}; "
+            f"attempt={attempt.username} outcome=reconcile"
         )
     body = result.get("body")
     user_id = body.get("user_id") if isinstance(body, dict) else None
     if not isinstance(user_id, str) or not user_id:
-        raise AssertionError("creating the disposable AWG user returned no user_id")
+        raise AssertionError(
+            "creating the disposable AWG user returned no user_id; "
+            f"attempt={attempt.username} outcome=reconcile"
+        )
+    attempt.user_id = user_id
     return user_id
 
 
@@ -280,7 +318,10 @@ def confirm_disposable_user_listed(page: Any, username: str, user_id: str) -> No
     Verification only: the caller already owns ``user_id`` from the create
     acknowledgment, so a failed listing never loses cleanup ownership.
     """
-    listing = api_get(page, "/api/users/?size=100")
+    try:
+        listing = api_get(page, "/api/users/?size=100")
+    except Exception:
+        raise AssertionError("the disposable AWG user listing query failed") from None
     users = _users_from_listing(listing)
     found = [u for u in users if isinstance(u, dict) and u.get("username") == username]
     if len(found) != 1:
@@ -288,6 +329,80 @@ def confirm_disposable_user_listed(page: Any, username: str, user_id: str) -> No
     listed_id = found[0].get("id")
     if listed_id is None or str(listed_id) != user_id:
         raise AssertionError("the disposable AWG user is listed under a different id")
+
+
+def _unresolved_ownership(attempt: DisposableUserAttempt, reason: str) -> AssertionError:
+    """Return the closed fail-closed failure for unresolved owned-user state."""
+    return AssertionError(
+        f"unresolved disposable AWG user ownership: attempt={attempt.username} {reason}"
+    )
+
+
+def _inventory_entries(listing: Any) -> List[Dict[str, Any]]:
+    """Return one complete paginated users page; raise a closed reason otherwise.
+
+    Only the supported paginated listing shape answers a whole page: the
+    reported total must equal the rows returned, so a bounded single-page read
+    cannot mistake a truncated inventory for the complete candidate set.
+    """
+    if not isinstance(listing, dict):
+        raise ValueError("inventory=unavailable")
+    users = listing.get("users")
+    total = listing.get("total")
+    if not isinstance(users, list) or any(not isinstance(user, dict) for user in users):
+        raise ValueError("inventory=unavailable")
+    if type(total) is not int:
+        raise ValueError("inventory=unavailable")
+    if total != len(users):
+        raise ValueError("inventory=incomplete")
+    return users
+
+
+def reconcile_disposable_user(page: Any, attempt: DisposableUserAttempt) -> str:
+    """Recover the server id of an owned user whose create was unacknowledged.
+
+    Queries the supported users inventory for the exact generated identity and
+    accepts only one complete page holding exactly one exact-username match.
+    A failed or unreadable query, an incomplete page, no candidate and several
+    candidates are all unresolved ownership: each raises with closed
+    diagnostics instead of treating absence or failure as a clean release.
+    """
+    query = urlencode({"search": attempt.username, "role": "all", "size": USER_INVENTORY_PAGE_SIZE})
+    try:
+        listing = api_get(page, f"/api/users/?{query}", timeout=USER_QUERY_TIMEOUT_MS)
+    except Exception:
+        raise _unresolved_ownership(attempt, "inventory=unavailable") from None
+    try:
+        users = _inventory_entries(listing)
+    except ValueError as exc:
+        raise _unresolved_ownership(attempt, str(exc)) from None
+    owned = [user for user in users if user.get("username") == attempt.username]
+    if len(owned) != 1:
+        raise _unresolved_ownership(attempt, f"candidates={len(owned)}")
+    user_id = owned[0].get("id")
+    if not isinstance(user_id, str) or not user_id:
+        raise _unresolved_ownership(attempt, "candidates=1 id=unreadable")
+    return user_id
+
+
+def release_disposable_awg_user(
+    page: Any,
+    server_id: int,
+    csrf_token: str,
+    attempt: DisposableUserAttempt,
+    owned_client_id: Optional[str],
+) -> None:
+    """Delete the disposable user owned by ``attempt``.
+
+    An acknowledged server id is deleted directly. An attempt whose create
+    acknowledgement was lost is first reconciled against the user inventory;
+    unresolved ownership raises instead of reporting a clean release.
+    """
+    user_id = attempt.user_id
+    if user_id is None:
+        user_id = reconcile_disposable_user(page, attempt)
+        attempt.user_id = user_id
+    delete_disposable_awg_user(page, server_id, csrf_token, user_id, owned_client_id)
 
 
 def add_disposable_awg_connection(

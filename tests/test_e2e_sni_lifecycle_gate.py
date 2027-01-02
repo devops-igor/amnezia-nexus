@@ -55,6 +55,13 @@ from tests.e2e_server_status_process_controls import (  # noqa: F401 — wired b
     test_card_c_suite_teardown_verifies_owned_peer_identity,
     test_card_c_suite_uses_the_shared_awg_connection_consumer,
 )
+from tests.e2e_server_status_ownership_controls import (  # noqa: F401 — Card C ownership reconciliation
+    test_card_c_acknowledged_create_deletes_after_failed_followup_listing,
+    test_card_c_disposable_attempt_identity_is_unique_per_attempt,
+    test_card_c_unacknowledged_create_reconciles_to_one_owned_delete,
+    test_card_c_uninserted_create_reports_unresolved_and_keeps_unrelated_users,
+    test_card_c_unresolved_reconciliation_reports_and_destroys_nothing,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "run_e2e_lifecycle.sh"

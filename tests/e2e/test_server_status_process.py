@@ -434,7 +434,7 @@ def _teardown(
     container_proto: Optional[str],
     telemt_cli_disabled: bool,
     telemt_ensured: bool,
-    owned_user_id: Optional[str],
+    user_attempt: Optional[support.DisposableUserAttempt],
     owned_client_id: Optional[str],
 ) -> List[str]:
     """Restore the CLI mode, the owned container and the disposable AWG peer."""
@@ -462,12 +462,12 @@ def _teardown(
             "restart container",
             lambda: support.leave_container_running(page, csrf_token, server_id, proto),
         )
-    if owned_user_id is not None:
-        user_id, client_id = owned_user_id, owned_client_id
+    if user_attempt is not None:
+        attempt, client_id = user_attempt, owned_client_id
         step(
             "delete disposable AWG user",
-            lambda: support.delete_disposable_awg_user(
-                page, server_id, csrf_token, user_id, client_id
+            lambda: support.release_disposable_awg_user(
+                page, server_id, csrf_token, attempt, client_id
             ),
         )
     if telemt_ensured or container_proto is not None:
@@ -489,6 +489,7 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
     container_proto: Optional[str] = None
     telemt_disabled = False
     telemt_ensured = False
+    owned_user: Optional[support.DisposableUserAttempt] = None
     owned_user_id: Optional[str] = None
     owned_conn_name: Optional[str] = None
     owned_client_id: Optional[str] = None
@@ -650,10 +651,10 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
         ), f"the unanswerable protocol was still counted: {count_before} -> {count_after}"
         assert _count_text(page) == f"{count_after}/{total}"
 
-        peer_name = support.disposable_awg_name()
-        owned_user_id = support.create_disposable_user(page, csrf_token, peer_name)
-        owned_conn_name = peer_name
-        support.confirm_disposable_user_listed(page, peer_name, owned_user_id)
+        owned_user = support.DisposableUserAttempt(support.disposable_awg_name())
+        owned_conn_name = owned_user.username
+        owned_user_id = support.create_disposable_user(page, csrf_token, owned_user)
+        support.confirm_disposable_user_listed(page, owned_user.username, owned_user_id)
         owned_client_id = support.add_disposable_awg_connection(
             page, server_id, csrf_token, owned_user_id, owned_conn_name
         )
@@ -685,7 +686,7 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
             container_proto,
             telemt_disabled,
             telemt_ensured,
-            owned_user_id,
+            owned_user,
             owned_client_id,
         )
         if errors:
@@ -700,7 +701,7 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
             container_proto,
             telemt_disabled,
             telemt_ensured,
-            owned_user_id,
+            owned_user,
             owned_client_id,
         )
         if errors:
