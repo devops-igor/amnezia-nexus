@@ -573,6 +573,7 @@ def test_freshness_is_fresh_when_upstream_matches(tmp_path: Path) -> None:
     assert report.action_needed is False and report.stale is False and report.differs is False
     assert report.age_days == 1 and report.difference_count == 0
     assert report.embedded_record_count == report.recomputed_record_count == 5
+    assert report.upstream_digest_matches is True
 
 
 def test_freshness_detects_staleness_without_upstream_change(tmp_path: Path) -> None:
@@ -610,13 +611,18 @@ def test_freshness_detects_upstream_difference_and_samples(tmp_path: Path) -> No
         report
     ) or "[GeoDB Freshness]" in freshness.alert_title(report)
 
-    # A change that leaves the table identical (description text) still counts as
-    # an upstream difference through the snapshot hash.
+    # A change that leaves the effective labelled IPv4 mapping identical
+    # (description text only) is not an upstream difference; the raw digest is
+    # still recorded as provenance.
     described = SMALL_TSV.replace(
         "10.0.0.0\t10.0.0.255\t64500\tDE\tfixture", "10.0.0.0\t10.0.0.255\t64500\tDE\trenamed"
     )
-    hash_report = _evaluate(asset, meta, overlay, _payload(described))
-    assert hash_report.status == freshness.STATUS_DIFFERS and hash_report.difference_count == 0
+    described_report = _evaluate(asset, meta, overlay, _payload(described))
+    assert described_report.status == freshness.STATUS_FRESH
+    assert described_report.differs is False and described_report.action_needed is False
+    assert described_report.difference_count == 0 and described_report.differences == ()
+    assert described_report.observed_upstream_sha256 != described_report.recorded_upstream_sha256
+    assert described_report.upstream_digest_matches is False
 
 
 def test_freshness_detects_combined_stale_and_upstream_difference(tmp_path: Path) -> None:

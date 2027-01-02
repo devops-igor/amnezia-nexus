@@ -300,3 +300,74 @@ def test_freshness_cli_corrupt_gzip_deflate_on_fresh_snapshot_is_operational_err
     assert "problem: upstream snapshot format error" in out
     assert "upstream gzip payload is unreadable" in out
     assert _gh_calls(log_path) == []
+
+
+def test_freshness_cli_split_merge_and_description_only_changes_do_not_alert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log_path = _gh_stub(tmp_path, monkeypatch)
+    monkeypatch.setenv("GH_STUB_LIST", "[]")
+    monkeypatch.setenv("GH_STUB_CREATE", "https://github.com/example/repo/issues/16\n")
+    structural_tsv = (
+        "\n".join(
+            [
+                "10.0.0.0\t10.0.0.255\t64500\tDE\tfixture",
+                "10.0.1.0\t10.0.1.127\t64501\tFR\tfixture",
+                "10.0.1.128\t10.0.1.255\t64501\tFR\tfixture",
+                "10.0.4.0\t10.0.5.255\t64501\tFR\tfixture",
+                "10.0.7.0\t10.0.7.255\t64503\tUS\tfixture",
+            ]
+        )
+        + "\n"
+    )
+    split_merged_tsv = (
+        "\n".join(
+            [
+                "10.0.0.0\t10.0.0.127\t64500\tDE\trenamed",
+                "10.0.0.128\t10.0.0.255\t64500\tDE\trenamed",
+                "10.0.1.0\t10.0.1.255\t64501\tFR\trenamed",
+                "10.0.4.0\t10.0.5.255\t64501\tFR\tfixture",
+                "10.0.7.0\t10.0.7.255\t64503\tUS\tfixture",
+            ]
+        )
+        + "\n"
+    )
+    _write_snapshot(tmp_path, _payload(structural_tsv), SPLIT_OVERLAY)
+    input_path = _write_input(tmp_path, _payload(split_merged_tsv))
+    now = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+    args = _cli_args(tmp_path, input_path, now)
+
+    assert freshness.main([*args, "--json"]) == freshness.EXIT_FRESH
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "fresh" and payload["action_needed"] is False
+    assert payload["differs"] is False and payload["difference_count"] == 0
+    assert payload["differences"] == [] and payload["problems"] == []
+    assert payload["upstream_digest_matches"] is False
+    assert payload["observed_upstream_sha256"] != payload["recorded_upstream_sha256"]
+
+    assert freshness.main([*args, "--create-issue"]) == freshness.EXIT_FRESH
+    assert "GeoDB freshness status: fresh" in capsys.readouterr().out
+    assert _gh_calls(log_path) == []
+
+    # A real label change inside an upstream split range still alerts.
+    changed = split_merged_tsv.replace(
+        "10.0.7.0\t10.0.7.255\t64503\tUS\tfixture",
+        "10.0.7.0\t10.0.7.127\t64503\tUS\tfixture\n" "10.0.7.128\t10.0.7.255\t64503\tCA\tfixture",
+    )
+    assert changed != split_merged_tsv
+    changed_path = _write_input(tmp_path, _payload(changed))
+    changed_args = _cli_args(tmp_path, changed_path, now)
+    assert freshness.main([*changed_args, "--json"]) == freshness.EXIT_ACTION_NEEDED
+    changed_payload = json.loads(capsys.readouterr().out)
+    assert changed_payload["status"] == "upstream_differs"
+    assert changed_payload["difference_count"] == 1
+    assert changed_payload["differences"] == [
+        "10.0.7.128-10.0.7.255: embedded AS64503 US != upstream AS64503 CA"
+    ]
+    assert _gh_calls(log_path) == []
+
+    assert freshness.main([*changed_args, "--create-issue"]) == freshness.EXIT_FRESH
+    assert "Created alert issue" in capsys.readouterr().out
+    calls = _gh_calls(log_path)
+    assert [call[:2] for call in calls] == [["issue", "list"], ["issue", "create"]]
+    assert "upstream differs" in calls[1][calls[1].index("--title") + 1]

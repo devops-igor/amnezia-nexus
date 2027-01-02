@@ -10,10 +10,14 @@ state or runtime dependencies.
 
 Exit codes
 ----------
-0   The embedded snapshot is fresh and matches upstream.
-2   Action is needed (stale, upstream differs, or embedded state inconsistent);
-    printed for review. With ``--create-issue`` the alert issue is opened or
-    deduplicated first and the command exits 0.
+0   The embedded snapshot is fresh and its effective labelled IPv4 mapping
+    (``(asn, country)`` per address) matches upstream. Upstream range splits,
+    merges, description-only edits or re-encoded bytes that leave that mapping
+    unchanged are not differences; the observed upstream digest is still
+    recorded in the report for provenance.
+2   Action is needed (stale, effective mapping differs, or embedded state
+    inconsistent); printed for review. With ``--create-issue`` the alert issue
+    is opened or deduplicated first and the command exits 0.
 1   Operational failure: upstream unreachable or unusable (including an
     interrupted response body or unreadable gzip stream) while the snapshot is
     not stale, unreadable metadata or a failed GitHub CLI call. A confirmed
@@ -90,6 +94,7 @@ class FreshnessReport:
     recorded_asset_sha256: str | None
     recorded_upstream_sha256: str | None
     observed_upstream_sha256: str | None
+    upstream_digest_matches: bool | None
     embedded_record_count: int | None
     recomputed_record_count: int | None
     difference_count: int
@@ -161,84 +166,223 @@ def inspect_embedded(
     return records, observed_sha, problems
 
 
+_INF_ADDRESS = 1 << 32
+_MAX_CONFLICT_LABELS = 4
+
+_RangeRecord = refresh_geodb.RangeRecord
+_LabelSet = frozenset[tuple[int, str]]
+
+
 def _format_address(value: int) -> str:
     return refresh_geodb._format_ipv4(value)
 
 
-def _gap_message(side: str, record: refresh_geodb.RangeRecord) -> str:
-    label = "only in embedded snapshot" if side == "embedded" else "only in upstream snapshot"
-    return f"{label}: {_describe(record)}"
+def _format_range(start: int, end: int) -> str:
+    return f"{_format_address(start)}-{_format_address(end)}"
 
 
-def _pair_differences(
-    left: refresh_geodb.RangeRecord, right: refresh_geodb.RangeRecord
-) -> tuple[list[str], int, int]:
-    """Differences for one overlapping pair plus which records are exhausted."""
+def _label_text(label: tuple[int, str]) -> str:
+    return f"AS{label[0]} {label[1]}"
+
+
+def _record_key(record: _RangeRecord) -> tuple[int, int, int, str]:
+    return (record.start, record.end, record.asn, record.country)
+
+
+def _valid_ranges(
+    records: Sequence[_RangeRecord], side: str
+) -> tuple[list[_RangeRecord], list[str]]:
+    """Split out malformed records and describe them as validation issues."""
+    valid: list[_RangeRecord] = []
+    invalid: list[_RangeRecord] = []
+    for record in records:
+        if record.start > record.end:
+            invalid.append(record)
+        else:
+            valid.append(record)
+    invalid.sort(key=_record_key)
+    messages = [
+        f"invalid {side} snapshot range: {_format_range(record.start, record.end)} "
+        f"{_label_text((record.asn, record.country))}"
+        for record in invalid
+    ]
+    return valid, messages
+
+
+def _merge_labelled_ranges(records: Sequence[_RangeRecord]) -> list[_RangeRecord]:
+    """Sort one label's ranges and merge adjacent or overlapping ones."""
+    merged: list[_RangeRecord] = []
+    for record in sorted(records, key=_record_key):
+        if merged and record.start <= merged[-1].end + 1:
+            previous = merged[-1]
+            merged[-1] = _RangeRecord(
+                start=previous.start,
+                end=max(previous.end, record.end),
+                asn=record.asn,
+                country=record.country,
+            )
+        else:
+            merged.append(record)
+    return merged
+
+
+def _coalesce_records(records: Sequence[_RangeRecord]) -> list[_RangeRecord]:
+    """Sort ranges and merge adjacent or overlapping ranges with one label."""
+    groups: dict[tuple[int, str], list[_RangeRecord]] = {}
+    for record in records:
+        groups.setdefault((record.asn, record.country), []).append(record)
+    merged: list[_RangeRecord] = []
+    for group in groups.values():
+        merged.extend(_merge_labelled_ranges(group))
+    return sorted(merged, key=_record_key)
+
+
+def _has_internal_overlap(segments: Sequence[_RangeRecord]) -> bool:
+    furthest_end = -1
+    for segment in segments:
+        if segment.start <= furthest_end:
+            return True
+        furthest_end = segment.end
+    return False
+
+
+def _trim_common_ranges(
+    embedded: Sequence[_RangeRecord], fresh: Sequence[_RangeRecord]
+) -> tuple[Sequence[_RangeRecord], Sequence[_RangeRecord]]:
+    """Drop equal leading and trailing ranges when both sides are well formed."""
+    if _has_internal_overlap(embedded) or _has_internal_overlap(fresh):
+        return embedded, fresh
+    head = 0
+    shortest = min(len(embedded), len(fresh))
+    while head < shortest and embedded[head] == fresh[head]:
+        head += 1
+    tail = 0
+    while tail < shortest - head and embedded[-1 - tail] == fresh[-1 - tail]:
+        tail += 1
+    return (
+        embedded[head : len(embedded) - tail],
+        fresh[head : len(fresh) - tail],
+    )
+
+
+def _next_start(segments: Sequence[_RangeRecord], index: int) -> int:
+    return segments[index].start if index < len(segments) else _INF_ADDRESS
+
+
+def _next_end(active: Sequence[_RangeRecord]) -> int:
+    return min((segment.end + 1 for segment in active), default=_INF_ADDRESS)
+
+
+def _collect_active(
+    segments: Sequence[_RangeRecord],
+    index: int,
+    position: int,
+    active: list[_RangeRecord],
+) -> int:
+    while index < len(segments) and segments[index].start <= position:
+        active.append(segments[index])
+        index += 1
+    return index
+
+
+def _drop_finished(active: list[_RangeRecord], position: int) -> None:
+    active[:] = [segment for segment in active if segment.end >= position]
+
+
+def _active_labels(active: Sequence[_RangeRecord]) -> _LabelSet:
+    return frozenset((segment.asn, segment.country) for segment in active)
+
+
+def _conflict_message(side: str, start: int, end: int, labels: Sequence[tuple[int, str]]) -> str:
+    shown = ", ".join(_label_text(label) for label in labels[:_MAX_CONFLICT_LABELS])
+    hidden = len(labels) - _MAX_CONFLICT_LABELS
+    suffix = f", +{hidden} more" if hidden > 0 else ""
+    return f"conflicting {side} snapshot labels: {_format_range(start, end)} {shown}{suffix}"
+
+
+def _side_label(
+    side: str, start: int, end: int, labels: _LabelSet
+) -> tuple[str | None, str | None]:
+    """Return one side's single interval label, or its conflict message."""
+    if not labels:
+        return None, None
+    if len(labels) == 1:
+        return _label_text(next(iter(labels))), None
+    return None, _conflict_message(side, start, end, sorted(labels))
+
+
+def _interval_differences(
+    start: int, end: int, embedded_labels: _LabelSet, fresh_labels: _LabelSet
+) -> list[str]:
+    """Describe one atomic address interval where the labelled mapping differs."""
+    embedded_text, embedded_conflict = _side_label("embedded", start, end, embedded_labels)
+    fresh_text, fresh_conflict = _side_label("upstream", start, end, fresh_labels)
+    conflicts = [message for message in (embedded_conflict, fresh_conflict) if message is not None]
+    if conflicts:
+        return conflicts
+    if embedded_text == fresh_text:
+        return []
+    span = _format_range(start, end)
+    if embedded_text is None:
+        return [f"only in upstream snapshot: {span} {fresh_text}"]
+    if fresh_text is None:
+        return [f"only in embedded snapshot: {span} {embedded_text}"]
+    return [f"{span}: embedded {embedded_text} != upstream {fresh_text}"]
+
+
+def _sweep_differences(
+    embedded: Sequence[_RangeRecord], fresh: Sequence[_RangeRecord]
+) -> list[str]:
+    """Compare coalesced ranges by sweeping every start and end boundary."""
     messages: list[str] = []
-    if left.start < right.start:
-        messages.append(
-            f"only in embedded snapshot: {_format_address(left.start)}-"
-            f"{_format_address(right.start - 1)} AS{left.asn} {left.country}"
+    embedded_index = fresh_index = 0
+    active_embedded: list[_RangeRecord] = []
+    active_fresh: list[_RangeRecord] = []
+    position = min(_next_start(embedded, 0), _next_start(fresh, 0))
+    while position < _INF_ADDRESS:
+        embedded_index = _collect_active(embedded, embedded_index, position, active_embedded)
+        fresh_index = _collect_active(fresh, fresh_index, position, active_fresh)
+        _drop_finished(active_embedded, position)
+        _drop_finished(active_fresh, position)
+        next_position = min(
+            _next_start(embedded, embedded_index),
+            _next_start(fresh, fresh_index),
+            _next_end(active_embedded),
+            _next_end(active_fresh),
         )
-    elif right.start < left.start:
-        messages.append(
-            f"only in upstream snapshot: {_format_address(right.start)}-"
-            f"{_format_address(left.start - 1)} AS{right.asn} {right.country}"
-        )
-    start = max(left.start, right.start)
-    end = min(left.end, right.end)
-    if (left.asn, left.country) != (right.asn, right.country):
-        messages.append(
-            f"{_format_address(start)}-{_format_address(end)}: embedded "
-            f"AS{left.asn} {left.country} != upstream AS{right.asn} {right.country}"
-        )
-    advance_left = 1 if left.end <= end else 0
-    advance_right = 1 if right.end <= end else 0
-    return messages, advance_left, advance_right
+        if active_embedded or active_fresh:
+            messages += _interval_differences(
+                position,
+                next_position - 1,
+                _active_labels(active_embedded),
+                _active_labels(active_fresh),
+            )
+        position = next_position
+    return messages
 
 
 def sample_differences(
-    embedded: Sequence[refresh_geodb.RangeRecord],
-    fresh: Sequence[refresh_geodb.RangeRecord],
+    embedded: Sequence[_RangeRecord],
+    fresh: Sequence[_RangeRecord],
     limit: int = MAX_DIFFERENCE_SAMPLES,
 ) -> tuple[list[str], int]:
-    """Return bounded samples and the total count of differing segments."""
-    samples: list[str] = []
-    count = 0
-    index = 0
-    fresh_index = 0
-    while index < len(embedded) or fresh_index < len(fresh):
-        if index >= len(embedded):
-            messages = [_gap_message("upstream", fresh[fresh_index])]
-            advance_left, advance_right = 0, 1
-        elif fresh_index >= len(fresh):
-            messages = [_gap_message("embedded", embedded[index])]
-            advance_left, advance_right = 1, 0
-        else:
-            left = embedded[index]
-            right = fresh[fresh_index]
-            if left.end < right.start:
-                messages = [_gap_message("embedded", left)]
-                advance_left, advance_right = 1, 0
-            elif right.end < left.start:
-                messages = [_gap_message("upstream", right)]
-                advance_left, advance_right = 0, 1
-            else:
-                messages, advance_left, advance_right = _pair_differences(left, right)
-        for message in messages:
-            count += 1
-            if len(samples) < limit:
-                samples.append(message)
-        index += advance_left
-        fresh_index += advance_right
-    return samples, count
+    """Return bounded samples and the total count of differing segments.
 
-
-def _describe(record: refresh_geodb.RangeRecord) -> str:
-    return (
-        f"{_format_address(record.start)}-{_format_address(record.end)} "
-        f"AS{record.asn} {record.country}"
-    )
+    Both sides are normalized to the effective labelled IPv4 mapping: adjacent
+    or overlapping ranges that carry the same ``(asn, country)`` label are
+    coalesced before the address boundaries of both sides are swept. Splitting
+    or merging ranges without changing that mapping therefore yields no
+    difference. Overlapping ranges with conflicting labels on one side are
+    reported as conflicts instead of silently choosing one label.
+    """
+    embedded_valid, embedded_invalid = _valid_ranges(embedded, "embedded")
+    fresh_valid, fresh_invalid = _valid_ranges(fresh, "upstream")
+    messages = [*embedded_invalid, *fresh_invalid]
+    embedded_segments = _coalesce_records(embedded_valid)
+    fresh_segments = _coalesce_records(fresh_valid)
+    embedded_middle, fresh_middle = _trim_common_ranges(embedded_segments, fresh_segments)
+    messages += _sweep_differences(embedded_middle, fresh_middle)
+    return messages[:limit], len(messages)
 
 
 def _read_payload(
@@ -260,6 +404,7 @@ def _read_payload(
 @dataclass(frozen=True)
 class _UpstreamComparison:
     observed_sha256: str | None = None
+    digest_matches: bool | None = None
     recomputed_record_count: int | None = None
     differences: tuple[str, ...] = ()
     difference_count: int = 0
@@ -314,16 +459,26 @@ def _compare_upstream(
             failure_status=STATUS_UPSTREAM_INVALID,
         )
     observed_sha = str(fresh.meta["upstream_sha256"])
+    digest_matches = observed_sha == recorded_upstream_sha256
     differences: list[str] = []
     difference_count = 0
-    if embedded_records is not None:
+    if embedded_records is None:
+        # Without readable embedded records the semantic comparison cannot
+        # run; keep the previous raw digest fallback for that case only.
+        differs = not digest_matches
+    else:
         differences, difference_count = sample_differences(embedded_records, fresh.records)
+        # The effective labelled IPv4 mapping is authoritative: upstream
+        # range splits/merges, description-only edits or re-encoded bytes that
+        # leave it identical are not upstream differences.
+        differs = difference_count > 0
     return _UpstreamComparison(
         observed_sha256=observed_sha,
+        digest_matches=digest_matches,
         recomputed_record_count=len(fresh.records),
         differences=tuple(differences),
         difference_count=difference_count,
-        differs=observed_sha != recorded_upstream_sha256 or difference_count > 0,
+        differs=differs,
     )
 
 
@@ -405,6 +560,7 @@ def evaluate_freshness(
         recorded_asset_sha256=str(meta["asset_sha256"]),
         recorded_upstream_sha256=recorded_upstream_sha,
         observed_upstream_sha256=comparison.observed_sha256,
+        upstream_digest_matches=comparison.digest_matches,
         embedded_record_count=len(embedded_records) if embedded_records is not None else None,
         recomputed_record_count=comparison.recomputed_record_count,
         difference_count=comparison.difference_count,
@@ -496,6 +652,7 @@ def render_report_text(report: FreshnessReport) -> str:
         f"recorded upstream sha256: {report.recorded_upstream_sha256}",
         f"observed upstream sha256: {report.observed_upstream_sha256} "
         f"(recomputed records {report.recomputed_record_count})",
+        f"raw upstream digest matches recorded: {report.upstream_digest_matches}",
         f"differing address segments: {report.difference_count}",
     ]
     for problem in report.problems:
