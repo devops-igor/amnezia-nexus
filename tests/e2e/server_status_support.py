@@ -240,7 +240,11 @@ def disposable_awg_name() -> str:
 
 
 def create_disposable_user(page: Any, csrf_token: str, username: str) -> str:
-    """Create one disposable AWG user; return its id from the users list."""
+    """Create one disposable AWG user; return its server-assigned owner id.
+
+    Ownership is captured from the acknowledged create response before any
+    optional follow-up read, so a later listing failure cannot lose it.
+    """
     result = api_post(
         page,
         "/api/users/add",
@@ -252,26 +256,44 @@ def create_disposable_user(page: Any, csrf_token: str, username: str) -> str:
         raise AssertionError(
             f"creating the disposable AWG user answered status={closed_status(status)}"
         )
-    listing = api_get(page, "/api/users/?size=100")
+    body = result.get("body")
+    user_id = body.get("user_id") if isinstance(body, dict) else None
+    if not isinstance(user_id, str) or not user_id:
+        raise AssertionError("creating the disposable AWG user returned no user_id")
+    return user_id
+
+
+def _users_from_listing(listing: Any) -> List[Any]:
+    """Return the user entries from a users-list response."""
     if isinstance(listing, list):
-        users = listing
-    elif isinstance(listing, dict):
+        return listing
+    if isinstance(listing, dict):
         users = listing.get("users", [])
-    else:
-        users = []
+        if isinstance(users, list):
+            return users
+    return []
+
+
+def confirm_disposable_user_listed(page: Any, username: str, user_id: str) -> None:
+    """Confirm the created user is listed once under its owned server id.
+
+    Verification only: the caller already owns ``user_id`` from the create
+    acknowledgment, so a failed listing never loses cleanup ownership.
+    """
+    listing = api_get(page, "/api/users/?size=100")
+    users = _users_from_listing(listing)
     found = [u for u in users if isinstance(u, dict) and u.get("username") == username]
     if len(found) != 1:
         raise AssertionError("the disposable AWG user was not listed exactly once")
-    user_id = found[0].get("id")
-    if user_id is None:
-        raise AssertionError("the disposable AWG user has no id")
-    return str(user_id)
+    listed_id = found[0].get("id")
+    if listed_id is None or str(listed_id) != user_id:
+        raise AssertionError("the disposable AWG user is listed under a different id")
 
 
 def add_disposable_awg_connection(
     page: Any, server_id: int, csrf_token: str, user_id: str, conn_name: str
-) -> None:
-    """Add the owned AWG connection whose row the suite asserts."""
+) -> str:
+    """Add the owned AWG connection and return its server-assigned peer id."""
     result = api_post(
         page,
         f"/api/users/{user_id}/connections/add",
@@ -284,12 +306,37 @@ def add_disposable_awg_connection(
         raise AssertionError(
             f"adding the disposable AWG connection answered status={closed_status(status)}"
         )
+    body = result.get("body")
+    connection = body.get("connection") if isinstance(body, dict) else None
+    client_id: Optional[str] = None
+    if isinstance(connection, dict):
+        for key in ("client_id", "clientId"):
+            value = connection.get(key)
+            if isinstance(value, str) and value:
+                client_id = value
+                break
+    if client_id is None:
+        raise AssertionError("adding the disposable AWG connection returned no client_id")
+    return client_id
+
+
+def _client_identity_matches(client: Any, owned_client_id: str) -> bool:
+    """Match an inventory entry by owned peer identity, never by display name."""
+    if not isinstance(client, dict):
+        return False
+    for container in (client, client.get("userData")):
+        if not isinstance(container, dict):
+            continue
+        for key in ("clientId", "client_id"):
+            if container.get(key) == owned_client_id:
+                return True
+    return False
 
 
 def delete_disposable_awg_user(
-    page: Any, server_id: int, csrf_token: str, user_id: str, conn_name: str
+    page: Any, server_id: int, csrf_token: str, user_id: str, owned_client_id: Optional[str]
 ) -> None:
-    """Delete the disposable user and prove its connection is no longer listed."""
+    """Delete the disposable user and prove its owned peer is no longer listed."""
     result = api_post(
         page, f"/api/users/{user_id}/delete", {}, csrf_token, timeout=TOGGLE_TIMEOUT_MS
     )
@@ -298,13 +345,18 @@ def delete_disposable_awg_user(
         raise AssertionError(
             f"deleting the disposable AWG user answered status={closed_status(status)}"
         )
+    if owned_client_id is None:
+        return
     body = api_get(page, f"/api/servers/{server_id}/connections?protocol=awg")
     try:
         clients = awg_clients_from_payload(body)
     except ValueError as exc:
         raise AssertionError(f"AWG connections payload rejected after delete: {exc}") from None
-    if any(isinstance(client, dict) and client.get("name") == conn_name for client in clients):
-        raise AssertionError("the disposable AWG connection is still listed after delete")
+    if any(_client_identity_matches(client, owned_client_id) for client in clients):
+        raise AssertionError(
+            "the owned disposable AWG peer is still listed after delete "
+            f"(entries={len(clients)})"
+        )
 
 
 # ── Restoration and final host state ─────────────────────────────────
@@ -320,24 +372,33 @@ def leave_container_running(
     # The already-running fast path is accepted only from measured Docker facts.
     if container_facts(name)["running"]:
         return
-    result = api_post(
-        page,
-        f"/api/servers/{server_id}/container/toggle",
-        {"protocol": container_proto, "action": "start"},
-        csrf_token,
-        timeout=TOGGLE_TIMEOUT_MS,
-    )
+    try:
+        result = api_post(
+            page,
+            f"/api/servers/{server_id}/container/toggle",
+            {"protocol": container_proto, "action": "start"},
+            csrf_token,
+            timeout=TOGGLE_TIMEOUT_MS,
+        )
+    except Exception:
+        # A transport error or lost acknowledgment is not proof the request
+        # failed before changing the host: the measured read-back decides.
+        panel_status = "transport-error"
+    else:
+        panel_status = (
+            closed_status(result.get("status")) if isinstance(result, dict) else "unknown"
+        )
     facts = container_facts(name)
     if not facts["running"]:
         proc = _sudo(["docker", "start", name])
         if proc.returncode != 0:
             raise AssertionError(
-                f"restoring {name} failed: panel_status={closed_status(result.get('status'))} "
+                f"restoring {name} failed: panel_status={panel_status} "
                 f"docker_start_exit={proc.returncode}"
             )
         facts = container_facts(name)
     if not facts["running"]:
-        raise AssertionError(f"{name} is still stopped after teardown")
+        raise AssertionError(f"{name} is still stopped after teardown: panel_status={panel_status}")
 
 
 def assert_host_quiet(

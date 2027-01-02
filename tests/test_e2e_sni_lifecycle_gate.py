@@ -27,21 +27,32 @@ import pytest
 from tests.e2e.connections_payload import awg_clients_from_payload
 from tests.e2e.status_labels import normalize_status_label
 from tests.e2e_server_status_process_controls import (  # noqa: F401 — wired by this offline gate
+    test_card_c_add_disposable_awg_connection_returns_peer_identity,
     test_card_c_awg_connections_consumer_accepts_healthy_empty_and_filled,
     test_card_c_awg_connections_consumer_hides_json_exception_marker,
     test_card_c_awg_connections_consumer_rejects_http_error_without_echo,
     test_card_c_awg_connections_consumer_rejects_malformed_without_echo,
+    test_card_c_confirm_disposable_user_listed_checks_owned_id,
+    test_card_c_create_disposable_user_returns_server_assigned_id,
+    test_card_c_delete_oracle_uses_owned_identity_without_display_name,
     test_card_c_failure_reports_keep_markers_out_of_terminal_and_junit,
+    test_card_c_failure_reports_refuse_unsafe_reporting_before_fixture_reads,
     test_card_c_final_check_requires_a_measured_host,
     test_card_c_final_check_requires_owned_container_readback,
     test_card_c_final_check_rejects_unknown_and_unrestored_protocols,
+    test_card_c_followup_listing_failure_keeps_cleanup_ownership,
     test_card_c_host_absence_present_and_absent_controls,
     test_card_c_host_absence_refuses_indeterminate_sudo,
     test_card_c_host_probe_requires_an_attributable_verdict,
+    test_card_c_report_privacy_policy_is_wired_to_the_suite,
+    test_card_c_restore_accepts_lost_acknowledgment_after_panel_start,
     test_card_c_restore_accepts_only_measured_already_running,
+    test_card_c_restore_falls_back_after_panel_transport_error,
     test_card_c_restore_falls_back_and_reports_docker_start_failure,
     test_card_c_restore_rejects_missing_and_unmeasured_container,
+    test_card_c_restore_reports_closed_diagnostics_after_transport_failure,
     test_card_c_restore_starts_through_the_panel_and_reads_back,
+    test_card_c_suite_teardown_verifies_owned_peer_identity,
     test_card_c_suite_uses_the_shared_awg_connection_consumer,
 )
 

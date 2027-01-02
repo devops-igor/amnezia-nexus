@@ -27,6 +27,10 @@ from tests.e2e.prerequisites import require
 from tests.e2e.protocol_state import RUNNING, STOPPED, UNKNOWN, protocol_state
 from tests.e2e.status_labels import normalize_status_label
 
+# This suite reads check/connection payloads that carry credentials in locals;
+# the report-privacy plugin refuses unsafe reporting modes before fixture reads.
+pytestmark = pytest.mark.card_c_report_private
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TRANSLATIONS_DIR = REPO_ROOT / "web" / "translations"
 TELEMETRY_JS = REPO_ROOT / "web" / "static" / "js" / "server_telemetry.js"
@@ -243,11 +247,12 @@ def _assert_running_state(protocols: Any, proto: str) -> None:
     """Assert one check response reports the protocol running."""
     state = protocol_state(protocols, proto)
     summary = support.closed_protocol_fields(protocols, proto)
+    message = f"{proto} reports state={state} fields=({summary})"
+    if state != RUNNING:
+        raise AssertionError(message)
     entry = protocols.get(proto) if isinstance(protocols, dict) else None
-    assert state == RUNNING, f"{proto} reports state={state} fields=({summary})"
-    assert (
-        isinstance(entry, dict) and entry.get("container_running") is True
-    ), f"{proto} reports state={state} fields=({summary})"
+    if not (isinstance(entry, dict) and entry.get("container_running") is True):
+        raise AssertionError(message)
 
 
 def _assert_stopped_state(protocols: Any, proto: str) -> None:
@@ -256,9 +261,12 @@ def _assert_stopped_state(protocols: Any, proto: str) -> None:
     entry = entry if isinstance(entry, dict) else {}
     state = protocol_state(protocols, proto)
     summary = support.closed_protocol_fields(protocols, proto)
-    assert state == STOPPED, f"after Stop {proto} reports state={state} fields=({summary})"
-    assert entry.get("container_state") == "stopped", f"after Stop {proto} fields=({summary})"
-    assert entry.get("container_running") is False, f"after Stop {proto} fields=({summary})"
+    if state != STOPPED:
+        raise AssertionError(f"after Stop {proto} reports state={state} fields=({summary})")
+    if entry.get("container_state") != "stopped":
+        raise AssertionError(f"after Stop {proto} fields=({summary})")
+    if entry.get("container_running") is not False:
+        raise AssertionError(f"after Stop {proto} fields=({summary})")
 
 
 def _assert_unknown_state(protocols: Any, proto: str) -> None:
@@ -266,12 +274,14 @@ def _assert_unknown_state(protocols: Any, proto: str) -> None:
     entry = protocols.get(proto) if isinstance(protocols, dict) else None
     state = protocol_state(protocols, proto)
     summary = support.closed_protocol_fields(protocols, proto)
-    assert isinstance(entry, dict), f"{proto} entry after the fault: fields=({summary})"
-    assert (
-        entry.get("status_unknown") is True
-    ), f"the unanswerable {proto} probe: state={state} fields=({summary})"
-    assert "container_running" not in entry, f"the unanswerable {proto} probe still claims a value"
-    assert state == UNKNOWN
+    if not isinstance(entry, dict):
+        raise AssertionError(f"{proto} entry after the fault: fields=({summary})")
+    if entry.get("status_unknown") is not True:
+        raise AssertionError(f"the unanswerable {proto} probe: state={state} fields=({summary})")
+    if "container_running" in entry:
+        raise AssertionError(f"the unanswerable {proto} probe still claims a value")
+    if state != UNKNOWN:
+        raise AssertionError(f"the unanswerable {proto} probe: state={state} fields=({summary})")
 
 
 # ── Protocol and container steps ──────────────────────────────────────
@@ -425,7 +435,7 @@ def _teardown(
     telemt_cli_disabled: bool,
     telemt_ensured: bool,
     owned_user_id: Optional[str],
-    owned_conn_name: Optional[str],
+    owned_client_id: Optional[str],
 ) -> List[str]:
     """Restore the CLI mode, the owned container and the disposable AWG peer."""
     errors: List[str] = []
@@ -452,12 +462,12 @@ def _teardown(
             "restart container",
             lambda: support.leave_container_running(page, csrf_token, server_id, proto),
         )
-    if owned_user_id is not None and owned_conn_name is not None:
-        user_id, conn_name = owned_user_id, owned_conn_name
+    if owned_user_id is not None:
+        user_id, client_id = owned_user_id, owned_client_id
         step(
             "delete disposable AWG user",
             lambda: support.delete_disposable_awg_user(
-                page, server_id, csrf_token, user_id, conn_name
+                page, server_id, csrf_token, user_id, client_id
             ),
         )
     if telemt_ensured or container_proto is not None:
@@ -481,6 +491,7 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
     telemt_ensured = False
     owned_user_id: Optional[str] = None
     owned_conn_name: Optional[str] = None
+    owned_client_id: Optional[str] = None
     evidence: Dict[str, Any] = {}
 
     _open_server(page, base_url, server_id)
@@ -532,13 +543,17 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
         stop_response, stop_payload, stop_body = _click_container_control(
             page, container_proto, "stop", server_id
         )
-        assert stop_payload.get("protocol") == container_proto, "stop request protocol mismatch"
-        assert stop_payload.get("action") == "stop", "stop request action is not stop"
-        assert stop_response.status == 200
+        if stop_payload.get("protocol") != container_proto:
+            raise AssertionError("stop request protocol mismatch")
+        if stop_payload.get("action") != "stop":
+            raise AssertionError("stop request action is not stop")
+        if stop_response.status != 200:
+            raise AssertionError(
+                f"stop toggle answered status={support.closed_status(stop_response.status)}"
+            )
         stop_state_body = _response_json(stop_response, "stop toggle")
-        assert (
-            isinstance(stop_state_body, dict) and stop_state_body.get("state") == "stop"
-        ), "stop toggle response did not report state=stop"
+        if not (isinstance(stop_state_body, dict) and stop_state_body.get("state") == "stop"):
+            raise AssertionError("stop toggle response did not report state=stop")
         _assert_stopped_state(stop_body.get("protocols"), container_proto)
         _assert_stopped_card(page, container_proto, labels)
         assert (
@@ -548,15 +563,20 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
         start_response, start_payload, start_body = _click_container_control(
             page, container_proto, "start", server_id
         )
-        assert start_payload.get("protocol") == container_proto, "start request protocol mismatch"
+        if start_payload.get("protocol") != container_proto:
+            raise AssertionError("start request protocol mismatch")
         # The handler defaults an omitted action to restart, so Start must name itself.
-        assert "action" in start_payload, "start request carries no action"
-        assert start_payload.get("action") == "start", "start request action is not start"
-        assert start_response.status == 200
+        if "action" not in start_payload:
+            raise AssertionError("start request carries no action")
+        if start_payload.get("action") != "start":
+            raise AssertionError("start request action is not start")
+        if start_response.status != 200:
+            raise AssertionError(
+                f"start toggle answered status={support.closed_status(start_response.status)}"
+            )
         start_state_body = _response_json(start_response, "start toggle")
-        assert (
-            isinstance(start_state_body, dict) and start_state_body.get("state") == "start"
-        ), "start toggle response did not report state=start"
+        if not (isinstance(start_state_body, dict) and start_state_body.get("state") == "start"):
+            raise AssertionError("start toggle response did not report state=start")
         _assert_running_state(start_body.get("protocols"), container_proto)
         _assert_running_card(page, container_proto, labels)
         _assert_selector_offers(page, container_proto)
@@ -633,7 +653,8 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
         peer_name = support.disposable_awg_name()
         owned_user_id = support.create_disposable_user(page, csrf_token, peer_name)
         owned_conn_name = peer_name
-        support.add_disposable_awg_connection(
+        support.confirm_disposable_user_listed(page, peer_name, owned_user_id)
+        owned_client_id = support.add_disposable_awg_connection(
             page, server_id, csrf_token, owned_user_id, owned_conn_name
         )
         _assert_selector_offers(page, "awg")
@@ -665,7 +686,7 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
             telemt_disabled,
             telemt_ensured,
             owned_user_id,
-            owned_conn_name,
+            owned_client_id,
         )
         if errors:
             raise AssertionError(f"{exc}; teardown failed: {'; '.join(errors)}") from exc
@@ -680,7 +701,7 @@ def test_server_status_process(authenticated_page: Page, base_url: str, csrf_tok
             telemt_disabled,
             telemt_ensured,
             owned_user_id,
-            owned_conn_name,
+            owned_client_id,
         )
         if errors:
             raise AssertionError("teardown failed: " + "; ".join(errors))
