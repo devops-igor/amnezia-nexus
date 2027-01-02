@@ -16,10 +16,14 @@ import (
 
 const (
 	testInstallScriptURL = "https://raw.githubusercontent.com/Liafanx/MTProxyL/main/install.sh"
-	testInstallRunCmd    = "bash /tmp/mtproxyl-install.sh"
+	testInstallRunCmd    = "bash /tmp/mtproxyl-install.sh -- --mode manager --port 443 --force"
 	testInstallWgetCall  = "wget -qO /tmp/mtproxyl-install.sh " + testInstallScriptURL
 	testInstallCurlCall  = "curl -fsSL -o /tmp/mtproxyl-install.sh " + testInstallScriptURL
 )
+
+func installRunCmd(port string) string {
+	return "bash /tmp/mtproxyl-install.sh -- --mode manager --port " + port + " --force"
+}
 
 // fetchShim describes one stand-in downloader (or bash) executable placed on a
 // modeled PATH. Running it logs "<name> <args>" to the environment's log file,
@@ -69,14 +73,25 @@ func shimPath(t *testing.T, logPath string, shims ...fetchShim) string {
 }
 
 // newInstallFetchClient builds a host whose login shell and privileged shell
-// expose the given tools independently. A bash stand-in is always present in
-// the privileged PATH so the installer invocation is recorded instead of run.
+// expose the given tools independently. A bash stand-in is present in the
+// privileged PATH so the installer invocation is recorded instead of run; a
+// caller may supply its own bash shim (for a failing installer).
 func newInstallFetchClient(t *testing.T, login, privileged []fetchShim) *installFetchSSHClient {
 	t.Helper()
 	dir := t.TempDir()
 	loginLog := filepath.Join(dir, "login.log")
 	privilegedLog := filepath.Join(dir, "privileged.log")
-	privilegedTools := append([]fetchShim{{name: "bash"}}, privileged...)
+	privilegedTools := privileged
+	hasBash := false
+	for _, shim := range privileged {
+		if shim.name == "bash" {
+			hasBash = true
+			break
+		}
+	}
+	if !hasBash {
+		privilegedTools = append([]fetchShim{{name: "bash"}}, privileged...)
+	}
 	return &installFetchSSHClient{
 		loginPath:      shimPath(t, loginLog, login...),
 		loginLog:       loginLog,
@@ -295,4 +310,130 @@ func TestMTProxyL_Install_DownloaderUsesPrivilegedShell(t *testing.T) {
 			assertPrivilegedCalls(t, client, tc.wantPrivileged...)
 		})
 	}
+}
+
+func TestMTProxyL_Install_NonInteractiveCommand(t *testing.T) {
+	got := installScriptCommand("443")
+	want := "bash /tmp/mtproxyl-install.sh -- --mode manager --port '443' --force"
+	if got != want {
+		t.Errorf("installScriptCommand(443) = %q, want %q", got, want)
+	}
+}
+
+func TestMTProxyL_Install_QuotesPortArgument(t *testing.T) {
+	dir := t.TempDir()
+	argvLog := filepath.Join(dir, "argv.log")
+	marker := filepath.Join(dir, "injected")
+	hostilePort := "443; touch " + marker
+
+	shim := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + ssh.EscapeShellArg(argvLog) + "\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "bash"), []byte(shim), 0o755); err != nil {
+		t.Fatalf("write bash shim: %v", err)
+	}
+
+	_, stderr, code, err := runInFetchShell(context.Background(), dir, installScriptCommand(hostilePort))
+	if err != nil || code != 0 {
+		t.Fatalf("run installer command: code=%d err=%v stderr=%q", code, err, stderr)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("port value executed shell metacharacters")
+	}
+	data, err := os.ReadFile(argvLog)
+	if err != nil {
+		t.Fatalf("read argv log: %v", err)
+	}
+	got := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	want := []string{"/tmp/mtproxyl-install.sh", "--", "--mode", "manager", "--port", hostilePort, "--force"}
+	if len(got) != len(want) {
+		t.Fatalf("installer argv = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("installer argv[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestMTProxyL_Install_UsesEffectivePort(t *testing.T) {
+	ctx := context.Background()
+	server := &models.Server{ID: 1, Host: "1.2.3.4"}
+
+	t.Run("explicit port reaches the installer", func(t *testing.T) {
+		present := []fetchShim{{name: "wget"}}
+		client := newInstallFetchClient(t, present, present)
+		if err := installFetchManager(client).Install(ctx, server, map[string]any{"port": "8443"}); err != nil {
+			t.Fatalf("Install failed: %v", err)
+		}
+		assertPrivilegedCalls(t, client, testInstallWgetCall, installRunCmd("8443"))
+	})
+
+	t.Run("bunkerweb conflict port reaches the installer", func(t *testing.T) {
+		client := &bwInstallPortSSHClient{}
+		provider := &installFetchSSHProvider{client: client}
+		if err := NewMTProxyLManager(provider).Install(ctx, server, map[string]any{"port": "443"}); err != nil {
+			t.Fatalf("Install failed: %v", err)
+		}
+		wantInstaller := installScriptCommand("18443")
+		foundInstaller := false
+		foundPort := false
+		for _, cmd := range client.commandsRun {
+			if cmd == wantInstaller {
+				foundInstaller = true
+			}
+			if cmd == DefaultCLIPath+" port 18443" {
+				foundPort = true
+			}
+		}
+		if !foundInstaller {
+			t.Errorf("installer not invoked with bunkerweb port: commands %v", client.commandsRun)
+		}
+		if !foundPort {
+			t.Errorf("post-install port step did not use 18443: commands %v", client.commandsRun)
+		}
+	})
+}
+
+type bwInstallPortSSHClient struct {
+	mockMTProxyLSSHClient
+}
+
+func (c *bwInstallPortSSHClient) RunCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	c.commandsRun = append(c.commandsRun, cmd)
+	if strings.Contains(cmd, "test -f") {
+		return "not_found", "", 0, nil
+	}
+	if strings.Contains(cmd, "bunkerweb") {
+		return "bunkerweb", "", 0, nil
+	}
+	return "OK", "", 0, nil
+}
+
+func TestMTProxyL_Install_InstallerFailurePropagates(t *testing.T) {
+	ctx := context.Background()
+	server := &models.Server{ID: 1, Host: "1.2.3.4"}
+	present := []fetchShim{{name: "wget"}}
+	failing := []fetchShim{
+		{name: "wget"},
+		{name: "bash", code: 1, stderr: "installer: upstream download failed"},
+	}
+	client := newInstallFetchClient(t, present, failing)
+	err := installFetchManager(client).Install(ctx, server, map[string]any{
+		"port":       "443",
+		"tls_domain": "example.com",
+	})
+	if err == nil {
+		t.Fatal("expected an error when the installer exits non-zero")
+	}
+	if !strings.Contains(err.Error(), "failed to install MTProxyL") {
+		t.Errorf("expected install failure message, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "installer: upstream download failed") {
+		t.Errorf("expected installer stderr in error, got %v", err)
+	}
+	for _, cmd := range client.commandsRun {
+		if strings.HasPrefix(cmd, DefaultCLIPath) {
+			t.Errorf("post-install command ran after installer failure: %q", cmd)
+		}
+	}
+	assertPrivilegedCalls(t, client, testInstallWgetCall, testInstallRunCmd)
 }

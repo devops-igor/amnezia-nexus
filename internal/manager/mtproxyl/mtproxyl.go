@@ -96,9 +96,22 @@ func installFetchCommand() string {
 		installScriptPath, installScriptURL)
 }
 
+// installScriptCommand returns the privileged command that installs MTProxyL
+// non-interactively. The upstream install script execs `mtproxyl` with no
+// command when it receives no arguments, which opens the interactive TUI and
+// blocks a non-interactive SSH session forever; arguments after "--" are
+// forwarded to `mtproxyl install`, whose argument parser installs and exits
+// without prompting. --force is the documented way to install over an existing
+// installation, so a host with a partial install can still be repaired.
+func installScriptCommand(port string) string {
+	return fmt.Sprintf(
+		"bash %s -- --mode manager --port %s --force",
+		installScriptPath, ssh.EscapeShellArg(port))
+}
+
 // ensureBinaryInstalled downloads and runs the upstream installer when the
 // mtproxyl CLI is not present on the host.
-func ensureBinaryInstalled(ctx context.Context, client ssh.SSHClient) error {
+func ensureBinaryInstalled(ctx context.Context, client ssh.SSHClient, port string) error {
 	out, _, _, _ := client.RunCommand(ctx, fmt.Sprintf("test -f %s && echo found || echo not_found", DefaultCLIPath))
 	if !strings.Contains(out, "not_found") && strings.Contains(out, "found") {
 		return nil
@@ -106,7 +119,7 @@ func ensureBinaryInstalled(ctx context.Context, client ssh.SSHClient) error {
 	if _, errOut, code, err := client.RunSudoCommand(ctx, installFetchCommand()); err != nil || code != 0 {
 		return fmt.Errorf("failed to download MTProxyL install script (code %d): %s, %w", code, errOut, err)
 	}
-	if _, errOut, code, err := client.RunSudoCommand(ctx, fmt.Sprintf("bash %s", installScriptPath)); err != nil || code != 0 {
+	if _, errOut, code, err := client.RunSudoCommand(ctx, installScriptCommand(port)); err != nil || code != 0 {
 		return fmt.Errorf("failed to install MTProxyL (code %d): %s, %w", code, errOut, err)
 	}
 	return nil
@@ -127,17 +140,18 @@ func (m *MTProxyLManager) Install(ctx context.Context, server *models.Server, pa
 		port = fmt.Sprint(p)
 	}
 
-	// 1. Check if MTProxyL binary exists; install it when missing
-	if err := ensureBinaryInstalled(ctx, client); err != nil {
-		return err
-	}
-
-	// 2. Check for BunkerWeb conflict on port 443
+	// 1. Check for BunkerWeb conflict on port 443 before installing so the
+	// non-interactive installer is told the port the proxy will actually use.
 	if port == "443" {
 		bwOut, _, _, _ := client.RunCommand(ctx, "docker ps --filter name=^bunkerweb$ --format '{{.Names}}'")
 		if strings.Contains(bwOut, "bunkerweb") {
 			port = "18443"
 		}
+	}
+
+	// 2. Check if MTProxyL binary exists; install it when missing
+	if err := ensureBinaryInstalled(ctx, client, port); err != nil {
+		return err
 	}
 
 	// 3. Configure port
