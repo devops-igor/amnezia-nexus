@@ -152,6 +152,7 @@
     #vlessSniPanel .sni-workflow-label { color: var(--text-secondary); overflow-wrap: anywhere; }
     #vlessSniPanel .sni-workflow-value { min-inline-size: 0; overflow-wrap: anywhere; unicode-bidi: isolate; }
     #vlessSniPanel .sni-workflow-status-row { display: flex; align-items: center; gap: var(--space-sm); margin: 0 0 var(--space-xs); min-inline-size: 0; }
+    #vlessSniPanel:not([aria-busy="true"]) .sni-workflow-status-row:has(> #vlessSniPanelStatus:empty) { margin-block-end: 0; }
     #vlessSniPanel .sni-workflow-status-row > .loading-spinner { display: none; flex: 0 0 auto; width: 20px; height: 20px; border-width: 2px; }
     #vlessSniPanel[aria-busy="true"] .sni-workflow-status-row > .loading-spinner { display: block; }
     #vlessSniPanel .sni-workflow-status { flex: 1 1 auto; min-inline-size: 0; margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }

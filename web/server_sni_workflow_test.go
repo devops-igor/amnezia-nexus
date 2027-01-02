@@ -293,6 +293,7 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 		"#vlessSniPanel .sni-workflow-status-row > .loading-spinner",
 		"width: 20px; height: 20px; border-width: 2px;",
 		"#vlessSniPanel[aria-busy=\"true\"] .sni-workflow-status-row > .loading-spinner",
+		`#vlessSniPanel:not([aria-busy="true"]) .sni-workflow-status-row:has(> #vlessSniPanelStatus:empty) { margin-block-end: 0; }`,
 		"@media (prefers-reduced-motion: reduce)",
 		"#vlessSniPanel .sni-workflow-status-row > .loading-spinner { animation: none; }",
 	} {

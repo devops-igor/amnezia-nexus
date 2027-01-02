@@ -29,9 +29,10 @@ BATCH = (
 PROBE = """() => {
   const p = document.getElementById('vlessSniPanel'), s = document.getElementById('vlessSniPanelStatus');
   const r = p.querySelector('.sni-workflow-status-row'), w = p.querySelector('.loading-spinner');
+  const h = p.querySelector('.sni-workflow-header'), e = document.getElementById('vlessSniError');
   const cs = getComputedStyle(w), rs = getComputedStyle(r), at = (n) => w.getAttribute(n);
   const b = (el) => { const q = el.getBoundingClientRect();
-    return { left: q.left, right: q.right, width: q.width, height: q.height }; };
+    return { top: q.top, bottom: q.bottom, left: q.left, right: q.right, width: q.width, height: q.height }; };
   return {
     meta: [p.dataset.state, p.getAttribute('aria-busy'), rs.direction],
     counts: [p.querySelectorAll('.loading-spinner').length, p.querySelectorAll('[role="status"]').length],
@@ -42,6 +43,7 @@ PROBE = """() => {
             cs.borderLeftWidth]],
     attrs: [at('aria-hidden'), at('role'), at('aria-label'), at('title'), at('tabindex'), w.textContent],
     nested: [s.contains(w), w.contains(s)], rowStyle: [rs.display, rs.gap, rs.alignItems],
+    rowMargin: rs.marginBottom, header: b(h), alert: b(e), alertHidden: e.hidden,
     p: b(p), row: b(r), s: b(s), wbox: [w.offsetWidth, w.offsetHeight], wx: (w.getBoundingClientRect().left + w.getBoundingClientRect().right) / 2,
     overflow: [p.scrollWidth - p.clientWidth, document.documentElement.scrollWidth -
                document.documentElement.clientWidth],
@@ -89,7 +91,17 @@ def _assert_busy_spinner(v: dict[str, Any], loading: str) -> None:
     assert v["style"][7] == ["2px", "2px", "2px", "2px"]
     assert v["attrs"] == ["true", None, None, None, None, ""]
     assert v["nested"] == [False, False] and v["rowStyle"] == ["flex", "8px", "center"]
+    assert v["rowMargin"] == "4px", "a busy row keeps its trailing 4px margin"
+    assert abs(v["row"]["top"] - v["header"]["bottom"] - 4) <= 0.5, "header to row gap 4px"
     assert v["wbox"] == [20, 20] and v["p"]["left"] <= v["wx"] <= v["p"]["right"]
+
+
+def _assert_empty_status_settle(v: dict[str, Any], state: str) -> None:
+    assert v["meta"][:2] == [state, "false"] and v["status"][0] == "", f"{state}: status is empty"
+    assert v["rowMargin"] == "0px" and v["row"]["height"] == 0, f"{state}: empty row takes no space"
+    assert v["alertHidden"] is False and v["alert"]["height"] > 0, f"{state}: alert is visible"
+    gap = v["alert"]["top"] - v["header"]["bottom"]
+    assert abs(gap - 4) <= 0.5, f"{state}: header to alert gap {gap}, want 4px"
 
 
 def test_spinner_through_run_and_ready_settle(authenticated_page: Page, base_url: str) -> None:
@@ -114,6 +126,8 @@ def test_spinner_through_run_and_ready_settle(authenticated_page: Page, base_url
     assert settled["status"][0] == found
     assert settled["p"]["width"] == view["p"]["width"]
     assert abs(settled["s"]["left"] - settled["row"]["left"]) <= 0.5, "spinner takes no space"
+    assert settled["rowMargin"] == "4px", "a non-empty settled status keeps the trailing margin"
+    assert abs(settled["row"]["top"] - settled["header"]["bottom"] - 4) <= 0.5, "row gap 4px"
 
 
 def test_rtl_spinner_and_blocked_settle(authenticated_page: Page, base_url: str) -> None:
@@ -130,6 +144,7 @@ def test_rtl_spinner_and_blocked_settle(authenticated_page: Page, base_url: str)
     settled = page.evaluate(PROBE)
     assert settled["meta"][:2] == ["blocked", "false"] and settled["style"][0] == "none"
     assert settled["wbox"][0] == 0 and settled["counts"][0] == 1
+    _assert_empty_status_settle(settled, "blocked")
 
 
 def test_reduced_motion_spinner_and_error_settle(authenticated_page: Page, base_url: str) -> None:
@@ -146,3 +161,4 @@ def test_reduced_motion_spinner_and_error_settle(authenticated_page: Page, base_
     settled = page.evaluate(PROBE)
     assert settled["meta"][:2] == ["error", "false"] and settled["style"][0] == "none"
     assert settled["wbox"][1] == 0 and settled["counts"][0] == 1
+    _assert_empty_status_settle(settled, "error")

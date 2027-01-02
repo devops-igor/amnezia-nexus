@@ -458,6 +458,10 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
       state + ': the single decorative spinner stays in the markup');
     assert.strictEqual(panel.querySelector('.sni-workflow-status-row > .loading-spinner').textContent, '',
       state + ': the hidden spinner carries no text');
+    assert.strictEqual(panel.querySelectorAll('.sni-workflow-status-row').length, 1,
+      state + ': an empty settled status keeps the single status row mounted');
+    assert.strictEqual($('vlessSniPanelStatus').textContent, '',
+      state + ': a blocked or error settle leaves the status paragraph empty so the row collapses');
   }
 
   const opener = $('vlessScanBtn');
