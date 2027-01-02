@@ -100,10 +100,10 @@ func TestVlessSniScanDialogMixedOutcomesDistinguishInconclusive(t *testing.T) {
         'an inconclusive row must not be labelled rejected');
     assert(inconclusive.querySelector('.badge').className.indexOf('badge-danger') === -1,
         'an inconclusive row must not carry the rejection danger badge');
-    assert(inconclusive.textContent.indexOf('tcp dial failed') !== -1,
-        'the measurement failure reason stays visible');
-    assert(inconclusive.textContent.indexOf('TLS 1.3 Not measured') !== -1,
-        'unmeasured negotiation checks stay Not measured');
+    assert.strictEqual(inconclusive.querySelectorAll('.sni-scan-item-meta').length, 0,
+        'the measurement failure evidence is no longer rendered on the row');
+    assert.strictEqual(inconclusive.textContent.indexOf('tcp dial failed'), -1);
+    assert.strictEqual(inconclusive.textContent.indexOf('TLS 1.3'), -1);
 
     assert.strictEqual(useButtons().length, 1, 'only the compatible candidate may be offered for selection');
     assert.strictEqual(useButtons()[0].dataset.sniSelect, 'compatible.example.net', 'the compatible candidate is offered');

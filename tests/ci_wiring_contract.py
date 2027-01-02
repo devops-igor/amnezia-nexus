@@ -49,7 +49,7 @@ CI_WORKFLOW = REPO_ROOT / CI_WORKFLOW_RELATIVE_PATH
 
 # Reviewed SHA-256 of the whole ci.yml, bytes exactly as committed (LF endings).
 # Rebaseline only in the same reviewed change as the intended workflow edit.
-CI_WORKFLOW_SHA256 = "c6fb38c0d814f83fdf53579dcaf38653f00ea67c60aeb7a2676083aa384ab254"
+CI_WORKFLOW_SHA256 = "fb33dffe782e6985d0bb39cc36bab8647c6a2e51060cd51603a90c12311c57c7"
 
 JOB_ID = "python-baseline-gates"
 INDEPENDENT_LANE_JOB_ID = "diagnostics-privacy"

@@ -590,24 +590,22 @@ def test_ui_automatic_run_recommends_selects_and_keeps_manual_target(
         expect(modal.locator("#vlessSniSnapshotFreshness")).to_have_attribute(
             "data-freshness", "current"
         )
-        expect(modal.locator("#vlessSniSnapshotSource")).to_have_text(
-            country_env.seed["source_url"]
-        )
+        expect(modal.locator("#vlessSniSnapshotSource")).to_have_count(0)
+        expect(modal.locator("#vlessSniDetails")).to_be_visible()
+        expect(modal.locator("#vlessSniAttribution")).to_contain_text("Chrome UX Report")
         expect(modal.locator("#vlessSniStaleNotice")).to_be_hidden()
 
         # The compatible catalog candidate is recommended and offered for
-        # explicit selection; the unreachable catalog candidate is a failure.
+        # explicit selection; the unreachable catalog candidate is not listed
+        # and no per-batch failure row is rendered in the ready result.
         ok_row = modal.locator(f'#vlessScanResults li[data-domain="{OK_HOST}"]')
         expect(ok_row).to_have_count(1)
         expect(ok_row).to_have_attribute("data-recommended", "true")
         expect(
             modal.locator(f'#vlessScanResults li[data-domain="{REFERENCE_HOST}"]')
         ).to_have_count(0)
-        failure = modal.locator(f'#vlessSniBatchLog li[data-domain="{REFERENCE_HOST}"]')
-        expect(failure).to_have_count(1)
-        expect(failure).to_have_attribute("data-reason", "unreachable")
-        expect(failure.locator(".badge")).to_have_text("Unreachable")
-        expect(modal.locator("#vlessSniFailureSummary")).to_contain_text("Unreachable: 1")
+        expect(modal.locator("#vlessSniBatchLog")).to_have_count(0)
+        expect(modal.locator("#vlessSniFailureSummary")).to_be_hidden()
         expect(sni_input).to_have_value("gateway.icloud.com")
         assert install_posts == [], "the automatic run dispatched an install"
 
