@@ -1,0 +1,60 @@
+name: GeoDB Freshness Monitor
+
+# Keeps the embedded IPv4 country table current (issue #1194). On a monthly
+# schedule it compares the checked-in snapshot with the current iptoasn IPv4
+# TSV snapshot and checked-in geofeed overlay, and opens a GitHub issue with
+# the refresh steps when the snapshot is stale or upstream differs. It never
+# commits, pushes, auto-merges or changes production state. Pull requests that
+# touch the GeoDB pipeline run the offline refresh unit tests instead.
+
+on:
+  schedule:
+    - cron: '0 6 1 * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'internal/geodb/**'
+      - 'scripts/refresh_geodb.py'
+      - 'scripts/check_geodb_freshness.py'
+      - 'tests/test_geodb_refresh.py'
+      - 'tests/test_geodb_freshness_cli.py'
+      - 'tests/test_geodb_semantic_diff.py'
+      - '.github/workflows/geodb-freshness.yml'
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  geodb-refresh-tests:
+    name: GeoDB Refresh Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Run GeoDB refresh unit tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest==8.3.4
+          python -m pytest -p no:cacheprovider tests/test_geodb_refresh.py tests/test_geodb_freshness_cli.py tests/test_geodb_semantic_diff.py
+
+  geodb-freshness:
+    name: Check Embedded GeoDB Freshness
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Check Embedded GeoDB Freshness and Alert
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/check_geodb_freshness.py --create-issue

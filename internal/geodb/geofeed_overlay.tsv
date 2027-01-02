@@ -1,0 +1,16 @@
+# Verified geofeed corrections applied on top of the iptoasn IPv4 snapshot.
+#
+# Each non-comment line is tab-separated:
+#   prefix<TAB>country<TAB>source
+#
+# `prefix` is a canonical IPv4 CIDR whose addresses are covered by routes of a
+# single origin ASN in the upstream snapshot; the overlay keeps that ASN and
+# replaces the country field for exactly the prefix. Entries must not overlap.
+# Every entry records the public source that was verified to disagree with the
+# upstream snapshot.
+#
+# 45.157.116.0/23 -> DE and 45.157.118.0/23 -> NL: RIPE inetnum objects
+# DE-VIRTUASYS-FRA01 and NL-VIRTUASYS-AMS01 and the operator geofeed
+# https://geoloc.vsys.network/geofeed.csv; iptoasn lists 45.157.116.0/22 as FR.
+45.157.116.0/23	DE	RIPE inetnum DE-VIRTUASYS-FRA01 + https://geoloc.vsys.network/geofeed.csv
+45.157.118.0/23	NL	RIPE inetnum NL-VIRTUASYS-AMS01 + https://geoloc.vsys.network/geofeed.csv
