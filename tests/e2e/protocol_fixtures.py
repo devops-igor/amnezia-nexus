@@ -27,7 +27,14 @@ AWG_CONTAINER_NAMES = ("amnezia-awg2", "amnezia-awg", "amnezia-awg-legacy")
 AWG_BINARIES = ("awg-quick", "awg")
 HIDDEN_SUFFIX = ".e2e-hidden"
 
-INSTALL_TIMEOUT_MS = 300_000
+# The panel's install route and install handler bound the request context to
+# middleware.InstallRequestTimeout (15 minutes, internal/middleware/timeout.go).
+# A shorter client timeout aborts an install the panel is still running and
+# cancels the handler's own context, so the client waits out the server's full
+# allowance plus a small response grace.
+PANEL_INSTALL_ALLOWANCE_MS = 15 * 60 * 1000
+INSTALL_RESPONSE_GRACE_MS = 60 * 1000
+INSTALL_TIMEOUT_MS = PANEL_INSTALL_ALLOWANCE_MS + INSTALL_RESPONSE_GRACE_MS
 CHECK_POLL_TIMEOUT_SECONDS = 120.0
 CHECK_POLL_INTERVAL_SECONDS = 3.0
 HOST_COMMAND_TIMEOUT_SECONDS = 60

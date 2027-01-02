@@ -7,4 +7,4 @@ It imports no Playwright and performs no I/O, so ordinary CI runs pay nothing
 but the filter itself.
 """
 
-pytest_plugins = ["tests.e2e.log_privacy"]
+pytest_plugins = ["tests.e2e.log_privacy", "tests.e2e.server_status_report_privacy"]

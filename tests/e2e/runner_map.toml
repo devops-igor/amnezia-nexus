@@ -104,6 +104,7 @@ paths = [
   "tests/e2e/test_sni_country_workflow.py",
   "tests/e2e/test_sni_controlled_verification.py",
   "tests/e2e/test_awg_peer_lifecycle.py",
+  "tests/e2e/test_server_status_process.py",
 ]
 rationale = """
 These need a real deployment: clean-slate provisioning, server onboarding, SSH,
@@ -114,6 +115,10 @@ prerequisite is missing.
 The AWG peer lifecycle suite (#1072) drives the real server page's connection
 toggle against the deployed AWG container and live awg0 interface, including
 apply and observation failures, so it needs the same deployment and SSH pool.
+
+The server status process suite (#1072) stops and starts a real protocol
+container and makes the deployed MTProxyL CLI unavailable, so it needs the same
+panel, SSH pool and Docker host as the AWG peer lifecycle suite.
 
 The controlled SNI verification suite (#1135) needs the same deployment plus an
 authorized scan target of its own: it talks to a fixture zone served from the

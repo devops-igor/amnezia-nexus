@@ -138,6 +138,9 @@ suites = [
   # The AWG peer lifecycle suite drives this page's connection toggles against
   # the real AWG container and live interface, including failure/retry paths.
   "tests/e2e/test_awg_peer_lifecycle.py",
+  # The server status process suite drives this page's protocol cards against a
+  # real stopped container and an unanswerable MTProxyL probe.
+  "tests/e2e/test_server_status_process.py",
 ]
 
 [[surface]]

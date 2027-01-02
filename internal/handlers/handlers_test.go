@@ -336,6 +336,21 @@ func (m *testMockSSHClient) executeCommand(ctx context.Context, cmd string) (str
 	if out, errOut, code, err, handled := m.answerXrayConfigDirListing(cmd); handled {
 		return out, errOut, code, err
 	}
+	if strings.HasPrefix(cmd, "for p in ") {
+		// Installation state probe: the generic fixture models a node whose
+		// launcher and persisted telemt state are already present, so an
+		// install takes the existing-launcher path.
+		lines := []string{
+			mtproxyl.DefaultCLIPath + "=present",
+			"/opt/mtproxyl/mtproxyl.sh=present",
+			mtproxyl.DefaultSettingsPath + "=present",
+			mtproxyl.DefaultSecretsPath + "=present",
+		}
+		return strings.Join(lines, "\n") + "\n", "", 0, nil
+	}
+	if cmd == mtproxyl.DefaultCLIPath+" status --json" {
+		return `{"status":"running","port":443,"domain":"example.invalid"}`, "", 0, nil
+	}
 	return "ok", "", 0, nil
 }
 
