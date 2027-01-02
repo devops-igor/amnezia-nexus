@@ -1,6 +1,7 @@
 package mtproxyl
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -76,6 +77,43 @@ func TestMTProxyL_Install_RequiresSettledRunningOnEffectivePort(t *testing.T) {
 		}
 		if !strings.Contains(strings.Join(client.commands, ";"), DefaultCLIPath+" port 8443") {
 			t.Errorf("post-install port step did not run: %v", client.commands)
+		}
+	})
+
+	t.Run("unreadable status output is not ready", func(t *testing.T) {
+		client := newFreshClient(t, 0, "")
+		client.statusOutputs = []string{`{"status":`}
+		err := boundaryStartInstall(client, server, map[string]any{"port": "8443"})
+		if err == nil {
+			t.Fatal("Install returned success when the status query failed")
+		}
+		if !strings.Contains(err.Error(), "is not running on port 8443") {
+			t.Errorf("status failure message = %v", err)
+		}
+		if client.statusCalls != 3 {
+			t.Errorf("readiness polls = %d, want the bounded 3", client.statusCalls)
+		}
+	})
+
+	t.Run("cancelled context stops the readiness wait", func(t *testing.T) {
+		client := newFreshClient(t, 0, "")
+		// Existing launcher: no privileged step runs, so the readiness wait is
+		// the only place the cancelled context can stop the install.
+		client.probe = boundaryProbeLines("present", "present", "present", "present")
+		client.statusOutputs = []string{`{"status":"stopped","port":8443}`}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := NewMTProxyLManager(&installFetchSSHProvider{client: client}).
+			Install(ctx, server, map[string]any{"port": "8443"})
+		if err == nil {
+			t.Fatal("Install returned success on a cancelled context")
+		}
+		if !strings.Contains(err.Error(), "is not running on port 8443") ||
+			!strings.Contains(err.Error(), "context canceled") {
+			t.Errorf("cancelled readiness message = %v", err)
+		}
+		if client.statusCalls != 1 {
+			t.Errorf("readiness polls = %d, want the first check only", client.statusCalls)
 		}
 	})
 

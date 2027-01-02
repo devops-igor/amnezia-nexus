@@ -300,6 +300,30 @@ func TestMTProxyL_Install_MissingLauncherRepairsWithoutCredentialWrite(t *testin
 		}
 	})
 
+	t.Run("forced launcher restore failure propagates before port or start", func(t *testing.T) {
+		_, secretsPath, settingsPath, privDir, logPath := boundaryFakeHost(t)
+		boundaryWriteShim(t, privDir, "ln", logPath, "printf 'ln: permission denied\\n' >&2\nexit 1\n")
+		client := &boundaryInstallSSHClient{
+			probe:          boundaryProbeLines("absent", "present", "present", "present"),
+			privilegedPath: privDir,
+			privilegedLog:  logPath,
+		}
+		err := boundaryStartInstall(client, server, map[string]any{"port": "8443"})
+		if err == nil {
+			t.Fatal("Install succeeded although restoring the launcher failed")
+		}
+		if !strings.Contains(err.Error(), "failed to restore MTProxyL launcher") ||
+			!strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("launcher restore failure message = %v", err)
+		}
+		for _, cmd := range client.commands {
+			if strings.HasPrefix(cmd, DefaultCLIPath) {
+				t.Errorf("post-install command ran after a failed launcher restore: %q", cmd)
+			}
+		}
+		boundaryAssertFilesIntact(t, secretsPath, settingsPath)
+	})
+
 	t.Run("existing settings without the installed CLI fails closed", func(t *testing.T) {
 		_, secretsPath, settingsPath, privDir, logPath := boundaryFakeHost(t)
 		client := &boundaryInstallSSHClient{
