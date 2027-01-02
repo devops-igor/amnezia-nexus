@@ -38,7 +38,6 @@ TELEMETRY_JS = REPO_ROOT / "web" / "static" / "js" / "server_telemetry.js"
 TELEMT_CLI = support.TELEMT_CLI
 CHECK_TIMEOUT_MS = support.CHECK_TIMEOUT_MS
 TOGGLE_TIMEOUT_MS = support.TOGGLE_TIMEOUT_MS
-INSTALL_TIMEOUT_MS = 300_000
 TOAST_TIMEOUT_MS = 5_000
 POLL_TIMEOUT_SECONDS = 120.0
 POLL_INTERVAL_SECONDS = 3.0
@@ -307,7 +306,7 @@ def _install_protocol(
     """Install one protocol through the panel's own install endpoint."""
     url = base_url.rstrip("/") + f"/api/servers/{server_id}/install"
     payload = provisioning.install_payload(proto)
-    result = api_post(page, url, payload, csrf_token, timeout=INSTALL_TIMEOUT_MS)
+    result = api_post(page, url, payload, csrf_token, timeout=protocol_fixtures.INSTALL_TIMEOUT_MS)
     require(
         result.get("status") == 200,
         f"panel {proto} install answered status={support.closed_status(result.get('status'))}",
