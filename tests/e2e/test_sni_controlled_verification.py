@@ -575,9 +575,9 @@ def test_ui_selection_and_manual_value_preservation_live(
         expect(sni_input).to_have_value("gateway.icloud.com")
         expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(2)
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(2)
-        expect(
-            modal.locator(f'#vlessSniBatchLog li[data-domain="{fixture.DEAD_HOST}"]')
-        ).to_have_attribute("data-reason", "unreachable")
+        expect(modal.locator("#vlessSniBatchLog")).to_have_count(0)
+        expect(modal.locator("#vlessScanResults li.sni-scan-item details")).to_have_count(0)
+        expect(modal.locator("#vlessScanResults")).not_to_contain_text(fixture.DEAD_HOST)
         modal.locator("#installBtn").click()
         expect(modal.locator("#installForm")).to_be_visible()
         assert installs == [], "an untouched prefill dispatched an install request"

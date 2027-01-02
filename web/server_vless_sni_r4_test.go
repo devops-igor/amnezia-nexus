@@ -132,7 +132,10 @@ func TestVlessSniNativeSampledEvidenceSelectionAndPreflight(t *testing.T) {
     assert.strictEqual(row.dataset.resultClass, 'inconclusive', 'partial_evidence must not classify as compatible or rejected even with a completed negotiation');
     assert.strictEqual(row.querySelector('.badge').textContent, 'Inconclusive', 'partial row badge must be inconclusive');
     assert.strictEqual(row.querySelector('.badge').className.indexOf('badge-danger'), -1, 'partial row must not carry the rejection badge');
-    assert(row.textContent.indexOf('incomplete destination evidence') !== -1, 'the diagnostic reason must be shown');
+    assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
+    assert.strictEqual(row.textContent.indexOf('incomplete destination evidence'), -1,
+        'the per-candidate diagnostic reason is no longer rendered: ' + row.textContent);
+    assert.strictEqual(row.querySelectorAll('.sni-scan-item-meta').length, 0, 'no evidence line is rendered');
     assert.strictEqual(row.querySelector('button[data-sni-select]'), null, 'a partial row must offer no scan-derived choice');
     assert.strictEqual(useButtons().length, 0, 'no selection button may be offered for the partial row');
     const direct = w.selectVlessSniCandidate('sampled.example.test');

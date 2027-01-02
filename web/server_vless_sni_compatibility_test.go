@@ -68,39 +68,42 @@ func TestVlessSniCompatibilityClassPresentation(t *testing.T) {
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'partial', 'a mixed scan is the partial state');
-    assert(metaEl.textContent.indexOf('Validated profile: modern_pq') !== -1,
-        'the report must state which profile it validated: ' + metaEl.textContent);
+    assert.strictEqual(d.getElementById('vlessScanMeta'), null, 'the report metadata block is gone');
     assert.strictEqual(rows().length, 5, 'every tested candidate must be listed');
 
     const okRow = rowFor('modern-ok.example.net');
     assert.strictEqual(okRow.dataset.resultClass, 'compatible', 'the compatible row is compatible');
     assert.strictEqual(okRow.querySelector('.badge').textContent, 'Compatible', 'the compatible row carries the compatible badge');
-    assert(okRow.textContent.indexOf('Compatibility: Compatible') !== -1, 'the row names its compatibility class');
-    assert(okRow.textContent.indexOf('Post-quantum capable') !== -1, 'the negotiated hybrid group is presented');
-    assert(okRow.textContent.indexOf('Certificate chain: 3456 bytes') !== -1, 'the measured chain length is presented');
+    assert.strictEqual(okRow.children.length, 1, 'the flat row holds only its head line');
+    for (const removedText of ['Compatibility:', 'Post-quantum capable', 'Certificate chain:', 'Validated profile']) {
+        assert.strictEqual(okRow.textContent.indexOf(removedText), -1,
+            'the row must not render the removed evidence ' + JSON.stringify(removedText));
+    }
 
     const certRow = rowFor('cert-failed.example.net');
     assert.strictEqual(certRow.dataset.resultClass, 'rejected', 'a certificate failure is a conclusive rejection');
     assert.strictEqual(certRow.querySelector('.badge').textContent, 'Rejected', 'the certificate failure carries the rejected badge');
-    assert(certRow.textContent.indexOf('Compatibility: Certificate failure (hostname mismatch)') !== -1,
-        'the certificate failure names its class and kind: ' + certRow.textContent);
+    assert.strictEqual(certRow.textContent.indexOf('Certificate failure'), -1,
+        'the removed class line is no longer rendered: ' + certRow.textContent);
 
     const protocolRow = rowFor('alpn-failed.example.net');
     assert.strictEqual(protocolRow.dataset.resultClass, 'rejected', 'a measured protocol incompatibility is rejected');
-    assert(protocolRow.textContent.indexOf('Compatibility: Protocol incompatible') !== -1,
-        'the protocol rejection names its class: ' + protocolRow.textContent);
+    assert.strictEqual(protocolRow.querySelector('.badge').textContent, 'Rejected');
+    assert.strictEqual(protocolRow.textContent.indexOf('Protocol incompatible'), -1,
+        'the removed class line is no longer rendered: ' + protocolRow.textContent);
 
     const transportRow = rowFor('timed-out.example.net');
     assert.strictEqual(transportRow.dataset.resultClass, 'inconclusive', 'a handshake timeout is not a rejection');
     assert.strictEqual(transportRow.querySelector('.badge').textContent, 'Inconclusive', 'the transport failure is inconclusive');
-    assert(transportRow.textContent.indexOf('Compatibility: Transport failure') !== -1,
-        'the transport failure names its class: ' + transportRow.textContent);
+    assert.strictEqual(transportRow.textContent.indexOf('Transport failure'), -1,
+        'the removed class line is no longer rendered: ' + transportRow.textContent);
     assert.strictEqual(transportRow.textContent.indexOf('Rejected'), -1, 'a transport failure must not be labelled rejected');
 
     const unknownRow = rowFor('unknown.example.net');
     assert.strictEqual(unknownRow.dataset.resultClass, 'inconclusive', 'unknown capability is never a rejection');
-    assert(unknownRow.textContent.indexOf('Compatibility: Unknown capability') !== -1,
-        'the unknown capability names its class: ' + unknownRow.textContent);
+    assert.strictEqual(unknownRow.querySelector('.badge').textContent, 'Inconclusive');
+    assert.strictEqual(unknownRow.textContent.indexOf('Unknown capability'), -1,
+        'the removed class line is no longer rendered: ' + unknownRow.textContent);
     assert.strictEqual(unknownRow.textContent.indexOf('Rejected'), -1, 'unknown capability must not be labelled rejected');
 
     // Only the compatible candidate may be chosen.
@@ -182,10 +185,11 @@ func TestVlessSniMissingChainClassIsNotSelectable(t *testing.T) {
 
     const unmeasuredRow = rowFor('unmeasured-chain.example.net');
     assert.strictEqual(unmeasuredRow.dataset.resultClass, 'inconclusive', 'missing required evidence is inconclusive, never compatible');
-    assert(unmeasuredRow.textContent.indexOf('Compatibility: Unknown capability') !== -1,
-        'the row names the unknown capability class: ' + unmeasuredRow.textContent);
-    assert(unmeasuredRow.textContent.indexOf('certificate chain size was not measured') !== -1,
-        'the row shows the missing required-evidence reason: ' + unmeasuredRow.textContent);
+    assert.strictEqual(unmeasuredRow.querySelector('.badge').textContent, 'Inconclusive');
+    assert.strictEqual(unmeasuredRow.textContent.indexOf('certificate chain size was not measured'), -1,
+        'the per-candidate reason is no longer displayed as row evidence: ' + unmeasuredRow.textContent);
+    assert.strictEqual(unmeasuredRow.querySelectorAll('.sni-scan-item-meta').length, 0,
+        'no evidence line is rendered for the unmeasured candidate');
     assert.strictEqual(unmeasuredRow.textContent.indexOf('Rejected'), -1, 'missing evidence must not be labelled rejected');
     const buttons = useButtons();
     assert.strictEqual(buttons.length, 1, 'only the measured compatible candidate offers selection');
@@ -223,8 +227,8 @@ func TestVlessSniUnobservedGroupPresentationAndEvidence(t *testing.T) {
     const row = rowFor('unobserved-group.example.net');
     assert(row, 'the compatible candidate must be listed');
     assert.strictEqual(row.dataset.resultClass, 'compatible', 'an unobserved accepted group stays compatible');
-    assert(row.textContent.indexOf('X25519 —') !== -1, 'an unobserved accepted group renders as unknown: ' + row.textContent);
-    assert.strictEqual(row.textContent.indexOf('X25519 ✗'), -1, 'an unobserved group must not claim a measured X25519 negative');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Compatible');
+    assert.strictEqual(row.textContent.indexOf('X25519'), -1, 'no negotiation evidence line is rendered: ' + row.textContent);
     assert.strictEqual(row.textContent.indexOf('Post-quantum capable'), -1, 'no PQ claim is fabricated from an unobserved group');
 
     useButtons()[0].click();

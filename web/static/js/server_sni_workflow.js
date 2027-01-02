@@ -88,14 +88,12 @@
     }
 
     function panelDetailsHasContent() {
-        var batch = byId('vlessSniBatchSection');
-        if (batch && !batch.hidden) return true;
-        var snapshot = byId('vlessSniSnapshotSection');
-        if (snapshot && !snapshot.hidden) return true;
-        var notice = byId('vlessSniReferenceNotice');
-        if (notice && !notice.hidden) return true;
-        var meta = byId('vlessScanMeta');
-        return !!(meta && meta.childNodes.length > 0);
+        var attribution = byId('vlessSniAttribution');
+        if (attribution && attribution.textContent !== '') return true;
+        var stale = byId('vlessSniStaleNotice');
+        if (stale && !stale.hidden) return true;
+        var failure = byId('vlessSniFailureSummary');
+        return !!(failure && failure.textContent !== '');
     }
 
     function syncPanelDetails(state) {
@@ -260,13 +258,6 @@
         return flagged.length + payload.failures.length === payload.batch.length;
     }
 
-    function formatImported(raw) {
-        var date = new Date(raw);
-        if (isNaN(date.getTime())) return raw === null || raw === undefined ? '' : String(raw);
-        var lang = (doc().documentElement && doc().documentElement.getAttribute('lang')) || 'en';
-        try { return date.toLocaleString(lang); } catch (_) { return date.toLocaleString(); }
-    }
-
     function freshnessOf(snapshot) {
         if (!snapshot || snapshot.freshness_known !== true) return 'unknown';
         return snapshot.stale === true ? 'stale' : 'current';
@@ -291,14 +282,12 @@
         setText(byId('vlessSniCountryValue'), known ? country : '');
         setHidden(byId('vlessSniCountryValue'), !known);
         setHidden(byId('vlessSniCountryUnknown'), known);
-        setHidden(byId('vlessSniReferenceNotice'), !known);
     }
 
     function renderSnapshot(snapshot) {
         var panel = byId('vlessSniPanel');
         if (!panel || !validSnapshot(snapshot)) return;
         panel.dataset.snapshotState = 'present';
-        setHidden(byId('vlessSniSnapshotSection'), false);
         setHidden(byId('vlessSniSnapshotCompact'), false);
         setText(byId('vlessSniSnapshotMonth'), snapshot.month);
         var freshness = freshnessOf(snapshot);
@@ -308,13 +297,10 @@
             badge.dataset.freshness = freshness;
             setText(badge, freshnessText(freshness));
         }
-        setText(byId('vlessSniSnapshotSource'), snapshot.source_url);
-        var importedEl = byId('vlessSniSnapshotImported');
-        if (importedEl) {
-            importedEl.setAttribute('datetime', snapshot.imported_at);
-            setText(importedEl, translate('sni_catalog_imported_fmt', { value: formatImported(snapshot.imported_at) }));
-        }
+        // The panel Details keeps the CrUX attribution the backend requires;
+        // the provenance URL and import time stay on the catalog page.
         setText(byId('vlessSniAttribution'), snapshot.attribution);
+        setHidden(byId('vlessSniAttributionLine'), snapshot.attribution === '');
         setHidden(byId('vlessSniStaleNotice'), snapshot.stale !== true);
     }
 
@@ -385,22 +371,18 @@
     }
 
     function hideResultSections() {
-        setHidden(byId('vlessSniBatchSection'), true);
         setHidden(byId('vlessSniScanBlock'), true);
-        clearChildren(byId('vlessSniBatchLog'));
         setText(byId('vlessSniFailureSummary'), '');
+        setHidden(byId('vlessSniFailureSummary'), true);
     }
 
     function hideAllSections() {
         setHidden(byId('vlessSniContext'), true);
-        setHidden(byId('vlessSniSnapshotSection'), true);
         setHidden(byId('vlessSniSnapshotCompact'), true);
-        setHidden(byId('vlessSniReferenceNotice'), true);
         hideResultSections();
         setText(byId('vlessSniSnapshotMonth'), '');
-        setText(byId('vlessSniSnapshotSource'), '');
-        setText(byId('vlessSniSnapshotImported'), '');
         setText(byId('vlessSniAttribution'), '');
+        setHidden(byId('vlessSniAttributionLine'), true);
         setHidden(byId('vlessSniStaleNotice'), true);
     }
 
@@ -426,64 +408,22 @@
         return parts.join(' · ');
     }
 
+    // The failure breakdown is written once at exhausted settle, as a plain
+    // line inside the closed Details. Nothing is built per batch during the run.
     function renderFailureSummary() {
         var summary = byId('vlessSniFailureSummary');
         if (!summary) return;
         var breakdown = breakdownText(runState.counts);
+        if (breakdown === '') {
+            setText(summary, '');
+            setHidden(summary, true);
+            return;
+        }
         setText(summary, translate('sni_auto_checked_counts', {
             checked: runState.checked,
-            reasons: breakdown === '' ? translate('sni_auto_no_failures') : breakdown
+            reasons: breakdown
         }));
-    }
-
-    // appendBatch renders one checked batch: a group per batch with each
-    // candidate's failure reason, plus the cumulative failure summary. Live
-    // region content is written only after the section is unhidden.
-    function appendBatch(res, batchNo) {
-        var section = byId('vlessSniBatchSection');
-        var log = byId('vlessSniBatchLog');
-        if (!section || !log) return;
-        setHidden(section, false);
-        var group = doc().createElement('li');
-        group.className = 'sni-scan-item sni-auto-batch';
-        group.dataset.batch = String(batchNo);
-        var head = doc().createElement('div');
-        head.className = 'sni-scan-item-head';
-        var title = doc().createElement('strong');
-        title.textContent = translate('sni_auto_batch_head', { batch: batchNo, count: res.batch.length });
-        head.appendChild(title);
-        group.appendChild(head);
-        if (res.failures.length > 0) {
-            var list = doc().createElement('ul');
-            list.className = 'sni-auto-batch-list';
-            res.failures.forEach(function (failure) {
-                var item = doc().createElement('li');
-                item.className = 'sni-auto-failure';
-                item.dataset.domain = failure.hostname;
-                item.dataset.reason = failure.reason;
-                var name = doc().createElement('strong');
-                name.setAttribute('dir', 'ltr');
-                name.textContent = failure.hostname;
-                item.appendChild(name);
-                var badge = doc().createElement('span');
-                badge.className = 'badge badge-warn';
-                badge.textContent = reasonLabel(failure.reason);
-                item.appendChild(badge);
-                if (typeof failure.detail === 'string' && failure.detail !== '') {
-                    var detail = doc().createElement('span');
-                    detail.className = 'sni-scan-item-reason';
-                    detail.textContent = failure.detail;
-                    item.appendChild(detail);
-                }
-                list.appendChild(item);
-            });
-            group.appendChild(list);
-        }
-        log.appendChild(group);
-        res.failures.forEach(function (failure) {
-            runState.counts[failure.reason] = (runState.counts[failure.reason] || 0) + 1;
-        });
-        renderFailureSummary();
+        setHidden(summary, false);
     }
 
     function setRunning(value) { running = value === true; }
@@ -597,6 +537,7 @@
         }
         setRetryVisible(true);
         setHidden(byId('vlessSniScanBlock'), true);
+        renderFailureSummary();
         settle('exhausted');
     }
 
@@ -617,17 +558,10 @@
         return root.API.post(apiPath(AUTO_SCAN_SUFFIX), body, opts);
     }
 
-    async function runBatches(seq, signal, country) {
+    async function runBatches(seq, signal) {
         var batchNo = 0;
         while (batchNo < runState.batchMax) {
             batchNo += 1;
-            setStatus(translate('sni_auto_progress', {
-                country: country,
-                batch: batchNo,
-                max_batches: runState.batchMax,
-                checked: runState.checked,
-                max_candidates: runState.maxCandidates
-            }));
             var requestBody = runState.runId === '' ? { new_run: true } : { run_id: runState.runId };
             var payload;
             try {
@@ -643,14 +577,15 @@
             if (!validAutoBatch(payload, runState.runId)) { showRunError(translate('sni_auto_scan_failed'), '', true); return; }
             runState.runId = payload.run_id;
             if (payload.max_batches > 0) runState.batchMax = payload.max_batches;
-            if (payload.max_candidates > 0) runState.maxCandidates = payload.max_candidates;
             if (payload.snapshot) renderSnapshot(payload.snapshot);
             if (payload.blocked) { handleBlocked(payload); return; }
             runState.attempted = payload.attempted.slice();
             runState.checked = payload.attempted.length;
             if (payload.batch.length > 0) {
                 runState.batches = batchNo;
-                appendBatch(payload, batchNo);
+                payload.failures.forEach(function (failure) {
+                    runState.counts[failure.reason] = (runState.counts[failure.reason] || 0) + 1;
+                });
             }
             if (payload.recommended.length > 0) { finishFound(payload); return; }
             if (payload.exhausted || payload.batch.length === 0) { finishExhausted(); return; }
@@ -679,8 +614,7 @@
             return;
         }
         if (state.snapshot) renderSnapshot(state.snapshot);
-        runState.country = state.country;
-        await runBatches(seq, signal, state.country);
+        await runBatches(seq, signal);
     }
 
     async function startAutomaticRun() {
@@ -707,7 +641,7 @@
         hideAllSections();
         resetPanelDetails();
         setStatus(translate('policy_panel_loading'));
-        runState = { runId: '', attempted: [], batchMax: DEFAULT_MAX_BATCHES, maxCandidates: 0, checked: 0, batches: 0, counts: {}, country: '' };
+        runState = { runId: '', attempted: [], batchMax: DEFAULT_MAX_BATCHES, checked: 0, batches: 0, counts: {} };
         if (typeof root.resetVlessSniRunEvidence === 'function') root.resetVlessSniRunEvidence();
         // A Retry trigger hidden by the reset must not drop focus to the body:
         // move it to the panel title while the live status announces progress.
@@ -753,7 +687,6 @@
         setText(byId('vlessSniCountryValue'), '');
         setHidden(byId('vlessSniCountryValue'), true);
         setHidden(byId('vlessSniCountryUnknown'), false);
-        setHidden(byId('vlessSniReferenceNotice'), true);
     }
 
     function resetWorkflow() {
