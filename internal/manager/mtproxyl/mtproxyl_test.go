@@ -225,6 +225,9 @@ type mockMTProxyLSSHClient struct {
 
 func (m *mockMTProxyLSSHClient) RunCommand(ctx context.Context, cmd string) (string, string, int, error) {
 	m.commandsRun = append(m.commandsRun, cmd)
+	if cmd == binaryStateProbeCommand() {
+		return stateProbeOutputFor(presencePresent, presencePresent, presencePresent, presencePresent), "", 0, nil
+	}
 	if strings.Contains(cmd, "test -f") {
 		return "found", "", 0, nil
 	}
@@ -437,6 +440,9 @@ type bwConflictSSHClient struct {
 }
 
 func (b *bwConflictSSHClient) RunCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	if cmd == binaryStateProbeCommand() {
+		return stateProbeOutputFor(presenceAbsent, presenceAbsent, presenceAbsent, presenceAbsent), "", 0, nil
+	}
 	if strings.Contains(cmd, "test -f") {
 		return "not_found", "", 0, nil
 	}
@@ -444,9 +450,13 @@ func (b *bwConflictSSHClient) RunCommand(ctx context.Context, cmd string) (strin
 		return "bunkerweb", "", 0, nil
 	}
 	if strings.Contains(cmd, "status --json") {
-		return "invalid-json", "", 0, nil
+		return `{"status":"running","port":18443,"domain":"bing.com"}`, "", 0, nil
 	}
 	return b.mockMTProxyLSSHClient.RunCommand(ctx, cmd)
+}
+
+func (b *bwConflictSSHClient) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	return b.RunCommand(ctx, cmd)
 }
 
 type bwConflictSSHProvider struct {
@@ -468,13 +478,13 @@ func TestMTProxyL_BunkerWebAndInstall(t *testing.T) {
 		t.Fatalf("Install with bunkerweb conflict failed: %v", err)
 	}
 
-	// Test GetServerStatus with invalid json
+	// Test GetServerStatus on a host whose launcher lookup reports absent
 	status, err := mgr.GetServerStatus(ctx, server)
 	if err != nil {
 		t.Fatalf("GetServerStatus failed: %v", err)
 	}
 	if running, _ := status["container_running"].(bool); running {
-		t.Errorf("expected running false on invalid status json")
+		t.Errorf("expected running false when the launcher is absent")
 	}
 }
 

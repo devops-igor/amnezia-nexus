@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/devops-igor/amnezia-nexus/internal/manager/ssh"
 	"github.com/devops-igor/amnezia-nexus/internal/models"
@@ -19,6 +20,10 @@ var _ orchestrator.TelemtQuotaManager = (*MTProxyLManager)(nil)
 
 const (
 	DefaultCLIPath = "/usr/local/bin/mtproxyl"
+	// coreCLIPath is the installed CLI script the launcher symlink points at.
+	// The launcher can go missing (host restore, manual cleanup) while the
+	// installed CLI and the node's persisted service state remain.
+	coreCLIPath = "/opt/mtproxyl/mtproxyl.sh"
 	// #nosec G101
 	DefaultSecretsPath  = "/opt/mtproxyl/secrets.conf"
 	DefaultSettingsPath = "/opt/mtproxyl/settings.conf"
@@ -26,6 +31,12 @@ const (
 
 	installScriptURL  = "https://raw.githubusercontent.com/Liafanx/MTProxyL/main/install.sh"
 	installScriptPath = "/tmp/mtproxyl-install.sh"
+
+	// telemtReadyAttempts and telemtReadyInterval bound the readiness wait
+	// after `mtproxyl start`: a failed bind must not be published as a
+	// successful install, and the wait must stay short.
+	telemtReadyAttempts = 3
+	telemtReadyInterval = time.Second
 )
 
 var (
@@ -101,21 +112,106 @@ func installFetchCommand() string {
 // command when it receives no arguments, which opens the interactive TUI and
 // blocks a non-interactive SSH session forever; arguments after "--" are
 // forwarded to `mtproxyl install`, whose argument parser installs and exits
-// without prompting. --force is the documented way to install over an existing
-// installation, so a host with a partial install can still be repaired.
+// without prompting. This command runs only on a node with no existing
+// installation state: its --force replaces persisted client credentials.
 func installScriptCommand(port string) string {
 	return fmt.Sprintf(
 		"bash %s -- --mode manager --port %s --force",
 		installScriptPath, ssh.EscapeShellArg(port))
 }
 
-// ensureBinaryInstalled downloads and runs the upstream installer when the
-// mtproxyl CLI is not present on the host.
-func ensureBinaryInstalled(ctx context.Context, client ssh.SSHClient, port string) error {
-	out, _, _, _ := client.RunCommand(ctx, fmt.Sprintf("test -f %s && echo found || echo not_found", DefaultCLIPath))
-	if !strings.Contains(out, "not_found") && strings.Contains(out, "found") {
-		return nil
+// binaryPresence is the probe answer for one path on the managed node. Only
+// the two settled tokens are accepted; a settled absence is what lets the
+// installer initialize credentials.
+type binaryPresence string
+
+const (
+	presencePresent binaryPresence = "present"
+	presenceAbsent  binaryPresence = "absent"
+)
+
+// nodeInstallState is what a node holds before an install or repair: the
+// launcher the manager invokes, the installed CLI script it points at, and the
+// persisted service settings and client credentials.
+type nodeInstallState struct {
+	launcher binaryPresence
+	core     binaryPresence
+	settings binaryPresence
+	secrets  binaryPresence
+}
+
+// stateProbePaths fixes the order of the installation state probe lines.
+var stateProbePaths = []string{DefaultCLIPath, coreCLIPath, DefaultSettingsPath, DefaultSecretsPath}
+
+// binaryStateProbeCommand reports whether the launcher, the installed CLI and
+// the persisted settings and secrets exist, without reading any file content.
+// It runs as root because the installation directory is not readable by the
+// login user, and an unreadable entry must not be mistaken for an absent one:
+// "other" and "unknown" are not settled answers.
+func binaryStateProbeCommand() string {
+	paths := make([]string, len(stateProbePaths))
+	for i, p := range stateProbePaths {
+		paths[i] = ssh.EscapeShellArg(p)
 	}
+	return fmt.Sprintf(`for p in %s; do d="${p%%/*}"; if [ -f "$p" ]; then s=present; elif [ -e "$p" ]; then s=other; elif [ -d "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then s=unknown; else s=absent; fi; echo "$p=$s"; done`, strings.Join(paths, " "))
+}
+
+// parseStateProbe accepts only the exact four probed lines in order with a
+// settled token each. Anything else is unresolved and must not authorize a
+// repair or an install.
+func parseStateProbe(out string) (nodeInstallState, error) {
+	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
+	if len(lines) != len(stateProbePaths) {
+		return nodeInstallState{}, errors.New("unrecognized MTProxyL installation state probe result")
+	}
+	presence := make([]binaryPresence, len(lines))
+	for i, line := range lines {
+		path, token, ok := strings.Cut(strings.TrimRight(line, "\r"), "=")
+		if !ok || path != stateProbePaths[i] {
+			return nodeInstallState{}, errors.New("unrecognized MTProxyL installation state probe result")
+		}
+		switch binaryPresence(token) {
+		case presencePresent, presenceAbsent:
+			presence[i] = binaryPresence(token)
+		default:
+			return nodeInstallState{}, fmt.Errorf("unsettled MTProxyL installation state for %s: %q", path, token)
+		}
+	}
+	return nodeInstallState{
+		launcher: presence[0],
+		core:     presence[1],
+		settings: presence[2],
+		secrets:  presence[3],
+	}, nil
+}
+
+func probeNodeInstallState(ctx context.Context, client ssh.SSHClient) (nodeInstallState, error) {
+	out, errOut, code, err := client.RunSudoCommand(ctx, binaryStateProbeCommand())
+	if err != nil || code != 0 {
+		return nodeInstallState{}, fmt.Errorf("failed to inspect MTProxyL installation state (code %d): %s, %w", code, errOut, err)
+	}
+	state, parseErr := parseStateProbe(out)
+	if parseErr != nil {
+		return nodeInstallState{}, parseErr
+	}
+	return state, nil
+}
+
+// restoreLauncher re-points the launcher symlink at the installed CLI script.
+// It restores only the entry point: the node's settings, secrets and service
+// data stay untouched.
+func restoreLauncher(ctx context.Context, client ssh.SSHClient) error {
+	cmd := fmt.Sprintf("ln -sf %s %s", ssh.EscapeShellArg(coreCLIPath), ssh.EscapeShellArg(DefaultCLIPath))
+	if _, errOut, code, err := client.RunSudoCommand(ctx, cmd); err != nil || code != 0 {
+		return fmt.Errorf("failed to restore MTProxyL launcher (code %d): %s, %w", code, errOut, err)
+	}
+	return nil
+}
+
+// runNonInteractiveInstall downloads and runs the upstream installer. It is
+// only allowed on a node with no existing installation state because the
+// downstream `install --force` replaces persisted client credentials.
+func runNonInteractiveInstall(ctx context.Context, client ssh.SSHClient, port string) error {
 	if _, errOut, code, err := client.RunSudoCommand(ctx, installFetchCommand()); err != nil || code != 0 {
 		return fmt.Errorf("failed to download MTProxyL install script (code %d): %s, %w", code, errOut, err)
 	}
@@ -125,7 +221,103 @@ func ensureBinaryInstalled(ctx context.Context, client ssh.SSHClient, port strin
 	return nil
 }
 
-// Install installs MTProxyL CLI if missing, sets port, FakeTLS domain, and starts the service.
+// ensureBinaryInstalled makes the mtproxyl launcher available. A missing
+// launcher on a node that still holds an installation is repaired by restoring
+// the launcher symlink alone; the upstream installer is reserved for a node
+// with no installation state.
+func ensureBinaryInstalled(ctx context.Context, client ssh.SSHClient, port string) error {
+	state, err := probeNodeInstallState(ctx, client)
+	if err != nil {
+		return err
+	}
+	if state.launcher == presencePresent {
+		return nil
+	}
+	if state.core == presencePresent {
+		return restoreLauncher(ctx, client)
+	}
+	if state.settings == presencePresent || state.secrets == presencePresent {
+		return errors.New("MTProxyL installation state exists but the installed CLI is missing; refusing to reinstall because it would replace existing client credentials")
+	}
+	return runNonInteractiveInstall(ctx, client, port)
+}
+
+// effectiveInstallPort resolves the port the install must use, applying the
+// BunkerWeb 443 conflict rule before any remote step runs.
+func effectiveInstallPort(ctx context.Context, client ssh.SSHClient, params map[string]any) string {
+	port := "443"
+	if p, ok := params["port"]; ok && fmt.Sprint(p) != "" {
+		port = fmt.Sprint(p)
+	}
+	if port == "443" {
+		bwOut, _, _, _ := client.RunCommand(ctx, "docker ps --filter name=^bunkerweb$ --format '{{.Names}}'")
+		if strings.Contains(bwOut, "bunkerweb") {
+			port = "18443"
+		}
+	}
+	return port
+}
+
+// checkMTProxyLRunning requires the node's own status to report the effective
+// port and the running state.
+func checkMTProxyLRunning(ctx context.Context, client ssh.SSHClient, port string) error {
+	status, err := queryMTProxyLStatus(ctx, client)
+	if err != nil {
+		return err
+	}
+	if status["status"] != "running" {
+		return fmt.Errorf("status %v", status["status"])
+	}
+	if fmt.Sprint(status["port"]) != port {
+		return fmt.Errorf("reported port %v, want %s", status["port"], port)
+	}
+	return nil
+}
+
+// waitForMTProxyLReady waits a bounded number of attempts for the service to
+// report running on the effective port, so a failed bind is not returned as a
+// successful install.
+func waitForMTProxyLReady(ctx context.Context, client ssh.SSHClient, port string) error {
+	var lastErr error
+	for attempt := 1; attempt <= telemtReadyAttempts; attempt++ {
+		err := checkMTProxyLRunning(ctx, client, port)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if attempt == telemtReadyAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("MTProxyL is not running on port %s: %w (last check: %v)", port, ctx.Err(), lastErr)
+		case <-time.After(telemtReadyInterval):
+		}
+	}
+	return fmt.Errorf("MTProxyL is not running on port %s: %w", port, lastErr)
+}
+
+// configureAndStartMTProxyL applies the effective port and optional FakeTLS
+// domain, starts the service and waits for the effective port to report
+// running. Each step's failure is returned so a failed install is never
+// published as successful.
+func configureAndStartMTProxyL(ctx context.Context, client ssh.SSHClient, port string, params map[string]any) error {
+	if _, errOut, code, err := client.RunCommand(ctx, fmt.Sprintf("%s port %s", DefaultCLIPath, port)); err != nil || code != 0 {
+		return fmt.Errorf("failed to set port %s (code %d): %s, %w", port, code, errOut, err)
+	}
+	if domain, ok := params["tls_domain"].(string); ok && domain != "" {
+		if _, errOut, code, err := client.RunCommand(ctx, fmt.Sprintf("%s domain %s", DefaultCLIPath, domain)); err != nil || code != 0 {
+			return fmt.Errorf("failed to set FakeTLS domain %s (code %d): %s, %w", domain, code, errOut, err)
+		}
+	}
+	if _, errOut, code, err := client.RunCommand(ctx, fmt.Sprintf("%s start", DefaultCLIPath)); err != nil || code != 0 {
+		return fmt.Errorf("failed to start MTProxyL (code %d): %s, %w", code, errOut, err)
+	}
+	return waitForMTProxyLReady(ctx, client, port)
+}
+
+// Install installs MTProxyL CLI if missing, sets port, FakeTLS domain, starts
+// the service and confirms it is running on the effective port.
 func (m *MTProxyLManager) Install(ctx context.Context, server *models.Server, params map[string]any) error {
 	client, err := m.getSSHClient(ctx, server)
 	if err != nil {
@@ -135,38 +327,18 @@ func (m *MTProxyLManager) Install(ctx context.Context, server *models.Server, pa
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	port := "443"
-	if p, ok := params["port"]; ok && fmt.Sprint(p) != "" {
-		port = fmt.Sprint(p)
-	}
+	port := effectiveInstallPort(ctx, client, params)
 
-	// 1. Check for BunkerWeb conflict on port 443 before installing so the
-	// non-interactive installer is told the port the proxy will actually use.
-	if port == "443" {
-		bwOut, _, _, _ := client.RunCommand(ctx, "docker ps --filter name=^bunkerweb$ --format '{{.Names}}'")
-		if strings.Contains(bwOut, "bunkerweb") {
-			port = "18443"
-		}
-	}
-
-	// 2. Check if MTProxyL binary exists; install it when missing
+	// 1. Ensure the launcher exists. A missing launcher on a node with
+	// installation state is repaired without touching that state; the
+	// non-interactive installer runs only on a node with no state.
 	if err := ensureBinaryInstalled(ctx, client, port); err != nil {
 		return err
 	}
 
-	// 3. Configure port
-	if _, errOut, code, err := client.RunCommand(ctx, fmt.Sprintf("%s port %s", DefaultCLIPath, port)); err != nil || code != 0 {
-		return fmt.Errorf("failed to set port %s (code %d): %s, %w", port, code, errOut, err)
-	}
-
-	// 4. Configure FakeTLS domain if present
-	if domain, ok := params["tls_domain"].(string); ok && domain != "" {
-		_, _, _, _ = client.RunCommand(ctx, fmt.Sprintf("%s domain %s", DefaultCLIPath, domain))
-	}
-
-	// 5. Start proxy
-	_, _, _, _ = client.RunCommand(ctx, fmt.Sprintf("%s start", DefaultCLIPath))
-	return nil
+	// 2. Configure port and domain, start the service and require it running
+	// on the effective port before reporting success.
+	return configureAndStartMTProxyL(ctx, client, port, params)
 }
 
 // Uninstall stops the MTProxyL service.

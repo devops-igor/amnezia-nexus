@@ -25,6 +25,22 @@ func installRunCmd(port string) string {
 	return "bash /tmp/mtproxyl-install.sh -- --mode manager --port " + port + " --force"
 }
 
+// stateProbeOutputFor renders the privileged installation state probe reply
+// for the four fixed paths, in the order the probe reports them.
+func stateProbeOutputFor(launcher, core, settings, secrets binaryPresence) string {
+	values := []binaryPresence{launcher, core, settings, secrets}
+	var b strings.Builder
+	for i, p := range stateProbePaths {
+		fmt.Fprintf(&b, "%s=%s\n", p, values[i])
+	}
+	return b.String()
+}
+
+// freshStateProbe is the probe answer of a node with no MTProxyL installation.
+func freshStateProbe() string {
+	return stateProbeOutputFor(presenceAbsent, presenceAbsent, presenceAbsent, presenceAbsent)
+}
+
 // fetchShim describes one stand-in downloader (or bash) executable placed on a
 // modeled PATH. Running it logs "<name> <args>" to the environment's log file,
 // optionally writes stderr, and exits with code.
@@ -49,6 +65,8 @@ type installFetchSSHClient struct {
 	privilegedPath string
 	privilegedLog  string
 	loginProbes    []string
+	stateProbe     string
+	configuredPort string
 }
 
 // shimPath creates a PATH directory containing the given shims, each logging
@@ -97,6 +115,7 @@ func newInstallFetchClient(t *testing.T, login, privileged []fetchShim) *install
 		loginLog:       loginLog,
 		privilegedPath: shimPath(t, privilegedLog, privilegedTools...),
 		privilegedLog:  privilegedLog,
+		stateProbe:     freshStateProbe(),
 	}
 }
 
@@ -123,13 +142,24 @@ func (c *installFetchSSHClient) RunCommand(ctx context.Context, cmd string) (str
 		c.loginProbes = append(c.loginProbes, cmd)
 		return runInFetchShell(ctx, c.loginPath, cmd)
 	}
-	if strings.Contains(cmd, "test -f") {
-		return "not_found", "", 0, nil
+	if port, ok := strings.CutPrefix(cmd, DefaultCLIPath+" port "); ok {
+		c.configuredPort = strings.TrimSpace(port)
+		return "OK", "", 0, nil
+	}
+	if cmd == DefaultCLIPath+" status --json" {
+		port := c.configuredPort
+		if port == "" {
+			port = "443"
+		}
+		return fmt.Sprintf(`{"status":"running","port":%s,"domain":"example.com"}`, port), "", 0, nil
 	}
 	return "OK", "", 0, nil
 }
 
 func (c *installFetchSSHClient) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	if cmd == binaryStateProbeCommand() {
+		return c.stateProbe, "", 0, nil
+	}
 	return runInFetchShell(ctx, c.privilegedPath, cmd)
 }
 
@@ -399,13 +429,23 @@ type bwInstallPortSSHClient struct {
 
 func (c *bwInstallPortSSHClient) RunCommand(ctx context.Context, cmd string) (string, string, int, error) {
 	c.commandsRun = append(c.commandsRun, cmd)
+	if cmd == binaryStateProbeCommand() {
+		return freshStateProbe(), "", 0, nil
+	}
 	if strings.Contains(cmd, "test -f") {
 		return "not_found", "", 0, nil
 	}
 	if strings.Contains(cmd, "bunkerweb") {
 		return "bunkerweb", "", 0, nil
 	}
+	if strings.Contains(cmd, "status --json") {
+		return `{"status":"running","port":18443,"domain":"example.com"}`, "", 0, nil
+	}
 	return "OK", "", 0, nil
+}
+
+func (c *bwInstallPortSSHClient) RunSudoCommand(ctx context.Context, cmd string) (string, string, int, error) {
+	return c.RunCommand(ctx, cmd)
 }
 
 func TestMTProxyL_Install_InstallerFailurePropagates(t *testing.T) {
