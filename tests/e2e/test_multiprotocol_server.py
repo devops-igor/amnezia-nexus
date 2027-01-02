@@ -501,9 +501,10 @@ def test_reality_sni_scanner_ui_flow(
     """Verify the automatic Find Best SNIs panel's recommendation and selection.
 
     The panel is driven against one mocked automatic batch: recommended non-CDN
-    compatible candidates are shown with the existing evidence renderer and
-    explicit selection, every unsuitable candidate is reported in the batch log
-    with its failure reason, and the prefilled target is never overwritten.
+    compatible candidates are shown as flat rows with explicit selection, the
+    single Details disclosure carries the CrUX attribution only, no measurement
+    metadata or batch log is rendered, and the prefilled target is never
+    overwritten.
     """
     page = authenticated_page
     result = api_get(page, "/api/servers")
@@ -647,39 +648,28 @@ def test_reality_sni_scanner_ui_flow(
         expect(modal.locator("#installForm")).to_be_visible()
         assert install_requests == [], "automatic run plus untouched prefill dispatched an install"
 
-        # Metadata lives in panel Details; the complete counts sentence is gone.
-        meta = modal.locator("#vlessScanMeta")
-        expect(meta).to_contain_text("Measured natively on the deployment host")
-        expect(meta).to_contain_text("connect and TLS durations are observed there")
-        expect(meta).not_to_contain_text("Measured from the panel host")
-        expect(meta).to_contain_text("Address: 198.51.100.1")
-        expect(meta.locator("time")).to_have_attribute("datetime", scanned_at)
+        # One flat list, one Details disclosure: the measurement metadata, the
+        # batch log and the provenance URL are no longer part of this panel.
+        expect(modal.locator("#vlessScanMeta")).to_have_count(0)
+        expect(modal.locator("#vlessSniBatchLog")).to_have_count(0)
+        expect(modal.locator("#vlessSniSnapshotSource")).to_have_count(0)
+        expect(modal.locator("#vlessSniReferenceNotice")).to_have_count(0)
+        expect(modal.locator("#vlessSniPanel details")).to_have_count(1)
+        expect(modal.locator("#vlessSniPanel table")).to_have_count(0)
+        expect(modal.locator("#vlessScanResults li.sni-scan-item details")).to_have_count(0)
+        expect(modal.locator("#vlessSniDetails")).to_be_visible()
+        expect(modal.locator("#vlessSniDetailsSummary")).to_have_text("Details")
+        expect(modal.locator("#vlessSniAttribution")).to_have_text("Chrome UX Report")
+        expect(modal.locator("#vlessSniStaleNotice")).to_be_hidden()
+        expect(modal.locator("#vlessSniFailureSummary")).to_be_hidden()
         expect(region).not_to_contain_text("2 compatible, 0 rejected, 0 inconclusive")
-        expect(region).to_contain_text("Probe attempts: 1")
-        expect(region).to_contain_text("candidate country=DE (AS15169)")
+        expect(region).not_to_contain_text("Probe attempts")
+        expect(region).not_to_contain_text("Duration")
+        expect(region).not_to_contain_text("candidate country=DE")
 
         expect(modal.locator("#vlessScanResults li.sni-scan-item")).to_have_count(2)
         expect(modal.locator("#vlessScanResults button[data-sni-select]")).to_have_count(2)
         expect(modal.locator('#vlessScanResults li[data-recommended="true"]')).to_have_count(2)
-
-        # Every unsuitable candidate and its failure reason is reported in the
-        # per-batch log and the cumulative summary.
-        log = modal.locator("#vlessSniBatchLog")
-        expect(log.locator("li.sni-auto-failure")).to_have_count(3)
-        bad_row = log.locator('li[data-domain="bad-tls.example.net"]')
-        expect(bad_row).to_have_attribute("data-reason", "incompatible")
-        expect(bad_row.locator(".badge")).to_have_text("Incompatible protocol")
-        expect(bad_row).to_contain_text("requires ALPN h2 negotiation")
-        rejected_row = log.locator('li[data-domain="destination-rejected.example.net"]')
-        expect(rejected_row).to_have_attribute("data-reason", "disallowed")
-        expect(rejected_row.locator(".badge")).to_have_text("Destination not permitted")
-        timeout_row = log.locator('li[data-domain="timeout.example.net"]')
-        expect(timeout_row).to_have_attribute("data-reason", "unreachable")
-        expect(timeout_row.locator(".badge")).to_have_text("Unreachable")
-        expect(timeout_row).to_contain_text("tcp dial failed")
-        expect(modal.locator("#vlessSniFailureSummary")).to_contain_text("Checked 5 candidates")
-        expect(modal.locator("#vlessSniFailureSummary")).to_contain_text("Incompatible protocol: 1")
-        expect(modal.locator("#vlessSniFailureSummary")).to_contain_text("Unreachable: 1")
 
         # Selecting a candidate is an explicit click.
         modal.locator('button[data-sni-select="ok-two.example.net"]').click()
@@ -851,26 +841,16 @@ def test_reality_sni_scan_evidence_states(
         state["body"] = _sni_auto_batch(results, failures=failures, recommended=[])
         opener.click()
         expect(panel).to_have_attribute("data-state", "exhausted")
-        log = modal.locator("#vlessSniBatchLog")
-        expect(log.locator("li.sni-auto-failure")).to_have_count(6)
-        expect(log.locator('li[data-domain="cert-failed.example.net"] .badge')).to_have_text(
-            "Incompatible protocol"
-        )
-        expect(log.locator('li[data-domain="timeout.example.net"] .badge')).to_have_text(
-            "Unreachable"
-        )
-        expect(log.locator('li[data-domain="unknown.example.net"] .badge')).to_have_text(
-            "Inconclusive evidence"
-        )
-        expect(log.locator('li[data-domain="dns-failed.example.net"] .badge')).to_have_text(
-            "DNS lookup failed"
-        )
-        expect(log.locator('li[data-domain="many.example.net"] .badge')).to_have_text(
-            "Too many DNS addresses"
-        )
+        # Exhaustion reports one prose breakdown inside the closed Details; no
+        # per-batch log or individual failure row exists.
+        expect(modal.locator("#vlessSniBatchLog")).to_have_count(0)
+        expect(region).not_to_contain_text("cert-failed.example.net")
+        expect(modal.locator("#vlessSniDetails")).not_to_have_attribute("open", "")
         summary = modal.locator("#vlessSniFailureSummary")
         expect(summary).to_contain_text("Checked 6 candidates")
         expect(summary).to_contain_text("Incompatible protocol: 2")
+        expect(summary).to_contain_text("Unreachable: 1")
+        expect(summary).to_contain_text("Inconclusive evidence: 1")
         expect(summary).to_contain_text("Too many DNS addresses: 1")
         expect(modal.locator("#vlessSniPanelStatus")).to_contain_text(
             "No suitable target was found"

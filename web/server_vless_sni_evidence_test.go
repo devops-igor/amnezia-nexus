@@ -93,7 +93,6 @@ const d = w.document;
 const input = d.getElementById('installVlessSni');
 const region = d.getElementById('vlessScanRegion');
 const statusEl = d.getElementById('vlessScanStatus');
-const metaEl = d.getElementById('vlessScanMeta');
 const actionsEl = d.getElementById('vlessScanActions');
 const resultsEl = d.getElementById('vlessScanResults');
 // The automatic Find Best SNIs panel no longer ships a separate scan button;
@@ -395,33 +394,29 @@ func TestVlessSniScanDialogSelectionIsExplicitAndPreservesManualTarget(t *testin
     assert(statusEl.textContent.indexOf('nothing is applied automatically') !== -1, 'partial must say the target is not changed without a choice');
     assert(statusEl.textContent.indexOf('MISSING:') === -1, 'every partial message key must resolve');
 
-    // Compact evidence metadata.
-    assert(metaEl.textContent.indexOf('Measured natively on the deployment host') !== -1, 'the measurement origin must be shown');
-    assert(metaEl.textContent.indexOf('connect and TLS durations are observed there') !== -1, 'a native observation must state its duration scope');
-    const timeEl = metaEl.querySelector('time');
-    assert(timeEl, 'the measurement time must be rendered as a time element');
-    assert.strictEqual(timeEl.getAttribute('datetime'), report.scanned_at, 'the time element must carry the measured timestamp');
-    assert(timeEl.textContent.trim().length > 0, 'the measurement time must be readable');
-    assert(metaEl.textContent.indexOf('Sampled at') !== -1, 'the measurement time must be labelled');
-    assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
-        'the report meta must not present a probe-attempt aggregate as a per-candidate count');
-    assert(metaEl.textContent.indexOf('Samples:') === -1, 'no aggregate sample count may be presented as a per-candidate count');
-    assert(metaEl.textContent.indexOf('Address: 198.51.100.1') !== -1, 'the scanned server endpoint must be shown');
-    assert(metaEl.textContent.indexOf('Country and ASN are descriptive metadata') !== -1, 'geo metadata must be labelled descriptive');
-
-    // Every candidate is listed, including rejected ones with their reason.
+    // The compact result renders each candidate as a flat row: hostname,
+    // compatibility badge and (only when usable) the explicit action. The
+    // technical evidence is no longer displayed in this panel.
+    assert.strictEqual(d.getElementById('vlessScanMeta'), null, 'the measurement metadata block is gone');
+    const panelDetails = d.getElementById('vlessSniDetails');
+    assert(panelDetails && panelDetails.hidden === true, 'the panel Details stays hidden without workflow content');
     assert.strictEqual(rows().length, 4, 'every tested candidate, including rejected ones, must be listed');
     const badRow = rowFor('bad-tls.example.net');
     assert(badRow.textContent.indexOf('Rejected') !== -1, 'a tls_failed candidate must be labelled rejected');
-    assert(badRow.textContent.indexOf('requires ALPN h2 negotiation') !== -1, 'a rejected candidate must show its rejection reason');
-    assert(badRow.textContent.indexOf('Duration: 22 ms') !== -1, 'a probed candidate must show its observed duration');
-    assert(badRow.textContent.indexOf('Probe attempts: 1') !== -1, 'a probed candidate must show its own probe-attempt count');
-    assert(badRow.textContent.indexOf('TLS 1.3') !== -1, 'the compatibility diagnostics must be shown');
+    assert.strictEqual(badRow.querySelector('.badge').textContent, 'Rejected');
+    assert.strictEqual(badRow.querySelector('details'), null, 'no per-candidate Details is rendered');
+    assert.strictEqual(badRow.children.length, 1, 'the flat row holds only its head line');
+    for (const removedText of ['requires ALPN h2 negotiation', 'Duration: 22 ms', 'Probe attempts: 1', 'TLS 1.3']) {
+        assert.strictEqual(badRow.textContent.indexOf(removedText), -1,
+            'the row must not render the removed evidence ' + JSON.stringify(removedText));
+    }
     const geoRow = rowFor('destination-rejected.example.net');
     assert(geoRow.textContent.indexOf('Rejected') !== -1, 'a destination rejection must be labelled rejected');
-    assert(geoRow.textContent.indexOf('destination address is not permitted') !== -1, 'a destination rejection must show its rejection reason');
-    assert(geoRow.textContent.indexOf('Duration: Not measured') !== -1, 'a candidate rejected before probing must say the duration was not measured');
-    assert(geoRow.textContent.indexOf('Probe attempts: Not measured') !== -1, 'a candidate rejected before probing must say its probe count was not measured');
+    assert.strictEqual(geoRow.querySelector('.badge').textContent, 'Rejected');
+    assert.strictEqual(geoRow.textContent.indexOf('destination address is not permitted'), -1,
+        'the per-candidate reason is no longer displayed');
+    assert.strictEqual(geoRow.querySelectorAll('.sni-scan-item-meta').length, 0,
+        'no technical evidence line is rendered for any candidate');
     assert.strictEqual(geoRow.querySelector('button[data-sni-select]'), null, 'a rejected candidate must not be selectable');
 
     const buttons = useButtons();
@@ -520,10 +515,12 @@ func TestVlessSniScanDialogEmptyAndAllRejectedStates(t *testing.T) {
     assert(statusEl.textContent.indexOf('nothing is applied automatically') !== -1, 'all rejected must say the target is unchanged without a choice');
     assert(statusEl.textContent.indexOf('MISSING:') === -1, 'every all-rejected message key must resolve');
     assert.strictEqual(rows().length, 2, 'all rejected must still list every tested candidate');
-    assert(rowFor('destination-rejected.example.net').textContent.indexOf('destination address is not permitted') !== -1, 'a destination rejection must carry its reason');
     assert.strictEqual(rowFor('destination-rejected.example.net').querySelector('.badge').textContent, 'Rejected', 'a destination rejection must be labelled rejected');
-    assert(rowFor('tls-failed.example.net').textContent.indexOf('requires X25519 key exchange') !== -1, 'a TLS rejection must carry its reason');
+    assert.strictEqual(rowFor('destination-rejected.example.net').textContent.indexOf('destination address is not permitted'), -1,
+        'the per-candidate reason is no longer displayed as row evidence');
     assert.strictEqual(rowFor('tls-failed.example.net').querySelector('.badge').textContent, 'Rejected', 'a measured TLS rejection must be labelled rejected');
+    assert.strictEqual(rowFor('tls-failed.example.net').querySelectorAll('.sni-scan-item-meta').length, 0,
+        'no technical evidence line is rendered for a rejected candidate');
     assert.strictEqual(useButtons().length, 0, 'all rejected must offer no selectable candidate');
     assert(d.getElementById('vlessScanRetryBtn'), 'all rejected must offer a retry');
     assert.strictEqual(input.value, 'typed.example.com', 'all rejected must preserve the SNI input');
@@ -556,11 +553,12 @@ func TestVlessSniScanDialogUnavailableStates(t *testing.T) {
     assert.strictEqual(region.dataset.state, 'unavailable', 'panel-side fallback is the unavailable state');
     assert(statusEl.textContent.indexOf('No measurement from the deployment environment is available') !== -1, 'unavailable must say what it means');
     assert(statusEl.textContent.indexOf('cannot be selected') !== -1, 'unavailable must say the results cannot be selected');
-    assert(metaEl.textContent.indexOf('Measured from the panel host, not the deployment host') !== -1, 'unavailable must name the panel origin and its duration scope');
-    assert(metaEl.textContent.indexOf('connect and TLS durations are observed there') === -1, 'panel-side evidence must not claim a native deployment-host observation');
-    assert(metaEl.textContent.indexOf('SSH tunnel unavailable; probe conducted from panel host') !== -1, 'the server diagnostic warning must be shown');
-    assert(metaEl.textContent.indexOf('Warning: ') !== -1, 'the diagnostic warning must be labelled with the existing warning label');
+    assert.strictEqual(d.getElementById('vlessScanMeta'), null, 'the panel-side origin label block is gone');
+    assert.strictEqual(d.body.textContent.indexOf('SSH tunnel unavailable; probe conducted from panel host'), -1,
+        'the server diagnostic warning is no longer displayed in this evidence-only dialog');
     assert.strictEqual(rows().length, 1, 'panel-side observations remain visible as evidence');
+    assert.strictEqual(rowFor('panel-ok.example.net').querySelectorAll('.sni-scan-item-meta').length, 0,
+        'no evidence line is rendered for the panel-side row');
     assert.strictEqual(useButtons().length, 0, 'panel-side evidence must not be selectable');
     assert(d.getElementById('vlessScanRetryBtn'), 'unavailable must offer a retry');
     assert.strictEqual(input.value, 'typed.example.com', 'unavailable must preserve the SNI input');
@@ -574,7 +572,7 @@ func TestVlessSniScanDialogUnavailableStates(t *testing.T) {
     await w.scanRealitySNI();
     assert.strictEqual(region.dataset.state, 'unavailable', 'a provider-absent response is the unavailable state');
     assert(statusEl.textContent.indexOf('No measurement from the deployment environment is available') !== -1, 'provider absent must say no measurement is available');
-    assert.strictEqual(metaEl.textContent.trim(), '', 'a report with no measurement and no timestamp carries no measurement metadata');
+    assert.strictEqual(d.getElementById('vlessScanMeta'), null, 'a provider-absent report renders no metadata block');
     assert.strictEqual(rows().length, 0, 'provider absent must render no candidate rows');
     assert.strictEqual(useButtons().length, 0, 'provider absent offers no candidate');
     assert(d.getElementById('vlessScanRetryBtn'), 'provider absent must offer a retry');
@@ -592,7 +590,9 @@ func TestVlessSniScanDialogUnavailableStates(t *testing.T) {
     };
     await w.scanRealitySNI();
     assert.strictEqual(region.dataset.state, 'unavailable', 'unknown measurement origin is the unavailable state');
-    assert(metaEl.textContent.indexOf('Measurement origin unknown') !== -1, 'unknown origin must be stated');
+    assert.strictEqual(rows().length, 1, 'evidence of unknown origin stays visible as a diagnostic row');
+    assert.strictEqual(rowFor('mystery.example.net').querySelectorAll('.sni-scan-item-meta').length, 0,
+        'no evidence line asserts an origin for unknown-origin evidence');
     assert.strictEqual(useButtons().length, 0, 'evidence of unknown origin must not be selectable');
     assert.strictEqual(input.value, 'typed.example.com', 'unknown origin must preserve the SNI input');
 
@@ -619,7 +619,10 @@ func TestVlessSniScanDialogStaleEvidenceCannotBeSelected(t *testing.T) {
     assert(statusEl.textContent.indexOf('stale or its measurement time cannot be verified') !== -1, 'stale must say why it cannot be used');
     assert(statusEl.textContent.indexOf('Run the scan again') !== -1, 'stale must say what the operator can do');
     assert.strictEqual(rows().length, 2, 'stale evidence stays visible for inspection');
-    assert(rowFor('old-bad.example.net').textContent.indexOf('requires TLS 1.3') !== -1, 'stale evidence keeps its rejection reasons');
+    assert.strictEqual(rowFor('old-bad.example.net').querySelector('.badge').textContent, 'Inconclusive',
+        'a stale unmeasured failure keeps its inconclusive badge');
+    assert.strictEqual(rowFor('old-bad.example.net').textContent.indexOf('requires TLS 1.3'), -1,
+        'the per-candidate reason is no longer displayed');
     assert.strictEqual(useButtons().length, 0, 'stale evidence must not offer selection');
     assert(d.getElementById('vlessScanRetryBtn'), 'stale evidence must offer a retry');
     assert.strictEqual(input.value, 'typed.example.com', 'stale evidence must preserve the SNI input');
@@ -699,21 +702,17 @@ func TestVlessSniScanDialogRequestFailureOffersRetry(t *testing.T) {
 `, "VLESS_SNI_ERROR_PASS")
 }
 
-// vlessSniLocaleKeys names every string this delivery added. The repository
-// parity test compares locales to each other, so a key copied into all five with
-// the same wrong word passes it forever; this list instead proves each key is
-// referenced by shipped source and carries distinct text in every locale.
+// vlessSniLocaleKeys names every string this delivery's evidence controller
+// still renders. The repository parity test compares locales to each other, so
+// a key copied into all five with the same wrong word passes it forever; this
+// list instead proves each key is referenced by shipped source and carries
+// distinct text in every locale.
 var vlessSniLocaleKeys = []string{
 	"sni_target_hint",
 	"sni_scan_use_button",
 	"sni_scan_status_compatible",
 	"sni_scan_status_rejected",
 	"sni_scan_status_inconclusive",
-	"sni_scan_origin_tunnel",
-	"sni_scan_origin_panel",
-	"sni_scan_origin_unknown",
-	"sni_scan_probes_row",
-	"sni_scan_geo_note",
 	"sni_scan_state_empty",
 	"sni_scan_state_inconclusive",
 	"sni_scan_state_results",
@@ -721,20 +720,6 @@ var vlessSniLocaleKeys = []string{
 	"sni_scan_state_unavailable",
 	"sni_scan_state_authorization_changed",
 	"sni_scan_selected_announcement",
-	// Compatibility class labels and the descriptive attributes the scan
-	// evidence records for a candidate.
-	"sni_scan_class_label",
-	"sni_scan_class_protocol_incompatible",
-	"sni_scan_class_certificate_failure",
-	"sni_scan_class_transport_failure",
-	"sni_scan_class_unknown_capability",
-	"sni_scan_cert_kind_hostname",
-	"sni_scan_cert_kind_untrusted",
-	"sni_scan_cert_kind_expired",
-	"sni_scan_profile_label",
-	"sni_scan_pq_capable",
-	"sni_scan_pq_not_capable",
-	"sni_scan_cert_chain",
 	"recommended",
 	// Automatic Find Best SNIs workflow panel template keys. The panel's own
 	// page script is covered by the workflow suite, whose locale check scans
@@ -742,13 +727,9 @@ var vlessSniLocaleKeys = []string{
 	"sni_find_btn",
 	"sni_server_country_label",
 	"sni_server_country_unknown",
-	"sni_scan_state_authorization_changed",
-	"sni_catalog_reference_notice",
 	"sni_catalog_stale_notice",
 	"sni_catalog_col_snapshot",
-	"sni_catalog_col_provenance",
 	"sni_catalog_attribution_label",
-	"sni_auto_failures_heading",
 	"sni_auto_recommended_heading",
 	"sni_details_toggle",
 }
@@ -763,12 +744,6 @@ var vlessSniReusedKeys = []string{
 	"policy_panel_loading",
 	"error",
 	"policy_no_error_detail",
-	"policy_client_field_evaluated",
-	"container_status_unknown",
-	"gigahost_status_address",
-	"vpn_diag_duration",
-	"vpn_unit_ms",
-	"vpn_diag_not_measured",
 	"vpn_fwd_warning",
 }
 
@@ -838,15 +813,6 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 		"sni_scan_status_rejected",
 		"sni_scan_status_inconclusive",
 		"gigahost_status_stage_cancelled",
-		// Each compatibility class and certificate failure kind is its own
-		// label, so a copied translation cannot make two classes read alike.
-		"sni_scan_class_protocol_incompatible",
-		"sni_scan_class_certificate_failure",
-		"sni_scan_class_transport_failure",
-		"sni_scan_class_unknown_capability",
-		"sni_scan_cert_kind_hostname",
-		"sni_scan_cert_kind_untrusted",
-		"sni_scan_cert_kind_expired",
 	}
 
 	for _, key := range vlessSniLocaleKeys {
@@ -905,10 +871,6 @@ func TestVlessSniEvidenceStringsExistInEveryLocale(t *testing.T) {
 		"sni_scan_state_results":         {"{compatible}", "{rejected}", "{inconclusive}"},
 		"sni_scan_state_inconclusive":    {"{compatible}", "{rejected}", "{inconclusive}"},
 		"sni_scan_selected_announcement": {"{domain}"},
-		"sni_scan_probes_row":            {"{count}"},
-		"sni_scan_class_label":           {"{value}"},
-		"sni_scan_profile_label":         {"{value}"},
-		"sni_scan_cert_chain":            {"{bytes}"},
 	}
 	for key, tokens := range placeholders {
 		for _, locale := range requiredLocales {

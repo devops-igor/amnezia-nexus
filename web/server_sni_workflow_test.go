@@ -126,28 +126,55 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 	requiredAdminIDs := []string{
 		"vlessScanBtn", "vlessSniPanel", "vlessSniPanelTitle", "vlessSniPanelStatus",
 		"vlessSniError", "vlessSniActions", "vlessSniRetryBtn",
-		"vlessSniContext", "vlessSniCountryValue", "vlessSniCountryUnknown", "vlessSniReferenceNotice",
-		"vlessSniSnapshotSection", "vlessSniSnapshotHeading", "vlessSniSnapshotMonth",
-		"vlessSniSnapshotFreshness", "vlessSniSnapshotSource", "vlessSniSnapshotImported",
-		"vlessSniAttribution", "vlessSniStaleNotice",
-		"vlessSniBatchSection", "vlessSniBatchesHeading", "vlessSniFailureSummary", "vlessSniBatchLog",
+		"vlessSniContext", "vlessSniCountryValue", "vlessSniCountryUnknown",
+		"vlessSniSnapshotCompact", "vlessSniSnapshotMonth",
+		"vlessSniSnapshotFreshness",
+		"vlessSniAttributionLine", "vlessSniAttribution", "vlessSniStaleNotice",
+		"vlessSniFailureSummary",
 		"vlessSniScanBlock", "vlessSniRecommendedHeading",
-		"vlessScanRegion", "vlessScanStatus", "vlessScanMeta", "vlessScanActions", "vlessScanResults",
-		"vlessSniSnapshotCompact", "vlessSniDetails", "vlessSniDetailsSummary", "vlessSniDetailsBody",
+		"vlessScanRegion", "vlessScanStatus", "vlessScanActions", "vlessScanResults",
+		"vlessSniDetails", "vlessSniDetailsSummary", "vlessSniDetailsBody",
 	}
 	for _, id := range requiredAdminIDs {
 		if !strings.Contains(adminContent, `id="`+id+`"`) {
 			t.Errorf("admin server content is missing #%s", id)
 		}
 	}
-	// The obsolete per-domain authorization, candidate-selection and
-	// separate-scan controls must be gone from the panel.
+	panel := sniAutoPanelMarkup(t, adminContent)
+	if !strings.Contains(panel, `<div class="sni-workflow-status-row">`) {
+		t.Error("the workflow panel must render the .sni-workflow-status-row wrapper")
+	}
+	statusRow := regexp.MustCompile(`(?s)<div class="sni-workflow-status-row">\s*<span class="loading-spinner" aria-hidden="true"></span>\s*<p id="vlessSniPanelStatus" class="sni-workflow-status" role="status" aria-live="polite" aria-atomic="true"></p>\s*</div>`)
+	if !statusRow.MatchString(panel) {
+		t.Error("the status row must hold the decorative spinner directly before #vlessSniPanelStatus")
+	}
+	if got := strings.Count(panel, `class="loading-spinner"`); got != 1 {
+		t.Errorf("the workflow panel must render exactly one spinner, got %d", got)
+	}
+	spinnerTag := regexp.MustCompile(`<span[^>]*class="loading-spinner"[^>]*>`).FindString(panel)
+	if spinnerTag == "" {
+		t.Fatal("the workflow panel is missing the decorative spinner span")
+	}
+	for _, attr := range []string{"role=", "aria-live", "aria-label", "title=", "tabindex"} {
+		if strings.Contains(spinnerTag, attr) {
+			t.Errorf("the decorative spinner must not carry %q: %s", attr, spinnerTag)
+		}
+	}
+	if !strings.Contains(spinnerTag, `aria-hidden="true"`) {
+		t.Errorf("the decorative spinner must be aria-hidden: %s", spinnerTag)
+	}
+	// The obsolete per-domain authorization, candidate-selection, separate-scan
+	// controls and the removed nested result/details markup must be gone.
 	for _, removed := range []string{
 		"vlessScanRunBtn", "vlessSniRefreshBtn", "vlessSniRefreshStatus", "vlessSniRefreshError",
 		"vlessSniRefreshDisabled", "vlessSniNoSnapshot", "vlessSniAuthorizedSection", "vlessSniAuthorized",
 		"vlessSniAuthStatus", "vlessSniAuthError", "vlessSniAuthHeading", "vlessSniAuthEmpty",
 		"vlessSniCandidates", "vlessSniNoCandidates", "vlessSniCandidatesHeading",
 		"vlessScanScopeHint", "vlessSniLoadRetryBtn", "vlessSniLoadActions",
+		"vlessSniBatchSection", "vlessSniBatchesHeading", "vlessSniBatchLog",
+		"vlessSniSnapshotSection", "vlessSniSnapshotHeading",
+		"vlessSniSnapshotSource", "vlessSniSnapshotImported",
+		"vlessSniReferenceNotice", "vlessScanMeta",
 	} {
 		if strings.Contains(adminContent, `id="`+removed+`"`) {
 			t.Errorf("admin server content still renders the obsolete control #%s", removed)
@@ -167,7 +194,6 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 		t.Error("admin server content still names a removed scan or authorization control")
 	}
 
-	panel := sniAutoPanelMarkup(t, adminContent)
 	if strings.Contains(panel, ` style=`) {
 		t.Error("the workflow panel markup must not carry inline style attributes")
 	}
@@ -177,11 +203,23 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 	if strings.Contains(panel, "<script") {
 		t.Error("the workflow panel markup must not contain inline script elements")
 	}
-	for _, live := range []string{"vlessSniPanelStatus", "vlessSniFailureSummary", "vlessScanStatus"} {
+	for _, live := range []string{"vlessSniPanelStatus", "vlessScanStatus"} {
 		frag := regexp.MustCompile(`id="` + live + `"[^>]*role="status"[^>]*aria-live="polite"`)
 		if !frag.MatchString(panel) {
 			t.Errorf("#%s must be a mounted polite status region", live)
 		}
+	}
+	// The failure breakdown is written once inside the closed Details, so it is
+	// plain text, not a second announcement of the already-announced outcome.
+	failureFrag := regexp.MustCompile(`id="vlessSniFailureSummary"[^>]*class="sni-workflow-failure-summary"[^>]*hidden`)
+	if !failureFrag.MatchString(panel) {
+		t.Error("#vlessSniFailureSummary must be a hidden plain paragraph inside Details")
+	}
+	if regexp.MustCompile(`id="vlessSniFailureSummary"[^>]*(role="status"|aria-live)`).MatchString(panel) {
+		t.Error("#vlessSniFailureSummary must not be a live region")
+	}
+	if strings.Contains(panel, "<table") || strings.Contains(panel, "sni-candidate-details") {
+		t.Error("the results panel must not render a nested table or a per-candidate Details control")
 	}
 	if !regexp.MustCompile(`id="vlessSniError"[^>]*role="alert"`).MatchString(panel) {
 		t.Error("#vlessSniError must be a mounted alert region")
@@ -198,10 +236,20 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 	for _, absent := range []string{
 		"vlessSniPanel", "vlessScanBtn", "vlessScanRegion", "vlessScanRunBtn",
 		"vlessSniPanelStatus", "vlessSniBatchLog", "vlessSniAuthorized",
+		"sni-workflow-status-row",
 	} {
 		if strings.Contains(supportContent, absent) {
 			t.Errorf("Support must not receive the workflow markup token %q", absent)
 		}
+	}
+	// The shared connections overlay carries the same .loading-spinner class for
+	// every role, so the class token itself is not panel markup; Support still
+	// receives no decorative panel spinner.
+	if strings.Contains(supportContent, `<span class="loading-spinner" aria-hidden="true"></span>`) {
+		t.Error("Support must not receive the workflow panel's decorative spinner")
+	}
+	if got := strings.Count(supportContent, `class="loading-spinner"`); got != 1 {
+		t.Errorf("Support must keep only the shared connections overlay spinner, got %d", got)
 	}
 	for _, present := range []string{`id="installVlessSni"`, sniWorkflowEnglish(t)["sni_target_hint"], `id="installBtn"`} {
 		if !strings.Contains(supportContent, present) {
@@ -224,23 +272,38 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 	if !strings.Contains(head, `#vlessSniPanel[hidden], #vlessSniPanel [hidden] { display: none !important; }`) {
 		t.Error("the page-local style must keep the forced hidden attribute authoritative inside the panel")
 	}
-	styleStart := strings.Index(head, "#vlessSniPanel[hidden]")
+	styleStart := strings.Index(head, ".sni-scan-region {")
 	if styleStart < 0 {
 		t.Fatal("head_extra has no workflow panel style section")
 	}
 	panelCSS := head[styleStart:]
 	for _, want := range []string{
 		"#vlessSniPanel .sni-workflow-header",
-		"#vlessSniPanel .sni-auto-batch-list",
+		"#vlessSniPanel .sni-workflow-details-summary",
+		".sni-scan-item + .sni-scan-item { border-block-start: 1px solid var(--border-color); }",
+		".sni-scan-item[data-selected=\"true\"] { border-inline-start-color: var(--accent); }",
+		".sni-scan-region { margin-top: var(--space-sm); padding: 0; border: 0; border-radius: 0; background: transparent; font-size: 0.85rem; }",
 		"min-inline-size: 0",
 		"margin-block-start",
 		"overflow-wrap: anywhere",
 		"unicode-bidi: isolate",
 		"white-space: normal",
 		"text-align: start",
+		"#vlessSniPanel .sni-workflow-status-row",
+		"#vlessSniPanel .sni-workflow-status-row > .loading-spinner",
+		"width: 20px; height: 20px; border-width: 2px;",
+		"#vlessSniPanel[aria-busy=\"true\"] .sni-workflow-status-row > .loading-spinner",
+		`#vlessSniPanel:not([aria-busy="true"]) .sni-workflow-status-row:has(> #vlessSniPanelStatus:empty) { margin-block-end: 0; }`,
+		"@media (prefers-reduced-motion: reduce)",
+		"#vlessSniPanel .sni-workflow-status-row > .loading-spinner { animation: none; }",
 	} {
 		if !strings.Contains(panelCSS, want) {
 			t.Errorf("workflow panel style is missing %q", want)
+		}
+	}
+	for _, dead := range []string{".sni-auto-batch", ".sni-auto-failure", ".sni-candidate-details", ".sni-workflow-mono", ".sni-scan-item-meta", ".sni-scan-meta"} {
+		if strings.Contains(panelCSS, dead) {
+			t.Errorf("workflow panel style still carries the removed rule %q", dead)
 		}
 	}
 	for _, forbidden := range []string{"margin-left:", "margin-right:", "padding-left:", "padding-right:", "text-align:left", "text-align:right"} {
@@ -290,19 +353,14 @@ var sniAutoLocaleKeys = []string{
 	"sni_server_refresh_disabled",
 	"sni_server_no_candidates",
 	"sni_server_panel_load_failed",
-	"sni_catalog_reference_notice",
 	"sni_catalog_stale_notice",
 	"sni_catalog_col_snapshot",
-	"sni_catalog_col_provenance",
 	"sni_catalog_attribution_label",
 	"sni_catalog_freshness_current",
 	"sni_catalog_freshness_stale",
 	"sni_catalog_freshness_unknown",
-	"sni_catalog_imported_fmt",
 	"sni_scan_state_unavailable",
-	"sni_auto_failures_heading",
 	"sni_auto_recommended_heading",
-	"sni_auto_progress",
 	"sni_auto_found",
 	"sni_auto_exhausted",
 	"sni_auto_country_unknown",
@@ -310,9 +368,7 @@ var sniAutoLocaleKeys = []string{
 	"sni_auto_scan_failed",
 	"sni_auto_run_limit",
 	"sni_auto_snapshot_failed",
-	"sni_auto_batch_head",
 	"sni_auto_checked_counts",
-	"sni_auto_no_failures",
 	"sni_auto_reason_dns",
 	"sni_auto_reason_too_many_addresses",
 	"sni_auto_reason_cdn",
@@ -325,10 +381,35 @@ var sniAutoLocaleKeys = []string{
 	"sni_details_toggle",
 }
 
+// sniAutoRemovedKeys were deleted from every dictionary with the nested
+// result/details markup (contract section 4.2). No shipped source may name
+// them again and no locale may keep a line for one.
+var sniAutoRemovedKeys = []string{
+	"sni_auto_progress",
+	"sni_auto_failures_heading",
+	"sni_auto_batch_head",
+	"sni_auto_no_failures",
+	"sni_scan_class_label",
+	"sni_scan_class_protocol_incompatible",
+	"sni_scan_class_certificate_failure",
+	"sni_scan_class_transport_failure",
+	"sni_scan_class_unknown_capability",
+	"sni_scan_cert_kind_hostname",
+	"sni_scan_cert_kind_untrusted",
+	"sni_scan_cert_kind_expired",
+	"sni_scan_profile_label",
+	"sni_scan_pq_capable",
+	"sni_scan_pq_not_capable",
+	"sni_scan_cert_chain",
+	"sni_scan_probes_row",
+	"sni_scan_origin_tunnel",
+	"sni_scan_origin_panel",
+	"sni_scan_origin_unknown",
+	"sni_scan_geo_note",
+}
+
 var sniAutoEnglishCopy = map[string]string{
-	"sni_auto_failures_heading":          "Checked candidates and failure reasons",
 	"sni_auto_recommended_heading":       "Recommended targets",
-	"sni_auto_progress":                  "Searching {country} CrUX candidates: batch {batch} of {max_batches}, checked {checked} of {max_candidates}.",
 	"sni_auto_found":                     "Recommended targets found: {count} (checked {checked} candidates). Choose a target explicitly; nothing is applied automatically.",
 	"sni_auto_exhausted":                 "No suitable target was found after checking {checked} candidates in {batches} batches. Retry starts a new random set of candidates.",
 	"sni_auto_country_unknown":           "The server's country is not known from the panel GeoDB, so no CrUX candidate list can be selected. Nothing was probed.",
@@ -336,9 +417,7 @@ var sniAutoEnglishCopy = map[string]string{
 	"sni_auto_scan_failed":               "The automatic search could not run.",
 	"sni_auto_run_limit":                 "All automatic run slots for this server are in use. Wait for an active run to finish or expire, then press Retry.",
 	"sni_auto_snapshot_failed":           "The CrUX snapshot could not be downloaded.",
-	"sni_auto_batch_head":                "Batch {batch}: {count} checked",
 	"sni_auto_checked_counts":            "Checked {checked} candidates: {reasons}",
-	"sni_auto_no_failures":               "no unsuitable candidates",
 	"sni_auto_reason_dns":                "DNS lookup failed",
 	"sni_auto_reason_too_many_addresses": "Too many DNS addresses",
 	"sni_auto_reason_cdn":                "Multi-region CDN (unsuitable)",
@@ -348,7 +427,6 @@ var sniAutoEnglishCopy = map[string]string{
 	"sni_auto_reason_unknown":            "Inconclusive evidence",
 	"sni_auto_reason_disallowed":         "Destination not permitted",
 	"sni_auto_reason_canceled":           "Canceled",
-	"sni_catalog_reference_notice":       "Reference data only. Find Best SNIs automatically probes random candidates from the retained CrUX list for this server's country; searching or viewing catalog entries never contacts an origin or starts a probe.",
 	"sni_server_panel_load_failed":       "Could not load the server's country and CrUX snapshot.",
 	"sni_details_toggle":                 "Details",
 }
@@ -413,11 +491,34 @@ func TestSNIAutoLocaleKeysCoverAllLocales(t *testing.T) {
 				t.Errorf("%s.json still carries the obsolete authorization/candidate key %q (%q)", locale, key, value)
 			}
 		}
+		for _, key := range sniAutoRemovedKeys {
+			if value, ok := dictionaries[locale][key]; ok {
+				t.Errorf("%s.json still carries the removed key %q (%q)", locale, key, value)
+			}
+		}
 		if strings.Contains(dictionaries[locale]["sni_catalog_reference_notice"], "REALITY_SCAN_DOMAINS") {
 			t.Errorf("%s.json reference notice still describes per-domain authorization", locale)
 		}
 		if !strings.Contains(dictionaries[locale]["sni_server_refresh_disabled"], "SNI_CATALOG_REFRESH_ENABLED=true") {
 			t.Errorf("%s.json sni_server_refresh_disabled must keep SNI_CATALOG_REFRESH_ENABLED=true", locale)
+		}
+	}
+
+	// The removed keys must be gone from the shipped panel source as well, so a
+	// reference cannot outlive its dictionary line.
+	panelSource := string(templateBytes) + "\n" + workflowSource + "\n" + vlessSource
+	for _, key := range sniAutoRemovedKeys {
+		if strings.Contains(panelSource, key) {
+			t.Errorf("panel source still names the removed locale key %q", key)
+		}
+	}
+	// The catalog page keeps the reference notice, provenance column and import
+	// timestamp that the server panel no longer shows.
+	for _, key := range []string{"sni_catalog_reference_notice", "sni_catalog_col_provenance", "sni_catalog_imported_fmt"} {
+		for _, locale := range requiredLocales {
+			if strings.TrimSpace(dictionaries[locale][key]) == "" {
+				t.Errorf("%s.json is missing the catalog label %q", locale, key)
+			}
 		}
 	}
 

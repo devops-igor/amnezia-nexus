@@ -20,13 +20,14 @@ const VLESS_SNI_RESULT_CLASSES = {
     inconclusive: { labelKey: 'sni_scan_status_inconclusive', badge: 'badge-warn' },
 };
 // Compatibility classes as data: each class names the outcome bucket it
-// belongs to (badge and counts) and the label that says what it means.
+// belongs to (badge and counts), mirroring the scanner's single compatibility
+// vocabulary.
 const VLESS_SNI_COMPATIBILITY_CLASSES = {
-    compatible: { resultClass: 'compatible', labelKey: 'sni_scan_status_compatible' },
-    protocol_incompatible: { resultClass: 'rejected', labelKey: 'sni_scan_class_protocol_incompatible' },
-    certificate_failure: { resultClass: 'rejected', labelKey: 'sni_scan_class_certificate_failure' },
-    transport_failure: { resultClass: 'inconclusive', labelKey: 'sni_scan_class_transport_failure' },
-    unknown_capability: { resultClass: 'inconclusive', labelKey: 'sni_scan_class_unknown_capability' },
+    compatible: { resultClass: 'compatible' },
+    protocol_incompatible: { resultClass: 'rejected' },
+    certificate_failure: { resultClass: 'rejected' },
+    transport_failure: { resultClass: 'inconclusive' },
+    unknown_capability: { resultClass: 'inconclusive' },
 };
 // Statuses whose rejection is established without a measured TLS negotiation.
 // Geography is descriptive metadata, never a rejection, so no geo status is
@@ -71,36 +72,6 @@ function vlessSniResultUsable(result) {
     return vlessSniResultClass(result) === 'compatible';
 }
 
-// The class line names the compatibility class the scanner derived, with the
-// certificate failure kind beside it where one was reported.
-function vlessSniCompatibilityText(result) {
-    const compatibility = (result && typeof result.compatibility === 'string') ? result.compatibility : '';
-    if (compatibility === '' || !Object.prototype.hasOwnProperty.call(VLESS_SNI_COMPATIBILITY_CLASSES, compatibility)) {
-        return '';
-    }
-    let label = vlessSniLabel(VLESS_SNI_COMPATIBILITY_CLASSES[compatibility].labelKey);
-    if (compatibility === 'certificate_failure') {
-        const kind = vlessSniCertFailureKindText(result.cert_failure_kind);
-        if (kind) label = label + ' (' + kind + ')';
-    }
-    return vlessSniLabel('sni_scan_class_label', { value: label });
-}
-
-// Certificate failure kinds as data: the verifier reason the scanner recorded
-// beside a certificate_failure class and the label that names it.
-const VLESS_SNI_CERT_FAILURE_KIND_KEYS = {
-    hostname: 'sni_scan_cert_kind_hostname',
-    untrusted: 'sni_scan_cert_kind_untrusted',
-    expired: 'sni_scan_cert_kind_expired',
-};
-
-function vlessSniCertFailureKindText(kind) {
-    if (typeof kind !== 'string' || !Object.prototype.hasOwnProperty.call(VLESS_SNI_CERT_FAILURE_KIND_KEYS, kind)) {
-        return '';
-    }
-    return vlessSniLabel(VLESS_SNI_CERT_FAILURE_KIND_KEYS[kind]);
-}
-
 // Dialog states as data: each names the label that says what it means, and
 // only the states a compatible candidate can be chosen from offer selection.
 // A state that reuses an existing label reuses the one whose meaning is that
@@ -122,7 +93,6 @@ const VLESS_SNI_STATES = {
 // States whose message states the compatible, rejected and inconclusive counts.
 const VLESS_SNI_COUNT_STATES = ['partial', 'complete', 'all_rejected', 'inconclusive'];
 
-let vlessSniDomainIdSeq = 0;
 let vlessSniState = 'idle';
 let vlessSniReport = null;
 let vlessSniSelected = '';
@@ -247,150 +217,11 @@ function vlessSniMessage(state, report, detail) {
     return (state === 'error' && detail) ? message + ': ' + detail : message;
 }
 
-function vlessSniCompatDetails(result) {
-    if (!result || (result.status !== 'ok' && result.status !== 'tls_failed')) return '';
-    // Negotiation checks are observations only when a TLS handshake completed.
-    // A dial or handshake failure measured none of them; show that instead of
-    // reporting the zero values as measured negatives.
-    if (result.negotiation_measured !== true) {
-        const notMeasured = vlessSniLabel('vpn_diag_not_measured');
-        return [
-            'TLS 1.3 ' + notMeasured,
-            'X25519 ' + notMeasured,
-            'ALPN ' + notMeasured,
-        ].join(' · ');
-    }
-    const parts = [
-        'TLS 1.3 ' + (result.tls13 ? '✓' : '✗'),
-        'X25519 ' + (result.x25519 ? '✓' : (result.group_unobserved === true ? '—' : '✗')),
-        'ALPN ' + (result.alpn ? result.alpn : '—') + (result.alpn_h2 ? ' ✓' : ' ✗'),
-    ];
-    if (result.curve) parts.push('curve ' + result.curve);
-    return parts.join(' · ');
-}
-
-// Splits a localized template around one value placeholder. A measured
-// technical value is returned as an isolated left-to-right segment so its
-// digits and unit stay in reading order; a localized word stays plain prose
-// in the page direction.
-function vlessSniTemplateSegments(template, placeholder, value, isolate) {
-    const parts = String(template).split('{' + placeholder + '}');
-    if (parts.length < 2) return [String(template)];
-    const tail = parts.slice(1).join('{' + placeholder + '}');
-    const rendered = isolate ? { ltr: String(value) } : String(value);
-    return [parts[0], rendered, tail];
-}
-
-// Descriptive measurements the scan recorded for a candidate: the negotiated
-// post-quantum group and the certificate chain length. Absent evidence is not
-// rendered as a negative claim. The labels are localized prose, so only the
-// byte count is isolated left-to-right.
-function vlessSniEvidenceAttributeSegments(result) {
-    if (!result) return [];
-    const segments = [];
-    const appendSeparator = function() {
-        if (segments.length > 0) segments.push(' · ');
-    };
-    if (result.pq_capable === true) {
-        appendSeparator();
-        segments.push(vlessSniLabel('sni_scan_pq_capable'));
-    } else if (result.pq_capable === false) {
-        appendSeparator();
-        segments.push(vlessSniLabel('sni_scan_pq_not_capable'));
-    }
-    if (typeof result.cert_chain_bytes === 'number' && Number.isFinite(result.cert_chain_bytes) && result.cert_chain_bytes > 0) {
-        appendSeparator();
-        vlessSniTemplateSegments(vlessSniLabel('sni_scan_cert_chain'), 'bytes', result.cert_chain_bytes, true)
-            .forEach(function(segment) { segments.push(segment); });
-    }
-    return segments;
-}
-
-function vlessSniAppendText(parent, className, text, dir) {
-    const el = document.createElement('div');
-    el.className = className;
-    if (dir) el.setAttribute('dir', dir);
-    el.textContent = text;
-    parent.appendChild(el);
-    return el;
-}
-
-// Renders localized prose in the document direction, with each technical
-// value segment ({ ltr: '...' }) isolated left-to-right so numbers, units and
-// identifiers keep their reading order inside an RTL sentence.
-function vlessSniAppendProse(parent, className, segments) {
-    const el = document.createElement('div');
-    el.className = className;
-    segments.forEach(function(segment) {
-        if (segment === null || segment === undefined || segment === '') return;
-        if (typeof segment === 'object') {
-            const valueEl = document.createElement('span');
-            valueEl.setAttribute('dir', 'ltr');
-            valueEl.textContent = String(segment.ltr);
-            el.appendChild(valueEl);
-            return;
-        }
-        el.appendChild(document.createTextNode(String(segment)));
-    });
-    parent.appendChild(el);
-    return el;
-}
-
-// Localized prose stays in the document direction while the technical value
-// embedded in it is isolated left-to-right, so addresses, timestamps and
-// identifiers cannot reorder punctuation or neighbours in an RTL page.
-function vlessSniAppendIsolatedLiteral(parent, className, text, literal) {
-    const el = document.createElement('div');
-    el.className = className;
-    const source = String(text);
-    const value = String(literal || '');
-    const index = value === '' ? -1 : source.indexOf(value);
-    if (index === -1) {
-        el.textContent = source;
-    } else {
-        if (index > 0) el.appendChild(document.createTextNode(source.slice(0, index)));
-        const valueEl = document.createElement('span');
-        valueEl.setAttribute('dir', 'ltr');
-        valueEl.textContent = value;
-        el.appendChild(valueEl);
-        if (index + value.length < source.length) {
-            el.appendChild(document.createTextNode(source.slice(index + value.length)));
-        }
-    }
-    parent.appendChild(el);
-    return el;
-}
-
-// Per-address observations are native evidence; an observed 0 ms stays
-// distinct from a duration that was absent (never measured).
-function vlessSniDurationText(value) {
-    if (typeof value === 'number' && Number.isFinite(value)) {
-        return value + ' ' + vlessSniLabel('vpn_unit_ms');
-    }
-    return vlessSniLabel('vpn_diag_not_measured');
-}
-
-function vlessSniAddressLine(observation) {
-    const address = String((observation && observation.address) || '');
-    if (!address) return '';
-    const family = String((observation && observation.family) || '');
-    const status = String((observation && observation.status) || '');
-    const parts = [address + (family ? ' (' + family + ')' : '')];
-    if (status) parts.push(status);
-    parts.push('connect ' + vlessSniDurationText(observation.connect_ms));
-    parts.push('tls ' + vlessSniDurationText(observation.tls_ms));
-    if (typeof observation.reason === 'string' && observation.reason !== '') {
-        parts.push(observation.reason);
-    }
-    return parts.join(' · ');
-}
-
 function vlessSniResultRow(result, selectable) {
     const domain = String((result && result.domain) || '');
     const status = String((result && result.status) || '');
     const resultClass = vlessSniResultClass(result);
     const classMeta = VLESS_SNI_RESULT_CLASSES[resultClass];
-    const compatible = resultClass === 'compatible';
     const badgeClass = (resultClass === 'rejected'
         && Object.prototype.hasOwnProperty.call(VLESS_SNI_REJECTED_STATUS_BADGES, status))
         ? VLESS_SNI_REJECTED_STATUS_BADGES[status]
@@ -420,8 +251,6 @@ function vlessSniResultRow(result, selectable) {
     head.className = 'sni-scan-item-head';
     const name = document.createElement('strong');
     name.textContent = domain;
-    vlessSniDomainIdSeq += 1;
-    name.id = 'vlessSniCandidateDomain' + vlessSniDomainIdSeq;
     head.appendChild(name);
 
     const badge = document.createElement('span');
@@ -440,134 +269,10 @@ function vlessSniResultRow(result, selectable) {
         useBtn.addEventListener('click', function() { selectVlessSniCandidate(domain); });
         head.appendChild(useBtn);
     }
+    // The flat row carries the hostname, compatibility badge and explicit
+    // action only; the panel's single Details holds the summary lines.
     li.appendChild(head);
-
-    const evidence = document.createElement('div');
-    evidence.className = 'sni-candidate-details-body';
-    const observedDuration = (typeof result.median_ms === 'number' && Number.isFinite(result.median_ms))
-        ? result.median_ms
-        : ((typeof result.rtt_ms === 'number' && Number.isFinite(result.rtt_ms)) ? result.rtt_ms : null);
-    const durationMeasured = observedDuration !== null;
-    const duration = durationMeasured
-        ? observedDuration + ' ' + vlessSniLabel('vpn_unit_ms')
-        : vlessSniLabel('vpn_diag_not_measured');
-    // The duration/probe labels are localized prose: the line keeps the page
-    // direction and only the measured numbers, the unit and the country/ASN
-    // group are isolated left-to-right, so `value + unit` cannot split around
-    // its label.
-    const metaSegments = [
-        vlessSniLabel('vpn_diag_duration') + ': ',
-        durationMeasured ? { ltr: duration } : duration,
-        ' · ',
-    ];
-    // This row's own probe-attempt count; a row that was never probed says so
-    // rather than inheriting the report's maximum.
-    const probesMeasured = typeof result.sample_count === 'number' && Number.isFinite(result.sample_count);
-    const probes = probesMeasured ? String(result.sample_count) : vlessSniLabel('vpn_diag_not_measured');
-    vlessSniTemplateSegments(vlessSniLabel('sni_scan_probes_row'), 'count', probes, probesMeasured)
-        .forEach(function(segment) { metaSegments.push(segment); });
-    if (result.country || result.asn) {
-        metaSegments.push(' · ');
-        metaSegments.push({ ltr: [result.country || '', result.asn ? 'AS' + result.asn : ''].filter(Boolean).join(' · ') });
-    }
-    vlessSniAppendProse(evidence, 'sni-scan-item-meta', metaSegments);
-
-    // The negotiation line is pure technical evidence and keeps an LTR base.
-    const compat = vlessSniCompatDetails(result);
-    if (compat) {
-        vlessSniAppendText(evidence, 'sni-scan-item-meta', compat, 'ltr');
-    }
-    // The compatibility class is localized prose in the page direction.
-    const classText = vlessSniCompatibilityText(result);
-    if (classText) {
-        vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-class', classText);
-    }
-    const attributeSegments = vlessSniEvidenceAttributeSegments(result);
-    if (attributeSegments.length > 0) {
-        vlessSniAppendProse(evidence, 'sni-scan-item-meta sni-scan-attributes', attributeSegments);
-    }
-    const observations = (result && Array.isArray(result.addresses)) ? result.addresses : [];
-    observations.forEach(function(observation) {
-        const line = vlessSniAddressLine(observation);
-        if (!line) return;
-        const el = vlessSniAppendText(evidence, 'sni-scan-item-meta sni-scan-address', line, 'ltr');
-        el.dataset.address = String((observation && observation.address) || '');
-        el.dataset.status = String((observation && observation.status) || '');
-    });
-    // The server's reason: the rejection reason for a rejected candidate, the
-    // measurement failure for an inconclusive one, the geo filter's note for
-    // an accepted one.
-    const reason = (typeof result.reason === 'string') ? result.reason : '';
-    if (reason) {
-        vlessSniAppendText(evidence, 'sni-scan-item-reason', reason, 'ltr');
-    }
-    // Technical evidence stays available on demand: the compact row keeps the
-    // hostname, compatibility badge and explicit action only.
-    if (evidence.childNodes.length > 0) {
-        const detailsEl = document.createElement('details');
-        detailsEl.className = 'sni-candidate-details';
-        const summaryEl = document.createElement('summary');
-        summaryEl.className = 'sni-candidate-details-summary';
-        summaryEl.textContent = vlessSniLabel('sni_details_toggle');
-        summaryEl.setAttribute('aria-describedby', name.id);
-        detailsEl.appendChild(summaryEl);
-        detailsEl.appendChild(evidence);
-        li.appendChild(detailsEl);
-    }
     return li;
-}
-
-function vlessSniRenderMeta(metaEl, report) {
-    metaEl.textContent = '';
-    if (!report) return;
-    const results = vlessSniResults(report);
-    const origin = vlessSniOrigin(report);
-    const hasMeasurement = !report.outcome || results.some(result => result && result.negotiation_measured === true);
-    if (origin.key === 'deployment_host' && hasMeasurement) {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_tunnel'));
-    } else if (origin.key === 'legacy_tunnel' && hasMeasurement) {
-        // Legacy tunneled evidence performed its TLS measurement on the panel
-        // through the tunnel; it keeps the truthful panel-origin label.
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_panel'));
-    } else if (origin.key === 'panel') {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_panel'));
-    } else if (origin.key === 'unknown') {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_origin_unknown'));
-    }
-
-    const hasScannedAt = typeof report.scanned_at === 'string' && report.scanned_at !== '';
-    if (hasScannedAt || results.length > 0) {
-        const timeItem = document.createElement('div');
-        timeItem.className = 'sni-scan-meta-item';
-        timeItem.appendChild(document.createTextNode(vlessSniLabel('policy_client_field_evaluated') + ': '));
-        const timeEl = document.createElement('time');
-        timeEl.setAttribute('dir', 'ltr');
-        timeEl.textContent = vlessSniLabel('container_status_unknown');
-        if (hasScannedAt) {
-            timeEl.setAttribute('datetime', report.scanned_at);
-            const parsed = new Date(report.scanned_at);
-            if (Number.isFinite(parsed.getTime())) {
-                timeEl.textContent = parsed.toLocaleString();
-            }
-        }
-        timeItem.appendChild(timeEl);
-        metaEl.appendChild(timeItem);
-    }
-
-    if (report.server_ip) {
-        vlessSniAppendIsolatedLiteral(metaEl, 'sni-scan-meta-item',
-            vlessSniLabel('gigahost_status_address') + ': ' + report.server_ip, report.server_ip);
-    }
-    if (report.server_country || report.server_asn) {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('sni_scan_geo_note'));
-    }
-    if (typeof report.engine_profile === 'string' && report.engine_profile !== '') {
-        vlessSniAppendIsolatedLiteral(metaEl, 'sni-scan-meta-item',
-            vlessSniLabel('sni_scan_profile_label', { value: report.engine_profile }), report.engine_profile);
-    }
-    if (report.warning) {
-        vlessSniAppendText(metaEl, 'sni-scan-meta-item', vlessSniLabel('vpn_fwd_warning') + ': ' + report.warning);
-    }
 }
 
 function vlessSniRenderActions(actionsEl, state) {
@@ -609,7 +314,6 @@ function vlessSniRender(state, options) {
     const region = vlessSniEl('vlessScanRegion');
     if (!region) return;
     const statusEl = vlessSniEl('vlessScanStatus');
-    const metaEl = vlessSniEl('vlessScanMeta');
     const actionsEl = vlessSniEl('vlessScanActions');
     const resultsEl = vlessSniEl('vlessScanResults');
     const scanBtn = vlessSniEl('vlessScanRunBtn');
@@ -622,7 +326,6 @@ function vlessSniRender(state, options) {
         region.hidden = true;
         delete region.dataset.state;
         if (statusEl) statusEl.textContent = '';
-        if (metaEl) metaEl.textContent = '';
         if (actionsEl) actionsEl.textContent = '';
         if (resultsEl) resultsEl.textContent = '';
         return;
@@ -635,7 +338,6 @@ function vlessSniRender(state, options) {
 
     const report = opts.report || null;
     if (statusEl) statusEl.textContent = vlessSniStatusMessage(state, report, opts.detail, opts.announcement);
-    if (metaEl) vlessSniRenderMeta(metaEl, report);
     if (actionsEl) vlessSniRenderActions(actionsEl, state);
     if (resultsEl) {
         resultsEl.textContent = '';
@@ -668,8 +370,8 @@ function vlessSniStatusMessage(state, report, detail, announcement) {
 }
 
 // Update the existing rows and buttons without replacing them: selection must
-// not close an expanded Details control or move focus away from the clicked
-// target. Returns false when no result row is mounted to update.
+// not close the panel's expanded Details control or move focus away from the
+// clicked target. Returns false when no result row is mounted to update.
 function vlessSniUpdateRowSelection() {
     const resultsEl = vlessSniEl('vlessScanResults');
     if (!resultsEl) return false;
@@ -711,8 +413,8 @@ function selectVlessSniCandidate(domain) {
     vlessSniSelected = domain;
     vlessSniTargetChosen = domain;
     const announcement = vlessSniLabel('sni_scan_selected_announcement', { domain: domain });
-    // Prefer updating the rendered rows in place so an open candidate/panel
-    // Details control stays open and the clicked button keeps focus.
+    // Prefer updating the rendered rows in place so the panel's open Details
+    // control stays open and the clicked button keeps focus.
     if (freshState === vlessSniState && vlessSniUpdateRowSelection()) {
         vlessSniSetStatus(freshState, vlessSniReport, '', announcement);
         return true;

@@ -107,10 +107,11 @@ func TestVlessSniInstallRefusesUntouchedPrefill(t *testing.T) {
 `, "VLESS_SNI_INSTALL_GATE_PASS")
 }
 
-// TestVlessSniScanDialogProbeCountsArePerRow proves each row shows its own
-// probe-attempt count (or explicit unavailable) and that the report meta never
-// presents an aggregate count as if it were per-candidate.
-func TestVlessSniScanDialogProbeCountsArePerRow(t *testing.T) {
+// TestVlessSniScanDialogRowsCarryOnlyBadgeAndAction proves the result rows stay
+// a flat hostname + badge + explicit action list: the per-candidate evidence
+// lines (probe counts, timings, negotiation checks) are no longer rendered, and
+// a pre-probe destination refusal still cannot be selected.
+func TestVlessSniScanDialogRowsCarryOnlyBadgeAndAction(t *testing.T) {
 	runVlessSniScript(t, `
 (async () => {
     resetScan();
@@ -130,24 +131,26 @@ func TestVlessSniScanDialogProbeCountsArePerRow(t *testing.T) {
     await w.scanRealitySNI();
 
     assert.strictEqual(region.dataset.state, 'partial', 'the fixture is the partial state');
-    assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
-        'the report meta must not present a probe-attempt aggregate as a per-candidate count');
-    assert.strictEqual(metaEl.textContent.indexOf('Samples:'), -1,
-        'a report-level maximum must not be presented as a per-candidate sample count');
+    assert.strictEqual(d.body.textContent.indexOf('Probe attempts'), -1,
+        'no probe-attempt evidence line is rendered anywhere in the dialog');
+    assert.strictEqual(d.body.textContent.indexOf('Samples:'), -1,
+        'no sample count is rendered anywhere in the dialog');
 
     const retried = rowFor('retried.example.net');
     const single = rowFor('single.example.net');
     const geo = rowFor('destination-rejected.example.net');
-    assert(retried.textContent.indexOf('Probe attempts: 2') !== -1,
-        'a retried candidate must show its own two probe attempts');
-    assert.strictEqual(retried.textContent.indexOf('Probe attempts: 1'), -1,
-        'a retried candidate must not show another row count');
-    assert(single.textContent.indexOf('Probe attempts: 1') !== -1,
-        'a single-attempt candidate must show its own one probe attempt');
-    assert.strictEqual(single.textContent.indexOf('Probe attempts: 2'), -1,
-        'a single-attempt row must not inherit the report maximum');
-    assert(geo.textContent.indexOf('Probe attempts: Not measured') !== -1,
-        'a never-probed candidate must show an explicit unavailable count instead of a sibling count');
+    assert(retried && single && geo, 'every candidate is listed');
+    for (const row of [retried, single, geo]) {
+        assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
+        assert.strictEqual(row.querySelectorAll('.sni-scan-item-meta').length, 0, 'no evidence line is rendered');
+        assert.strictEqual(row.textContent.indexOf('Probe attempts'), -1);
+    }
+    assert.strictEqual(retried.dataset.resultClass, 'compatible');
+    assert.strictEqual(single.dataset.resultClass, 'compatible');
+    assert.strictEqual(geo.dataset.resultClass, 'rejected', 'a destination refusal stays a conclusive rejection');
+    assert.strictEqual(geo.querySelector('.badge').textContent, 'Rejected');
+    assert.strictEqual(geo.querySelector('button[data-sni-select]'), null, 'a rejected candidate offers no selection');
+    assert.strictEqual(useButtons().length, 2, 'only the compatible candidates offer selection');
 
     console.log('VLESS_SNI_PROBE_COUNTS_PASS');
     process.exit(0);
@@ -269,22 +272,20 @@ func TestVlessSniScanEvidenceWirePresenceToRenderer(t *testing.T) {
         'the summary must count the failed candidate as inconclusive: ' + statusEl.textContent);
     const row = rowFor('example.com');
     assert(row, 'the failed candidate must be listed');
-    assert(row.textContent.indexOf('tcp dial failed') !== -1, 'the failure reason must stay visible');
     assert.strictEqual(row.dataset.resultClass, 'inconclusive', 'a failed connect candidate is inconclusive');
     assert.strictEqual(row.querySelector('.badge').textContent, 'Inconclusive',
         'a failed candidate carries the inconclusive badge, not a rejection badge');
     assert.strictEqual(row.textContent.indexOf('Rejected'), -1,
         'a failed candidate must not be labelled rejected');
-    assert(row.textContent.indexOf('TLS 1.3 Not measured') !== -1, 'an unperformed TLS 1.3 check must say Not measured');
-    assert(row.textContent.indexOf('X25519 Not measured') !== -1, 'an unperformed X25519 check must say Not measured');
-    assert(row.textContent.indexOf('ALPN Not measured') !== -1, 'an unperformed ALPN check must say Not measured');
-    assert.strictEqual(row.textContent.indexOf('TLS 1.3 ✗'), -1, 'a connect failure must not claim measured TLS 1.3 failure');
-    assert.strictEqual(row.textContent.indexOf('X25519 ✗'), -1, 'a connect failure must not claim measured X25519 failure');
-    assert.strictEqual(row.textContent.indexOf('ALPN — ✗'), -1, 'a connect failure must not claim measured ALPN failure');
-    assert(row.textContent.indexOf('Duration: Not measured') !== -1, 'no handshake duration was measured');
-    assert(row.textContent.indexOf('Probe attempts: 3') !== -1, 'the attempt that ran is counted for the bounded observations');
-    assert.strictEqual(metaEl.textContent.indexOf('Probe attempts'), -1,
-        'the report meta must not present a probe-attempt aggregate as a per-candidate count');
+    // The negotiation checks were not performed, and no evidence line claims a
+    // measured TLS/X25519/ALPN negative either: the row carries its badge only.
+    assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
+    for (const removed of ['TLS 1.3', 'X25519', 'ALPN', 'Duration', 'Probe attempts', 'tcp dial failed']) {
+        assert.strictEqual(row.textContent.indexOf(removed), -1,
+            'the row must not render the removed evidence ' + JSON.stringify(removed));
+    }
+    assert.strictEqual(d.body.textContent.indexOf('Probe attempts'), -1,
+        'the dialog renders no probe-attempt aggregate either');
     assert.strictEqual(useButtons().length, 0, 'an inconclusive candidate offers no selection');
 
     console.log('VLESS_SNI_WIRE_PRESENCE_PASS');
@@ -340,21 +341,12 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
         'an inconclusive retry carries the inconclusive badge');
     assert.strictEqual(row.textContent.indexOf('Rejected'), -1,
         'an inconclusive retry must not be labelled rejected');
-    assert(row.textContent.indexOf('TLS 1.3 ✓') !== -1, 'a completed TLS 1.3 handshake is shown as observed true');
-    assert(row.textContent.indexOf('X25519 ✗') !== -1, 'an unconfirmed X25519 negotiation is shown as observed false');
-    assert(row.textContent.indexOf('ALPN h2 ✓') !== -1, 'the observed ALPN stays visible');
-    assert.strictEqual(row.textContent.indexOf('TLS 1.3 Not measured'), -1,
-        'observed TLS 1.3 must not be rendered as Not measured');
-    assert.strictEqual(row.textContent.indexOf('X25519 Not measured'), -1,
-        'observed X25519 must not be rendered as Not measured');
-    assert.strictEqual(row.textContent.indexOf('ALPN Not measured'), -1,
-        'observed ALPN must not be rendered as Not measured');
-    assert(/Duration: \d+ ms/.test(row.textContent), 'a completed handshake carries a numeric duration, including 0 ms');
-    assert(row.textContent.indexOf('Probe attempts: 6') !== -1, 'the retry attempts are counted truthfully across the bounded observations');
-    assert(row.textContent.indexOf('X25519 retry inconclusive') !== -1,
-        'the row keeps the safe inconclusive retry reason');
-    assert.strictEqual(row.textContent.indexOf('without X25519 support'), -1,
-        'a generic peer alert must not be shown as missing X25519 support');
+    assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
+    for (const removed of ['TLS 1.3', 'X25519', 'ALPN', 'Duration', 'Probe attempts',
+                           'X25519 retry inconclusive', 'without X25519 support']) {
+        assert.strictEqual(row.textContent.indexOf(removed), -1,
+            'the row must not render the removed evidence ' + JSON.stringify(removed));
+    }
     assert.strictEqual(useButtons().length, 0, 'an inconclusive scan row offers no selection');
 
     console.log('VLESS_SNI_OBSERVED_FALSE_PASS');
@@ -400,13 +392,11 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     assert.strictEqual(row.dataset.resultClass, 'rejected', 'a measured ALPN rejection is rejected');
     assert.strictEqual(row.querySelector('.badge').textContent, 'Rejected',
         'a measured ALPN rejection carries the rejected badge');
-    assert(row.textContent.indexOf('X25519 ✓') !== -1, 'the completed X25519 handshake is shown as observed true');
-    assert(row.textContent.indexOf('ALPN http/1.1 ✗') !== -1, 'the measured ALPN rejection stays visible');
-    assert(row.textContent.indexOf('negotiated ALPN "http/1.1" instead of h2') !== -1,
-        'the row reason is the measured ALPN rejection');
-    assert.strictEqual(row.textContent.indexOf('without X25519 support'), -1,
-        'a measured ALPN rejection must not be shown as missing X25519 support');
-    assert(row.textContent.indexOf('Probe attempts: 3') !== -1, 'the X25519 handshake attempts are counted truthfully across the bounded observations');
+    assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
+    for (const removed of ['X25519', 'ALPN', 'negotiated ALPN', 'without X25519 support', 'Probe attempts', 'Duration']) {
+        assert.strictEqual(row.textContent.indexOf(removed), -1,
+            'the row must not render the removed evidence ' + JSON.stringify(removed));
+    }
     assert.strictEqual(useButtons().length, 0, 'a measured rejection row offers no selection');
 
     console.log('VLESS_SNI_ALPN_RETRY_PASS');
@@ -453,12 +443,13 @@ func TestVlessSniScanEvidenceObservedFalseAndZeroDurationToRenderer(t *testing.T
     const row = rowFor('zero.example.net');
     assert(row, 'the zero-duration candidate must be listed');
     assert.strictEqual(row.dataset.resultClass, 'compatible', 'the zero-duration candidate is compatible');
-    assert(row.textContent.indexOf('Duration: 0 ms') !== -1, 'an observed duration rounded to zero renders as 0 ms');
-    assert.strictEqual(row.textContent.indexOf('Duration: Not measured'), -1,
-        'an observed zero duration must not be rendered as not measured');
-    assert(row.textContent.indexOf('TLS 1.3 ✓') !== -1, 'the handshake checks are observed');
-    assert(row.textContent.indexOf('X25519 ✓') !== -1, 'the observed X25519 is shown');
-    assert(row.textContent.indexOf('ALPN h2 ✓') !== -1, 'the observed ALPN is shown');
+    assert.strictEqual(row.querySelector('.badge').textContent, 'Compatible');
+    assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
+    for (const removed of ['Duration', 'TLS 1.3', 'X25519', 'ALPN']) {
+        assert.strictEqual(row.textContent.indexOf(removed), -1,
+            'the row must not render the removed evidence ' + JSON.stringify(removed));
+    }
+    assert.strictEqual(useButtons().length, 1, 'the compatible candidate remains selectable');
 
     console.log('VLESS_SNI_ZERO_DURATION_PASS');
     process.exit(0);

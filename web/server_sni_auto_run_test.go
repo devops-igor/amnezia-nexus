@@ -49,38 +49,35 @@ func TestSNIAutoRunOneClickFindsRecommendationAndSelectsExplicitly(t *testing.T)
   assert.strictEqual(fetchCalls[1].method, 'POST', 'the second request checks one batch');
   assert.strictEqual(fetchCalls[1].url, '/api/servers/42/reality/auto-scan', 'the batch posts to the shipped server id');
 
-  // Country and snapshot provenance stay visible, including stale freshness.
+  // Country and snapshot freshness stay visible; the removed reference notice
+  // and provenance URL are not rendered on this panel.
   assert.strictEqual($('vlessSniCountryValue').textContent, 'ru');
   assert.strictEqual($('vlessSniCountryUnknown').hidden, true);
-  assert.strictEqual($('vlessSniReferenceNotice').hidden, false);
+  assert.strictEqual($('vlessSniReferenceNotice'), null, 'the reference notice is no longer part of the panel');
   assert.strictEqual($('vlessSniSnapshotMonth').textContent, '202611');
   assert.strictEqual($('vlessSniSnapshotFreshness').dataset.freshness, 'stale');
   assert.strictEqual($('vlessSniStaleNotice').hidden, false, 'a stale snapshot says so');
-  assert($('vlessSniSnapshotSource').textContent.indexOf('202611.csv.gz') !== -1, 'provenance source stays visible');
+  assert.strictEqual($('vlessSniSnapshotSource'), null, 'the provenance URL stays on the catalog page');
   assert.strictEqual($('vlessSniAttribution').textContent, 'Chrome UX Report');
 
-  // Per-batch failure reasons are reported on the batch row and in the summary.
-  const failure = $('vlessSniBatchLog').querySelector('li.sni-auto-failure[data-domain="cdn.example"]');
-  assert(failure, 'the CDN failure row is rendered');
-  assert.strictEqual(failure.dataset.reason, 'cdn');
-  assert.strictEqual(failure.querySelector('.badge').textContent, tr('sni_auto_reason_cdn'));
-  assert.strictEqual($('vlessSniFailureSummary').textContent,
-    tr('sni_auto_checked_counts', { checked: 2, reasons: tr('sni_auto_reason_cdn') + ': 1' }));
+  // A found run carries no failure breakdown and no per-batch log: the
+  // cumulative reasons are reported only when a run is exhausted.
+  assert.strictEqual($('vlessSniBatchLog'), null, 'no per-batch log is built');
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true, 'a found run shows no failure breakdown');
+  assert.strictEqual($('vlessSniFailureSummary').textContent, '');
   assert.strictEqual($('vlessSniPanelStatus').textContent, tr('sni_auto_found', { count: 1, checked: 2 }));
 
   // Only the recommended candidate is rendered for selection, with the
-  // existing evidence row and explicit "Use this target" control.
+  // existing explicit "Use this target" control on a flat row.
   const rows = $('vlessScanResults').querySelectorAll('li.sni-scan-item');
   assert.strictEqual(rows.length, 1, 'only recommended candidates are offered for selection');
   const row = rows[0];
   assert.strictEqual(row.dataset.domain, 'ok.example');
   assert.strictEqual(row.dataset.recommended, 'true');
   assert.strictEqual(row.querySelector('.sni-scan-recommended'), null, 'the compact row suppresses the redundant recommended badge');
-  const rowDetails = row.querySelector('details.sni-candidate-details');
-  assert(rowDetails, 'candidate evidence is mounted in a Details disclosure');
-  assert.strictEqual(rowDetails.hasAttribute('open'), false, 'candidate Details starts closed');
-  assert.strictEqual(row.querySelector('.sni-candidate-details-summary').textContent, tr('sni_details_toggle'));
-  assert(rowDetails.textContent.indexOf(tr('vpn_diag_duration')) !== -1, 'candidate evidence stays inside the closed Details');
+  assert.strictEqual(row.querySelector('details.sni-candidate-details'), null, 'no per-candidate Details is rendered');
+  assert.strictEqual(row.children.length, 1, 'the flat row holds only its head line');
+  assert.strictEqual(row.textContent.indexOf(tr('vpn_diag_duration')), -1, 'candidate evidence is no longer displayed');
   const useBtn = row.querySelector('button[data-sni-select]');
   assert(useBtn && useBtn.textContent === tr('sni_scan_use_button'), 'the recommended row offers Use this target');
 
@@ -143,24 +140,13 @@ func TestSNIAutoRunLoopsBatchesWithoutRepeatsAndReportsReasons(t *testing.T) {
   assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-scan-item').length, 1, 'only the recommended row is selectable');
   assert.strictEqual($('vlessScanResults').querySelector('li.sni-scan-item').dataset.domain, 'good.example');
 
-  const batches = $('vlessSniBatchLog').querySelectorAll('li.sni-auto-batch');
-  assert.strictEqual(batches.length, 2, 'both checked batches are logged');
-  assert.strictEqual(batches[0].dataset.batch, '1');
-  assert.strictEqual(batches[1].dataset.batch, '2');
-  assert.strictEqual(batches[0].querySelectorAll('li.sni-auto-failure').length, 2);
-  assert.strictEqual(batches[1].querySelectorAll('li.sni-auto-failure').length, 1);
-  const reasonLabels = Array.prototype.map.call(
-    $('vlessSniBatchLog').querySelectorAll('li.sni-auto-failure .badge'),
-    function(node) { return node.textContent; }
-  );
-  assert.deepStrictEqual(reasonLabels, [
-    tr('sni_auto_reason_cdn'), tr('sni_auto_reason_unreachable'), tr('sni_auto_reason_incompatible')
-  ], 'per-candidate failure reasons are reported with their labels');
-  const summary = $('vlessSniFailureSummary').textContent;
-  assert(summary.indexOf(tr('sni_auto_reason_cdn') + ': 1') !== -1, 'summary counts the CDN failure');
-  assert(summary.indexOf(tr('sni_auto_reason_unreachable') + ': 1') !== -1, 'summary counts the unreachable failure');
-  assert(summary.indexOf(tr('sni_auto_reason_incompatible') + ': 1') !== -1, 'summary counts the incompatible failure');
-  assert(summary.indexOf('4') !== -1, 'summary reports the checked candidate count');
+  // Neither the checked batches nor their failures are built as DOM during a
+  // found run; only the recommended target is listed.
+  assert.strictEqual($('vlessSniBatchLog'), null, 'no per-batch log exists');
+  assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-auto-batch').length, 0, 'no batch group is rendered');
+  assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-auto-failure').length, 0, 'no failure row is rendered');
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true, 'a found run shows no failure breakdown');
+  assert.strictEqual($('vlessSniFailureSummary').textContent, '');
   assert.strictEqual($('vlessSniPanelStatus').textContent, tr('sni_auto_found', { count: 1, checked: 4 }));
   assert.strictEqual($('vlessSniError').hidden, true, 'a successful run shows no error');
   console.log('AUTO_SNI_LOOP_PASS');
@@ -194,13 +180,22 @@ func TestSNIAutoRunExhaustionShowsSummaryAndRetriesFresh(t *testing.T) {
           [], { attempted: hosts.slice().sort(), remaining: 5 }));
       }
       assert.deepStrictEqual(entry.body, { run_id: 'run-1' }, 'the second batch names the server-issued run without sending attempted history');
-      return jsonResponse(200, batchWith(['f11.example','f12.example','f13.example','f14.example','f15.example'],
-        ['f11.example','f12.example','f13.example','f14.example','f15.example'].map(function(h) {
-          return failedResult(h, 'dns_failed', { reason: 'DNS resolution failed' });
-        }),
-        ['f11.example','f12.example','f13.example','f14.example','f15.example'].map(function(h) {
-          return { hostname: h, reason: 'dns', detail: 'DNS resolution failed' };
-        }),
+      const secondHosts = ['f11.example','f12.example','f13.example','f14.example','f15.example'];
+      return jsonResponse(200, batchWith(secondHosts,
+        [
+          failedResult('f11.example', 'dns_failed', { reason: 'DNS resolution failed' }),
+          failedResult('f12.example', 'dns_failed', { reason: 'DNS resolution failed' }),
+          failedResult('f13.example', 'dns_failed', { reason: 'DNS resolution failed' }),
+          failedResult('f14.example', 'dns_failed', { reason: 'DNS resolution failed' }),
+          failedResult('f15.example', 'tls_failed', { compatibility: 'transport_failure', reason: 'tcp dial failed' })
+        ],
+        [
+          { hostname: 'f11.example', reason: 'dns', detail: 'DNS resolution failed' },
+          { hostname: 'f12.example', reason: 'dns', detail: 'DNS resolution failed' },
+          { hostname: 'f13.example', reason: 'dns', detail: 'DNS resolution failed' },
+          { hostname: 'f14.example', reason: 'dns', detail: 'DNS resolution failed' },
+          { hostname: 'f15.example', reason: 'unreachable', detail: 'tcp dial failed' }
+        ],
         [], { attempted: ['f1.example','f10.example','f11.example','f12.example','f13.example','f14.example','f15.example','f2.example','f3.example','f4.example','f5.example','f6.example','f7.example','f8.example','f9.example'], exhausted: true, remaining: 0 }));
     }
     throw new Error('unexpected request ' + entry.method + ' ' + entry.url);
@@ -216,9 +211,19 @@ func TestSNIAutoRunExhaustionShowsSummaryAndRetriesFresh(t *testing.T) {
   assert.strictEqual($('vlessSniActions').hidden, false, 'exhaustion reveals the Retry action row');
   assert.strictEqual($('vlessSniScanBlock').hidden, true, 'no recommended block is shown when nothing was found');
   assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-scan-item').length, 0, 'exhaustion offers no selectable target');
-  assert.strictEqual($('vlessSniBatchLog').querySelectorAll('li.sni-auto-batch').length, 2);
-  assert.strictEqual($('vlessSniBatchLog').querySelectorAll('li.sni-auto-failure').length, 15);
-  assert($('vlessSniFailureSummary').textContent.indexOf(tr('sni_auto_reason_dns') + ': 15') !== -1, 'the failure summary totals every reason');
+  assert.strictEqual($('vlessSniBatchLog'), null, 'exhaustion builds no per-batch log');
+  const exhaustedDetails = $('vlessSniDetails');
+  assert.strictEqual(exhaustedDetails.hidden, false, 'exhaustion exposes the single Details disclosure');
+  assert.strictEqual(exhaustedDetails.open, false, 'the Details disclosure ends closed on settle');
+  const failureSummary = $('vlessSniFailureSummary');
+  assert.strictEqual(failureSummary.hidden, false, 'the failure breakdown is shown inside Details');
+  assert.strictEqual(failureSummary.textContent, tr('sni_auto_checked_counts', {
+    checked: 15,
+    reasons: tr('sni_auto_reason_dns') + ': 14 · ' + tr('sni_auto_reason_unreachable') + ': 1'
+  }), 'the breakdown totals every reason once across all batches in the fixed vocabulary order');
+  assert.strictEqual(exhaustedDetails.contains(failureSummary), true, 'the breakdown sits inside Details');
+  assert.strictEqual(exhaustedDetails.querySelectorAll('li').length, 0, 'no individual failure row is rendered');
+  assert.strictEqual(exhaustedDetails.textContent.indexOf('tcp dial failed'), -1, 'raw failure details are not rendered');
   assert.strictEqual($('installVlessSni').value, 'gateway.icloud.com', 'an exhausted run never writes the SNI input');
 
   // Retry starts a new automatic run with a fresh random draw.
@@ -395,7 +400,10 @@ func TestSNIAutoRunPreservesManualTargetAndResetsOnModalOpen(t *testing.T) {
   assert.strictEqual(panel.hidden, true, 'reopening the modal resets the panel');
   assert.strictEqual(opener.getAttribute('aria-expanded'), 'false');
   assert.strictEqual($('vlessSniPanelStatus').textContent, '');
-  assert.strictEqual($('vlessSniBatchLog').children.length, 0);
+  assert.strictEqual($('vlessSniFailureSummary').textContent, '', 'the failure breakdown is cleared on modal open');
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true);
+  assert.strictEqual($('vlessSniAttribution').textContent, '', 'the attribution is cleared on modal open');
+  assert.strictEqual($('vlessSniDetails').hidden, true, 'the empty Details is hidden after reset');
   assert.strictEqual($('vlessSniError').hidden, true);
   assert.strictEqual($('vlessScanRegion').hidden, true, 'the evidence region is reset on modal open');
   assert.strictEqual(w.vlessSniTargetConfirmed(), false, 'a report-derived choice is retired with its report');
@@ -453,8 +461,8 @@ func TestSNIAutoRunContinuesAfterCDNOnlyBatch(t *testing.T) {
   assert.strictEqual(autoCalls, 2, 'a CDN-only batch continues to the next batch');
   assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-scan-item').length, 1, 'only the later direct candidate is selectable');
   assert.strictEqual($('vlessScanResults').querySelector('li.sni-scan-item').dataset.domain, 'good.example');
-  assert.strictEqual($('vlessSniBatchLog').querySelectorAll('li.sni-auto-batch').length, 2);
-  assert.strictEqual($('vlessSniBatchLog').querySelectorAll('li.sni-auto-failure').length, 2);
+  assert.strictEqual($('vlessSniBatchLog'), null, 'no per-batch log is built for the CDN-only batch');
+  assert.strictEqual($('vlessSniFailureSummary').hidden, true, 'the found run carries no failure breakdown');
   assert.strictEqual($('vlessSniPanelStatus').textContent, tr('sni_auto_found', { count: 1, checked: 3 }));
   console.log('AUTO_SNI_CDN_CONTINUE_PASS');
   process.exit(0);
@@ -497,7 +505,8 @@ func TestSNIAutoRunPreCandidateBlockedUnavailablePath(t *testing.T) {
       reason + ': the unavailable path shows the actionable reason');
     assert.strictEqual($('vlessSniActions').hidden, false, reason + ': Retry is offered coherently');
     assert.strictEqual($('vlessSniScanBlock').hidden, true, reason + ': no recommendation block is shown');
-    assert.strictEqual($('vlessSniBatchLog').children.length, 0, reason + ': no unmeasured batch is logged');
+    assert.strictEqual($('vlessSniFailureSummary').hidden, true, reason + ': no failure breakdown is built');
+    assert.strictEqual($('vlessSniFailureSummary').textContent, '');
     assert.strictEqual($('vlessScanResults').querySelectorAll('li.sni-scan-item').length, 0, reason + ': no selectable result');
     assert.strictEqual($('installVlessSni').value, 'gateway.icloud.com', reason + ': the SNI input is unchanged');
   }
