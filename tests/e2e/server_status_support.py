@@ -12,9 +12,11 @@ ever formatted into an exception or assertion message.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlencode
 
@@ -34,6 +36,9 @@ TELEMT_CLI = protocol_fixtures.TELEMT_CLI_PATH
 
 CHECK_TIMEOUT_MS = 120_000
 TOGGLE_TIMEOUT_MS = 120_000
+TOAST_DEBOUNCE_TIMEOUT_MS = 5_000
+UI_JS_PATH = Path(__file__).resolve().parents[2] / "web" / "static" / "js" / "ui.js"
+_TOAST_DEBOUNCE_RE = re.compile(r"now\s*-\s*recentToasts\.get\(debounceKey\)\s*<\s*(\d+)")
 
 _HOST_PROBE_TAG = "e2e-host-probe"
 _HOST_PROBE_RESULTS = {
@@ -211,6 +216,69 @@ def api_check(page: Any, base_url: str, csrf_token: str, server_id: int) -> Dict
     if not isinstance(body, dict):
         raise AssertionError(message)
     return body
+
+
+def toast_debounce_window_ms(source: Optional[str] = None) -> int:
+    """Return the identical-toast debounce window declared by the shipped UI.
+
+    ``UI.toast`` suppresses repeated identical type+message toasts from closure
+    state, so the suite reads that window from the asset itself instead of
+    carrying a second copy of the constant.
+    """
+    text = UI_JS_PATH.read_text(encoding="utf-8") if source is None else source
+    match = _TOAST_DEBOUNCE_RE.search(text)
+    if match is None:
+        raise AssertionError("ui.js no longer declares the identical-toast debounce window")
+    window_ms = int(match.group(1))
+    if window_ms <= 0:
+        raise AssertionError("ui.js declares a non-positive identical-toast debounce window")
+    return window_ms
+
+
+def toast_debounce_remaining_ms(
+    last_toast_at_ms: Optional[int], now_ms: int, window_ms: int
+) -> int:
+    """Return how long until an identical toast passes the shipped debounce.
+
+    The caller records a boundary at or after the last toast emission (the UI
+    emits its completion toast before re-enabling the check button), so the
+    remaining time computed from that boundary never admits a suppressed one.
+    """
+    if last_toast_at_ms is None:
+        return 0
+    return max(0, last_toast_at_ms + window_ms - now_ms)
+
+
+def mark_check_toast_boundary(page: Any) -> None:
+    """Record when the just-finished check's toast had already been emitted."""
+    page.evaluate("() => { window.__e2eLastCheckToastAt = Date.now(); }")
+
+
+def await_toast_debounce(page: Any) -> None:
+    """Wait until the next identical toast is outside the shipped UI debounce."""
+    window_ms = toast_debounce_window_ms()
+    state = page.evaluate(
+        "() => ({ at: typeof window.__e2eLastCheckToastAt === 'number'"
+        " ? window.__e2eLastCheckToastAt : null, now: Date.now() })"
+    )
+    if not isinstance(state, dict):
+        raise AssertionError("page returned no toast debounce state")
+    now_ms = state.get("now")
+    at_ms = state.get("at")
+    if not isinstance(now_ms, (int, float)):
+        raise AssertionError("page returned no clock for the toast debounce")
+    if at_ms is not None and not isinstance(at_ms, (int, float)):
+        raise AssertionError("page returned a non-numeric toast debounce boundary")
+    last_at = None if at_ms is None else int(at_ms)
+    now = int(now_ms)
+    remaining = toast_debounce_remaining_ms(last_at, now, window_ms)
+    if remaining <= 0:
+        return
+    page.wait_for_function(
+        "deadline => Date.now() >= deadline",
+        arg=now + remaining,
+        timeout=remaining + TOAST_DEBOUNCE_TIMEOUT_MS,
+    )
 
 
 def awg_connections_from_response(response: Any) -> List[Dict[str, Any]]:

@@ -867,3 +867,82 @@ def test_card_c_report_privacy_policy_is_wired_to_the_suite() -> None:
     assert create_at < confirm_at < add_at
     root_conftest = (ROOT / "conftest.py").read_text(encoding="utf-8")
     assert "tests.e2e.server_status_report_privacy" in root_conftest
+
+
+# ── Check toast debounce boundary ─────────────────────────────────────
+
+
+class _DebouncePage:
+    """Minimal page double for the toast-debounce wait helper."""
+
+    def __init__(self, state: Any) -> None:
+        self.state = state
+        self.waits: List[Dict[str, Any]] = []
+
+    def evaluate(self, expression: str) -> Any:
+        return self.state
+
+    def wait_for_function(self, expression: str, arg: Any = None, timeout: Any = None) -> None:
+        self.waits.append({"expression": expression, "arg": arg, "timeout": timeout})
+
+
+def test_card_c_toast_debounce_window_comes_from_the_shipped_ui_asset() -> None:
+    window_ms = support.toast_debounce_window_ms()
+    assert window_ms > 0
+    synthetic = "(now - recentToasts.get(debounceKey) < 275)"
+    assert support.toast_debounce_window_ms(synthetic) == 275
+    with pytest.raises(AssertionError, match="no longer declares"):
+        support.toast_debounce_window_ms("function toast() {}")
+    with pytest.raises(AssertionError, match="non-positive"):
+        support.toast_debounce_window_ms("(now - recentToasts.get(debounceKey) < 0)")
+
+
+def test_card_c_toast_debounce_remaining_matches_the_suppression_boundary() -> None:
+    assert support.toast_debounce_remaining_ms(None, 5_000, 600) == 0
+    assert support.toast_debounce_remaining_ms(1_000, 1_000, 600) == 600
+    assert support.toast_debounce_remaining_ms(1_000, 1_599, 600) == 1
+    assert support.toast_debounce_remaining_ms(1_000, 1_600, 600) == 0
+    assert support.toast_debounce_remaining_ms(1_000, 2_000, 600) == 0
+
+
+def test_card_c_await_toast_debounce_waits_for_the_recorded_boundary() -> None:
+    window_ms = support.toast_debounce_window_ms()
+    page = _DebouncePage({"at": 1_000, "now": 1_100})
+    support.await_toast_debounce(page)
+    assert len(page.waits) == 1
+    assert page.waits[0]["arg"] == 1_000 + window_ms
+    timeout = page.waits[0]["timeout"]
+    assert isinstance(timeout, (int, float))
+    assert timeout >= window_ms - 100
+
+    settled = _DebouncePage({"at": 1_000, "now": 1_000 + window_ms})
+    support.await_toast_debounce(settled)
+    assert settled.waits == []
+
+    fresh_document = _DebouncePage({"at": None, "now": 1_000})
+    support.await_toast_debounce(fresh_document)
+    assert fresh_document.waits == []
+
+
+@pytest.mark.parametrize(
+    "state, message",
+    (
+        pytest.param([], "no toast debounce state", id="missing-state"),
+        pytest.param({"at": "recent", "now": 1_000}, "non-numeric", id="bad-boundary"),
+        pytest.param({"at": 1_000, "now": None}, "no clock", id="bad-clock"),
+    ),
+)
+def test_card_c_await_toast_debounce_refuses_unusable_page_state(state: Any, message: str) -> None:
+    with pytest.raises(AssertionError, match=message):
+        support.await_toast_debounce(_DebouncePage(state))
+
+
+def test_card_c_check_click_path_waits_out_the_toast_debounce() -> None:
+    source = (ROOT / "tests/e2e/test_server_status_process.py").read_text(encoding="utf-8")
+    click = source[source.index("def _click_check(") : source.index("def _assert_check_toast(")]
+    clear_at = click.index("_clear_toasts(page)")
+    wait_at = click.index("support.await_toast_debounce(page)")
+    click_at = click.index('page.click("#checkBtn")')
+    assert clear_at < wait_at < click_at
+    idle = source[source.index("def _wait_check_idle(") : source.index("def _clear_toasts(")]
+    assert "support.mark_check_toast_boundary(page)" in idle

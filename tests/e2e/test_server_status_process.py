@@ -103,11 +103,17 @@ def _toggle_match(server_id: int) -> Callable[[Response], bool]:
 
 
 def _wait_check_idle(page: Page) -> None:
-    """Wait until the page's check button is clickable again."""
+    """Wait until the page's check button is clickable again.
+
+    The handler emits the check completion toast before it re-enables the
+    button in its ``finally`` block, so this observation also bounds when that
+    toast was last emitted.
+    """
     page.wait_for_function(
         "() => { const b = document.getElementById('checkBtn'); return b && !b.disabled; }",
         timeout=CHECK_TIMEOUT_MS,
     )
+    support.mark_check_toast_boundary(page)
 
 
 def _clear_toasts(page: Page) -> None:
@@ -124,8 +130,16 @@ def _open_server(page: Page, base_url: str, server_id: int) -> None:
 
 
 def _click_check(page: Page, server_id: int) -> Dict[str, Any]:
-    """Click Check, wait for the response and return its body."""
+    """Click Check, wait for the response and return its body.
+
+    ``UI.toast`` debounces an identical type+message within a closure-recorded
+    window, so removing the toast nodes alone leaves the next check's toast
+    suppressed until that window has passed. Wait for the freshly observed
+    eligibility before clicking, so the assertion below observes this click's
+    own toast.
+    """
     _clear_toasts(page)
+    support.await_toast_debounce(page)
     with page.expect_response(_check_match(server_id), timeout=CHECK_TIMEOUT_MS) as info:
         page.click("#checkBtn")
     response = info.value

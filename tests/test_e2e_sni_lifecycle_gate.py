@@ -28,10 +28,13 @@ from tests.e2e.connections_payload import awg_clients_from_payload
 from tests.e2e.status_labels import normalize_status_label
 from tests.e2e_server_status_process_controls import (  # noqa: F401 — wired by this offline gate
     test_card_c_add_disposable_awg_connection_returns_peer_identity,
+    test_card_c_await_toast_debounce_refuses_unusable_page_state,
+    test_card_c_await_toast_debounce_waits_for_the_recorded_boundary,
     test_card_c_awg_connections_consumer_accepts_healthy_empty_and_filled,
     test_card_c_awg_connections_consumer_hides_json_exception_marker,
     test_card_c_awg_connections_consumer_rejects_http_error_without_echo,
     test_card_c_awg_connections_consumer_rejects_malformed_without_echo,
+    test_card_c_check_click_path_waits_out_the_toast_debounce,
     test_card_c_confirm_disposable_user_listed_checks_owned_id,
     test_card_c_create_disposable_user_returns_server_assigned_id,
     test_card_c_delete_oracle_uses_owned_identity_without_display_name,
@@ -54,6 +57,8 @@ from tests.e2e_server_status_process_controls import (  # noqa: F401 — wired b
     test_card_c_restore_starts_through_the_panel_and_reads_back,
     test_card_c_suite_teardown_verifies_owned_peer_identity,
     test_card_c_suite_uses_the_shared_awg_connection_consumer,
+    test_card_c_toast_debounce_remaining_matches_the_suppression_boundary,
+    test_card_c_toast_debounce_window_comes_from_the_shipped_ui_asset,
 )
 from tests.e2e_server_status_ownership_controls import (  # noqa: F401 — Card C ownership reconciliation
     test_card_c_acknowledged_create_deletes_after_failed_followup_listing,
