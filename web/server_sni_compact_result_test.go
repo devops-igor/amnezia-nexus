@@ -68,7 +68,27 @@ func TestSNICompactResultPanelDefaultViewAndSingleDetails(t *testing.T) {
   assert.strictEqual(opener.getAttribute('aria-expanded'), 'true');
   assert.strictEqual(panel.dataset.state, 'loading');
   assert.strictEqual(panel.getAttribute('aria-busy'), 'true');
-  assert.strictEqual(panelDetails.hidden, true, 'panel Details stays hidden while loading');
+  const row = panel.querySelector('.sni-workflow-status-row');
+  assert(row, 'the loading panel renders the status row');
+  assert.strictEqual(row.parentElement, panel, 'the status row is a direct child of the panel');
+  assert.strictEqual(row.children.length, 2, 'the status row holds only the spinner and the status');
+  const spinner = row.querySelector(':scope > .loading-spinner');
+  assert(spinner, 'the status row holds the decorative spinner');
+  assert.strictEqual(row.children[0], spinner, 'the spinner is the row inline-start item');
+  assert.strictEqual(row.children[1], $('vlessSniPanelStatus'), 'the status paragraph follows the spinner');
+  assert.strictEqual(panel.querySelectorAll('.loading-spinner').length, 1, 'the panel carries exactly one spinner');
+  assert.strictEqual(spinner.tagName, 'SPAN');
+  assert.strictEqual(spinner.className, 'loading-spinner');
+  assert.strictEqual(spinner.getAttribute('aria-hidden'), 'true');
+  for (const attr of ['role', 'aria-live', 'aria-label', 'title', 'tabindex']) {
+    assert.strictEqual(spinner.getAttribute(attr), null, 'the decorative spinner carries no ' + attr);
+  }
+  assert.strictEqual(spinner.textContent, '', 'the spinner carries no text');
+  assert.strictEqual(spinner.contains($('vlessSniPanelStatus')), false, 'the live region is not inside the spinner');
+  assert.strictEqual($('vlessSniPanelStatus').contains(spinner), false, 'the spinner is outside the live region');
+  assert.strictEqual(panel.querySelectorAll('[role="status"]').length, 2, 'only the two existing live regions exist');
+  assert.strictEqual(panel.textContent.split(tr('policy_panel_loading')).length - 1, 1,
+    'the loading label appears exactly once in the panel text');
   assert.strictEqual(panelDetails.open, false, 'panel Details is closed while loading');
   assert.strictEqual($('vlessSniPanelStatus').textContent, tr('policy_panel_loading'),
     'the whole run shows the existing loading label and no progress counter');
@@ -97,6 +117,10 @@ func TestSNICompactResultPanelDefaultViewAndSingleDetails(t *testing.T) {
   assert.strictEqual(panel.getAttribute('aria-busy'), 'false');
   const found = tr('sni_auto_found', { count: 2, checked: 3 });
   assert.strictEqual($('vlessSniPanelStatus').textContent, found, 'one outcome line states the outcome and explicit choice');
+  assert.strictEqual(panel.querySelector('.sni-workflow-status-row > .loading-spinner'), spinner,
+    'the settled panel keeps the same single spinner node');
+  assert.strictEqual(panel.querySelectorAll('.loading-spinner').length, 1, 'settle does not add another spinner');
+  assert.strictEqual(spinner.getAttribute('aria-hidden'), 'true');
   assert.strictEqual($('vlessScanStatus').textContent, '', 'the complete result does not repeat the counts sentence');
   const panelText = panel.textContent;
   assert.strictEqual((panelText.match(/nothing is applied automatically/g) || []).length, 1,
@@ -305,6 +329,19 @@ func TestSNICompactResultPanelLoadingStatusAndExhaustedDetails(t *testing.T) {
   await until(function() { return pendingResolvers.length >= 1; }, 'the second batch was requested');
   assert.strictEqual(panel.dataset.state, 'loading');
   assert.strictEqual(panel.getAttribute('aria-busy'), 'true');
+  const row = panel.querySelector('.sni-workflow-status-row');
+  assert(row, 'the running panel keeps the status row');
+  assert.strictEqual(row.children.length, 2);
+  const spinner = row.querySelector(':scope > .loading-spinner');
+  assert(spinner, 'the running panel keeps its decorative spinner');
+  assert.strictEqual(row.children[0], spinner);
+  assert.strictEqual(row.children[1], $('vlessSniPanelStatus'));
+  assert.strictEqual(panel.querySelectorAll('.loading-spinner').length, 1);
+  assert.strictEqual(spinner.getAttribute('aria-hidden'), 'true');
+  assert.strictEqual(spinner.textContent, '');
+  for (const attr of ['role', 'aria-live', 'aria-label', 'title', 'tabindex']) {
+    assert.strictEqual(spinner.getAttribute(attr), null, 'the decorative spinner carries no ' + attr);
+  }
   assert.strictEqual($('vlessSniPanelStatus').textContent, tr('policy_panel_loading'),
     'the loading label stays the single status line across batches');
   assert.strictEqual(panelDetails.hidden, true, 'Details stays hidden while the run continues');
@@ -320,6 +357,10 @@ func TestSNICompactResultPanelLoadingStatusAndExhaustedDetails(t *testing.T) {
   pendingResolvers.shift()();
   await until(function() { return panel.dataset.state === 'exhausted'; }, 'the run exhausted its candidates');
   assert.strictEqual(panel.getAttribute('aria-busy'), 'false');
+  assert.strictEqual(panel.querySelectorAll('.loading-spinner').length, 1, 'exhaustion keeps the single spinner node');
+  assert.strictEqual(panel.querySelector('.sni-workflow-status-row > .loading-spinner'), spinner);
+  assert.strictEqual(panel.querySelectorAll('[role="status"]').length, 2, 'exhaustion adds no live region');
+  assert.strictEqual(spinner.textContent, '', 'the hidden spinner carries no text');
   assert.strictEqual($('vlessSniPanelStatus').textContent,
     tr('sni_auto_exhausted', { checked: 2, batches: 2 }));
   assert.strictEqual(panelDetails.hidden, false, 'exhaustion exposes panel Details');
@@ -355,8 +396,12 @@ func TestSNICompactResultPanelLoadingStatusAndExhaustedDetails(t *testing.T) {
   panelRetry.click();
   await until(function() { return pendingResolvers.length >= 1; }, 'the retry requested a fresh batch');
   assert.strictEqual(panel.dataset.state, 'loading');
+  assert.strictEqual(panel.getAttribute('aria-busy'), 'true', 'Retry returns to busy');
   assert.strictEqual($('vlessSniPanelStatus').textContent, tr('policy_panel_loading'),
     'the new run returns to the existing loading label');
+  assert.strictEqual(panel.querySelectorAll('.sni-workflow-status-row').length, 1);
+  assert.strictEqual(panel.querySelector('.sni-workflow-status-row > .loading-spinner'), spinner,
+    'Retry reuses the same single spinner node');
   assert.strictEqual(panelDetails.hidden, true, 'panel Details hides while the new run loads');
   assert.strictEqual(panelDetails.open, false, 'panel Details resets closed for the new run');
   assert.strictEqual(d.activeElement, $('vlessSniPanelTitle'),
@@ -368,6 +413,9 @@ func TestSNICompactResultPanelLoadingStatusAndExhaustedDetails(t *testing.T) {
 
   pendingResolvers.shift()();
   await until(function() { return panel.dataset.state === 'ready'; }, 'the retry found a recommendation');
+  assert.strictEqual(panel.getAttribute('aria-busy'), 'false');
+  assert.strictEqual(panel.querySelectorAll('.loading-spinner').length, 1,
+    'the ready result keeps exactly one spinner node');
   assert.strictEqual(panelDetails.hidden, false, 'the fresh snapshot keeps panel Details available');
   assert.strictEqual(panelDetails.open, false, 'panel Details ends closed on the new run');
   assert.strictEqual(failure.hidden, true, 'a ready run carries no failure breakdown');
@@ -403,6 +451,13 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   async function runAndWait(opener, panel, wanted) {
     opener.click();
     await until(function() { return panel.dataset.state === wanted; }, 'the run settled as ' + wanted);
+  }
+  function assertSettledSpinner(panel, state) {
+    assert.strictEqual(panel.getAttribute('aria-busy'), 'false', state + ': a settled panel is not busy');
+    assert.strictEqual(panel.querySelectorAll('.loading-spinner').length, 1,
+      state + ': the single decorative spinner stays in the markup');
+    assert.strictEqual(panel.querySelector('.sni-workflow-status-row > .loading-spinner').textContent, '',
+      state + ': the hidden spinner carries no text');
   }
 
   const opener = $('vlessScanBtn');
@@ -442,6 +497,7 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   // Details disclosure, no Retry, no snapshot or results.
   mode = 'unknown';
   await runAndWait(opener, panel, 'blocked');
+  assertSettledSpinner(panel, 'unknown country');
   assert.strictEqual(errorNode.hidden, false);
   assert.strictEqual(errorNode.getAttribute('role'), 'alert');
   assert.strictEqual(errorNode.textContent, tr('sni_auto_country_unknown'));
@@ -466,6 +522,7 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   resetPanel();
   mode = 'disabled';
   await runAndWait(opener, panel, 'blocked');
+  assertSettledSpinner(panel, 'disabled refresh gate');
   assert.strictEqual(errorNode.hidden, false);
   assert(errorNode.textContent.indexOf(tr('sni_server_refresh_disabled')) === 0);
   assert(errorNode.textContent.indexOf('the owner must set SNI_CATALOG_REFRESH_ENABLED before this source is used') !== -1);
@@ -486,6 +543,7 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   resetPanel();
   mode = 'loadfail';
   await runAndWait(opener, panel, 'error');
+  assertSettledSpinner(panel, 'load failure');
   assert.strictEqual(errorNode.hidden, false);
   assert.strictEqual(errorNode.textContent, tr('sni_server_panel_load_failed') + ': db closed');
   assert.strictEqual(panelDetails.contains(errorNode), false);
@@ -502,6 +560,7 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   resetPanel();
   mode = 'busy';
   await runAndWait(opener, panel, 'blocked');
+  assertSettledSpinner(panel, 'scan busy');
   assert.strictEqual(errorNode.textContent, tr('sni_auto_scan_busy'));
   assert.strictEqual(panelDetails.contains(errorNode), false);
   assert.strictEqual($('vlessSniActions').hidden, false);
@@ -521,6 +580,7 @@ func TestSNICompactResultPanelBlockedStatesAndNoDeadControls(t *testing.T) {
   resetPanel();
   mode = 'limit';
   await runAndWait(opener, panel, 'error');
+  assertSettledSpinner(panel, 'run limit');
   assert.strictEqual(errorNode.textContent,
     tr('sni_auto_run_limit') + ': 5 automatic runs are already retained for this server');
   assert.strictEqual(panelDetails.contains(errorNode), false);

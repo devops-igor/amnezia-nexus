@@ -151,7 +151,13 @@
     #vlessSniPanel .sni-workflow-line { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-xs); min-inline-size: 0; overflow-wrap: anywhere; }
     #vlessSniPanel .sni-workflow-label { color: var(--text-secondary); overflow-wrap: anywhere; }
     #vlessSniPanel .sni-workflow-value { min-inline-size: 0; overflow-wrap: anywhere; unicode-bidi: isolate; }
-    #vlessSniPanel .sni-workflow-status { margin: 0 0 var(--space-xs); color: var(--text-secondary); overflow-wrap: anywhere; }
+    #vlessSniPanel .sni-workflow-status-row { display: flex; align-items: center; gap: var(--space-sm); margin: 0 0 var(--space-xs); min-inline-size: 0; }
+    #vlessSniPanel .sni-workflow-status-row > .loading-spinner { display: none; flex: 0 0 auto; width: 20px; height: 20px; border-width: 2px; }
+    #vlessSniPanel[aria-busy="true"] .sni-workflow-status-row > .loading-spinner { display: block; }
+    #vlessSniPanel .sni-workflow-status { flex: 1 1 auto; min-inline-size: 0; margin: 0; color: var(--text-secondary); overflow-wrap: anywhere; }
+    @media (prefers-reduced-motion: reduce) {
+        #vlessSniPanel .sni-workflow-status-row > .loading-spinner { animation: none; }
+    }
     #vlessSniPanel .sni-workflow-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs); margin-block-start: var(--space-xs); }
     #vlessSniPanel .sni-scan-item-head strong { min-inline-size: 0; overflow-wrap: anywhere; unicode-bidi: isolate; }
     #vlessSniPanel code { unicode-bidi: isolate; overflow-wrap: anywhere; }
@@ -430,7 +436,10 @@
                         <div class="sni-workflow-header">
                             <h3 id="vlessSniPanelTitle" class="sni-workflow-title" tabindex="-1">{{ _ "sni_find_btn" }}</h3>
                         </div>
-                        <p id="vlessSniPanelStatus" class="sni-workflow-status" role="status" aria-live="polite" aria-atomic="true"></p>
+                        <div class="sni-workflow-status-row">
+                            <span class="loading-spinner" aria-hidden="true"></span>
+                            <p id="vlessSniPanelStatus" class="sni-workflow-status" role="status" aria-live="polite" aria-atomic="true"></p>
+                        </div>
                         <p id="vlessSniError" class="settings-notice settings-notice-danger" role="alert" hidden></p>
                         <div id="vlessSniActions" class="sni-workflow-actions" hidden>
                             <button type="button" class="btn btn-secondary btn-sm" id="vlessSniRetryBtn">{{ _ "deploy_retry_btn" }}</button>

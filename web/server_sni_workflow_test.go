@@ -140,6 +140,29 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 			t.Errorf("admin server content is missing #%s", id)
 		}
 	}
+	panel := sniAutoPanelMarkup(t, adminContent)
+	if !strings.Contains(panel, `<div class="sni-workflow-status-row">`) {
+		t.Error("the workflow panel must render the .sni-workflow-status-row wrapper")
+	}
+	statusRow := regexp.MustCompile(`(?s)<div class="sni-workflow-status-row">\s*<span class="loading-spinner" aria-hidden="true"></span>\s*<p id="vlessSniPanelStatus" class="sni-workflow-status" role="status" aria-live="polite" aria-atomic="true"></p>\s*</div>`)
+	if !statusRow.MatchString(panel) {
+		t.Error("the status row must hold the decorative spinner directly before #vlessSniPanelStatus")
+	}
+	if got := strings.Count(panel, `class="loading-spinner"`); got != 1 {
+		t.Errorf("the workflow panel must render exactly one spinner, got %d", got)
+	}
+	spinnerTag := regexp.MustCompile(`<span[^>]*class="loading-spinner"[^>]*>`).FindString(panel)
+	if spinnerTag == "" {
+		t.Fatal("the workflow panel is missing the decorative spinner span")
+	}
+	for _, attr := range []string{"role=", "aria-live", "aria-label", "title=", "tabindex"} {
+		if strings.Contains(spinnerTag, attr) {
+			t.Errorf("the decorative spinner must not carry %q: %s", attr, spinnerTag)
+		}
+	}
+	if !strings.Contains(spinnerTag, `aria-hidden="true"`) {
+		t.Errorf("the decorative spinner must be aria-hidden: %s", spinnerTag)
+	}
 	// The obsolete per-domain authorization, candidate-selection, separate-scan
 	// controls and the removed nested result/details markup must be gone.
 	for _, removed := range []string{
@@ -171,7 +194,6 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 		t.Error("admin server content still names a removed scan or authorization control")
 	}
 
-	panel := sniAutoPanelMarkup(t, adminContent)
 	if strings.Contains(panel, ` style=`) {
 		t.Error("the workflow panel markup must not carry inline style attributes")
 	}
@@ -214,10 +236,20 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 	for _, absent := range []string{
 		"vlessSniPanel", "vlessScanBtn", "vlessScanRegion", "vlessScanRunBtn",
 		"vlessSniPanelStatus", "vlessSniBatchLog", "vlessSniAuthorized",
+		"sni-workflow-status-row",
 	} {
 		if strings.Contains(supportContent, absent) {
 			t.Errorf("Support must not receive the workflow markup token %q", absent)
 		}
+	}
+	// The shared connections overlay carries the same .loading-spinner class for
+	// every role, so the class token itself is not panel markup; Support still
+	// receives no decorative panel spinner.
+	if strings.Contains(supportContent, `<span class="loading-spinner" aria-hidden="true"></span>`) {
+		t.Error("Support must not receive the workflow panel's decorative spinner")
+	}
+	if got := strings.Count(supportContent, `class="loading-spinner"`); got != 1 {
+		t.Errorf("Support must keep only the shared connections overlay spinner, got %d", got)
 	}
 	for _, present := range []string{`id="installVlessSni"`, sniWorkflowEnglish(t)["sni_target_hint"], `id="installBtn"`} {
 		if !strings.Contains(supportContent, present) {
@@ -257,6 +289,12 @@ func TestSNIAutoPanelMarkupIsAdminOnlyAndScoped(t *testing.T) {
 		"unicode-bidi: isolate",
 		"white-space: normal",
 		"text-align: start",
+		"#vlessSniPanel .sni-workflow-status-row",
+		"#vlessSniPanel .sni-workflow-status-row > .loading-spinner",
+		"width: 20px; height: 20px; border-width: 2px;",
+		"#vlessSniPanel[aria-busy=\"true\"] .sni-workflow-status-row > .loading-spinner",
+		"@media (prefers-reduced-motion: reduce)",
+		"#vlessSniPanel .sni-workflow-status-row > .loading-spinner { animation: none; }",
 	} {
 		if !strings.Contains(panelCSS, want) {
 			t.Errorf("workflow panel style is missing %q", want)
