@@ -455,14 +455,33 @@ def test_sample_differences_covers_extra_ranges_and_split_boundaries() -> None:
 
 # ── Shipped snapshot and documentation ────────────────────────────────
 
+_PROVENANCE_README_KEYS = (
+    "source_url fetched_at upstream_sha256 asset_sha256 decompressed_sha256 "
+    "overlay_sha256 record_count"
+).split()
+
+
+def _assert_shipped_provenance(
+    meta: dict[str, object], readme: str, evaluation_time: datetime
+) -> None:
+    fetched_at_text = str(meta["fetched_at"])
+    fetched_at = refresh.parse_utc_timestamp(fetched_at_text)
+    assert fetched_at.strftime("%Y-%m-%dT%H:%M:%SZ") == fetched_at_text
+    assert fetched_at <= evaluation_time, f"fetched_at {fetched_at_text} is in the future"
+    for key in _PROVENANCE_README_KEYS:
+        assert str(meta[key]) in readme, f"README is missing recorded provenance {key}"
+    for expected in ("PDDL v1.0", "DE-VIRTUASYS-FRA01", "NL-VIRTUASYS-AMS01"):
+        assert expected in readme, f"README is missing recorded provenance {expected!r}"
+
 
 def test_shipped_snapshot_matches_metadata_and_pinned_lookups() -> None:
     meta = freshness.load_meta(GEODB_META)
     overlay_text = refresh.load_overlay(GEODB_OVERLAY)
     assert meta["source_url"] == refresh.SOURCE_URL
     assert "PDDL v1.0" in str(meta["license"])
-    assert refresh.parse_utc_timestamp(str(meta["fetched_at"])) <= NOW
     assert meta["overlay_sha256"] == hashlib.sha256(overlay_text.encode("utf-8")).hexdigest()
+    readme = GEODB_README.read_text(encoding="utf-8")
+    _assert_shipped_provenance(meta, readme, datetime.now(timezone.utc))
 
     compressed = GEODB_ASSET.read_bytes()
     assert hashlib.sha256(compressed).hexdigest() == meta["asset_sha256"]
@@ -489,20 +508,26 @@ def test_shipped_snapshot_matches_metadata_and_pinned_lookups() -> None:
     assert table.lookup("1.0.1.0") is None
     assert table.lookup("45.88.203.0") is None
 
+
+def test_shipped_provenance_oracle_accepts_later_stamp_and_rejects_future_or_inconsistent() -> None:
+    meta = freshness.load_meta(GEODB_META)
     readme = GEODB_README.read_text(encoding="utf-8")
-    for expected in (
-        str(meta["source_url"]),
-        str(meta["fetched_at"]),
-        str(meta["upstream_sha256"]),
-        str(meta["asset_sha256"]),
-        str(meta["decompressed_sha256"]),
-        str(meta["overlay_sha256"]),
-        str(meta["record_count"]),
-        "PDDL v1.0",
-        "DE-VIRTUASYS-FRA01",
-        "NL-VIRTUASYS-AMS01",
-    ):
-        assert expected in readme, f"README is missing recorded provenance {expected!r}"
+    later = "2027-02-01T06:00:00Z"
+    later_meta = {**meta, "fetched_at": later}
+    later_readme = readme.replace(str(meta["fetched_at"]), later)
+    assert later in later_readme
+    after_later = datetime(2027, 2, 1, 6, 0, 1, tzinfo=timezone.utc)
+    _assert_shipped_provenance(later_meta, later_readme, after_later)
+    with pytest.raises(AssertionError):
+        _assert_shipped_provenance(
+            later_meta, later_readme, datetime(2027, 2, 1, 5, 59, 59, tzinfo=timezone.utc)
+        )
+    with pytest.raises(AssertionError):
+        _assert_shipped_provenance(later_meta, readme, after_later)
+    with pytest.raises(refresh.GeoDBRefreshError):
+        _assert_shipped_provenance(
+            {**meta, "fetched_at": "2027-02-01 06:00:00"}, readme, after_later
+        )
 
 
 # ── Freshness check ──────────────────────────────────────────────────
@@ -523,6 +548,10 @@ def test_freshness_detects_staleness_without_upstream_change(tmp_path: Path) -> 
         asset, meta, overlay, _payload(), now=datetime(2027, 4, 1, 0, 0, tzinfo=timezone.utc)
     )
     assert boundary.age_days == 90 and boundary.status == freshness.STATUS_FRESH
+    just_over = _evaluate(
+        asset, meta, overlay, _payload(), now=datetime(2027, 4, 1, 6, 0, tzinfo=timezone.utc)
+    )
+    assert just_over.age_days == 90 and just_over.status == freshness.STATUS_STALE
     stale_now = datetime(2027, 4, 2, 0, 0, 0, tzinfo=timezone.utc)
     report = _evaluate(asset, meta, overlay, _payload(), now=stale_now)
     assert report.age_days == 91
@@ -587,7 +616,7 @@ def test_freshness_reports_invalid_snapshot_against_metadata(tmp_path: Path) -> 
 
 def test_freshness_treats_future_timestamp_as_invalid(tmp_path: Path) -> None:
     asset, meta, overlay = _write_snapshot(
-        tmp_path, _payload(), SPLIT_OVERLAY, fetched_at="2027-02-01T00:00:00Z"
+        tmp_path, _payload(), SPLIT_OVERLAY, fetched_at="2099-01-01T00:00:00Z"
     )
     report = _evaluate(
         asset, meta, overlay, _payload(), now=datetime(2027, 1, 2, tzinfo=timezone.utc)
@@ -901,6 +930,7 @@ def test_workflow_wires_tests_and_monthly_freshness_check() -> None:
     assert "python3 scripts/check_geodb_freshness.py --create-issue" in text
     selection = selections_from_text(text)
     assert "tests/test_geodb_refresh.py" in selection
+    assert "tests/test_geodb_freshness_cli.py" in selection
     active = "\n".join(
         line for line in text.splitlines() if not line.lstrip().startswith("#")
     ).lower()
@@ -913,5 +943,6 @@ def test_workflow_wires_tests_and_monthly_freshness_check() -> None:
         "scripts/refresh_geodb.py",
         "scripts/check_geodb_freshness.py",
         "tests/test_geodb_refresh.py",
+        "tests/test_geodb_freshness_cli.py",
     ):
         assert path_trigger in text

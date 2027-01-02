@@ -17,6 +17,7 @@ on:
       - 'scripts/refresh_geodb.py'
       - 'scripts/check_geodb_freshness.py'
       - 'tests/test_geodb_refresh.py'
+      - 'tests/test_geodb_freshness_cli.py'
       - '.github/workflows/geodb-freshness.yml'
 
 permissions:
@@ -41,7 +42,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install pytest==8.3.4
-          python -m pytest -p no:cacheprovider tests/test_geodb_refresh.py
+          python -m pytest -p no:cacheprovider tests/test_geodb_refresh.py tests/test_geodb_freshness_cli.py
 
   geodb-freshness:
     name: Check Embedded GeoDB Freshness

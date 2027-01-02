@@ -14,8 +14,10 @@ Exit codes
 2   Action is needed (stale, upstream differs, or embedded state inconsistent);
     printed for review. With ``--create-issue`` the alert issue is opened or
     deduplicated first and the command exits 0.
-1   Operational failure: upstream unreachable, upstream format contradiction,
-    unreadable metadata or a failed GitHub CLI call.
+1   Operational failure: upstream unreachable or unusable while the snapshot is
+    not stale, unreadable metadata or a failed GitHub CLI call. A confirmed
+    stale snapshot still opens its alert issue when the upstream comparison
+    fails; the failure is preserved in the report problems.
 
 Usage
 -----
@@ -33,7 +35,7 @@ import json
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -274,8 +276,11 @@ def _evaluate_age(
         return None, False, [str(exc)]
     if fetched_at > current_time:
         return None, False, [f"recorded fetched_at {fetched_at_text} is in the future"]
-    age_days = int((current_time - fetched_at).total_seconds() // 86400)
-    return age_days, age_days > max_age_days, []
+    elapsed = current_time - fetched_at
+    age_days = int(elapsed.total_seconds() // 86400)
+    # "Older than max_age_days" is exact elapsed time: exactly the threshold is
+    # still fresh, any fraction beyond it is stale.
+    return age_days, elapsed > timedelta(days=max_age_days), []
 
 
 def _compare_upstream(
@@ -328,10 +333,12 @@ def _resolve_status(
     failure_status: str | None,
 ) -> tuple[str, bool]:
     """Combine snapshot problems, staleness, upstream difference and failure."""
-    if failure_status == STATUS_UPSTREAM_INVALID:
-        return STATUS_UPSTREAM_INVALID, False
     if snapshot_problems:
         return STATUS_INVALID, True
+    if failure_status == STATUS_UPSTREAM_INVALID:
+        # An unusable upstream payload is never accepted as data, but a
+        # confirmed stale local snapshot still needs its alert issue.
+        return (STATUS_STALE, True) if stale else (STATUS_UPSTREAM_INVALID, False)
     if failure_status == STATUS_UPSTREAM_UNAVAILABLE:
         return (STATUS_STALE, True) if stale else (STATUS_UPSTREAM_UNAVAILABLE, False)
     if stale and differs:

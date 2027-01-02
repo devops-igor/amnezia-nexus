@@ -215,6 +215,10 @@ row and record counts, overlay digest and asset hashes; `check_geodb_freshness.p
 reads it plus the embedded asset. The freshness monitor runs monthly on the 1st
 at 06:00 UTC and on `workflow_dispatch`; it alerts with a deduplicated
 `[GeoDB Freshness]` GitHub issue when the snapshot is older than 90 days or the
-current upstream snapshot plus overlay differs from the embedded asset. It never
-commits, pushes, auto-merges or modifies production state, and production still
-reads only the embedded table with no runtime network dependency.
+current upstream snapshot plus overlay differs from the embedded asset. Age is
+measured as exact elapsed time: exactly 90 days is still fresh and any fraction
+past 90 days is stale. A confirmed stale snapshot still opens its alert issue
+when the upstream comparison fails, with the failure recorded in the issue
+problems. It never commits, pushes, auto-merges or modifies production state,
+and production still reads only the embedded table with no runtime network
+dependency.
